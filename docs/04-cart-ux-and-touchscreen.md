@@ -1,0 +1,168 @@
+# 04 — Cart Touchscreen UX & Interaction Design
+
+The Cart Touchscreen is the primary human interface for the entire system. In the chaos between FRC matches — wearing safety glasses, possibly gloves, pushing a 150-lb robot through a crowded hallway — the UI must require **zero thinking and almost zero tapping**.
+
+---
+
+## 1. Core UX Principles
+
+1. **Glanceable from 4 Feet Away:** Status is communicated by massive color-coded cards and bold action banners, not tiny text logs.
+   - **Slate Grey:** Idle / Not Connected
+   - **Electric Blue:** Connected & Actively Transferring (animated progress bar + MB/s + ETA)
+   - **Amber / Yellow:** Attention Needed (e.g., *"Limelight Flushing..."*, *"Choose Match Label"*, *"Shuttle Syncing — Do Not Pull"*)
+   - **Bright Emerald Green:** Complete & Verified — **SAFE TO UNPLUG / POWER OFF**
+   - **Crimson Red:** Transfer Failed (with 1-tap **Retry** button)
+2. **Auto-First, Manual-Override Always Available:** The happy path requires **0 taps** — plug in the Robot, plug in the Media Tablet (zero taps on the tablet too!), wait for green, unplug. Every card also has a clear secondary button (`Browse Logs`, `Pick Clip`) for edge cases.
+3. **Glove-Friendly, Screen-Size-Agnostic Ergonomics:**
+   - Responsive flex/grid layout scaling cleanly across any **7" to 12" landscape capacitive touchscreen** (`1024×600` up to `1920×1080`, since final screen hardware is TBD).
+   - Minimum touch target size: **60×60 px** (primary buttons **72px tall**).
+   - High-contrast **Dark Mode** by default (easy to read under bright arena lights without blinding glare).
+   - Zero hover states, zero tiny scrollbars, zero text typing required during normal operation (numeric keypad modal if manually entering a match number).
+4. **Audio Feedback (Optional Small USB Speaker/Buzzer):** Distinct pleasant chime when the **Media Tablet is safe to unplug** and when the **Robot is safe to power off** — crew doesn't even have to stare at the screen while pushing the cart.
+
+---
+
+## 2. Main Hub Dashboard (Home Screen)
+
+95% of competition usage stays right on this single screen:
+
+```text
++--------------------------------------------------------------------------------------------------+
+|  EVENT: TXMAN       |  ACTIVE MATCH: [ Q42  ✎ ]   |  PIT: ● Offline       |  DS: ● Connected [⚙] |
++--------------------------------------------------------------------------------------------------+
+|                                                                                                  |
+|  +----------------------------+  +----------------------------+  +----------------------------+  |
+|  |  1. ROBOT & LIMELIGHTS     |  |  2. FIELD VIDEO            |  |  3. PIT & SHUTTLE HANDOFF  |  |
+|  |  STATUS: DOWNLOADING...    |  |  STATUS: COMPLETE ✓        |  |  SHUTTLE SSD: SYNCED ✓     |  |
+|  |----------------------------|  |----------------------------|  |----------------------------|  |
+|  |  ● roboRIO (10.1.18.2)     |  |  Device: Media Tab (ADB)   |  |  [  SHUTTLE SSD: Q42 ✓   ] |  |
+|  |    FRC_..._TXMAN_Q42.wpilog|  |  Clip: VID_..._093012.mp4  |  |  Mirrored: 12/12 Matches   |  |
+|  |    [████████████░░░]  78%  |  |  Size: 482 MB  (5.1 sec)   |  |  Free: 812 GB              |  |
+|  |    9.4 MB/s · ~2s left     |  |                            |  |                            |  |
+|  |                            |  |  +----------------------+  |  |  +----------------------+  |  |
+|  |  ● LL-Front (10.1.18.11)   |  |  |   ✓ SAFE TO UNPLUG   |  |  |  |  ⏏ EJECT SHUTTLE SSD |  |  |
+|  |    recording_0042.avi      |  |  |    GIVE TABLET TO    |  |  |  +----------------------+  |  |
+|  |    [█████████░░░░░░]  62%  |  |  |     FLIGHT CREW      |  |  |                            |  |
+|  |    18.2 MB/s · ~5s left    |  |  +----------------------+  |  |----------------------------|  |
+|  |                            |  |                            |  |  PIT ETHERNET LINK         |  |
+|  |  ● LL-Back  (10.1.18.12)   |  |                            |  |  ○ Plug into Pit Ethernet  |  |
+|  |    Queued (145 MB)         |  |                            |  |    1 unsynced match (Q42)  |  |
+|  |                            |  |                            |  |                            |  |
+|  |  [ Browse / Pick Logs... ] |  |  [ Pick Different Clip ]   |  |  DS IP: 10.1.18.5          |  |
+|  +----------------------------+  +----------------------------+  +----------------------------+  |
+|                                                                                                  |
+|  [ ● LIVE HUB ]                 [ ☰ MATCH ARCHIVE (12) ]                 [ 📡 NETWORK / DS ]     |
++--------------------------------------------------------------------------------------------------+
+```
+
+### When Robot Offload Finishes
+Card 1 flips to **Bright Emerald Green**:
+```text
++----------------------------+
+|  1. ROBOT & LIMELIGHTS     |
+|  STATUS: COMPLETE ✓        |
+|----------------------------|
+|  ✓ roboRIO: TXMAN_Q42 (66M)|
+|  ✓ LL-Front: 1 clip (180M) |
+|  ✓ LL-Back:  1 clip (145M) |
+|                            |
+|  +----------------------+  |
+|  |  ✓ SAFE TO POWER OFF |  |
+|  |      THE ROBOT       |  |
+|  +----------------------+  |
+|                            |
+|  [ Browse / Pick Logs... ] |
++----------------------------+
+```
+
+---
+
+## 3. Solving the "Which Log File & Which Match?" Problem
+
+This is one of the trickiest UX problems in FRC data capture. Here is how the Cart Hub makes it seamless using the robot's real WPILib log format:
+
+### A. Automatic Robot Log Selection Logic
+When the Team 118 roboRIO connects on `10.1.18.2`:
+1. The Cart queries `/U/logs` (and `/home/lvuser/logs`) over SFTP.
+2. It parses every `.wpilog` filename using the real WPILib `DataLogManager` naming conventions:
+   - **FMS Match Log** (`FRC_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog`, e.g., `FRC_20260329_143001_TXMAN_Q42.wpilog` or `FRC_20260321_195500_TXHOU_E11.wpilog`) → Tagged with Event (`TXMAN`) and Match ID (`Q42`, `E11`, `P6`).
+   - **Non-FMS Log** (`FRC_YYYYMMDD_HHMMSS.wpilog`, e.g., `FRC_20260320_140215.wpilog`) → Tagged as **`NO FMS / TEST`** with local timestamp and size.
+   - **Boot Stub** (< 50 KB) → Hidden by default in auto-pull (still accessible in `Browse Logs`).
+3. **Auto-Pull Rule:**
+   - Pulls **all unsynced FMS Match Logs** from today — including **multiple logs for the same match number** (e.g., if the robot rebooted mid-match and generated both `FRC_20260626_213946_TXHOU1_Q23.wpilog` and `FRC_20260626_214023_TXHOU1_Q23.wpilog`, **both** are pulled into `2026_TXHOU1/Q23/robot/` without overwriting!).
+   - If *no* new FMS Match Log exists (e.g., practice field or pit test), shows a big 1-tap button on Card 1: **`Download Latest Test Log (09:16 · 67.9 MB)`** — OR if "Auto-Pull Non-FMS Logs" mode is toggled on, pulls the single newest log > 500 KB automatically.
+
+### B. Grouping Anonymous Videos & Limelight Clips with the Right Match
+Neither the Media Tablet (`VID_20260329_093012.mp4`) nor Limelight (`recording_0042.avi`) automatically knows it belongs to **`Q42`**. We solve this with an **Active Match Session** state machine:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: Cart Boot / Post-Pit Reset
+    Idle --> ActiveMatch: FMS Log detected (sets Active = Q42)
+    Idle --> ProvisionalSession: Field Video plugged in first (sets Active = PENDING)
+    ProvisionalSession --> ActiveMatch: FMS Log arrives within 20 min (auto-merges into Q42!)
+    ProvisionalSession --> ManualLabeled: User taps Match Pill & enters Q42
+    ActiveMatch --> ActiveMatch: Limelight / Video / Robot files auto-group into Q42
+    ActiveMatch --> Idle: New FMS Match detected (starts Q53) or user taps "New Session"
+```
+
+- **Key Benefit:** It doesn't matter whether the **Robot** gets plugged in first or the **Media Tablet** gets plugged in first!
+  - If Robot plugs in first → Active Match immediately becomes **`Q42`** → video plugged in 30 seconds later lands straight inside `2026_TXMAN/Q42/video/`.
+  - If Media Tablet plugs in first → video lands in a provisional session → Robot plugs in 1 minute later with `FRC_..._TXMAN_Q42.wpilog` → Cart automatically renames/merges the provisional session into `2026_TXMAN/Q42/`!
+  - And at any moment, tapping **`ACTIVE MATCH: [ Q42 ✎ ]`** in the top bar opens a large touch keypad (**`P` / `Q` / `E`** + big digits **`0–9`**) matching WPILib's exact match types so crew can set or fix the match tag in 2 seconds.
+
+---
+
+## 4. Secondary Screens (Minimal & Focused)
+
+### Screen 2: Browse / Pick Robot Logs Modal (Manual Override)
+Opened via **`Browse / Pick Logs...`** on Card 1 when crew needs an older log or specific pit test:
+```text
++----------------------------------------------------------------------------------+
+|  SELECT ROBOT LOGS  (roboRIO Connected · /U/logs)                        [ ✕ ]   |
++----------------------------------------------------------------------------------+
+|  [✓]  TXMAN Q42   FRC_20260329_143001_TXMAN_Q42.wpilog    66.3 MB   ✓ ON CART    |
+|  [ ]  NO FMS      FRC_20260320_140215.wpilog              67.9 MB   NEW          |
+|  [✓]  TXHOU E11   FRC_20260321_195500_TXHOU_E11.wpilog   243.1 MB   ✓ ON CART    |
+|  [✓]  TXHOU1 Q23  FRC_20260626_214023_TXHOU1_Q23.wpilog   56.8 MB   ✓ ON CART    |
+|  [✓]  TXHOU1 Q23  FRC_20260626_213946_TXHOU1_Q23.wpilog   18.1 MB   ✓ ON CART    |
+|  ------------------------------------------------------------------------------  |
+|  [ ] Show tiny boot logs (< 50 KB)                                               |
+|                                                                                  |
+|                                              [ DOWNLOAD SELECTED (1 · 67.9 MB) ] |
++----------------------------------------------------------------------------------+
+```
+
+### Screen 3: Match Archive Tab
+Lets pit/flight crew verify at a glance that nothing was missed across the entire competition day:
+
+| Match | Time (Local) | Robot Log(s) | Limelight | Field Video | Shuttle SSD | Pit Synced | Action |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Q53** | 11:56 AM | ✓ (168M) | ✓ (2 clips) | ✓ (482M) | ✓ | ⏳ Pending | `[ Details ]` |
+| **Q42** | 09:45 AM | ✓ (66M) | ✓ (2 clips) | ✓ (510M) | ✓ | ✓ Synced | `[ Details ]` |
+| **Q23** | 04:43 PM | ✓ (2 files · 75M) | ✓ (2 clips) | ✓ (465M) | ✓ | ✓ Synced | `[ Details ]` |
+
+Tapping `[ Details ]` lets you:
+- Reassign a misplaced video or non-FMS log to a different match.
+- Re-queue a match to Pit or Shuttle SSD.
+- See exact filenames and sizes (including multi-log matches after a reboot).
+
+### Screen 4: Shuttle Safe-Eject Overlay
+When tapping **`⏏ EJECT SHUTTLE SSD`**:
+1. **Syncing State (Amber, 1–3s):** *"Finishing final write to Shuttle SSD... DO NOT PULL YET."*
+2. **Safe State (Bright Cyan/Green):** Full-card banner **`✓ SAFE TO PULL SHUTTLE SSD — Carry to Pit PC`** (dismisses automatically when USB disconnect is detected!).
+
+### Screen 5: Settings & Diagnostics (Gear Icon — Hold 2s or Tap Pin)
+Protected against accidental bumps while pushing the cart:
+- Configure Team Number (`118` / `10.1.18.x`), Default Event Code, roboRIO IP (`10.1.18.2`), and Limelight IP list.
+- Toggle **Auto-Pull FMS Match Logs**, **Auto-Pull Non-FMS Logs**, **Auto-Pull Limelights**, **Auto-Pull Field Video**, and **Audio Chimes**.
+- Live Storage Bars (Cart NVMe free space + Shuttle SSD free space + "Archive/Clean Old Events").
+- Live Hardware Diagnostics: `eth-robot` link/IP, `eth-pit` link/IP, Ping roboRIO / Limelights, Media Adapters status (Authorized Android ADB devices / iPad pairing / USB Storage), Restart Backend, Safe Shutdown Cart.
+
+---
+
+## 5. Driver Station Interaction (Zero Extra Software Needed)
+
+Because the Cart Hub serves its web app on `eth-robot` (`http://10.1.18.50:8080`), the Driver Station laptop does **not** need custom software installed:
+- Bookmark `http://10.1.18.50:8080/ds` on the Driver Station browser.
+- Whenever the DS is plugged into the cart, the Drive Team can view the live transfer status and click **`Download Q42 Log to DS`** (pulling directly from the Cart's NVMe cache over Gigabit Ethernet without hitting the roboRIO a second time!).

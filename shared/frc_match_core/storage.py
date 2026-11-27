@@ -1,0 +1,355 @@
+"""Atomic file writers, SHA-256 verification, and canonical Match Bundle disk store."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+from .models import BundleFileEntry, MatchManifest, SyncState, utc_now
+
+_MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically using a temporary file, fsync, close, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp"
+    serialized = json.dumps(payload, indent=2, default=str)
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(serialized)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute hex SHA-256 of a file on disk."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def cleanup_part_files(root: Path) -> int:
+    """Delete stale `.part` and `.tmp` staging files under root."""
+    if not root.exists():
+        return 0
+    removed = 0
+    for candidate in root.rglob("*"):
+        if candidate.is_file() and (
+            candidate.name.startswith(".") and (candidate.name.endswith(".part") or candidate.name.endswith(".tmp"))
+        ):
+            candidate.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+class StreamingAtomicWriter:
+    """Stream chunks into a hidden `.part` file with live SHA-256 hashing and atomic promote.
+
+    Supports both `with StreamingAtomicWriter(...) as w:` and `async with ... as w:`.
+    """
+
+    def __init__(
+        self,
+        dest: Path,
+        expected_size: int | None = None,
+        expected_sha256: str | None = None,
+    ) -> None:
+        self.dest = dest
+        self.part_path = dest.parent / f".{dest.name}.part"
+        self.expected_size = expected_size
+        self.expected_sha256 = expected_sha256
+        self._hasher = hashlib.sha256()
+        self._bytes_written = 0
+        self._handle: Any = None
+        self._committed = False
+        self.sha256: str = ""
+
+    @property
+    def bytes_written(self) -> int:
+        return self._bytes_written
+
+    def open(self) -> StreamingAtomicWriter:
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        if self.part_path.exists():
+            self.part_path.unlink(missing_ok=True)
+        self._handle = open(self.part_path, "wb")
+        return self
+
+    def write(self, data: bytes) -> int:
+        if self._handle is None:
+            raise RuntimeError("StreamingAtomicWriter is not open")
+        written = self._handle.write(data)
+        self._hasher.update(data)
+        self._bytes_written += len(data)
+        return written
+
+    def commit(self) -> str:
+        if self._handle is None:
+            raise RuntimeError("StreamingAtomicWriter is not open")
+        self._handle.flush()
+        os.fsync(self._handle.fileno())
+        self._handle.close()
+        self._handle = None
+
+        if self.expected_size is not None and self._bytes_written != self.expected_size:
+            raise ValueError(
+                f"Size mismatch for {self.dest.name}: wrote {self._bytes_written} bytes, "
+                f"expected {self.expected_size}"
+            )
+
+        digest = self._hasher.hexdigest()
+        if self.expected_sha256 is not None and digest.lower() != self.expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 mismatch for {self.dest.name}: got {digest}, expected {self.expected_sha256}"
+            )
+
+        os.replace(self.part_path, self.dest)
+        self.sha256 = digest
+        self._committed = True
+        return digest
+
+    def abort(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            finally:
+                self._handle = None
+        if self.part_path.exists():
+            self.part_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> StreamingAtomicWriter:
+        return self.open()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self.abort()
+            return
+        try:
+            if not self._committed:
+                self.commit()
+        except Exception:
+            self.abort()
+            raise
+
+    async def __aenter__(self) -> StreamingAtomicWriter:
+        return self.open()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.__exit__(exc_type, exc, tb)
+
+
+class BundleStore:
+    """Manages canonical `<root>/<event_dir>/<match_dir>/manifest.json` bundles on disk."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def bundle_path(self, event_dir: str, match_dir: str) -> Path:
+        return self.root / event_dir / match_dir
+
+    def load_manifest(self, bundle_dir: Path) -> MatchManifest | None:
+        manifest_path = bundle_dir / "manifest.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            return MatchManifest.model_validate(raw)
+        except Exception:
+            return None
+
+    def save_manifest(self, bundle_dir: Path, manifest: MatchManifest) -> None:
+        manifest.updated_at = utc_now()
+        atomic_write_json(bundle_dir / "manifest.json", manifest.model_dump(mode="json"))
+
+    def list_bundles(self) -> list[MatchManifest]:
+        """List all valid match bundles under root, sorted newest/numerically."""
+        manifests: list[MatchManifest] = []
+        if not self.root.exists():
+            return manifests
+        for manifest_path in self.root.glob("*/*/manifest.json"):
+            manifest = self.load_manifest(manifest_path.parent)
+            if manifest is not None:
+                manifests.append(manifest)
+
+        manifests.sort(
+            key=lambda m: (
+                m.updated_at.timestamp(),
+                m.season_year,
+                _MATCH_TYPE_ORDER.get(m.match_type, 3),
+                m.match_number or 0,
+            ),
+            reverse=True,
+        )
+        return manifests
+
+    def get_bundle(self, bundle_id: str) -> tuple[Path, MatchManifest] | None:
+        """Find a bundle by its bundle_id."""
+        for manifest_path in self.root.glob("*/*/manifest.json"):
+            manifest = self.load_manifest(manifest_path.parent)
+            if manifest is not None and manifest.bundle_id == bundle_id:
+                return manifest_path.parent, manifest
+        return None
+
+    def ensure_bundle(
+        self,
+        *,
+        event_code: str,
+        season_year: int,
+        match_type: str | None,
+        match_number: int | None,
+        display_name: str,
+        event_dir: str | None = None,
+        match_dir: str | None = None,
+        bundle_id: str | None = None,
+    ) -> tuple[Path, MatchManifest]:
+        """Load an existing bundle or initialize a new bundle directory + manifest.json."""
+        resolved_event_dir = event_dir or (f"{season_year}_{event_code}" if event_code != "UNMATCHED" else "UNMATCHED")
+        if match_dir:
+            resolved_match_dir = match_dir
+        elif match_type and match_number is not None:
+            resolved_match_dir = f"{match_type}{match_number}"
+        else:
+            resolved_match_dir = display_name
+
+        resolved_bundle_id = bundle_id or f"{resolved_event_dir}_{resolved_match_dir}"
+        bdir = self.bundle_path(resolved_event_dir, resolved_match_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+
+        existing = self.load_manifest(bdir)
+        if existing is not None:
+            return bdir, existing
+
+        manifest = MatchManifest(
+            bundle_id=resolved_bundle_id,
+            event_code=event_code,
+            season_year=season_year,
+            match_type=match_type if match_type in ("P", "Q", "E") else None,  # type: ignore[arg-type]
+            match_number=match_number,
+            display_name=display_name,
+            event_dir=resolved_event_dir,
+            match_dir=resolved_match_dir,
+            sync_state=SyncState(cart_nvme="complete"),
+        )
+        self.save_manifest(bdir, manifest)
+        return bdir, manifest
+
+    def record_file(
+        self,
+        bundle_dir: Path,
+        entry: BundleFileEntry,
+        *,
+        reset_downstream_sync: bool = True,
+    ) -> MatchManifest:
+        """Append or update a file entry by relative_path without overwriting other files."""
+        manifest = self.load_manifest(bundle_dir)
+        if manifest is None:
+            raise FileNotFoundError(f"Missing manifest.json in {bundle_dir}")
+
+        normalized = entry.model_copy(update={"relative_path": entry.relative_path.replace("\\", "/")})
+        updated = False
+        changed = False
+        for idx, existing in enumerate(manifest.files):
+            if existing.relative_path == normalized.relative_path:
+                if (
+                    existing.sha256 != normalized.sha256
+                    or existing.size_bytes != normalized.size_bytes
+                ):
+                    changed = True
+                manifest.files[idx] = normalized
+                updated = True
+                break
+        if not updated:
+            manifest.files.append(normalized)
+            changed = True
+
+        manifest.sync_state.cart_nvme = "complete"
+        if reset_downstream_sync and changed:
+            if manifest.sync_state.shuttle_ssd == "complete":
+                manifest.sync_state.shuttle_ssd = "pending"
+            if manifest.sync_state.pit_pc == "complete":
+                manifest.sync_state.pit_pc = "pending"
+            if manifest.sync_state.google_drive == "complete":
+                manifest.sync_state.google_drive = "pending"
+        self.save_manifest(bundle_dir, manifest)
+        return manifest
+
+    def update_sync_state(self, bundle_id: str, **updates: str) -> MatchManifest | None:
+        found = self.get_bundle(bundle_id)
+        if found is None:
+            return None
+        bdir, manifest = found
+        manifest.sync_state = manifest.sync_state.model_copy(update=updates)
+        self.save_manifest(bdir, manifest)
+        return manifest
+
+    def merge_bundle(
+        self,
+        src_bundle_id: str,
+        *,
+        target_event_code: str,
+        target_season_year: int,
+        target_match_type: str | None,
+        target_match_number: int | None,
+        target_display_name: str,
+        target_event_dir: str | None = None,
+        target_match_dir: str | None = None,
+    ) -> tuple[Path, MatchManifest]:
+        """Move all files from a provisional/unmatched bundle into a target bundle atomically."""
+        found = self.get_bundle(src_bundle_id)
+        if found is None:
+            raise FileNotFoundError(f"Source bundle not found: {src_bundle_id}")
+        src_dir, src_manifest = found
+
+        target_dir, target_manifest = self.ensure_bundle(
+            event_code=target_event_code,
+            season_year=target_season_year,
+            match_type=target_match_type,
+            match_number=target_match_number,
+            display_name=target_display_name,
+            event_dir=target_event_dir,
+            match_dir=target_match_dir,
+        )
+
+        if src_dir.resolve() == target_dir.resolve():
+            return target_dir, target_manifest
+
+        for entry in src_manifest.files:
+            src_file = src_dir / entry.relative_path
+            if not src_file.is_file():
+                continue
+            dest_rel = entry.relative_path.replace("\\", "/")
+            dest_file = target_dir / dest_rel
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            if dest_file.exists():
+                stem = dest_file.stem
+                suffix = dest_file.suffix
+                counter = 1
+                while dest_file.exists():
+                    dest_file = dest_file.with_name(f"{stem}_{counter}{suffix}")
+                    counter += 1
+                dest_rel = dest_file.relative_to(target_dir).as_posix()
+
+            shutil.move(str(src_file), str(dest_file))
+            moved_entry = entry.model_copy(update={"relative_path": dest_rel})
+            target_manifest = self.record_file(target_dir, moved_entry)
+
+        shutil.rmtree(src_dir, ignore_errors=True)
+        # Remove parent event dir if empty (e.g., UNMATCHED/)
+        if src_dir.parent.exists() and not any(src_dir.parent.iterdir()):
+            src_dir.parent.rmdir()
+
+        return target_dir, target_manifest

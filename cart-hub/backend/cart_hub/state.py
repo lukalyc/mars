@@ -1,0 +1,475 @@
+"""Live state models, Active Match Session machine, and WebSocket broadcast coordination."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from frc_match_core import (
+    BundleStore,
+    MatchManifest,
+    ParsedWpilog,
+    TransferLedger,
+)
+from frc_match_core.models import utc_now
+from frc_match_core.parser import MatchType
+from pydantic import BaseModel, Field
+
+from .config import CartConfig
+
+CardStatus = Literal["idle", "transferring", "attention", "complete", "error"]
+DeviceStatus = Literal[
+    "idle",
+    "connecting",
+    "flushing",
+    "transferring",
+    "complete",
+    "attention",
+    "error",
+]
+ShuttleState = Literal["disconnected", "syncing", "synced", "ejecting", "safe_to_pull", "error"]
+
+
+class DeviceTransferState(BaseModel):
+    """Per-device live connection and transfer status for the Cart touchscreen."""
+
+    id: str
+    name: str
+    kind: Literal["roborio", "limelight", "media", "shuttle"]
+    status: DeviceStatus = "idle"
+    connected: bool = False
+    detail: str = "Waiting for connection"
+    current_file: str | None = None
+    progress_pct: float = 0.0
+    speed_mbps: float = 0.0
+    eta_seconds: float | None = None
+    bytes_done: int = 0
+    bytes_total: int = 0
+    files_completed: int = 0
+    error: str | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class ActiveMatchSession(BaseModel):
+    """Tracks which match incoming Limelight and Field Video files belong to."""
+
+    mode: Literal["idle", "provisional", "active"] = "idle"
+    bundle_id: str | None = None
+    event_code: str = "TXHOU"
+    season_year: int = Field(default_factory=lambda: datetime.now(timezone.utc).year)
+    match_type: MatchType | None = None
+    match_number: int | None = None
+    display_name: str = "READY"
+    started_at: datetime | None = None
+    provisional_timeout_minutes: int = 20
+
+
+class CartLiveStatus(BaseModel):
+    """Complete snapshot pushed over `/ws/status` and returned by `GET /api/status`."""
+
+    team_number: int = 118
+    event_code: str = "TXHOU"
+    session: ActiveMatchSession = Field(default_factory=ActiveMatchSession)
+
+    robot_card_status: CardStatus = "idle"
+    robot_safe_to_power_off: bool = False
+    robot_devices: list[DeviceTransferState] = Field(default_factory=list)
+
+    media_card_status: CardStatus = "idle"
+    media_safe_to_unplug: bool = False
+    media_device: DeviceTransferState = Field(
+        default_factory=lambda: DeviceTransferState(
+            id="media", name="Field Video", kind="media", detail="Plug in tablet / SD / SSD"
+        )
+    )
+
+    shuttle_state: ShuttleState = "disconnected"
+    shuttle_device: DeviceTransferState = Field(
+        default_factory=lambda: DeviceTransferState(
+            id="shuttle", name="Shuttle SSD", kind="shuttle", detail="Insert FRC_SHUTTLE drive"
+        )
+    )
+    shuttle_mirrored_matches: int = 0
+
+    pit_connected: bool = False
+    pit_status_text: str = "Plug into Pit Ethernet"
+    pit_last_sync_at: datetime | None = None
+    unsynced_pit_bundles: int = 0
+
+    ds_connected: bool = False
+    ds_ip: str | None = None
+
+    match_count: int = 0
+    disk_cart_free_gb: float = 0.0
+    disk_cart_total_gb: float = 0.0
+    disk_shuttle_free_gb: float | None = None
+    disk_shuttle_total_gb: float | None = None
+
+    audio_chimes: bool = True
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class CartRuntimeState:
+    """Shared coordinator holding store, ledger, live device states, and session transitions."""
+
+    def __init__(
+        self,
+        config: CartConfig,
+        store: BundleStore,
+        ledger: TransferLedger,
+        config_path: Path | None = None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.store = store
+        self.ledger = ledger
+        self.session_lock = asyncio.Lock()
+        self.shuttle_sync_event = asyncio.Event()
+
+        self.roborio_state = DeviceTransferState(
+            id="roborio",
+            name=f"roboRIO ({config.roborio_host})",
+            kind="roborio",
+            detail="Waiting for robot tether",
+        )
+        self.limelight_states: dict[str, DeviceTransferState] = {
+            ll.name: DeviceTransferState(
+                id=f"ll:{ll.name}",
+                name=f"{ll.name} ({ll.host})",
+                kind="limelight",
+                detail="Waiting for robot tether",
+            )
+            for ll in config.limelights
+        }
+        self.media_state = DeviceTransferState(
+            id="media",
+            name="Field Video",
+            kind="media",
+            detail="Plug in tablet / SD / SSD",
+        )
+        self.shuttle_state_obj: ShuttleState = "disconnected"
+        self.shuttle_device = DeviceTransferState(
+            id="shuttle",
+            name="Shuttle SSD",
+            kind="shuttle",
+            detail="Insert FRC_SHUTTLE drive",
+        )
+        self.shuttle_mount_root: Path | None = None
+
+        self.session = ActiveMatchSession(event_code=config.default_event_code)
+        self.pit_last_sync_at: datetime | None = None
+        self.pit_last_seen_mono: float = 0.0
+        self.ds_last_seen_mono: float = 0.0
+        self.ds_ip: str | None = None
+
+        self._broadcast_cb: BroadcastFn | None = None
+        self._last_broadcast_mono = 0.0
+
+    def set_broadcast_callback(self, cb: BroadcastFn) -> None:
+        self._broadcast_cb = cb
+
+    def rebuild_limelight_states(self) -> None:
+        existing = self.limelight_states
+        self.limelight_states = {
+            ll.name: existing.get(
+                ll.name,
+                DeviceTransferState(
+                    id=f"ll:{ll.name}",
+                    name=f"{ll.name} ({ll.host})",
+                    kind="limelight",
+                    detail="Waiting for robot tether",
+                ),
+            )
+            for ll in self.config.limelights
+        }
+        self.roborio_state.name = f"roboRIO ({self.config.roborio_host})"
+
+    def mark_pit_seen(self, sync_completed: bool = False) -> None:
+        self.pit_last_seen_mono = time.monotonic()
+        if sync_completed:
+            self.pit_last_sync_at = utc_now()
+
+    def mark_ds_seen(self, ip: str) -> None:
+        self.ds_last_seen_mono = time.monotonic()
+        self.ds_ip = ip
+
+    async def notify(self, force: bool = False) -> None:
+        """Broadcast live status snapshot, throttling high-frequency chunk updates."""
+        if self._broadcast_cb is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_broadcast_mono) < 0.12:
+            return
+        self._last_broadcast_mono = now
+        snapshot = await self.build_live_status()
+        await self._broadcast_cb(snapshot.model_dump(mode="json"))
+
+    async def resolve_bundle_for_fms_log(
+        self, parsed: ParsedWpilog, *, activate_session: bool = True
+    ) -> tuple[Path, MatchManifest]:
+        """Find or create the bundle for an FMS log, promoting any recent provisional session."""
+        async with self.session_lock:
+            event_code = parsed.event_code or self.config.default_event_code
+            season_year = parsed.season_year
+            match_type = parsed.match_type
+            match_number = parsed.match_number
+            display_name = parsed.match_id or parsed.match_dir
+
+            if (
+                activate_session
+                and self.session.mode == "provisional"
+                and self.session.bundle_id is not None
+                and self.session.started_at is not None
+                and (utc_now() - self.session.started_at)
+                <= timedelta(minutes=self.session.provisional_timeout_minutes)
+            ):
+                old_bundle_id = self.session.bundle_id
+                target_dir, manifest = self.store.merge_bundle(
+                    old_bundle_id,
+                    target_event_code=event_code,
+                    target_season_year=season_year,
+                    target_match_type=match_type,
+                    target_match_number=match_number,
+                    target_display_name=display_name,
+                    target_event_dir=parsed.event_dir,
+                    target_match_dir=parsed.match_dir,
+                )
+                await self.ledger.reassign_bundle_records(old_bundle_id, manifest.bundle_id)
+            else:
+                target_dir, manifest = self.store.ensure_bundle(
+                    event_code=event_code,
+                    season_year=season_year,
+                    match_type=match_type,
+                    match_number=match_number,
+                    display_name=display_name,
+                    event_dir=parsed.event_dir,
+                    match_dir=parsed.match_dir,
+                )
+
+            if activate_session:
+                self.session = ActiveMatchSession(
+                    mode="active",
+                    bundle_id=manifest.bundle_id,
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    match_type=manifest.match_type,
+                    match_number=manifest.match_number,
+                    display_name=manifest.display_name,
+                    started_at=utc_now(),
+                    provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+                )
+            self.shuttle_sync_event.set()
+            return target_dir, manifest
+
+    async def get_or_create_active_bundle(self) -> tuple[Path, MatchManifest]:
+        """Return the active match bundle, creating a provisional session if idle."""
+        async with self.session_lock:
+            if self.session.mode in ("active", "provisional") and self.session.bundle_id:
+                found = self.store.get_bundle(self.session.bundle_id)
+                if found is not None:
+                    return found
+
+            now = utc_now()
+            prov_tag = f"PROV_{now.strftime('%Y%m%d_%H%M%S')}"
+            bdir, manifest = self.store.ensure_bundle(
+                event_code="UNMATCHED",
+                season_year=now.year,
+                match_type=None,
+                match_number=None,
+                display_name="PENDING",
+                event_dir="UNMATCHED",
+                match_dir=prov_tag,
+                bundle_id=f"UNMATCHED_{prov_tag}",
+            )
+            self.session = ActiveMatchSession(
+                mode="provisional",
+                bundle_id=manifest.bundle_id,
+                event_code=self.config.default_event_code,
+                season_year=now.year,
+                match_type=None,
+                match_number=None,
+                display_name="PENDING",
+                started_at=now,
+                provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+            )
+            return bdir, manifest
+
+    async def set_manual_match(
+        self,
+        *,
+        event_code: str | None,
+        match_type: MatchType,
+        match_number: int,
+        season_year: int | None = None,
+    ) -> tuple[Path, MatchManifest]:
+        """Set or rename the active match session via the touchscreen keypad."""
+        async with self.session_lock:
+            resolved_event = (event_code or self.session.event_code or self.config.default_event_code).upper()
+            resolved_year = season_year or datetime.now(timezone.utc).year
+            display = f"{match_type}{match_number}"
+            event_dir = f"{resolved_year}_{resolved_event}"
+
+            if self.session.mode == "provisional" and self.session.bundle_id:
+                old_id = self.session.bundle_id
+                bdir, manifest = self.store.merge_bundle(
+                    old_id,
+                    target_event_code=resolved_event,
+                    target_season_year=resolved_year,
+                    target_match_type=match_type,
+                    target_match_number=match_number,
+                    target_display_name=display,
+                    target_event_dir=event_dir,
+                    target_match_dir=display,
+                )
+                await self.ledger.reassign_bundle_records(old_id, manifest.bundle_id)
+            else:
+                bdir, manifest = self.store.ensure_bundle(
+                    event_code=resolved_event,
+                    season_year=resolved_year,
+                    match_type=match_type,
+                    match_number=match_number,
+                    display_name=display,
+                    event_dir=event_dir,
+                    match_dir=display,
+                )
+
+            self.session = ActiveMatchSession(
+                mode="active",
+                bundle_id=manifest.bundle_id,
+                event_code=resolved_event,
+                season_year=resolved_year,
+                match_type=match_type,
+                match_number=match_number,
+                display_name=display,
+                started_at=utc_now(),
+                provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+            )
+            self.shuttle_sync_event.set()
+        await self.notify(force=True)
+        return bdir, manifest
+
+    async def start_new_session(self) -> None:
+        async with self.session_lock:
+            self.session = ActiveMatchSession(
+                mode="idle",
+                event_code=self.session.event_code or self.config.default_event_code,
+                display_name="READY",
+                provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+            )
+            if not self.roborio_state.connected:
+                self.roborio_state.status = "idle"
+                self.roborio_state.files_completed = 0
+                self.roborio_state.current_file = None
+                self.roborio_state.progress_pct = 0.0
+                self.roborio_state.detail = "Waiting for robot tether"
+            for ll in self.limelight_states.values():
+                if not ll.connected:
+                    ll.status = "idle"
+                    ll.files_completed = 0
+                    ll.current_file = None
+                    ll.progress_pct = 0.0
+                    ll.detail = "Waiting for robot tether"
+            if not self.media_state.connected:
+                self.media_state.status = "idle"
+                self.media_state.files_completed = 0
+                self.media_state.current_file = None
+                self.media_state.progress_pct = 0.0
+                self.media_state.detail = "Plug in tablet / SD / SSD"
+        await self.notify(force=True)
+
+    def _compute_robot_card(self) -> tuple[CardStatus, bool]:
+        devices = [self.roborio_state, *self.limelight_states.values()]
+        statuses = {d.status for d in devices}
+
+        if "error" in statuses:
+            return "error", False
+        if "transferring" in statuses or "connecting" in statuses:
+            return "transferring", False
+        if "flushing" in statuses or "attention" in statuses:
+            return "attention", False
+
+        rio_done = self.roborio_state.status == "complete"
+        ll_devices = list(self.limelight_states.values())
+        # Safe to power off once roboRIO completed AND every Limelight that connected finished (or none attached when auto-pulling)
+        ll_all_done_or_idle = all(d.status in ("complete", "idle") for d in ll_devices)
+        any_ll_complete = any(d.status == "complete" for d in ll_devices)
+        if rio_done and (ll_all_done_or_idle or any_ll_complete):
+            return "complete", True
+
+        if any_ll_complete and self.roborio_state.status == "idle":
+            return "transferring", False
+        return "idle", False
+
+    def _compute_media_card(self) -> tuple[CardStatus, bool]:
+        st = self.media_state.status
+        if st == "complete":
+            return "complete", True
+        if st in ("transferring", "connecting"):
+            return "transferring", False
+        if st in ("attention", "flushing"):
+            return "attention", False
+        if st == "error":
+            return "error", False
+        return "idle", False
+
+    async def build_live_status(self) -> CartLiveStatus:
+        manifests = self.store.list_bundles()
+        robot_card_status, safe_robot = self._compute_robot_card()
+        media_card_status, safe_media = self._compute_media_card()
+
+        cart_usage = shutil.disk_usage(self.config.archive_dir)
+        shuttle_free: float | None = None
+        shuttle_total: float | None = None
+        if self.shuttle_mount_root and self.shuttle_mount_root.exists():
+            try:
+                su = shutil.disk_usage(self.shuttle_mount_root)
+                shuttle_free = round(su.free / (1024**3), 1)
+                shuttle_total = round(su.total / (1024**3), 1)
+            except OSError:
+                pass
+
+        unsynced_pit = sum(1 for m in manifests if m.sync_state.pit_pc != "complete")
+        mirrored_count = sum(1 for m in manifests if m.sync_state.shuttle_ssd == "complete")
+        now_mono = time.monotonic()
+        pit_connected = (now_mono - self.pit_last_seen_mono) < 20.0 if self.pit_last_seen_mono else False
+        ds_connected = (now_mono - self.ds_last_seen_mono) < 20.0 if self.ds_last_seen_mono else False
+
+        pit_text = "Pit Synced" if (pit_connected and unsynced_pit == 0) else (
+            f"Pit Online · {unsynced_pit} pending" if pit_connected else f"Plug into Pit Ethernet ({unsynced_pit} pending)"
+        )
+
+        return CartLiveStatus(
+            team_number=self.config.team_number,
+            event_code=self.session.event_code or self.config.default_event_code,
+            session=self.session,
+            robot_card_status=robot_card_status,
+            robot_safe_to_power_off=safe_robot,
+            robot_devices=[self.roborio_state, *self.limelight_states.values()],
+            media_card_status=media_card_status,
+            media_safe_to_unplug=safe_media,
+            media_device=self.media_state,
+            shuttle_state=self.shuttle_state_obj,
+            shuttle_device=self.shuttle_device,
+            shuttle_mirrored_matches=mirrored_count,
+            pit_connected=pit_connected,
+            pit_status_text=pit_text,
+            pit_last_sync_at=self.pit_last_sync_at,
+            unsynced_pit_bundles=unsynced_pit,
+            ds_connected=ds_connected,
+            ds_ip=self.ds_ip if ds_connected else None,
+            match_count=len(manifests),
+            disk_cart_free_gb=round(cart_usage.free / (1024**3), 1),
+            disk_cart_total_gb=round(cart_usage.total / (1024**3), 1),
+            disk_shuttle_free_gb=shuttle_free,
+            disk_shuttle_total_gb=shuttle_total,
+            audio_chimes=self.config.audio_chimes,
+            updated_at=utc_now(),
+        )

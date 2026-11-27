@@ -1,0 +1,12 @@
+[Unit]
+Description=Disable built-in Wi-Fi and Bluetooth on Team 118 Cart Hub for FRC compliance
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/rfkill block all
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

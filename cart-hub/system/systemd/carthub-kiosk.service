@@ -1,0 +1,23 @@
+[Unit]
+Description=Team 118 Cart Hub Cage + Chromium Touchscreen Kiosk
+After=carthub-backend.service systemd-user-sessions.service
+Requires=carthub-backend.service
+
+[Service]
+Type=simple
+User=carthub
+Group=carthub
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/bin/cage -s -- /usr/bin/chromium --kiosk --noerrdialogs --disable-infobars --disable-pinch --overscroll-history-navigation=0 --touch-events=enabled http://localhost:8080
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical.target

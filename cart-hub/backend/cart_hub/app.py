@@ -1,0 +1,565 @@
+"""FastAPI server, WebSocket status broadcaster, and HTTP Range sync API for Cart Hub."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import mimetypes
+import platform
+import shutil
+import socket
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from frc_match_core import (
+    BundleStore,
+    LimelightConfig,
+    TransferLedger,
+    cleanup_part_files,
+    configure_logging,
+    parse_manual_match_label,
+    tail_log_file,
+)
+from pydantic import BaseModel
+
+from .config import CartConfig, load_cart_config, save_cart_config
+from .mdns import CartMdnsAdvertiser
+from .state import CartRuntimeState
+from .workers.limelight_worker import LimelightWorker
+from .workers.media_worker import MediaIngestAdapter, MediaIngestWorker
+from .workers.robot_worker import RobotLogAdapter, RobotLogWorker
+from .workers.shuttle_worker import ShuttleMirrorWorker
+
+logger = logging.getLogger(__name__)
+
+
+class WebSocketHub:
+    """Tracks connected touchscreen/DS WebSocket clients and broadcasts state JSON."""
+
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self._lock:
+            self._clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket) -> None:
+        async with self._lock:
+            self._clients.discard(ws)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            clients = list(self._clients)
+        if not clients:
+            return
+        stale: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                stale.append(ws)
+        if stale:
+            async with self._lock:
+                for ws in stale:
+                    self._clients.discard(ws)
+
+
+class SetMatchRequest(BaseModel):
+    match_label: str
+    event_code: str | None = None
+
+
+class DownloadPathsRequest(BaseModel):
+    remote_paths: list[str]
+
+
+class DownloadClipsRequest(BaseModel):
+    clip_ids: list[str]
+
+
+class ConfigUpdateRequest(BaseModel):
+    team_number: int | None = None
+    default_event_code: str | None = None
+    roborio_host: str | None = None
+    roborio_port: int | None = None
+    limelights: list[LimelightConfig] | None = None
+    auto_pull_fms_logs: bool | None = None
+    auto_pull_non_fms_logs: bool | None = None
+    auto_pull_limelights: bool | None = None
+    auto_pull_media: bool | None = None
+    audio_chimes: bool | None = None
+
+
+class CartHubController:
+    """Bundles state, store, ledger, workers, and mDNS lifecycle."""
+
+    def __init__(
+        self,
+        config: CartConfig,
+        *,
+        config_path: Path | None = None,
+        robot_adapter: RobotLogAdapter | None = None,
+        media_adapters: list[MediaIngestAdapter] | None = None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.store = BundleStore(config.archive_dir)
+        self.ledger = TransferLedger(config.ledger_db_path)
+        self.state = CartRuntimeState(config, self.store, self.ledger, config_path=config_path)
+        self.ws_hub = WebSocketHub()
+        self.state.set_broadcast_callback(self.ws_hub.broadcast)
+
+        self.robot_worker = RobotLogWorker(self.state, adapter=robot_adapter)
+        self.limelight_worker = LimelightWorker(self.state)
+        self.media_worker = MediaIngestWorker(self.state, adapters=media_adapters)
+        self.shuttle_worker = ShuttleMirrorWorker(self.state)
+        self.mdns = CartMdnsAdvertiser(
+            config.team_number,
+            config.http_port,
+            exclude_ips={config.cart_robot_ip},
+        )
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._initialized = False
+
+    async def initialize(self) -> None:
+        if self._initialized:
+            return
+        cleanup_part_files(self.config.archive_dir)
+        await self.ledger.init()
+        self._initialized = True
+
+    async def start_background_workers(self) -> None:
+        await self.initialize()
+        if not self._tasks:
+            self._tasks = [
+                asyncio.create_task(self.robot_worker.run(), name="robot_worker"),
+                asyncio.create_task(self.limelight_worker.run(), name="limelight_worker"),
+                asyncio.create_task(self.media_worker.run(), name="media_worker"),
+                asyncio.create_task(self.shuttle_worker.run(), name="shuttle_worker"),
+            ]
+        if self.config.enable_mdns:
+            await self.mdns.start()
+
+    async def stop_background_workers(self) -> None:
+        self.robot_worker.stop()
+        self.limelight_worker.stop()
+        self.media_worker.stop()
+        self.shuttle_worker.stop()
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            self._tasks.clear()
+        await self.mdns.stop()
+
+
+def _parse_byte_range(range_header: str, file_size: int) -> tuple[int, int]:
+    """Parse HTTP `Range: bytes=start-end` header."""
+    if not range_header.startswith("bytes="):
+        raise ValueError("Unsupported range unit")
+    spec = range_header[len("bytes=") :].split(",")[0].strip()
+    start_s, end_s = spec.split("-", 1)
+    if start_s == "":
+        length = int(end_s)
+        start = max(0, file_size - length)
+        end = file_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+    if start < 0 or end < start or start >= file_size:
+        raise ValueError("Requested range not satisfiable")
+    end = min(end, file_size - 1)
+    return start, end
+
+
+def _resolve_frontend_dist(config: CartConfig) -> Path | None:
+    if config.frontend_dist_dir:
+        candidate = Path(config.frontend_dist_dir)
+        if (candidate / "index.html").is_file():
+            return candidate
+    repo_default = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if (repo_default / "index.html").is_file():
+        return repo_default
+    return None
+
+
+def create_app(
+    config: CartConfig | None = None,
+    *,
+    config_path: Path | None = None,
+    start_workers: bool = True,
+    controller: CartHubController | None = None,
+) -> FastAPI:
+    """Build the Cart Hub FastAPI application."""
+    cfg = config or CartConfig()
+    ctrl = controller or CartHubController(cfg, config_path=config_path)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if start_workers:
+            await ctrl.start_background_workers()
+        else:
+            await ctrl.initialize()
+        try:
+            yield
+        finally:
+            if start_workers:
+                await ctrl.stop_background_workers()
+
+    app = FastAPI(title="Team 118 Cart Hub API", version="0.1.0", lifespan=lifespan)
+    app.state.controller = ctrl
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "team_number": ctrl.config.team_number}
+
+    @app.get("/api/status")
+    async def get_status() -> dict[str, Any]:
+        snapshot = await ctrl.state.build_live_status()
+        return snapshot.model_dump(mode="json")
+
+    @app.websocket("/ws/status")
+    async def ws_status(ws: WebSocket) -> None:
+        await ctrl.ws_hub.connect(ws)
+        try:
+            snapshot = await ctrl.state.build_live_status()
+            await ws.send_json(snapshot.model_dump(mode="json"))
+            while True:
+                msg = await ws.receive_text()
+                if msg == "ping":
+                    await ws.send_text("pong")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await ctrl.ws_hub.disconnect(ws)
+
+    @app.get("/api/bundles")
+    async def list_bundles(request: Request, role: str | None = None) -> list[dict[str, Any]]:
+        client_role = role or request.headers.get("x-client-role")
+        if client_role == "pit":
+            ctrl.state.mark_pit_seen(sync_completed=False)
+            await ctrl.state.notify(force=False)
+        elif client_role == "ds":
+            host = request.client.host if request.client else "10.1.18.5"
+            ctrl.state.mark_ds_seen(host)
+            await ctrl.state.notify(force=False)
+        return [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
+
+    @app.get("/api/bundles/{bundle_id}")
+    async def get_bundle(bundle_id: str) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
+        return found[1].model_dump(mode="json")
+
+    @app.post("/api/bundles/{bundle_id}/ack-pit-sync")
+    async def ack_pit_sync(bundle_id: str) -> dict[str, Any]:
+        updated = ctrl.store.update_sync_state(bundle_id, pit_pc="complete")
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
+        ctrl.state.mark_pit_seen(sync_completed=True)
+        await ctrl.state.notify(force=True)
+        return updated.model_dump(mode="json")
+
+    @app.get("/api/bundles/{bundle_id}/files/{file_path:path}")
+    async def download_bundle_file(bundle_id: str, file_path: str, request: Request) -> Response:
+        client_role = request.headers.get("x-client-role") or request.query_params.get("role")
+        if client_role == "pit":
+            ctrl.state.mark_pit_seen(sync_completed=False)
+        elif client_role == "ds":
+            host = request.client.host if request.client else "10.1.18.5"
+            ctrl.state.mark_ds_seen(host)
+
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
+        bundle_dir = found[0].resolve()
+        target = (bundle_dir / file_path).resolve()
+        if not target.is_relative_to(bundle_dir) or not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+
+        file_size = target.stat().st_size
+        media_type, _ = mimetypes.guess_type(target.name)
+        mime = media_type or "application/octet-stream"
+        range_hdr = request.headers.get("range")
+
+        if range_hdr:
+            try:
+                start, end = _parse_byte_range(range_hdr, file_size)
+            except ValueError as exc:
+                raise HTTPException(status_code=416, detail=str(exc)) from exc
+            length = (end - start) + 1
+
+            def _iter_range():
+                with open(target, "rb") as handle:
+                    handle.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = handle.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(
+                _iter_range(),
+                status_code=206,
+                media_type=mime,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(length),
+                    "Content-Disposition": f'attachment; filename="{target.name}"',
+                },
+            )
+
+        return FileResponse(
+            target,
+            media_type=mime,
+            filename=target.name,
+            headers={"Accept-Ranges": "bytes"},
+        )
+
+    @app.post("/api/session/match")
+    async def set_active_match(body: SetMatchRequest) -> dict[str, Any]:
+        parsed = parse_manual_match_label(body.match_label)
+        if parsed is None:
+            raise HTTPException(
+                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+            )
+        mtype, mnum = parsed
+        _, manifest = await ctrl.state.set_manual_match(
+            event_code=body.event_code,
+            match_type=mtype,
+            match_number=mnum,
+        )
+        return manifest.model_dump(mode="json")
+
+    @app.post("/api/session/new")
+    async def new_session() -> dict[str, str]:
+        await ctrl.state.start_new_session()
+        return {"status": "ok"}
+
+    @app.post("/api/bundles/{bundle_id}/reassign")
+    async def reassign_bundle(bundle_id: str, body: SetMatchRequest) -> dict[str, Any]:
+        parsed = parse_manual_match_label(body.match_label)
+        if parsed is None:
+            raise HTTPException(
+                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+            )
+        mtype, mnum = parsed
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Source bundle not found")
+        src_manifest = found[1]
+        event_code = (
+            body.event_code
+            or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
+            or ctrl.config.default_event_code
+        ).upper()
+        display = f"{mtype}{mnum}"
+        _, merged = ctrl.store.merge_bundle(
+            bundle_id,
+            target_event_code=event_code,
+            target_season_year=src_manifest.season_year,
+            target_match_type=mtype,
+            target_match_number=mnum,
+            target_display_name=display,
+        )
+        await ctrl.ledger.reassign_bundle_records(bundle_id, merged.bundle_id)
+        ctrl.state.shuttle_sync_event.set()
+        await ctrl.state.notify(force=True)
+        return merged.model_dump(mode="json")
+
+    @app.get("/api/robot/logs")
+    async def list_robot_logs() -> list[dict[str, Any]]:
+        try:
+            logs = await ctrl.robot_worker.list_remote_logs()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"roboRIO unavailable: {exc}") from exc
+        return [
+            {
+                "filename": item.filename,
+                "remote_path": item.remote_path,
+                "size_bytes": item.size_bytes,
+                "mtime_epoch": item.mtime_epoch,
+                "is_fms": item.is_fms,
+                "is_stub": item.is_stub,
+                "event_code": item.event_code,
+                "match_id": item.match_id,
+                "on_cart": item.on_cart,
+            }
+            for item in logs
+        ]
+
+    @app.post("/api/robot/download")
+    async def download_robot_logs(body: DownloadPathsRequest) -> dict[str, int]:
+        count = await ctrl.robot_worker.sync_once(force_manual_paths=body.remote_paths)
+        return {"downloaded": count}
+
+    @app.get("/api/media/clips")
+    async def list_media_clips() -> list[dict[str, Any]]:
+        clips = await ctrl.media_worker.list_all_clips()
+        return [
+            {
+                "clip_id": c.clip_id,
+                "adapter_name": c.adapter_name,
+                "device_id": c.device_id,
+                "device_label": c.device_label,
+                "filename": c.filename,
+                "size_bytes": c.size_bytes,
+                "mtime_epoch": c.mtime_epoch,
+                "on_cart": c.on_cart,
+            }
+            for c in clips
+        ]
+
+    @app.post("/api/media/download")
+    async def download_media_clips(body: DownloadClipsRequest) -> dict[str, int]:
+        count = await ctrl.media_worker.sync_once(force_clip_ids=body.clip_ids)
+        return {"downloaded": count}
+
+    @app.post("/api/media/upload")
+    async def upload_media_clip(file: UploadFile = File(...)) -> dict[str, Any]:
+        filename = file.filename or "field_upload.mp4"
+        entry = await ctrl.media_worker.ingest_uploaded_stream(filename, file.file)
+        return entry.model_dump(mode="json")
+
+    @app.post("/api/shuttle/eject")
+    async def eject_shuttle() -> dict[str, str]:
+        return await ctrl.shuttle_worker.safe_eject()
+
+    @app.get("/api/config")
+    async def get_config() -> dict[str, Any]:
+        return ctrl.config.to_public_dict()
+
+    @app.put("/api/config")
+    async def update_config(body: ConfigUpdateRequest) -> dict[str, Any]:
+        updates = body.model_dump(exclude_none=True)
+        for key, value in updates.items():
+            setattr(ctrl.config, key, value)
+        ctrl.state.rebuild_limelight_states()
+        if ctrl.config_path:
+            save_cart_config(ctrl.config_path, ctrl.config)
+        await ctrl.state.notify(force=True)
+        return ctrl.config.to_public_dict()
+
+    @app.get("/api/diagnostics")
+    async def diagnostics() -> dict[str, Any]:
+        rio_ok = await ctrl.robot_worker.adapter.is_reachable(ctrl.config)
+        ll_results: dict[str, bool] = {}
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            for ll in ctrl.config.limelights:
+                try:
+                    resp = await client.get(f"http://{ll.host}:{ll.port}/recording-list")
+                    ll_results[ll.name] = resp.status_code == 200
+                except Exception:
+                    ll_results[ll.name] = False
+
+        adb_devices: list[str] = []
+        if shutil.which("adb"):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "adb", "devices", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                out_b, _ = await proc.communicate()
+                adb_devices = [
+                    line.split()[0]
+                    for line in out_b.decode(errors="replace").splitlines()[1:]
+                    if len(line.split()) >= 2 and line.split()[1] == "device"
+                ]
+            except Exception:
+                pass
+
+        return {
+            "hostname": socket.gethostname(),
+            "roborio_reachable": rio_ok,
+            "limelights": ll_results,
+            "adb_installed": shutil.which("adb") is not None,
+            "adb_devices": adb_devices,
+            "ifuse_installed": shutil.which("ifuse") is not None,
+            "shuttle_mount": str(ctrl.state.shuttle_mount_root)
+            if ctrl.state.shuttle_mount_root
+            else None,
+        }
+
+    @app.get("/api/diagnostics/bundle")
+    async def diagnostics_bundle() -> dict[str, Any]:
+        diag = await diagnostics()
+        live = await ctrl.state.build_live_status()
+        ledger_summary = await ctrl.ledger.summary()
+        log_file = (Path(ctrl.config.log_dir) / "cart-hub.log") if ctrl.config.log_dir else None
+        return {
+            "service": "cart-hub",
+            "platform": platform.platform(),
+            "hostname": socket.gethostname(),
+            "config": ctrl.config.to_public_dict(),
+            "live_status": live.model_dump(mode="json"),
+            "diagnostics": diag,
+            "ledger_summary": ledger_summary,
+            "log_tail": tail_log_file(log_file, lines=200),
+        }
+
+    dist_dir = _resolve_frontend_dist(ctrl.config)
+    if dist_dir is not None:
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa_fallback(full_path: str) -> Response:
+            if full_path.startswith("api/") or full_path.startswith("ws/"):
+                return JSONResponse({"detail": "Not found"}, status_code=404)
+            candidate = (dist_dir / full_path).resolve()
+            if full_path and candidate.is_relative_to(dist_dir.resolve()) and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Team 118 Cart Hub Backend Daemon")
+    parser.add_argument("--config", type=Path, default=None, help="Path to YAML config file")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--no-mdns", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    cfg = load_cart_config(args.config)
+    if args.host:
+        cfg.http_host = args.host
+    if args.port:
+        cfg.http_port = args.port
+    if args.no_mdns:
+        cfg.enable_mdns = False
+
+    configure_logging("cart-hub", Path(cfg.log_dir) if cfg.log_dir else None)
+
+    app = create_app(cfg, config_path=args.config, start_workers=True)
+    uvicorn.run(app, host=cfg.http_host, port=cfg.http_port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

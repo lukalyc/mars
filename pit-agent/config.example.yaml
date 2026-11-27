@@ -1,0 +1,20 @@
+team_number: 118
+archive_root: C:\FRC_MatchData
+data_dir: C:\FRC_MatchData\.pit_agent
+dashboard_host: 127.0.0.1
+dashboard_port: 8090
+
+cart_hub_url: null
+enable_mdns: true
+poll_interval_seconds: 2.0
+
+rclone_enabled: true
+rclone_executable: rclone
+rclone_remote: "team118-gdrive:"
+rclone_root_folder: FRC_MatchData
+rclone_max_backoff_seconds: 120.0
+
+ffmpeg_enabled: true
+ffmpeg_executable: ffmpeg
+advantagescope_exe: null
+extra_shuttle_watch_dirs: []

@@ -1,0 +1,9 @@
+# Auto-mount FRC_SHUTTLE exFAT drives at /mnt/shuttle and trigger udev recognition for media devices
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_LABEL}=="FRC_SHUTTLE", RUN+="/usr/bin/mkdir -p /mnt/shuttle", RUN+="/usr/bin/systemd-mount --no-block --automount=no --options=rw,uid=1000,gid=1000,noatime /dev/%k /mnt/shuttle"
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_FS_LABEL}=="FRC_SHUTTLE", RUN+="/usr/bin/systemd-umount /mnt/shuttle"
+
+# Allow carthub user non-root access to Android ADB and Apple USB devices
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="17ef", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", MODE="0666", GROUP="plugdev"

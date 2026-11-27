@@ -1,0 +1,87 @@
+<#
+.SYNOPSIS
+Launches the full 4-service Team 118 local sandbox (Mock roboRIO, Mock Limelight, Cart Hub, Pit Agent).
+Windows PowerShell 5.1 compatible.
+#>
+param(
+    [string]$SandboxDir = ".\data\sandbox",
+    [string]$RealLogsDir = "..\match-logs",
+    [double]$FlushSeconds = 6.0,
+    [switch]$Reset
+)
+
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
+
+function Resolve-PythonExe {
+    $condaPython = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+    if (Test-Path $condaPython) {
+        return $condaPython
+    }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        return $cmd.Source
+    }
+    throw "Python executable not found. Activate 'pit-advantagescope' conda env or add python to PATH."
+}
+
+$PythonExe = Resolve-PythonExe
+
+if ($Reset -and (Test-Path $SandboxDir)) {
+    Write-Host "Resetting sandbox at $SandboxDir..."
+    & $PythonExe -m tools.sandbox_ctl reset --sandbox-dir $SandboxDir
+}
+
+Write-Host "[1/3] Initializing sandbox at $SandboxDir..."
+& $PythonExe -m tools.sandbox_ctl init --sandbox-dir $SandboxDir --real-logs $RealLogsDir
+if ($LASTEXITCODE -ne 0) {
+    throw "sandbox_ctl init failed"
+}
+
+$ResolvedSandbox = (Resolve-Path $SandboxDir).Path
+$RioDir = Join-Path $ResolvedSandbox "rio_logs"
+$LlDir = Join-Path $ResolvedSandbox "ll_front"
+$CartConfig = Join-Path $ResolvedSandbox "sandbox-cart.yaml"
+$PitConfig = Join-Path $ResolvedSandbox "sandbox-pit.yaml"
+$LogsDir = Join-Path $ResolvedSandbox "logs"
+
+$procs = @()
+try {
+    Write-Host "[2/3] Starting mock hardware + Cart Hub + Pit Agent..."
+    $procs += Start-Process -FilePath $PythonExe -ArgumentList "-m tools.mock_roborio_sftp --port 2222 --logs-dir `"$RioDir`"" -WorkingDirectory $RepoRoot -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $LogsDir "mock_roborio.out.log") -RedirectStandardError (Join-Path $LogsDir "mock_roborio.err.log")
+    $procs += Start-Process -FilePath $PythonExe -ArgumentList "-m tools.mock_limelight_http --port 5801 --recordings-dir `"$LlDir`" --simulate-flush-seconds $FlushSeconds" -WorkingDirectory $RepoRoot -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $LogsDir "mock_limelight.out.log") -RedirectStandardError (Join-Path $LogsDir "mock_limelight.err.log")
+    $procs += Start-Process -FilePath $PythonExe -ArgumentList "-m cart_hub.app --config `"$CartConfig`" --no-mdns" -WorkingDirectory $RepoRoot -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $LogsDir "cart_hub.out.log") -RedirectStandardError (Join-Path $LogsDir "cart_hub.err.log")
+    $procs += Start-Process -FilePath $PythonExe -ArgumentList "-m pit_agent.app --config `"$PitConfig`"" -WorkingDirectory $RepoRoot -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $LogsDir "pit_agent.out.log") -RedirectStandardError (Join-Path $LogsDir "pit_agent.err.log")
+
+    Start-Sleep -Seconds 2
+    Write-Host ""
+    Write-Host "[3/3] Team 118 Sandbox Running!" -ForegroundColor Green
+    Write-Host "  Cart Touchscreen UI : http://127.0.0.1:8080"
+    Write-Host "  Driver Station View : http://127.0.0.1:8080/ds"
+    Write-Host "  Pit Agent Dashboard : http://127.0.0.1:8090"
+    Write-Host "  Sandbox Logs        : $LogsDir"
+    Write-Host ""
+    Write-Host "Drop a new simulated match in another terminal with:"
+    Write-Host "  python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight"
+    Write-Host ""
+    Write-Host "Press Ctrl+C to stop all sandbox processes."
+
+    while ($true) {
+        Start-Sleep -Seconds 1
+        foreach ($p in $procs) {
+            if ($p.HasExited) {
+                throw "Sandbox process (PID $($p.Id)) exited unexpectedly with code $($p.ExitCode). Check $LogsDir."
+            }
+        }
+    }
+}
+finally {
+    Write-Host "Stopping sandbox processes..."
+    foreach ($p in $procs) {
+        if ($null -ne $p -and -not $p.HasExited) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

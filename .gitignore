@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Databases & staging files
+*.db
+*.db-wal
+*.db-shm
+*.part
+*.tmp
+
+# Runtime / test data
+/data/
+/logs/
+/releases/
+/sandbox/
+
+# Node / Frontend
+node_modules/
+.vite/
+.wrangler/
+*.tsbuildinfo
+
+# Secrets & local env
+.env
+.env.local
+*.pem
+*service-account*.json
+
+# AdvantageScope Lite vendor & generated static assets
+web-portal/vendor/
+web-portal/public/ascope/

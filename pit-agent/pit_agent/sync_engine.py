@@ -1,0 +1,303 @@
+"""Idempotent ingestion engine syncing match bundles from Cart Hub HTTP or FRC_SHUTTLE SSD."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+from frc_match_core import (
+    BundleFileEntry,
+    BundleStore,
+    MatchManifest,
+    ShuttleMarker,
+    StreamingAtomicWriter,
+    TransferLedger,
+    compute_file_sha256,
+)
+from pydantic import BaseModel
+
+from .config import PitConfig
+
+logger = logging.getLogger(__name__)
+
+
+class PitLiveStatus(BaseModel):
+    """Snapshot exposed over `/api/status` and `/ws/status` on the Pit Dashboard."""
+
+    team_number: int = 118
+    cart_connected: bool = False
+    cart_url: str | None = None
+    cart_syncing: bool = False
+    cart_detail: str = "Waiting for Cart Ethernet"
+
+    shuttle_connected: bool = False
+    shuttle_mount: str | None = None
+    shuttle_syncing: bool = False
+    shuttle_safe_to_remove: bool = False
+    shuttle_detail: str = "Insert FRC_SHUTTLE SSD if cart is rushed"
+
+    ffmpeg_available: bool = False
+    ffmpeg_active_file: str | None = None
+    ffmpeg_pending_count: int = 0
+
+    rclone_available: bool = False
+    upload_active_file: str | None = None
+    upload_pending_count: int = 0
+    upload_failed_count: int = 0
+    upload_last_error: str | None = None
+
+    matches_total: int = 0
+    archive_root: str = ""
+
+
+OnBundleFilesCallback = Callable[[Path, MatchManifest, list[BundleFileEntry]], Awaitable[None]]
+
+
+class PitSyncEngine:
+    """Pulls missing bundle files from Cart Hub HTTP API or FRC_SHUTTLE USB volumes."""
+
+    def __init__(
+        self,
+        config: PitConfig,
+        store: BundleStore,
+        ledger: TransferLedger,
+        status: PitLiveStatus,
+        *,
+        on_files_ingested: OnBundleFilesCallback | None = None,
+        on_status_change: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.ledger = ledger
+        self.status = status
+        self._on_files_ingested = on_files_ingested
+        self._on_status_change = on_status_change
+        self._sync_lock = asyncio.Lock()
+
+    async def _notify(self) -> None:
+        self.status.matches_total = len(self.store.list_bundles())
+        if self._on_status_change is not None:
+            await self._on_status_change()
+
+    def _local_file_valid(self, local_path: Path, entry: BundleFileEntry) -> bool:
+        if not local_path.is_file() or local_path.stat().st_size != entry.size_bytes:
+            return False
+        return compute_file_sha256(local_path) == entry.sha256
+
+    async def sync_from_cart_http(
+        self,
+        base_url: str,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> int:
+        """Query Cart Hub `/api/bundles` and pull any missing/changed files atomically."""
+        async with self._sync_lock:
+            base = base_url.rstrip("/")
+            own_client = http_client is None
+            client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0))
+            pulled_count = 0
+            try:
+                resp = await client.get(f"{base}/api/bundles", params={"role": "pit"})
+                resp.raise_for_status()
+                remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
+
+                self.status.cart_connected = True
+                self.status.cart_url = base
+                self.status.cart_syncing = True
+                self.status.cart_detail = f"Connected ({len(remote_manifests)} bundles)"
+                await self._notify()
+
+                for rmanifest in remote_manifests:
+                    bdir, _ = self.store.ensure_bundle(
+                        event_code=rmanifest.event_code,
+                        season_year=rmanifest.season_year,
+                        match_type=rmanifest.match_type,
+                        match_number=rmanifest.match_number,
+                        display_name=rmanifest.display_name,
+                        event_dir=rmanifest.event_dir,
+                        match_dir=rmanifest.match_dir,
+                        bundle_id=rmanifest.bundle_id,
+                    )
+
+                    newly_added: list[BundleFileEntry] = []
+                    for entry in rmanifest.files:
+                        dest = bdir / entry.relative_path
+                        if await self.ledger.is_synced(
+                            rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
+                        ) and dest.is_file():
+                            continue
+                        if self._local_file_valid(dest, entry):
+                            await self.ledger.mark_sync_status(
+                                bundle_id=rmanifest.bundle_id,
+                                relative_path=entry.relative_path,
+                                target="pit_local",
+                                sha256=entry.sha256,
+                                status="complete",
+                            )
+                            self.store.record_file(bdir, entry)
+                            newly_added.append(entry)
+                            continue
+
+                        self.status.cart_detail = f"Pulling {rmanifest.display_name}: {entry.original_filename}"
+                        await self._notify()
+
+                        encoded_rel = quote(entry.relative_path.replace("\\", "/"), safe="/")
+                        file_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
+                        async with StreamingAtomicWriter(
+                            dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
+                        ) as writer:
+                            async with client.stream(
+                                "GET", file_url, params={"role": "pit"}
+                            ) as stream_resp:
+                                stream_resp.raise_for_status()
+                                async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
+                                    writer.write(chunk)
+
+                        self.store.record_file(bdir, entry)
+                        await self.ledger.mark_sync_status(
+                            bundle_id=rmanifest.bundle_id,
+                            relative_path=entry.relative_path,
+                            target="pit_local",
+                            sha256=entry.sha256,
+                            status="complete",
+                        )
+                        pulled_count += 1
+                        newly_added.append(entry)
+
+                    local_manifest = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
+                    if local_manifest and newly_added and self._on_files_ingested is not None:
+                        await self._on_files_ingested(bdir, local_manifest, newly_added)
+
+                    # Acknowledge Pit sync back to Cart Hub
+                    try:
+                        await client.post(f"{base}/api/bundles/{rmanifest.bundle_id}/ack-pit-sync")
+                    except Exception:
+                        pass
+
+                self.status.cart_syncing = False
+                self.status.cart_detail = (
+                    f"Synced · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
+                    if pulled_count > 0
+                    else "Connected · Up to date"
+                )
+                await self._notify()
+                return pulled_count
+            finally:
+                self.status.cart_syncing = False
+                if own_client:
+                    await client.aclose()
+
+    def validate_shuttle_marker(self, shuttle_root: Path) -> ShuttleMarker | None:
+        marker_file = shuttle_root / ".frc-shuttle.json"
+        if not marker_file.is_file():
+            return None
+        try:
+            data = json.loads(marker_file.read_text(encoding="utf-8"))
+            marker = ShuttleMarker.model_validate(data)
+            if marker.label != "FRC_SHUTTLE":
+                return None
+            return marker
+        except Exception:
+            return None
+
+    async def sync_from_shuttle_dir(self, shuttle_root: Path) -> int:
+        """Ingest new bundles from an attached `FRC_SHUTTLE` volume."""
+        marker = self.validate_shuttle_marker(shuttle_root)
+        if marker is None:
+            return 0
+
+        async with self._sync_lock:
+            self.status.shuttle_connected = True
+            self.status.shuttle_mount = str(shuttle_root)
+            self.status.shuttle_syncing = True
+            self.status.shuttle_safe_to_remove = False
+            self.status.shuttle_detail = f"Scanning {shuttle_root}..."
+            await self._notify()
+
+            shuttle_store = BundleStore(shuttle_root)
+            shuttle_manifests = shuttle_store.list_bundles()
+            pulled_count = 0
+
+            for smanifest in shuttle_manifests:
+                sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
+                bdir, _ = self.store.ensure_bundle(
+                    event_code=smanifest.event_code,
+                    season_year=smanifest.season_year,
+                    match_type=smanifest.match_type,
+                    match_number=smanifest.match_number,
+                    display_name=smanifest.display_name,
+                    event_dir=smanifest.event_dir,
+                    match_dir=smanifest.match_dir,
+                    bundle_id=smanifest.bundle_id,
+                )
+
+                newly_added: list[BundleFileEntry] = []
+                for entry in smanifest.files:
+                    src = sdir / entry.relative_path
+                    dest = bdir / entry.relative_path
+                    if not src.is_file():
+                        continue
+                    if await self.ledger.is_synced(
+                        smanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
+                    ) and dest.is_file():
+                        continue
+                    if self._local_file_valid(dest, entry):
+                        await self.ledger.mark_sync_status(
+                            bundle_id=smanifest.bundle_id,
+                            relative_path=entry.relative_path,
+                            target="pit_local",
+                            sha256=entry.sha256,
+                            status="complete",
+                        )
+                        self.store.record_file(bdir, entry)
+                        newly_added.append(entry)
+                        continue
+
+                    self.status.shuttle_detail = (
+                        f"Copying {smanifest.display_name}: {entry.original_filename}"
+                    )
+                    await self._notify()
+
+                    await self._copy_verified_file(src, dest, entry.size_bytes, entry.sha256)
+                    self.store.record_file(bdir, entry)
+                    await self.ledger.mark_sync_status(
+                        bundle_id=smanifest.bundle_id,
+                        relative_path=entry.relative_path,
+                        target="pit_local",
+                        sha256=entry.sha256,
+                        status="complete",
+                    )
+                    pulled_count += 1
+                    newly_added.append(entry)
+
+                local_manifest = self.store.update_sync_state(
+                    smanifest.bundle_id, shuttle_ssd="complete", pit_pc="complete"
+                )
+                if local_manifest and newly_added and self._on_files_ingested is not None:
+                    await self._on_files_ingested(bdir, local_manifest, newly_added)
+
+            self.status.shuttle_syncing = False
+            self.status.shuttle_safe_to_remove = True
+            self.status.shuttle_detail = (
+                f"SAFE TO REMOVE SHUTTLE · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
+            )
+            await self._notify()
+            return pulled_count
+
+    async def _copy_verified_file(
+        self, src: Path, dest: Path, expected_size: int, expected_sha256: str
+    ) -> None:
+        def _copy() -> None:
+            with StreamingAtomicWriter(
+                dest, expected_size=expected_size, expected_sha256=expected_sha256
+            ) as writer:
+                with open(src, "rb") as handle:
+                    while chunk := handle.read(1024 * 1024):
+                        writer.write(chunk)
+
+        await asyncio.to_thread(_copy)

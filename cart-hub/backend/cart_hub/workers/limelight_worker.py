@@ -1,0 +1,282 @@
+"""Limelight Rewind HTTP pull worker with flush-stability waiting."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+import httpx
+from frc_match_core import BundleFileEntry, StreamingAtomicWriter
+from frc_match_core.config import LimelightConfig
+from frc_match_core.models import FileCategory, utc_now
+
+from ..state import CartRuntimeState
+
+logger = logging.getLogger(__name__)
+
+
+class LimelightWorker:
+    """Polls all configured Limelights concurrently and pulls new Rewind clips."""
+
+    def __init__(self, state: CartRuntimeState) -> None:
+        self.state = state
+        self._stop_event = asyncio.Event()
+        self._sync_lock = asyncio.Lock()
+        self._last_seen_sizes: dict[tuple[str, str], tuple[int, float]] = {}
+
+    async def _fetch_recordings(
+        self, client: httpx.AsyncClient, base_url: str
+    ) -> list[dict[str, Any]]:
+        try:
+            resp = await client.get(f"{base_url}/recording-list")
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, list):
+                    return payload
+        except Exception:
+            pass
+
+        resp = await client.get(f"{base_url}/videolist")
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, list):
+            return []
+        return [
+            {
+                "video": item.get("name"),
+                "manifest": None,
+                "bootlog": None,
+                "size": int(item.get("size", 0)),
+            }
+            for item in payload
+            if item.get("name")
+        ]
+
+    async def _wait_until_flushed(
+        self,
+        client: httpx.AsyncClient,
+        ll_cfg: LimelightConfig,
+        video_name: str,
+        initial_size: int,
+    ) -> tuple[dict[str, Any], int]:
+        """Wait until a Limelight recording stops growing in byte size before downloading."""
+        cfg = self.state.config
+        ll_state = self.state.limelight_states[ll_cfg.name]
+        base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
+
+        deadline = time.monotonic() + cfg.limelight_flush_max_wait
+        prev_size = initial_size
+        latest_entry: dict[str, Any] = {"video": video_name, "size": initial_size}
+
+        # Check at least once across flush_poll_interval so actively flushing clips stabilize
+        while time.monotonic() < deadline:
+            await asyncio.sleep(cfg.limelight_flush_poll_interval)
+            recs = await self._fetch_recordings(client, base_url)
+            matching = next((r for r in recs if r.get("video") == video_name), None)
+            if matching is None:
+                break
+            latest_entry = matching
+            new_size = int(matching.get("size", 0))
+            if new_size > prev_size:
+                ll_state.status = "flushing"
+                ll_state.current_file = video_name
+                ll_state.detail = f"Flushing rewind buffer ({new_size // (1024 * 1024)} MB)..."
+                await self.state.notify(force=True)
+                prev_size = new_size
+                continue
+            return latest_entry, new_size
+
+        return latest_entry, prev_size
+
+    async def _download_limelight_file(
+        self,
+        client: httpx.AsyncClient,
+        ll_cfg: LimelightConfig,
+        filename: str,
+        category: FileCategory,
+        expected_size: int | None = None,
+    ) -> None:
+        ll_state = self.state.limelight_states[ll_cfg.name]
+        base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
+        source_id = f"limelight:{ll_cfg.name}"
+
+        bdir, manifest = await self.state.get_or_create_active_bundle()
+        rel_path = f"limelight/{ll_cfg.name}/{filename}"
+        dest = bdir / rel_path
+
+        ll_state.status = "transferring"
+        ll_state.current_file = filename
+        ll_state.bytes_done = 0
+        ll_state.bytes_total = expected_size or 0
+        ll_state.progress_pct = 0.0
+        ll_state.detail = f"Pulling {filename}"
+        await self.state.notify(force=True)
+
+        started = time.monotonic()
+        async with StreamingAtomicWriter(dest) as writer:
+            async with client.stream("GET", f"{base_url}/recording/{filename}") as resp:
+                resp.raise_for_status()
+                total_hdr = int(resp.headers.get("content-length") or expected_size or 0)
+                ll_state.bytes_total = total_hdr
+                async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
+                    writer.write(chunk)
+                    elapsed = max(0.001, time.monotonic() - started)
+                    speed = (writer.bytes_written / (1024 * 1024)) / elapsed
+                    ll_state.bytes_done = writer.bytes_written
+                    ll_state.speed_mbps = round(speed, 2)
+                    if total_hdr > 0:
+                        ll_state.progress_pct = round((writer.bytes_written / total_hdr) * 100.0, 1)
+                        ll_state.eta_seconds = (
+                            round(((total_hdr - writer.bytes_written) / (1024 * 1024)) / speed, 1)
+                            if speed > 0.05
+                            else 0.0
+                        )
+                    await self.state.notify(force=False)
+
+        entry = BundleFileEntry(
+            relative_path=rel_path,
+            category=category,
+            source_device=source_id,
+            original_filename=filename,
+            size_bytes=writer.bytes_written,
+            sha256=writer.sha256,
+            ingested_at=utc_now(),
+        )
+        self.state.store.record_file(bdir, entry)
+        await self.state.ledger.mark_ingested(
+            source_id=source_id,
+            original_name=filename,
+            size_bytes=writer.bytes_written,
+            mtime_epoch=time.time(),
+            sha256=writer.sha256,
+            bundle_id=manifest.bundle_id,
+            relative_path=rel_path,
+        )
+
+    async def sync_limelight(self, ll_cfg: LimelightConfig) -> int:
+        if not self.state.config.auto_pull_limelights:
+            return 0
+        self.state.rebuild_limelight_states()
+        ll_state = self.state.limelight_states[ll_cfg.name]
+        base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
+        source_id = f"limelight:{ll_cfg.name}"
+
+        try:
+            if not ll_state.connected:
+                ll_state.status = "connecting"
+                ll_state.files_completed = 0
+                ll_state.progress_pct = 0.0
+                ll_state.error = None
+                ll_state.detail = "Scanning recordings..."
+
+            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, read=60.0)) as client:
+                recordings = await self._fetch_recordings(client, base_url)
+                ll_state.connected = True
+
+                if not recordings:
+                    ll_state.status = "complete"
+                    ll_state.progress_pct = 100.0
+                    ll_state.detail = "Connected · No recordings"
+                    await self.state.notify(force=False)
+                    return 0
+
+                pulled = 0
+                for rec in recordings:
+                    video_name = rec.get("video")
+                    if not isinstance(video_name, str) or not video_name:
+                        continue
+                    reported_size = int(rec.get("size", 0))
+                    if await self.state.ledger.is_ingested(source_id, video_name, reported_size):
+                        continue
+
+                    stable_rec, stable_size = await self._wait_until_flushed(
+                        client, ll_cfg, video_name, reported_size
+                    )
+                    if await self.state.ledger.is_ingested(source_id, video_name, stable_size):
+                        continue
+
+                    await self._download_limelight_file(
+                        client, ll_cfg, video_name, "limelight_video", expected_size=stable_size
+                    )
+                    pulled += 1
+
+                    manifest_name = stable_rec.get("manifest")
+                    if isinstance(manifest_name, str) and manifest_name:
+                        try:
+                            await self._download_limelight_file(
+                                client, ll_cfg, manifest_name, "limelight_manifest"
+                            )
+                        except Exception as exc:
+                            logger.debug("Optional manifest fetch skipped (%s): %s", manifest_name, exc)
+
+                    bootlog_name = stable_rec.get("bootlog")
+                    if isinstance(bootlog_name, str) and bootlog_name:
+                        try:
+                            await self._download_limelight_file(
+                                client, ll_cfg, bootlog_name, "limelight_bootlog"
+                            )
+                        except Exception as exc:
+                            logger.debug("Optional bootlog fetch skipped (%s): %s", bootlog_name, exc)
+
+                if pulled > 0:
+                    ll_state.files_completed += pulled
+                    self.state.shuttle_sync_event.set()
+                ll_state.status = "complete"
+                ll_state.progress_pct = 100.0
+                ll_state.eta_seconds = 0.0
+                ll_state.error = None
+                ll_state.detail = (
+                    f"Done · {ll_state.files_completed} clip{'s' if ll_state.files_completed != 1 else ''}"
+                    if ll_state.files_completed > 0
+                    else "Connected · Up to date"
+                )
+                await self.state.notify(force=True)
+                return pulled
+
+        except (httpx.ConnectError, httpx.TimeoutException, OSError):
+            if ll_state.connected or ll_state.status == "complete":
+                ll_state.connected = False
+                ll_state.status = "idle"
+                ll_state.files_completed = 0
+                ll_state.current_file = None
+                ll_state.bytes_done = 0
+                ll_state.bytes_total = 0
+                ll_state.progress_pct = 0.0
+                ll_state.speed_mbps = 0.0
+                ll_state.eta_seconds = None
+                ll_state.error = None
+                ll_state.detail = "Waiting for Limelight"
+                await self.state.notify(force=True)
+            return 0
+        except Exception as exc:
+            logger.warning("Limelight %s error: %s", ll_cfg.name, exc)
+            ll_state.status = "error"
+            ll_state.error = str(exc)
+            ll_state.detail = "Transfer error"
+            await self.state.notify(force=True)
+            return 0
+
+    async def sync_once(self) -> int:
+        async with self._sync_lock:
+            results = await asyncio.gather(
+                *(self.sync_limelight(ll) for ll in self.state.config.limelights)
+            )
+            return sum(results)
+
+    async def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.sync_once()
+            except Exception as exc:
+                logger.exception("LimelightWorker error: %s", exc)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self.state.config.probe_interval_seconds
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()

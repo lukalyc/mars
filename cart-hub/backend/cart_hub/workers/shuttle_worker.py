@@ -1,0 +1,183 @@
+"""Background worker continuously mirroring committed Cart bundles to FRC_SHUTTLE."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from pathlib import Path
+
+from frc_match_core import (
+    BundleStore,
+    StreamingAtomicWriter,
+    atomic_write_json,
+    eject_volume,
+    list_candidate_volume_roots,
+)
+
+from ..state import CartRuntimeState
+
+logger = logging.getLogger(__name__)
+
+
+class ShuttleMirrorWorker:
+    """Monitors `.frc-shuttle.json` mount paths and mirrors bundles atomically."""
+
+    def __init__(self, state: CartRuntimeState) -> None:
+        self.state = state
+        self._stop_event = asyncio.Event()
+        self._sync_lock = asyncio.Lock()
+        self._eject_requested = False
+
+    def find_shuttle_mount(self) -> Path | None:
+        cfg = self.state.config
+        candidates = list_candidate_volume_roots(
+            cfg.shuttle_mount_paths,
+            scan_system_drives=cfg.scan_system_drives,
+        )
+        for base in candidates:
+            try:
+                if (base / ".frc-shuttle.json").is_file():
+                    return base
+                if base.is_dir():
+                    for child in sorted(base.iterdir()):
+                        if child.is_dir() and (child / ".frc-shuttle.json").is_file():
+                            return child
+            except OSError:
+                continue
+        return None
+
+    async def mirror_once(self) -> int:
+        async with self._sync_lock:
+            mount = self.find_shuttle_mount()
+            if mount is None:
+                self.state.shuttle_mount_root = None
+                self._eject_requested = False
+                if self.state.shuttle_state_obj != "disconnected":
+                    self.state.shuttle_state_obj = "disconnected"
+                    self.state.shuttle_device.connected = False
+                    self.state.shuttle_device.status = "idle"
+                    self.state.shuttle_device.detail = "Insert FRC_SHUTTLE SSD"
+                    await self.state.notify(force=True)
+                return 0
+
+            if self._eject_requested:
+                # Stay in safe_to_pull until physical/logical unmount clears find_shuttle_mount
+                return 0
+
+            self.state.shuttle_mount_root = mount
+            self.state.shuttle_device.connected = True
+            shuttle_store = BundleStore(mount)
+            manifests = self.state.store.list_bundles()
+
+            copied_files = 0
+            for manifest in manifests:
+                src_dir = self.state.store.bundle_path(manifest.event_dir, manifest.match_dir)
+                dest_dir = shuttle_store.bundle_path(manifest.event_dir, manifest.match_dir)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+
+                bundle_dirty = False
+                for entry in manifest.files:
+                    already = await self.state.ledger.is_synced(
+                        manifest.bundle_id, entry.relative_path, "shuttle_ssd", entry.sha256
+                    )
+                    src_file = src_dir / entry.relative_path
+                    dest_file = dest_dir / entry.relative_path
+                    if already and dest_file.is_file() and dest_file.stat().st_size == entry.size_bytes:
+                        continue
+                    if not src_file.is_file():
+                        continue
+
+                    self.state.shuttle_state_obj = "syncing"
+                    self.state.shuttle_device.status = "transferring"
+                    self.state.shuttle_device.current_file = entry.original_filename
+                    self.state.shuttle_device.detail = f"Mirroring {manifest.display_name}"
+                    await self.state.notify(force=False)
+
+                    await self._copy_file_atomic(src_file, dest_file, entry.size_bytes, entry.sha256)
+                    await self.state.ledger.mark_sync_status(
+                        bundle_id=manifest.bundle_id,
+                        relative_path=entry.relative_path,
+                        target="shuttle_ssd",
+                        sha256=entry.sha256,
+                        status="complete",
+                    )
+                    copied_files += 1
+                    bundle_dirty = True
+
+                # Ensure Shuttle manifest.json reflects latest Cart bundle metadata
+                dest_manifest = dest_dir / "manifest.json"
+                if bundle_dirty or not dest_manifest.is_file():
+                    updated = manifest.model_copy(
+                        update={
+                            "sync_state": manifest.sync_state.model_copy(
+                                update={"shuttle_ssd": "complete"}
+                            )
+                        }
+                    )
+                    atomic_write_json(dest_manifest, updated.model_dump(mode="json"))
+                    self.state.store.update_sync_state(manifest.bundle_id, shuttle_ssd="complete")
+
+            self.state.shuttle_state_obj = "synced"
+            self.state.shuttle_device.status = "complete"
+            self.state.shuttle_device.progress_pct = 100.0
+            self.state.shuttle_device.detail = (
+                f"Mirrored {len(manifests)}/{len(manifests)} match{'es' if len(manifests) != 1 else ''}"
+            )
+            await self.state.notify(force=True)
+            return copied_files
+
+    async def _copy_file_atomic(
+        self, src: Path, dest: Path, expected_size: int, expected_sha256: str
+    ) -> None:
+        started = time.monotonic()
+
+        def _copy() -> None:
+            with StreamingAtomicWriter(
+                dest, expected_size=expected_size, expected_sha256=expected_sha256
+            ) as writer:
+                with open(src, "rb") as handle:
+                    while chunk := handle.read(1024 * 1024):
+                        writer.write(chunk)
+                        elapsed = max(0.001, time.monotonic() - started)
+                        self.state.shuttle_device.speed_mbps = round(
+                            (writer.bytes_written / (1024 * 1024)) / elapsed, 2
+                        )
+
+        await asyncio.to_thread(_copy)
+
+    async def safe_eject(self) -> dict[str, str]:
+        """Pause mirroring, flush filesystem buffers, and unmount/power-off on Linux."""
+        self._eject_requested = True
+        self.state.shuttle_state_obj = "ejecting"
+        self.state.shuttle_device.status = "attention"
+        self.state.shuttle_device.detail = "Flushing Shuttle SSD... Do not pull yet"
+        await self.state.notify(force=True)
+
+        async with self._sync_lock:
+            mount = self.find_shuttle_mount()
+            if mount is not None:
+                ok, detail = await asyncio.to_thread(eject_volume, mount)
+                if not ok:
+                    logger.warning("Volume eject warning for %s: %s", mount, detail)
+
+            self.state.shuttle_state_obj = "safe_to_pull"
+            self.state.shuttle_device.status = "complete"
+            self.state.shuttle_device.detail = "SAFE TO PULL SHUTTLE SSD — Carry to Pit PC"
+            await self.state.notify(force=True)
+            return {"status": "safe_to_pull", "mount": str(mount) if mount else ""}
+
+    async def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.mirror_once()
+            except Exception as exc:
+                logger.exception("ShuttleMirrorWorker error: %s", exc)
+            try:
+                await asyncio.wait_for(self.state.shuttle_sync_event.wait(), timeout=2.0)
+                self.state.shuttle_sync_event.clear()
+            except asyncio.TimeoutError:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()

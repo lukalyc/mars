@@ -1,0 +1,709 @@
+"""Hardware-agnostic field-side video ingest adapters (Android ADB, SD/USB SSD, iPad iFuse, HTTP)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import platform
+import shutil
+import subprocess
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO
+
+from frc_match_core import BundleFileEntry, StreamingAtomicWriter, list_candidate_volume_roots
+from frc_match_core.models import utc_now
+
+from ..config import CartConfig
+from ..state import CartRuntimeState
+
+logger = logging.getLogger(__name__)
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}
+ProgressCb = Callable[[int, int, float], None]
+
+
+@dataclass(slots=True)
+class MediaDevice:
+    adapter_name: str
+    device_id: str
+    label: str
+    root_path: Path | None = None
+
+
+@dataclass(slots=True)
+class MediaClip:
+    clip_id: str
+    adapter_name: str
+    device_id: str
+    device_label: str
+    filename: str
+    remote_path: str
+    size_bytes: int
+    mtime_epoch: float
+    on_cart: bool = False
+
+
+class MediaIngestAdapter(ABC):
+    """Pluggable adapter interface for pulling field-side match videos."""
+
+    name: str
+
+    @abstractmethod
+    async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
+        """Discover currently connected media devices handled by this adapter."""
+
+    @abstractmethod
+    async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+        """List video clips available on `device` sorted newest first."""
+
+    @abstractmethod
+    async def pull_clip(
+        self,
+        config: CartConfig,
+        device: MediaDevice,
+        clip: MediaClip,
+        dest: Path,
+        progress_cb: ProgressCb | None = None,
+    ) -> tuple[int, str]:
+        """Copy `clip` atomically to `dest`, returning `(bytes_written, sha256)`."""
+
+    async def notify_offload_complete(self, device: MediaDevice, match_label: str) -> None:
+        """Optional hook to notify a smart device (e.g., Android companion broadcast)."""
+
+
+class MassStorageAdapter(MediaIngestAdapter):
+    """Ingests clips from mounted GoPro SD cards, USB-C recording SSDs, or watch directories."""
+
+    name = "mass_storage"
+
+    def _is_shuttle_volume(self, directory: Path) -> bool:
+        return (directory / ".frc-shuttle.json").is_file()
+
+    def _is_system_os_volume(self, directory: Path) -> bool:
+        return (directory / "Windows").is_dir() or (directory / "Program Files").is_dir()
+
+    def _has_media_content(self, directory: Path) -> bool:
+        try:
+            if (
+                (directory / "DCIM").is_dir()
+                or (directory / "FRCMatchVideo").is_dir()
+                or (directory / "PRIVATE").is_dir()
+            ):
+                return True
+            for ext in ("*.mp4", "*.mov", "*.MP4", "*.MOV"):
+                if any(directory.glob(ext)):
+                    return True
+        except OSError:
+            return False
+        return False
+
+    def _candidate_roots(self, config: CartConfig) -> list[Path]:
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _add(p: Path) -> None:
+            try:
+                key = str(p.resolve()).lower() if platform.system() == "Windows" else str(p.resolve())
+            except OSError:
+                key = str(p)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(p)
+
+        bases = list_candidate_volume_roots(
+            config.media_watch_dirs,
+            scan_system_drives=config.scan_system_drives,
+        )
+        for watch_dir in bases:
+            try:
+                if not watch_dir.exists() or self._is_shuttle_volume(watch_dir) or self._is_system_os_volume(watch_dir):
+                    continue
+                if self._has_media_content(watch_dir):
+                    _add(watch_dir)
+                elif watch_dir.is_dir():
+                    for child in sorted(watch_dir.iterdir()):
+                        if not child.is_dir() or child.name.startswith("."):
+                            continue
+                        if self._is_shuttle_volume(child) or self._is_system_os_volume(child):
+                            continue
+                        if self._has_media_content(child):
+                            _add(child)
+            except OSError:
+                continue
+        return candidates
+
+    async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
+        if not config.enable_mass_storage_adapter:
+            return []
+        devices: list[MediaDevice] = []
+        for root in self._candidate_roots(config):
+            devices.append(
+                MediaDevice(
+                    adapter_name=self.name,
+                    device_id=f"storage:{root.name}",
+                    label=f"SD/USB ({root.name})",
+                    root_path=root,
+                )
+            )
+        return devices
+
+    async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+        if device.root_path is None or not device.root_path.exists():
+            return []
+        clips: list[MediaClip] = []
+        for path in device.root_path.rglob("*"):
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            if path.suffix.lower() not in VIDEO_EXTENSIONS:
+                continue
+            stat_res = path.stat()
+            clips.append(
+                MediaClip(
+                    clip_id=f"{device.device_id}::{path.as_posix()}",
+                    adapter_name=self.name,
+                    device_id=device.device_id,
+                    device_label=device.label,
+                    filename=path.name,
+                    remote_path=str(path),
+                    size_bytes=stat_res.st_size,
+                    mtime_epoch=stat_res.st_mtime,
+                )
+            )
+        clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
+        return clips
+
+    async def pull_clip(
+        self,
+        config: CartConfig,
+        device: MediaDevice,
+        clip: MediaClip,
+        dest: Path,
+        progress_cb: ProgressCb | None = None,
+    ) -> tuple[int, str]:
+        src = Path(clip.remote_path)
+        total = src.stat().st_size
+        started = time.monotonic()
+
+        def _copy_sync() -> tuple[int, str]:
+            with StreamingAtomicWriter(dest, expected_size=total) as writer:
+                with open(src, "rb") as handle:
+                    while chunk := handle.read(1024 * 1024):
+                        writer.write(chunk)
+                        if progress_cb is not None:
+                            elapsed = max(0.001, time.monotonic() - started)
+                            speed = (writer.bytes_written / (1024 * 1024)) / elapsed
+                            progress_cb(writer.bytes_written, total, speed)
+            return writer.bytes_written, writer.sha256
+
+        return await asyncio.to_thread(_copy_sync)
+
+
+class AndroidAdbAdapter(MediaIngestAdapter):
+    """Zero-tap USB-C Android tablet ingest using pre-authorized ADB RSA keys."""
+
+    name = "android_adb"
+    SEARCH_DIRS = ("/sdcard/FRCMatchVideo", "/sdcard/DCIM/Camera", "/sdcard/Movies")
+
+    async def _run_adb(self, *args: str) -> tuple[int, str, str]:
+        adb_bin = shutil.which("adb")
+        if adb_bin is None:
+            return 127, "", "adb binary not installed"
+        proc = await asyncio.create_subprocess_exec(
+            adb_bin,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        return proc.returncode or 0, out_b.decode(errors="replace"), err_b.decode(errors="replace")
+
+    async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
+        if not config.enable_adb_adapter or shutil.which("adb") is None:
+            return []
+        rc, out, _ = await self._run_adb("devices", "-l")
+        if rc != 0:
+            return []
+        devices: list[MediaDevice] = []
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                serial = parts[0]
+                devices.append(
+                    MediaDevice(
+                        adapter_name=self.name,
+                        device_id=f"adb:{serial}",
+                        label=f"Android Tablet ({serial[:8]})",
+                    )
+                )
+        return devices
+
+    async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+        serial = device.device_id.removeprefix("adb:")
+        clips: list[MediaClip] = []
+        for folder in self.SEARCH_DIRS:
+            rc, out, _ = await self._run_adb(
+                "-s",
+                serial,
+                "shell",
+                f"stat -c '%n|%s|%Y' {folder}/* 2>/dev/null || true",
+            )
+            if rc != 0:
+                continue
+            for line in out.splitlines():
+                parts = line.strip().split("|")
+                if len(parts) != 3:
+                    continue
+                rpath, size_str, mtime_str = parts
+                fname = Path(rpath).name
+                if Path(fname).suffix.lower() not in VIDEO_EXTENSIONS:
+                    continue
+                try:
+                    size_val = int(size_str)
+                    mtime_val = float(mtime_str)
+                except ValueError:
+                    continue
+                clips.append(
+                    MediaClip(
+                        clip_id=f"{device.device_id}::{rpath}",
+                        adapter_name=self.name,
+                        device_id=device.device_id,
+                        device_label=device.label,
+                        filename=fname,
+                        remote_path=rpath,
+                        size_bytes=size_val,
+                        mtime_epoch=mtime_val,
+                    )
+                )
+        clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
+        return clips
+
+    async def pull_clip(
+        self,
+        config: CartConfig,
+        device: MediaDevice,
+        clip: MediaClip,
+        dest: Path,
+        progress_cb: ProgressCb | None = None,
+    ) -> tuple[int, str]:
+        serial = device.device_id.removeprefix("adb:")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Stage adb pull into a separate temp file so StreamingAtomicWriter's `.part` cleanup
+        # does not delete the pulled clip before hashing and atomic promotion.
+        adb_tmp = dest.parent / f".{dest.name}.adb.tmp"
+        if adb_tmp.exists():
+            adb_tmp.unlink(missing_ok=True)
+        started = time.monotonic()
+        try:
+            rc, _, err = await self._run_adb("-s", serial, "pull", clip.remote_path, str(adb_tmp))
+            if rc != 0 or not adb_tmp.is_file():
+                raise RuntimeError(f"adb pull failed: {err.strip()}")
+
+            size = adb_tmp.stat().st_size
+
+            def _promote_sync() -> tuple[int, str]:
+                with StreamingAtomicWriter(dest, expected_size=size) as writer:
+                    with open(adb_tmp, "rb") as src_h:
+                        while chunk := src_h.read(1024 * 1024):
+                            writer.write(chunk)
+                return writer.bytes_written, writer.sha256
+
+            bytes_written, sha256 = await asyncio.to_thread(_promote_sync)
+            if progress_cb is not None:
+                elapsed = max(0.001, time.monotonic() - started)
+                progress_cb(bytes_written, bytes_written, (bytes_written / (1024 * 1024)) / elapsed)
+            return bytes_written, sha256
+        finally:
+            adb_tmp.unlink(missing_ok=True)
+
+    async def notify_offload_complete(self, device: MediaDevice, match_label: str) -> None:
+        serial = device.device_id.removeprefix("adb:")
+        await self._run_adb(
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "com.team118.MEDIA_OFFLOADED",
+            "--es",
+            "match",
+            match_label,
+        )
+
+
+class IpadIfuseAdapter(MediaIngestAdapter):
+    """Supported Linux adapter for USB-C iPad offload via libimobiledevice + ifuse."""
+
+    name = "ipad_ifuse"
+
+    async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
+        if (
+            not config.enable_ifuse_adapter
+            or platform.system() != "Linux"
+            or shutil.which("idevice_id") is None
+            or shutil.which("ifuse") is None
+        ):
+            return []
+        proc = await asyncio.create_subprocess_exec(
+            "idevice_id", "-l", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out_b, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return []
+        devices: list[MediaDevice] = []
+        for udid in out_b.decode(errors="replace").splitlines():
+            udid = udid.strip()
+            if udid:
+                devices.append(
+                    MediaDevice(
+                        adapter_name=self.name,
+                        device_id=f"ipad:{udid}",
+                        label=f"iPad ({udid[:8]})",
+                    )
+                )
+        return devices
+
+    def _mount_point(self, device: MediaDevice) -> Path:
+        udid = device.device_id.removeprefix("ipad:")
+        return Path(f"/tmp/carthub_ifuse_{udid[:12]}")
+
+    async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+        udid = device.device_id.removeprefix("ipad:")
+        mnt = self._mount_point(device)
+        mnt.mkdir(parents=True, exist_ok=True)
+        mounted_here = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ifuse", "-u", udid, str(mnt), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            _, err_b = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"iPad locked or untrusted: {err_b.decode(errors='replace').strip()}")
+            mounted_here = True
+            dcim = mnt / "DCIM"
+            if not dcim.is_dir():
+                return []
+            clips: list[MediaClip] = []
+            for p in dcim.rglob("*"):
+                if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+                    st = p.stat()
+                    clips.append(
+                        MediaClip(
+                            clip_id=f"{device.device_id}::{p.relative_to(mnt).as_posix()}",
+                            adapter_name=self.name,
+                            device_id=device.device_id,
+                            device_label=device.label,
+                            filename=p.name,
+                            remote_path=str(p),
+                            size_bytes=st.st_size,
+                            mtime_epoch=st.st_mtime,
+                        )
+                    )
+            clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
+            return clips
+        finally:
+            if mounted_here:
+                subprocess.run(["fusermount", "-u", str(mnt)], check=False)
+
+    async def pull_clip(
+        self,
+        config: CartConfig,
+        device: MediaDevice,
+        clip: MediaClip,
+        dest: Path,
+        progress_cb: ProgressCb | None = None,
+    ) -> tuple[int, str]:
+        udid = device.device_id.removeprefix("ipad:")
+        mnt = self._mount_point(device)
+        mnt.mkdir(parents=True, exist_ok=True)
+        proc = await asyncio.create_subprocess_exec(
+            "ifuse", "-u", udid, str(mnt), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        await proc.communicate()
+        try:
+            src = Path(clip.remote_path)
+            total = src.stat().st_size
+            with StreamingAtomicWriter(dest, expected_size=total) as writer:
+                with open(src, "rb") as handle:
+                    while chunk := handle.read(1024 * 1024):
+                        writer.write(chunk)
+            if progress_cb:
+                progress_cb(writer.bytes_written, total, 35.0)
+            return writer.bytes_written, writer.sha256
+        finally:
+            subprocess.run(["fusermount", "-u", str(mnt)], check=False)
+
+
+class MediaIngestWorker:
+    """Coordinates pluggable Field Video adapters with zero-tap auto-pull."""
+
+    def __init__(
+        self,
+        state: CartRuntimeState,
+        adapters: list[MediaIngestAdapter] | None = None,
+    ) -> None:
+        self.state = state
+        self.adapters = adapters or [
+            AndroidAdbAdapter(),
+            MassStorageAdapter(),
+            IpadIfuseAdapter(),
+        ]
+        self._stop_event = asyncio.Event()
+        self._sync_lock = asyncio.Lock()
+        self._was_connected = False
+
+    def _build_target_filename(self, event_code: str, match_label: str, original_name: str) -> str:
+        ext = Path(original_name).suffix.lower() or ".mp4"
+        stamp = utc_now().strftime("%Y%m%d_%H%M%S")
+        clean_match = match_label if match_label not in ("READY", "PENDING") else "UNMATCHED"
+        return f"field_{event_code}_{clean_match}_{stamp}{ext}"
+
+    async def list_all_clips(self) -> list[MediaClip]:
+        cfg = self.state.config
+        all_clips: list[MediaClip] = []
+        for adapter in self.adapters:
+            try:
+                devices = await adapter.detect_devices(cfg)
+            except Exception as exc:
+                logger.debug("Media detect error (%s): %s", adapter.name, exc)
+                continue
+            for dev in devices:
+                try:
+                    clips = await adapter.list_clips(cfg, dev)
+                except Exception as exc:
+                    logger.warning("Media list error (%s / %s): %s", adapter.name, dev.label, exc)
+                    continue
+                for clip in clips:
+                    clip.on_cart = await self.state.ledger.is_ingested(
+                        clip.device_id, clip.filename, clip.size_bytes
+                    )
+                    all_clips.append(clip)
+        all_clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
+        return all_clips
+
+    async def sync_once(self, force_clip_ids: list[str] | None = None) -> int:
+        async with self._sync_lock:
+            cfg = self.state.config
+            media = self.state.media_state
+
+            detected_pairs: list[tuple[MediaIngestAdapter, MediaDevice]] = []
+            for adapter in self.adapters:
+                try:
+                    for dev in await adapter.detect_devices(cfg):
+                        detected_pairs.append((adapter, dev))
+                except Exception as exc:
+                    logger.debug("Media detect error (%s): %s", adapter.name, exc)
+
+            if not detected_pairs:
+                if self._was_connected:
+                    self._was_connected = False
+                    media.connected = False
+                    media.status = "idle"
+                    media.name = "Field Video"
+                    media.files_completed = 0
+                    media.current_file = None
+                    media.bytes_done = 0
+                    media.bytes_total = 0
+                    media.progress_pct = 0.0
+                    media.speed_mbps = 0.0
+                    media.eta_seconds = None
+                    media.error = None
+                    media.detail = "Plug in tablet / SD / SSD"
+                    await self.state.notify(force=True)
+                return 0
+
+            freshly_connected = not self._was_connected
+            self._was_connected = True
+            primary_adapter, primary_dev = detected_pairs[0]
+            media.connected = True
+            media.name = primary_dev.label
+            if freshly_connected:
+                media.status = "connecting"
+                media.files_completed = 0
+                media.progress_pct = 0.0
+                media.error = None
+                media.detail = f"Scanning {primary_dev.label}..."
+                await self.state.notify(force=True)
+
+            available: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
+            for adapter, dev in detected_pairs:
+                try:
+                    clips = await adapter.list_clips(cfg, dev)
+                except Exception as exc:
+                    media.status = "attention"
+                    media.error = str(exc)
+                    media.detail = str(exc)
+                    await self.state.notify(force=True)
+                    return 0
+                for clip in clips:
+                    clip.on_cart = await self.state.ledger.is_ingested(
+                        clip.device_id, clip.filename, clip.size_bytes
+                    )
+                    available.append((adapter, dev, clip))
+
+            if force_clip_ids is not None:
+                wanted = set(force_clip_ids)
+                to_pull = [item for item in available if item[2].clip_id in wanted]
+            elif cfg.auto_pull_media:
+                cutoff = time.time() - (cfg.media_recency_minutes * 60)
+                recent_unsynced = [
+                    item
+                    for item in available
+                    if not item[2].on_cart and item[2].mtime_epoch >= cutoff
+                ]
+                recent_unsynced.sort(key=lambda item: item[2].mtime_epoch, reverse=True)
+                to_pull = recent_unsynced[:1] if recent_unsynced else []
+            else:
+                to_pull = []
+
+            if not to_pull:
+                if media.files_completed > 0:
+                    media.status = "complete"
+                    media.progress_pct = 100.0
+                    media.detail = "Safe to unplug media device"
+                else:
+                    media.status = "idle"
+                    media.detail = f"Connected ({primary_dev.label}) · No new clips"
+                await self.state.notify(force=False)
+                return 0
+
+            pulled = 0
+            for adapter, dev, clip in to_pull:
+                await self._pull_one(adapter, dev, clip)
+                pulled += 1
+                try:
+                    await adapter.notify_offload_complete(dev, self.state.session.display_name)
+                except Exception:
+                    pass
+
+            media.status = "complete"
+            media.progress_pct = 100.0
+            media.eta_seconds = 0.0
+            media.detail = "Safe to unplug · Give tablet to flight crew"
+            self.state.shuttle_sync_event.set()
+            await self.state.notify(force=True)
+            return pulled
+
+    async def _pull_one(
+        self, adapter: MediaIngestAdapter, dev: MediaDevice, clip: MediaClip
+    ) -> None:
+        cfg = self.state.config
+        media = self.state.media_state
+        bdir, manifest = await self.state.get_or_create_active_bundle()
+
+        target_name = self._build_target_filename(
+            manifest.event_code, manifest.display_name, clip.filename
+        )
+        rel_path = f"video/{target_name}"
+        dest = bdir / rel_path
+
+        media.status = "transferring"
+        media.current_file = clip.filename
+        media.bytes_done = 0
+        media.bytes_total = clip.size_bytes
+        media.progress_pct = 0.0
+        media.error = None
+        media.detail = f"Pulling {clip.filename}"
+        await self.state.notify(force=True)
+
+        loop = asyncio.get_running_loop()
+
+        def on_progress(done: int, total: int, speed_mbps: float) -> None:
+            media.bytes_done = done
+            media.bytes_total = total
+            media.speed_mbps = round(speed_mbps, 2)
+            media.progress_pct = round((done / total) * 100.0, 1) if total > 0 else 100.0
+            media.eta_seconds = (
+                round(((total - done) / (1024 * 1024)) / speed_mbps, 1)
+                if speed_mbps > 0.05 and total > done
+                else 0.0
+            )
+            loop.call_soon_threadsafe(lambda: loop.create_task(self.state.notify(force=False)))
+
+        bytes_written, sha256 = await adapter.pull_clip(cfg, dev, clip, dest, on_progress)
+
+        entry = BundleFileEntry(
+            relative_path=rel_path,
+            category="field_video",
+            source_device=dev.device_id,
+            original_filename=clip.filename,
+            size_bytes=bytes_written,
+            sha256=sha256,
+            ingested_at=utc_now(),
+        )
+        self.state.store.record_file(bdir, entry)
+        await self.state.ledger.mark_ingested(
+            source_id=dev.device_id,
+            original_name=clip.filename,
+            size_bytes=bytes_written,
+            mtime_epoch=clip.mtime_epoch,
+            sha256=sha256,
+            bundle_id=manifest.bundle_id,
+            relative_path=rel_path,
+        )
+        media.files_completed += 1
+        media.bytes_done = bytes_written
+        media.progress_pct = 100.0
+
+    async def ingest_uploaded_stream(
+        self, filename: str, file_stream: BinaryIO, expected_size: int | None = None
+    ) -> BundleFileEntry:
+        """Fallback HTTP upload endpoint handler for field video."""
+        media = self.state.media_state
+        bdir, manifest = await self.state.get_or_create_active_bundle()
+        target_name = self._build_target_filename(manifest.event_code, manifest.display_name, filename)
+        rel_path = f"video/{target_name}"
+        dest = bdir / rel_path
+
+        media.connected = True
+        media.status = "transferring"
+        media.current_file = filename
+        media.detail = f"Uploading {filename}"
+        await self.state.notify(force=True)
+
+        def _write() -> tuple[int, str]:
+            with StreamingAtomicWriter(dest, expected_size=expected_size) as writer:
+                while chunk := file_stream.read(1024 * 1024):
+                    writer.write(chunk)
+            return writer.bytes_written, writer.sha256
+
+        bytes_written, sha256 = await asyncio.to_thread(_write)
+        entry = BundleFileEntry(
+            relative_path=rel_path,
+            category="field_video",
+            source_device="http-upload",
+            original_filename=filename,
+            size_bytes=bytes_written,
+            sha256=sha256,
+            ingested_at=utc_now(),
+        )
+        self.state.store.record_file(bdir, entry)
+        media.files_completed += 1
+        media.bytes_done = bytes_written
+        media.bytes_total = bytes_written
+        media.progress_pct = 100.0
+        media.status = "complete"
+        media.detail = "Upload complete · Safe to review"
+        self.state.shuttle_sync_event.set()
+        await self.state.notify(force=True)
+        return entry
+
+    async def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.sync_once()
+            except Exception as exc:
+                logger.exception("MediaIngestWorker error: %s", exc)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self.state.config.probe_interval_seconds
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()

@@ -1,0 +1,55 @@
+team_number: 118
+default_event_code: TXHOU
+cart_robot_ip: 10.1.18.50
+http_host: 0.0.0.0
+http_port: 8080
+
+roborio_host: 10.1.18.2
+roborio_port: 22
+roborio_username: lvuser
+roborio_password: ""
+roborio_log_paths:
+  - /U/logs
+  - /media/sda1/logs
+  - /home/lvuser/logs
+
+limelights:
+  - name: limelight-front
+    host: 10.1.18.11
+    port: 5801
+  - name: limelight-back
+    host: 10.1.18.12
+    port: 5801
+
+limelight_flush_poll_interval: 1.5
+limelight_flush_max_wait: 30.0
+probe_interval_seconds: 1.5
+
+auto_pull_fms_logs: true
+auto_pull_non_fms_logs: false
+auto_pull_limelights: true
+auto_pull_media: true
+audio_chimes: true
+
+min_log_size_bytes: 50000
+# Only auto-pull FMS logs modified within the last N days (0 = no age limit)
+fms_log_max_age_days: 3
+media_recency_minutes: 45
+# On Windows 11 & Linux, scan_system_drives=true automatically inspects D:\..Z:\ or /media,/run/media
+scan_system_drives: true
+media_watch_dirs:
+  - /media
+  - /run/media
+shuttle_mount_paths:
+  - /mnt/shuttle
+  - /media
+  - /run/media
+
+enable_mdns: true
+enable_adb_adapter: true
+enable_ifuse_adapter: true
+enable_mass_storage_adapter: true
+
+data_dir: ./data/cart_hub
+# Optional rotating log directory (e.g., C:\ProgramData\Team118\logs on Windows 11)
+log_dir: null

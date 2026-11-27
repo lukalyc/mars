@@ -1,0 +1,21 @@
+name: pit-advantagescope
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - fastapi>=0.115
+      - uvicorn[standard]>=0.32
+      - pydantic>=2.9
+      - pydantic-settings>=2.6
+      - asyncssh>=2.18
+      - httpx>=0.27
+      - aiosqlite>=0.20
+      - zeroconf>=0.136
+      - pyyaml>=6.0
+      - python-multipart>=0.0.12
+      - pytest>=8.3
+      - pytest-asyncio>=0.24
+      - ruff>=0.7

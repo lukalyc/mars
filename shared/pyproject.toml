@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frc-match-core"
+version = "0.1.0"
+description = "Shared schemas, WPILib log parser, atomic bundle storage, and SQLite ledger for Team 118 Pit AdvantageScope"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "aiosqlite>=0.20",
+  "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["frc_match_core*"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+

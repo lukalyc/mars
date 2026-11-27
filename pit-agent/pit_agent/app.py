@@ -1,0 +1,348 @@
+"""FastAPI Pit Dashboard backend and PitAgentController lifecycle."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import platform
+import shutil
+import socket
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from frc_match_core import (
+    BundleFileEntry,
+    BundleStore,
+    MatchManifest,
+    TransferLedger,
+    cleanup_part_files,
+    configure_logging,
+    tail_log_file,
+)
+from pydantic import BaseModel
+
+from .cart_discovery import CartDiscoveryWatcher
+from .cloud_uploader import CloudUploadWorker, UploadExecutor
+from .config import PitConfig, load_pit_config
+from .launcher import (
+    find_advantagescope_executable,
+    open_folder_in_explorer,
+    open_wpilog_in_advantagescope,
+)
+from .postprocess import PostProcessWorker
+from .shuttle_watcher import ShuttleDriveWatcher
+from .sync_engine import PitLiveStatus, PitSyncEngine
+
+logger = logging.getLogger(__name__)
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self._lock:
+            self._clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket) -> None:
+        async with self._lock:
+            self._clients.discard(ws)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            clients = list(self._clients)
+        for ws in clients:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                await self.disconnect(ws)
+
+
+class ManualCartSyncRequest(BaseModel):
+    cart_url: str | None = None
+
+
+class PitAgentController:
+    """Orchestrates Cart mDNS/HTTP sync, Shuttle SSD watcher, FFmpeg, and rclone Priority Queue."""
+
+    def __init__(
+        self,
+        config: PitConfig,
+        *,
+        upload_executor: UploadExecutor | None = None,
+    ) -> None:
+        self.config = config
+        self.store = BundleStore(config.archive_path)
+        self.ledger = TransferLedger(config.ledger_db_path)
+        self.status = PitLiveStatus(
+            team_number=config.team_number,
+            archive_root=str(config.archive_path.resolve()),
+        )
+        self.ws_hub = WebSocketHub()
+
+        self.cloud_uploader = CloudUploadWorker(
+            config,
+            self.store,
+            self.ledger,
+            self.status,
+            upload_executor=upload_executor,
+            on_status_change=self.broadcast_status,
+        )
+        self.postprocess = PostProcessWorker(
+            config,
+            self.store,
+            self.status,
+            on_mp4_ready=self._handle_mp4_ready,
+            on_status_change=self.broadcast_status,
+        )
+        self.sync_engine = PitSyncEngine(
+            config,
+            self.store,
+            self.ledger,
+            self.status,
+            on_files_ingested=self._handle_files_ingested,
+            on_status_change=self.broadcast_status,
+        )
+        self.cart_discovery = CartDiscoveryWatcher(config, self.sync_engine)
+        self.shuttle_watcher = ShuttleDriveWatcher(config, self.sync_engine)
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._initialized = False
+
+    async def broadcast_status(self) -> None:
+        self.status.matches_total = len(self.store.list_bundles())
+        await self.ws_hub.broadcast(self.status.model_dump(mode="json"))
+
+    async def _handle_files_ingested(
+        self, bundle_dir: Path, manifest: MatchManifest, new_entries: list[BundleFileEntry]
+    ) -> None:
+        await self.postprocess.enqueue_bundle_entries(bundle_dir, manifest, new_entries)
+        await self.cloud_uploader.enqueue_bundle(bundle_dir, manifest)
+
+    async def _handle_mp4_ready(
+        self, bundle_dir: Path, manifest: MatchManifest, _entry: BundleFileEntry
+    ) -> None:
+        await self.cloud_uploader.enqueue_bundle(bundle_dir, manifest)
+
+    async def initialize(self) -> None:
+        if self._initialized:
+            return
+        cleanup_part_files(self.config.archive_path)
+        await self.ledger.init()
+        self.status.matches_total = len(self.store.list_bundles())
+        self._initialized = True
+
+    async def start_background_workers(self) -> None:
+        await self.initialize()
+        if not self._tasks:
+            self._tasks = [
+                asyncio.create_task(self.cart_discovery.run(), name="cart_discovery"),
+                asyncio.create_task(self.shuttle_watcher.run(), name="shuttle_watcher"),
+                asyncio.create_task(self.postprocess.run(), name="postprocess"),
+                asyncio.create_task(self.cloud_uploader.run(), name="cloud_uploader"),
+            ]
+
+    async def stop_background_workers(self) -> None:
+        self.cart_discovery.stop()
+        self.shuttle_watcher.stop()
+        self.postprocess.stop()
+        self.cloud_uploader.stop()
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            self._tasks.clear()
+
+
+def _resolve_dashboard_dist(config: PitConfig) -> Path | None:
+    if config.dashboard_dist_dir:
+        candidate = Path(config.dashboard_dist_dir)
+        if (candidate / "index.html").is_file():
+            return candidate
+    repo_default = Path(__file__).resolve().parents[1] / "dashboard" / "dist"
+    if (repo_default / "index.html").is_file():
+        return repo_default
+    return None
+
+
+def create_app(
+    config: PitConfig | None = None,
+    *,
+    start_workers: bool = True,
+    controller: PitAgentController | None = None,
+) -> FastAPI:
+    cfg = config or PitConfig()
+    ctrl = controller or PitAgentController(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if start_workers:
+            await ctrl.start_background_workers()
+        else:
+            await ctrl.initialize()
+        try:
+            yield
+        finally:
+            if start_workers:
+                await ctrl.stop_background_workers()
+
+    app = FastAPI(title="Team 118 Pit Agent Dashboard API", version="0.1.0", lifespan=lifespan)
+    app.state.controller = ctrl
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "team_number": ctrl.config.team_number}
+
+    @app.get("/api/status")
+    async def get_status() -> dict[str, Any]:
+        ctrl.status.matches_total = len(ctrl.store.list_bundles())
+        return ctrl.status.model_dump(mode="json")
+
+    @app.websocket("/ws/status")
+    async def ws_status(ws: WebSocket) -> None:
+        await ctrl.ws_hub.connect(ws)
+        try:
+            ctrl.status.matches_total = len(ctrl.store.list_bundles())
+            await ws.send_json(ctrl.status.model_dump(mode="json"))
+            while True:
+                msg = await ws.receive_text()
+                if msg == "ping":
+                    await ws.send_text("pong")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await ctrl.ws_hub.disconnect(ws)
+
+    @app.get("/api/matches")
+    async def list_matches() -> list[dict[str, Any]]:
+        return [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
+
+    @app.post("/api/sync/cart")
+    async def sync_cart_now(body: ManualCartSyncRequest | None = None) -> dict[str, int]:
+        url = (body.cart_url if body and body.cart_url else None) or ctrl.config.cart_hub_url or ctrl.status.cart_url
+        if not url:
+            pulled = await ctrl.cart_discovery.poll_once()
+            return {"pulled": pulled}
+        pulled = await ctrl.sync_engine.sync_from_cart_http(url)
+        return {"pulled": pulled}
+
+    @app.post("/api/sync/shuttle")
+    async def sync_shuttle_now() -> dict[str, int]:
+        pulled = await ctrl.shuttle_watcher.scan_once()
+        return {"pulled": pulled}
+
+    @app.post("/api/upload/retry")
+    async def retry_uploads() -> dict[str, int]:
+        added = await ctrl.cloud_uploader.enqueue_all_pending()
+        return {"queued": added}
+
+    @app.post("/api/matches/{bundle_id}/open-folder")
+    async def open_match_folder(bundle_id: str) -> dict[str, str]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        open_folder_in_explorer(found[0])
+        return {"status": "opened", "path": str(found[0])}
+
+    @app.post("/api/matches/{bundle_id}/open-advantagescope")
+    async def open_advantagescope(bundle_id: str) -> dict[str, str]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        bdir, manifest = found
+        logs = [f for f in manifest.files if f.category == "robot_log"]
+        if not logs:
+            raise HTTPException(status_code=404, detail="No .wpilog file in this bundle")
+        target_log = bdir / logs[-1].relative_path
+        launched = open_wpilog_in_advantagescope(target_log, ctrl.config.advantagescope_exe)
+        if not launched:
+            raise HTTPException(status_code=500, detail="AdvantageScope executable not found")
+        return {"status": "launched", "file": str(target_log)}
+
+    @app.get("/api/diagnostics")
+    async def diagnostics() -> dict[str, Any]:
+        ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
+        return {
+            "hostname": socket.gethostname(),
+            "rclone_path": shutil.which(ctrl.config.rclone_executable),
+            "ffmpeg_path": shutil.which(ctrl.config.ffmpeg_executable),
+            "advantagescope_exe": str(ascope_exe) if ascope_exe else None,
+            "archive_root": str(ctrl.config.archive_path.resolve()),
+        }
+
+    @app.get("/api/diagnostics/bundle")
+    async def diagnostics_bundle() -> dict[str, Any]:
+        ctrl.status.matches_total = len(ctrl.store.list_bundles())
+        diag = await diagnostics()
+        ledger_summary = await ctrl.ledger.summary()
+        usage = shutil.disk_usage(ctrl.config.archive_path)
+        log_file = (Path(ctrl.config.log_dir) / "pit-agent.log") if ctrl.config.log_dir else None
+        return {
+            "service": "pit-agent",
+            "platform": platform.platform(),
+            "hostname": socket.gethostname(),
+            "config": ctrl.config.model_dump(),
+            "live_status": ctrl.status.model_dump(mode="json"),
+            "diagnostics": diag,
+            "disk_archive_free_gb": round(usage.free / (1024**3), 1),
+            "ledger_summary": ledger_summary,
+            "log_tail": tail_log_file(log_file, lines=200),
+        }
+
+    dist_dir = _resolve_dashboard_dist(ctrl.config)
+    if dist_dir is not None:
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa_fallback(full_path: str) -> Response:
+            if full_path.startswith("api/") or full_path.startswith("ws/"):
+                return JSONResponse({"detail": "Not found"}, status_code=404)
+            candidate = (dist_dir / full_path).resolve()
+            if full_path and candidate.is_relative_to(dist_dir.resolve()) and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Team 118 Windows 11 Pit Sync Agent")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    cfg = load_pit_config(args.config)
+    if args.host:
+        cfg.dashboard_host = args.host
+    if args.port:
+        cfg.dashboard_port = args.port
+
+    configure_logging("pit-agent", Path(cfg.log_dir) if cfg.log_dir else None)
+
+    app = create_app(cfg, start_workers=True)
+    uvicorn.run(app, host=cfg.dashboard_host, port=cfg.dashboard_port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
