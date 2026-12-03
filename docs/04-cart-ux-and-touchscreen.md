@@ -77,6 +77,29 @@ Card 1 flips to **Bright Emerald Green**:
 
 ---
 
+## 2b. Debrief Devices Card (2–3 iPads / Tablets)
+
+Once the match bundle (field video + robot logs + DS logs, as available) is on the Cart, the Hub automatically pushes it to every docked debrief device. The touchscreen shows per-device status and then one clear banner:
+
+```text
++--------------------------------------------------+
+|  4. FLIGHT CREW DEBRIEF DEVICES                  |
+|--------------------------------------------------|
+|  ✓ iPad A   Q42 video + logs      READY          |
+|  ✓ iPad B   Q42 video + logs      READY          |
+|  ● iPad C   [██████░░░░] 61%      PUSHING...     |
+|                                                  |
+|  +--------------------------------------------+  |
+|  |  ✓ DEBRIEF DEVICES READY — GRAB iPad A/B   |  |
+|  +--------------------------------------------+  |
++--------------------------------------------------+
+```
+
+- Either all devices receive everything (any device can be grabbed), or the screen names exactly which device to take.
+- The viewer app on the devices is still an **open question**.
+
+---
+
 ## 3. Solving the "Which Log File & Which Match?" Problem
 
 This is one of the trickiest UX problems in FRC data capture. Here is how the Cart Hub makes it seamless using the robot's real WPILib log format:
@@ -93,7 +116,7 @@ When the Team 118 roboRIO connects on `10.1.18.2`:
    - If *no* new FMS Match Log exists (e.g., practice field or pit test), shows a big 1-tap button on Card 1: **`Download Latest Test Log (09:16 · 67.9 MB)`** — OR if "Auto-Pull Non-FMS Logs" mode is toggled on, pulls the single newest log > 500 KB automatically.
 
 ### B. Grouping Anonymous Videos & Limelight Clips with the Right Match
-Neither the Media Tablet (`VID_20260329_093012.mp4`) nor Limelight (`recording_0042.avi`) automatically knows it belongs to **`Q42`**. We solve this with an **Active Match Session** state machine:
+Neither an unlabeled Media Tablet clip (`VID_20260329_093012.mp4`) nor Limelight (`recording_0042.avi`) automatically knows it belongs to **`Q42`**. **Preferred path:** the planned custom Android app labels the clip with its match number, so the Cart files it directly. For unlabeled files we use an **Active Match Session** state machine:
 
 ```mermaid
 stateDiagram-v2
@@ -157,12 +180,13 @@ Protected against accidental bumps while pushing the cart:
 - Configure Team Number (`118` / `10.1.18.x`), Default Event Code, roboRIO IP (`10.1.18.2`), and Limelight IP list.
 - Toggle **Auto-Pull FMS Match Logs**, **Auto-Pull Non-FMS Logs**, **Auto-Pull Limelights**, **Auto-Pull Field Video**, and **Audio Chimes**.
 - Live Storage Bars (Cart NVMe free space + Shuttle SSD free space + "Archive/Clean Old Events").
-- Live Hardware Diagnostics: `eth-robot` link/IP, `eth-pit` link/IP, Ping roboRIO / Limelights, Media Adapters status (Authorized Android ADB devices / iPad pairing / USB Storage), Restart Backend, Safe Shutdown Cart.
+- Live Hardware Diagnostics: Wired NIC link/IP (`10.1.18.250`), Ping roboRIO / Limelights / Pit PC (`10.1.18.240`), Media Adapters status (Authorized Android ADB devices / USB Storage), Restart Backend, Safe Shutdown Cart.
 
 ---
 
 ## 5. Driver Station Interaction (Zero Extra Software Needed)
 
-Because the Cart Hub serves its web app on `eth-robot` (`http://10.1.18.50:8080`), the Driver Station laptop does **not** need custom software installed:
-- Bookmark `http://10.1.18.50:8080/ds` on the Driver Station browser.
+Because the Cart Hub serves its web app on the Cart LAN (`http://10.1.18.250:8080`), the Driver Station laptop does **not** need custom software installed to view status:
+- When the DS is plugged into the cart, its **Driver Station logs** (`.dslog`, `.dsevents`, and other applicable logs) are transferred to the Cart and added to the match bundle.
+- Bookmark `http://10.1.18.250:8080/ds` on the Driver Station browser.
 - Whenever the DS is plugged into the cart, the Drive Team can view the live transfer status and click **`Download Q42 Log to DS`** (pulling directly from the Cart's NVMe cache over Gigabit Ethernet without hitting the roboRIO a second time!).

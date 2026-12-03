@@ -1,0 +1,28 @@
+# Team 118 Mock Test — Pit Agent Config (Running on Existing Pit PC at 10.1.18.240)
+# Single-NIC flat 10.1.18.0/24; Google Drive (rclone) disabled for this first mock test.
+team_number: 118
+archive_root: C:\FRC_MatchData_MockTest
+data_dir: C:\FRC_MatchData_MockTest\.pit_agent
+dashboard_host: 127.0.0.1
+dashboard_port: 8090
+
+# Direct Single-NIC URL to the laptop acting as Cart Hub (10.1.18.250)
+cart_hub_url: http://10.1.18.250:8080
+enable_mdns: true
+poll_interval_seconds: 2.0
+
+# Cloud upload intentionally disabled for this mock test
+rclone_enabled: false
+rclone_executable: rclone
+rclone_remote: "team118-gdrive:"
+rclone_root_folder: FRC_MatchData_MockTest
+rclone_max_backoff_seconds: 120.0
+
+# FFmpeg auto-skips cleanly if not installed; transcodes Limelight .avi -> .mp4 if present
+ffmpeg_enabled: true
+ffmpeg_executable: ffmpeg
+advantagescope_exe: null
+scan_system_drives: true
+extra_shuttle_watch_dirs: []
+log_dir: C:\FRC_MatchData_MockTest\logs
+dashboard_dist_dir: C:\Team118_MockTest\frontend\pit-agent

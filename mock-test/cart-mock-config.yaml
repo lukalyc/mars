@@ -1,0 +1,53 @@
+# Team 118 Mock Test — Cart Hub Config (Running on Laptop as Cart Computer)
+# Network: Single-NIC flat 10.1.18.0/24 (Laptop USB-Ethernet = 10.1.18.250, no gateway)
+team_number: 118
+default_event_code: MOCK
+cart_robot_ip: 10.1.18.250
+http_host: 0.0.0.0
+http_port: 8080
+
+# Real Testbed roboRIO (Team 118)
+roborio_host: 10.1.18.2
+roborio_port: 22
+roborio_username: lvuser
+roborio_password: ""
+roborio_log_paths:
+  - /U/logs
+  - /media/sda1/logs
+  - /home/lvuser/logs
+
+# Uncomment if a real Limelight (or mock_limelight_http.py) is connected to the switch:
+limelights: []
+#  - name: limelight-front
+#    host: 10.1.18.11
+#    port: 5801
+
+limelight_flush_poll_interval: 1.5
+limelight_flush_max_wait: 30.0
+probe_interval_seconds: 1.5
+
+# Enable BOTH FMS and Non-FMS auto-pull so off-FMS testbed logs pull automatically!
+auto_pull_fms_logs: true
+auto_pull_non_fms_logs: true
+auto_pull_limelights: true
+auto_pull_media: true
+audio_chimes: true
+
+# Lower threshold slightly (10 KB) in case short testbed runs produce small logs
+min_log_size_bytes: 10000
+fms_log_max_age_days: 7
+media_recency_minutes: 60
+
+# Automatically watch Windows drive letters (D:\..Z:\) for Shuttle SSD & USB/SD media
+scan_system_drives: true
+media_watch_dirs: []
+shuttle_mount_paths: []
+
+enable_mdns: true
+enable_adb_adapter: true
+enable_ifuse_adapter: false
+enable_mass_storage_adapter: true
+
+data_dir: ./data/mock_cart_hub
+log_dir: ./logs/mock_cart_hub
+frontend_dist_dir: ./cart-hub/frontend/dist

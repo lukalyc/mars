@@ -1,6 +1,6 @@
 # 06 — Testing, Mock-Hardware Rehearsal & Windows 11 Deployment
 
-This guide covers the complete verification and deployment lifecycle for Team 118 Pit AdvantageScope—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal with mentors**, to **failure-tolerant production deployment on the Windows 11 ThinkCentre Cart PC and Pit PC**.
+This guide covers the complete verification and deployment lifecycle for Team 118 Pit AdvantageScope—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal with mentors**, to **failure-tolerant production deployment on the Lenovo ThinkCentre M80q Tiny (Windows 11 Pro) Cart PC and Pit PC**.
 
 ---
 
@@ -48,7 +48,7 @@ Because the **Windows 11 Pit PC**, **physical pit**, and **Google Shared Drive**
 | Production Hardware | Mock Stand-In Today | What It Verifies |
 | :--- | :--- | :--- |
 | **Windows 11 Pit PC** | **Real Pit PC** in the pit | Real `pit-agent`, `ffmpeg`, `rclone` → Google Shared Drive (`FRC_MatchData_TEST`), Desktop AdvantageScope launch. |
-| **ThinkCentre Cart PC (Win 11)** | **Windows 11 Laptop** + USB-Ethernet dongle | Dual-NIC routing (no gateway on Robot NIC), Windows drive-letter Shuttle/SD detection, ADB offload, Edge `--kiosk`. |
+| **ThinkCentre Cart PC (Win 11)** | **Windows 11 Laptop** | Single-NIC static `10.1.18.250/24` (no gateway), Windows drive-letter Shuttle/SD detection, ADB offload, Edge `--kiosk`. |
 | **Robot (roboRIO + Limelights)** | **Raspberry Pi** with IP aliases `10.1.18.2`, `.11`, `.12` | Runs `mock_roborio_sftp.py` + `mock_limelight_http.py`. Optionally throttle `eth0` to 100 Mbps (`tc qdisc ... rate 100mbit`) to match real roboRIO SFTP throughput (~8–10 MB/s). |
 | **Field Video Rig** | Spare **Android phone** (pre-authorized ADB) or **SD card** | Zero-tap ADB offload (even with screen locked/off) and SD card auto-ingest. |
 | **Shuttle SSD** | Spare **USB 3.0 flash drive / SSD** formatted exFAT with `.frc-shuttle.json` | Cart mirror, Windows safe eject, physical handoff to Pit PC, zero-duplicate ingest. |
@@ -69,7 +69,7 @@ python3 -m tools.mock_limelight_http --host 10.1.18.12 --port 5801 --simulate-fl
 ### 10-Minute Mentor Walkthrough
 1. **Hallway Offload:** Plug the Mock Robot (Pi) into the Mock Cart switch. Watch the kiosk transition **Blue → Amber (Limelight flushing) → Green + Chime (`Safe to power off robot`)**.
 2. **Zero-Tap Media:** Plug in the Android phone or SD card with zero taps; confirm **Green (`Safe to unplug media`)**.
-3. **Normal Pit Dock:** Plug NIC 2 into Pit Ethernet; watch the real Pit PC auto-discover the cart, pull the match, launch AdvantageScope, and upload `.wpilog` first to Google Shared Drive.
+3. **Normal Pit Dock:** Plug the Cart Switch `PIT UPLINK` cable into the Pit Switch; watch the real Pit PC (`10.1.18.240`) auto-discover the Cart Hub (`10.1.18.250`), pull the match, open in AdvantageScope, and sync to Google Shared Drive when online.
 4. **Shuttle Fast Turnaround:** Drop a second match, tap **Eject Shuttle SSD**, walk the USB drive to the Pit PC, and confirm automatic deduplicated ingest.
 5. **Cable Yank Test:** Unplug Ethernet mid-transfer and reconnect to prove zero corrupt files.
 
@@ -89,24 +89,24 @@ This builds both React frontends, creates an offline `wheelhouse/`, bundles opti
 Preview changes first with `-DryRun`, then run in an elevated PowerShell prompt:
 
 ```powershell
-# On the Cart ThinkCentre (adjust NIC names from Get-NetAdapter output):
-powershell -ExecutionPolicy Bypass -File .\deploy\provision-cart-win11.ps1 -RobotNicName "Ethernet" -PitNicName "Ethernet 2" -RobotIp 10.1.18.250 -DryRun
+# On the Cart ThinkCentre (single onboard Ethernet NIC, static 10.1.18.250/24, no gateway):
+powershell -ExecutionPolicy Bypass -File .\deploy\provision-cart-win11.ps1 -RobotNicName "Ethernet" -RobotIp 10.1.18.250 -DryRun
 
-# On the Pit PC:
+# On the Pit PC (wired Ethernet static 10.1.18.240/24, no gateway; Wi-Fi/cellular handles internet):
 powershell -ExecutionPolicy Bypass -File .\deploy\provision-pit-win11.ps1 -DryRun
 ```
 
-> **Note on `10.1.18.250`:** In the Team 118 lab subnet, `.1`–`.19` are static infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` keeps the Cart Hub clear of DHCP collisions if plugged into the lab switch.
+> **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub) and `10.1.18.240` (Pit PC) with **no default gateway** keeps both clear of DHCP collisions and lets the Pit PC route Google Drive traffic over Wi-Fi/cellular.
 
 ### 3.3 Atomic Deploy & 3-Second Rollback
 Deploy locally or over wired SSH (`-SshTarget`):
 
 ```powershell
 # Deploy to Cart or Pit:
-powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-pit-advantagescope-1.0.0.zip -SshTarget carthub@192.168.50.10
+powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-pit-advantagescope-1.0.0.zip -SshTarget carthub@10.1.18.250
 
 # Instant rollback if verify-node.ps1 fails or an issue appears at competition:
-powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollback -SshTarget carthub@192.168.50.10
+powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollback -SshTarget carthub@10.1.18.250
 ```
 
 `deploy.ps1` unpacks to `C:\Team118\releases\<version>`, installs Python packages into an isolated venv from `wheelhouse/`, swaps `C:\Team118\current` atomically, restarts the service, and runs `deploy\verify-node.ps1` (auto-rolling back on failure). Configs, SQLite ledgers, and rotating logs in `C:\ProgramData\Team118\` are never overwritten.
@@ -115,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollbac
 When diagnosing an issue on a deployed machine over wired Pit/Cart Ethernet:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\collect-diag.ps1 -Role Cart -SshTarget carthub@192.168.50.10 -OutputPath .\diag-cart.json
+powershell -ExecutionPolicy Bypass -File .\deploy\collect-diag.ps1 -Role Cart -SshTarget carthub@10.1.18.250 -OutputPath .\diag-cart.json
 ```
 
 This gathers `/api/diagnostics/bundle` (live status, sanitized config, SQLite error summary, last 200 log lines) alongside Windows service state, IP routes, firewall rules, wireless compliance state, and `adb devices` in one JSON snapshot. Fix issues in Git on the dev laptop, re-run `pytest`, and re-deploy via `deploy.ps1`.

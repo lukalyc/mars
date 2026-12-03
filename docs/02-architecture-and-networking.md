@@ -14,71 +14,85 @@ Networking is the single biggest source of hidden bugs in FRC pit/cart systems. 
 
 ---
 
-## 2. Dual-NIC Cart Network Topology (Recommended)
+## 2. Single-NIC Flat Cart & Pit Network Topology (`10.1.18.0/24`)
 
-A naive setup bridges the Cart switch directly into the Pit switch. **Do not do this.** Bridging exposes the Team 118 Robot & Driver Station subnet (`10.1.18.x`) directly to the Pit network, risking:
-- DHCP server collisions between the Pit router and the robot radio (VH-109).
-- IP conflicts if a second/practice robot or test bench (`10.1.18.2`) is powered on in the pit.
-- Broadcast traffic or Windows firewall profile resets on the Driver Station laptop.
+To minimize hardware failure points (no USB-to-Ethernet adapter) and keep networking easy for students to understand and troubleshoot at competition, the Cart Hub uses **only its single onboard Gigabit Ethernet port**. The Cart Switch and Pit Switch share a single flat wired Layer-2 subnet: **Team 118's `10.1.18.0/24`**.
 
-Instead, the Cart Hub uses **two isolated Ethernet interfaces** (with Linux IP forwarding **disabled**):
+- **Why this works cleanly:** Pit internet arrives on the Pit PC(s) via **Wi-Fi or cellular**, leaving the Pit wired Ethernet switch purely local (no router or DHCP server). Every static cart/pit device is placed in the **`.240`–`.250` range** with **no default gateway**, staying completely clear of both robot infrastructure (`.1`–`.19`) and the standard FRC/lab DHCP pool (`.20`–`.199`), while never hijacking the Pit PC's internet connection.
 
 ```mermaid
 flowchart TB
-    subgraph Cart["Robot Cart"]
+    subgraph Cart["Robot Cart (10.1.18.0/24)"]
         direction TB
-        subgraph CartLAN["Cart Robot LAN (10.1.18.0/24 — Isolated)"]
-            R["Team 118 Robot (VH-109 DS Port)<br/>roboRIO: 10.1.18.2<br/>Limelights: 10.1.18.11+"]
-            DS["Driver Station Laptop<br/>10.1.18.5 (or DHCP)"]
-            SW["5-Port Gigabit Unmanaged Switch"]
-            R --- SW
-            DS --- SW
-        end
-
-        HUB["Cart Computing Hub (Ubuntu 24.04)<br/>NIC 1 (eth-robot): 10.1.18.50/24<br/>NIC 2 (eth-pit): DHCP / 192.168.50.10"]
-        SW ---|"NIC 1"| HUB
+        R["Team 118 Robot (VH-109 AUX Port)<br/>roboRIO: 10.1.18.2<br/>Limelights: 10.1.18.11+"]
+        DS["Driver Station Laptop<br/>10.1.18.5 (or DHCP)"]
+        SW["8-Port Gigabit Unmanaged Switch"]
+        HUB["Cart Computing Hub<br/>Lenovo ThinkCentre M80q Tiny (Win 11 Pro)<br/>Onboard GbE: 10.1.18.250/24 (No Gateway)"]
+        R --- SW
+        DS --- SW
+        SW --- HUB
         TS["Touchscreen Display<br/>(HDMI + USB Touch)"] --- HUB
-        MEDIA["Front USB-C / SD Dock<br/>(Android / SD / SSD / iPad)"] --- HUB
+        MEDIA["Front USB-C / SD Dock<br/>(Field Camera Tablet)"] --- HUB
         SSD["Detachable Shuttle SSD<br/>(USB 3.2 Gen 2 — exFAT)"] --- HUB
+        DEB["2-3 Debrief Tablets<br/>(Ethernet + PD via Switch, or USB via Hub)"] --- SW
     end
 
-    subgraph PitLAN["Pit Local Network (192.168.50.0/24)"]
-        PSW["Pit Switch / Wired Router (Wi-Fi OFF)"]
-        PITPC["Windows 11 Pit PC<br/>192.168.50.20"]
-        WAN["Venue Wired Internet / Approved Uplink"]
-        PSW --- PITPC
-        PSW --- WAN
+    subgraph PitLAN["Pit Local Wired Switch (10.1.18.0/24 — No Router/DHCP)"]
+        PSW["Pit Unmanaged Gigabit Switch"]
+        PITPC1["Pit PC #1 (AdvantageScope + Sync)<br/>Wired: 10.1.18.240/24 (No Gateway)"]
+        PITPC2["Pit PC #2 (Optional — Debrief App)<br/>Wired: 10.1.18.241/24 (No Gateway)"]
+        WAN["Venue Wi-Fi / Cellular<br/>(Client Uplink Only)"]
+        PSW --- PITPC1
+        PSW --- PITPC2
+        PITPC1 -.->|"Wi-Fi / Cellular"| WAN
     end
 
-    HUB -.->|"NIC 2: Pit Bulkhead RJ45<br/>(Plugged in when docked)"| PSW
+    SW -.->|"Pit Uplink Bulkhead RJ45<br/>(Plugged in when docked)"| PSW
 ```
 
-### Interface Configuration on the Cart Hub
+### Cart Debrief Device Dock
+The cart houses **2–3 debrief devices** plugged into the cart over wired connections (no Wi-Fi):
+- **If Windows 11 x86-64 detachable tablets (recommended):** Each tablet connects via a single USB-C cable through a USB-C Gigabit Ethernet + PD adapter into the Cart's **8-port Gigabit switch** (`10.1.18.245`–`.247`, static, no gateway) and pulls matched bundles from `http://10.1.18.250:8080`.
+- **If USB 3.2 Android tablets:** Each tablet connects to the Cart Hub's powered USB 3.2 hub for pre-authorized ADB push. *(Viewer app remains an open question if choosing Android.)*
 
-| Interface | Hardware | IP Configuration | Purpose |
+### Pit Internet & Pit Computers
+- The pit has **1–2 linked Windows computers** (two monitors used asynchronously: AdvantageScope + Mentor Debrief App) connected to a purely local unmanaged Pit Gigabit Switch.
+- The pit gets internet via **venue Wi-Fi or cellular** directly on the Pit PC, used only as a client uplink for Google Drive sync (the pit never runs its own access point/hotspot). If there is no internet, nothing uploads — this is intended — and sync resumes automatically when connectivity returns.
+- Cart docking = **pit power** (charges/powers the cart) + **one Pit Ethernet cable** linking the Cart Switch to the Pit Switch. After handoff, the cart is out of the data path.
+
+### Static Address Map (`10.1.18.0/24`)
+
+All wired cart/pit infrastructure lives in `.240`–`.250` (outside `.1`–`.19` robot stack and `.20`–`.199` DHCP pool) with **no default gateway**:
+
+| Device | Interface | IP Configuration | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`eth-robot`** (NIC 1) | Onboard Gigabit Ethernet | Static `10.1.18.50/24` (no default gateway!) | Connects to Cart 5-port Gigabit switch alongside Robot DS tether & Driver Station laptop. Reaches roboRIO (`10.1.18.2`) and Limelights (`10.1.18.11+`) immediately with zero DHCP delay. |
-| **`eth-pit`** (NIC 2) | Second onboard GbE or rugged USB-C 2.5GbE adapter | DHCP client (with fallback static/link-local `169.254.x.x` + mDNS `cart-hub.local`) | Connects to Pit bulkhead RJ45 port when cart docks at the pit. Used exclusively for Cart ↔ Pit match bundle sync and SSH maintenance. |
-| **Wi-Fi / BT** | Built-in radio | **Disabled (`rfkill block all`)** | Guaranteed FRC competition radio compliance. |
+| **Robot Radio (VH-109)** | On-robot | `10.1.18.1/24` | Standard Team 118 robot radio |
+| **roboRIO** | On-robot | `10.1.18.2/24` | `.wpilog` and `.hoot` SFTP source |
+| **Driver Station Laptop** | Wired Ethernet | `10.1.18.5/24` (or DHCP) | Robot control + DS log upload to Cart Hub |
+| **Limelights / Coprocessors** | On-robot | `10.1.18.6`–`.19/24` | Limelight Rewind HTTP source (`:5801`) |
+| **Cart Computing Hub (M80q)** | Onboard Gigabit RJ45 (single NIC) | Static `10.1.18.250/24` (**no gateway**) | Pulls robot/DS/media data; serves bundles to Pit PC & debrief devices |
+| **Pit PC #1** | Wired Gigabit RJ45 | Static `10.1.18.240/24` (**no gateway**) | Pulls bundles from Cart Hub (`10.1.18.250`); internet routes out Wi-Fi/cellular |
+| **Pit PC #2 (if used)** | Wired Gigabit RJ45 | Static `10.1.18.241/24` (**no gateway**) | Linked pit station (Monitor 2 / Debrief App) |
+| **Debrief Tablets (if Ethernet)** | USB-C GbE + PD dock | Static `10.1.18.245`–`.247/24` (**no gateway**) | Pulls matched bundle from Cart Hub for flight crew debrief |
+| **Cart Wi-Fi / BT** | Built-in Intel radio | **Leave antenna off; disable in BIOS & OS** | Guaranteed FRC competition radio compliance |
 
-### Why Static `10.1.18.50` on `eth-robot` Works Seamlessly
-- **No Gateway Conflict:** Because `eth-robot` has no default route, it never hijacks internet traffic when `eth-pit` is connected.
-- **No FRC Address Collision:** Standard Team 118 FRC assignments use `.1` (VH-109 Radio), `.2` (roboRIO), `.5` (Driver Station), `.6`–`.19` (coprocessors/Limelights/cameras), and `.20`–`.49` (often DHCP pool). Static `.50` stays completely clear.
-- **Instant Discovery:** As soon as the Robot Ethernet cable clicks into the cart switch, `eth-robot` already has its IP — no waiting 5–15 seconds for DHCP negotiation.
-- **Optional VH-109 Secondary IP:** You can optionally add a secondary IP (`192.168.69.50/24`) on `eth-robot` if you ever want the Cart Hub to query VH-109 radio diagnostics (`192.168.69.1`).
-- **Driver Station Compatibility:** Because the Cart switch is just a plain unmanaged Layer-2 Gigabit switch, plugging the Robot's VH-109 DS port and the Driver Station laptop into the same switch works identically to a direct tether — the DS connects to `10.1.18.2` normally AND can open `http://10.1.18.50:8080` to grab cached logs from the Cart Hub!
+### Three Operational Rules for Single-NIC Simplicity
+Because the Cart Switch and Pit Switch share one Layer-2 broadcast domain when docked, follow these three simple rules:
+1. **Keep the Pit Switch purely local (no router / no venue Ethernet on the Pit Switch):** Internet connects to the Pit PC via Wi-Fi/cellular (or a separate NIC on the Pit PC if wired venue internet is ever used). Never bridge a powered-on VH-109 robot radio onto the Robonauts lab UniFi switch (`10.1.18.4`).
+2. **Never plug two `10.1.18.2` robots onto the combined switch at the same time:** Unplug the competition robot from the cart before plugging the cart into the Pit Switch if a practice robot or `10.1.18.2` test bench is also connected to that Pit Switch.
+3. **Never assign a default gateway on the wired `10.1.18.240+` NICs:** Leaving the default gateway blank on the Pit PC wired NIC guarantees Windows always routes Google Drive traffic over Wi-Fi/cellular and ignores any DHCP broadcasts.
 
-> [!NOTE]
-> **If the Pit PC ever needs direct Ethernet access to the Robot:** Don't bridge the Cart Hub — simply plug a separate Pit tether cable directly into the Cart's 5-port switch when needed for robot programming, keeping the automated data pipeline completely isolated on `eth-pit`.
+> [!TIP]
+> **Bonus Benefit:** Because the Pit PC and Cart Switch share `10.1.18.0/24`, pit crew can also reach the roboRIO (`10.1.18.2`) or Limelight web interfaces (`10.1.18.11+`) directly from the Pit PC over the Pit Uplink cable whenever the robot is on the cart — no second tether needed.
 
 ---
 
 ## 3. Ruggedized Data Bulkhead Ports
 
 Never let flight crew plug cables directly into the delicate motherboard ports of the mini-PC. Expose color-coded, panel-mount pass-through couplers on the cart frame:
-- **`ROBOT`** — EtherCON / rugged RJ45 (**Red**), wired internally to the Cart 5-port switch
-- **`DRIVER STATION`** — RJ45 (**Blue**), wired internally to the Cart 5-port switch
-- **`PIT UPLINK`** — RJ45 (**Yellow**), wired internally to `eth-pit` (NIC 2)
+- **`ROBOT`** — EtherCON / rugged RJ45 (**Red**), wired internally to the Cart 8-port Gigabit switch
+- **`DRIVER STATION`** — RJ45 (**Blue**), wired internally to the Cart 8-port Gigabit switch
+- **`PIT UPLINK`** — RJ45 (**Yellow**), wired internally to the Cart 8-port Gigabit switch (links Cart Switch ↔ Pit Switch)
 - **`MEDIA IN`** — Recessed panel-mount USB-C 10Gbps + SD card slot (**Green**), wired to Cart Hub USB 3.2
 - **`SHUTTLE SSD`** — Dedicated protective pocket with short right-angle USB-C tether (**Orange**), wired to Cart Hub USB 3.2
 
@@ -97,7 +111,7 @@ Real logs coming off the robot follow WPILib's exact `DataLogManager` format (ti
 | **No FMS (Pit / Practice Field)** | `FRC_<YYYYMMDD>_<HHMMSS>.wpilog` | `FRC_20260320_140215.wpilog` (68 MB)<br/>`FRC_20260317_040214.wpilog` (125 MB) |
 | **Duplicate Match (Reboot / Replay)** | Same `<EVENT>_<TYPE><N>`, different `<HHMMSS>` | `FRC_20260626_213946_TXHOU1_Q23.wpilog` (18 MB)<br/>`FRC_20260626_214023_TXHOU1_Q23.wpilog` (57 MB) |
 
-*(Team 118 logs strictly via WPILib `DataLogManager` `.wpilog` — no AdvantageKit and no CTRE `.hoot` files.)*
+*(The Cart pulls **every available log source**: WPILib `.wpilog`, CTRE `.hoot` logs, Limelight Rewind video, and Driver Station logs (`.dslog` / `.dsevents`). The regex below applies to `.wpilog` match identification; `.hoot` and DS logs are grouped into the same match bundle via timestamp and the Active Match Session.)*
 
 **Parser Specification:**
 ```regex
@@ -116,7 +130,11 @@ Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Go
 │   └── Q42/                                    # Canonical Match ID (P6, Q2, Q42, E11)
 │       ├── manifest.json                       # Single source of truth for bundle metadata & hashes
 │       ├── robot/
-│       │   └── FRC_20260329_143001_TXMAN_Q42.wpilog
+│       │   ├── FRC_20260329_143001_TXMAN_Q42.wpilog
+│       │   └── rio_2026-03-29_14-30-01.hoot        # CTRE Phoenix log
+│       ├── driverstation/
+│       │   ├── 2026_03_29 09_30_01 Sun.dslog
+│       │   └── 2026_03_29 09_30_01 Sun.dsevents
 │       ├── limelight/
 │       │   ├── limelight-front/
 │       │   │   ├── recording_0042.avi          # Raw Limelight rewind capture
@@ -175,6 +193,7 @@ Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Go
   "sync_state": {
     "cart_nvme": "complete",
     "shuttle_ssd": "complete",
+    "debrief_devices": "complete",
     "pit_pc": "pending",
     "google_drive": "pending"
   }
