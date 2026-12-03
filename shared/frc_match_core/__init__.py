@@ -14,9 +14,13 @@ from .models import (
 )
 from .parser import (
     WPILOG_REGEX,
+    ParsedMatchHint,
     ParsedWpilog,
     is_boot_stub,
+    is_ds_log,
+    is_hoot_log,
     parse_manual_match_label,
+    parse_video_match_label,
     parse_wpilog_filename,
 )
 from .storage import (
@@ -35,6 +39,7 @@ __all__ = [
     "FileCategory",
     "LimelightConfig",
     "MatchManifest",
+    "ParsedMatchHint",
     "ParsedWpilog",
     "ShuttleMarker",
     "StreamingAtomicWriter",
@@ -50,9 +55,12 @@ __all__ = [
     "configure_logging",
     "eject_volume",
     "is_boot_stub",
+    "is_ds_log",
+    "is_hoot_log",
     "list_candidate_volume_roots",
     "load_yaml_dict",
     "parse_manual_match_label",
+    "parse_video_match_label",
     "parse_wpilog_filename",
     "save_yaml_dict",
     "tail_log_file",

@@ -17,6 +17,32 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Disable Windows Console QuickEdit so clicking inside the terminal never freezes Python!
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleHelper {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    public static void DisableQuickEdit() {
+        IntPtr handle = GetStdHandle(-10);
+        if (GetConsoleMode(handle, out uint mode)) {
+            mode &= ~0x0040u; // ENABLE_QUICK_EDIT_MODE
+            mode |= 0x0080u;  // ENABLE_EXTENDED_FLAGS
+            SetConsoleMode(handle, mode);
+        }
+    }
+}
+"@ -ErrorAction SilentlyContinue
+    [ConsoleHelper]::DisableQuickEdit()
+} catch {}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 if (-not $PackageZip) {
@@ -52,7 +78,11 @@ if ($ResetData -and (Test-Path "C:\FRC_MatchData_MockTest")) {
 }
 
 $VenvPython = Join-Path $InstallDir "venv\Scripts\python.exe"
-if (-not (Test-Path $VenvPython)) {
+$ZipHash = (Get-FileHash -Path $PackageZip -Algorithm SHA256).Hash.ToLowerInvariant()
+$StampFile = Join-Path $InstallDir ".installed-zip.sha256"
+$InstalledHash = if (Test-Path $StampFile) { (Get-Content -Path $StampFile -Raw).Trim().ToLowerInvariant() } else { "" }
+
+if (-not (Test-Path $VenvPython) -or ($InstalledHash -ne $ZipHash)) {
     Write-Host "Unpacking $PackageZip into $InstallDir..." -ForegroundColor Cyan
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force
@@ -76,6 +106,7 @@ if (-not (Test-Path $VenvPython)) {
         & $VenvPython -m pip install --no-input (Join-Path $InstallDir "src\shared") (Join-Path $InstallDir "src\pit-agent")
         if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
     }
+    Set-Content -Path $StampFile -Value $ZipHash -Encoding ASCII
 }
 
 $ConfigSrc = Join-Path $ScriptDir "pit-mock-config.yaml"
@@ -98,6 +129,7 @@ if ($hasPitIp) {
 Write-Host "Pit Dashboard : http://127.0.0.1:8090" -ForegroundColor Cyan
 Write-Host "Watching Cart : http://10.1.18.250:8080" -ForegroundColor Cyan
 Write-Host "Archive Folder: C:\FRC_MatchData_MockTest" -ForegroundColor Cyan
+Write-Host "Log File      : C:\FRC_MatchData_MockTest\logs\pit-agent.log" -ForegroundColor Cyan
 Write-Host "Google Drive  : DISABLED (mock test mode)`n" -ForegroundColor Yellow
 
 Start-Job -ScriptBlock {

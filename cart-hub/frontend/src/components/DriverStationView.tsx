@@ -1,11 +1,25 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, CheckCircle2, Download } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, CheckCircle2, Download, Upload } from "lucide-react";
 import type { MatchManifest } from "../types";
 import { formatBytes, formatTime } from "../utils";
+
+function formatLogLabel(category: string): string {
+  switch (category) {
+    case "hoot_log":
+      return "CTRE .hoot log";
+    case "ds_log":
+      return "Driver Station log";
+    default:
+      return "WPILib log";
+  }
+}
 
 export function DriverStationView() {
   const [bundles, setBundles] = useState<MatchManifest[]>([]);
   const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const load = async () => {
     try {
@@ -22,25 +36,69 @@ export function DriverStationView() {
     return () => window.clearInterval(timer);
   }, []);
 
+  const handleUploadDsLogs = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    setUploadStatus(null);
+    let uploaded = 0;
+    try {
+      for (const file of Array.from(files)) {
+        const form = new FormData();
+        form.append("file", file, file.name);
+        const resp = await fetch("/api/ds/upload", { method: "POST", body: form });
+        if (resp.ok) uploaded += 1;
+      }
+      setUploadStatus(`Uploaded ${uploaded} Driver Station file${uploaded === 1 ? "" : "s"} to active match.`);
+      await load();
+    } catch {
+      setUploadStatus("Failed to upload Driver Station logs.");
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
   return (
     <div className="min-h-screen overflow-y-auto bg-canvas p-6 text-left text-ink-primary">
       <div className="mx-auto max-w-4xl space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border-subtle bg-surface p-4">
           <div>
             <h1 className="text-2xl font-black text-ink-primary">
-              Driver Station Downloads
+              Driver Station Hub
             </h1>
             <p className="mt-1 text-sm text-ink-muted">
-              Download cached match logs and video directly from the Cart Hub over Ethernet.
+              Download cached match logs (.wpilog, .hoot) and video, or push .dslog / .dsevents files to the Cart Hub.
             </p>
+            {uploadStatus && (
+              <p className="mt-2 text-xs font-bold text-ok-text">{uploadStatus}</p>
+            )}
           </div>
-          <a
-            href="/"
-            className="flex h-12 items-center gap-2 rounded-md border border-border-strong bg-surface-alt px-4 font-bold text-ink-primary hover:bg-surface-hover"
-          >
-            <ArrowLeft className="h-5 w-5" />
-            Back to kiosk
-          </a>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".dslog,.dsevents"
+              onChange={(e) => handleUploadDsLogs(e.target.files)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex h-12 items-center gap-2 rounded-md bg-active px-4 text-sm font-black text-ink-inverse hover:bg-active-hover disabled:opacity-50"
+            >
+              <Upload className="h-4 w-4" />
+              {uploading ? "Uploading..." : "Upload DS logs"}
+            </button>
+            <a
+              href="/"
+              className="flex h-12 items-center gap-2 rounded-md border border-border-strong bg-surface-alt px-4 font-bold text-ink-primary hover:bg-surface-hover"
+            >
+              <ArrowLeft className="h-5 w-5" />
+              Back to kiosk
+            </a>
+          </div>
         </div>
 
         {loading && bundles.length === 0 ? (
@@ -54,7 +112,12 @@ export function DriverStationView() {
         ) : (
           <div className="space-y-4">
             {bundles.map((b) => {
-              const logs = b.files.filter((f) => f.category === "robot_log");
+              const logs = b.files.filter(
+                (f) =>
+                  f.category === "robot_log" ||
+                  f.category === "hoot_log" ||
+                  f.category === "ds_log"
+              );
               const videos = b.files.filter(
                 (f) => f.category === "field_video" || f.category === "limelight_video"
               );
@@ -88,7 +151,7 @@ export function DriverStationView() {
                             {f.original_filename}
                           </div>
                           <div className="text-xs text-ink-muted">
-                            WPILib log, {formatBytes(f.size_bytes)}
+                            {formatLogLabel(f.category)}, {formatBytes(f.size_bytes)}
                           </div>
                         </div>
                         <a

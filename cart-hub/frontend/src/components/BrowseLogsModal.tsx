@@ -132,12 +132,18 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
                         <div className="flex items-center gap-2">
                           <span
                             className={`rounded-sm px-2 py-1 text-xs font-bold ${
-                              log.is_fms
-                                ? "border border-active-border bg-active-surface text-active-text"
-                                : "border border-warn-border bg-warn-surface text-warn-text"
+                              log.log_kind === "hoot"
+                                ? "border border-ok-border bg-ok-surface text-ok-text"
+                                : log.is_fms
+                                  ? "border border-active-border bg-active-surface text-active-text"
+                                  : "border border-warn-border bg-warn-surface text-warn-text"
                             }`}
                           >
-                            {log.is_fms ? `${log.event_code} ${log.match_id}` : "NO FMS"}
+                            {log.log_kind === "hoot"
+                              ? "CTRE HOOT"
+                              : log.is_fms
+                                ? `${log.event_code} ${log.match_id}`
+                                : "NO FMS"}
                           </span>
                           <span className="truncate font-mono text-sm text-ink-primary">
                             {log.filename}

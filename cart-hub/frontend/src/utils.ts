@@ -19,12 +19,17 @@ export function formatTime(iso: string): string {
   }
 }
 
-export function playCompletionChime(kind: "media" | "robot"): void {
+export function playCompletionChime(kind: "media" | "robot" | "debrief"): void {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
-    const notes = kind === "media" ? [587.33, 880.0] : [523.25, 659.25, 1046.5];
+    const notes =
+      kind === "media"
+        ? [587.33, 880.0]
+        : kind === "debrief"
+          ? [659.25, 783.99, 1046.5]
+          : [523.25, 659.25, 1046.5];
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();

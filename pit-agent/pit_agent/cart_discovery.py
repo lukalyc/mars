@@ -53,14 +53,13 @@ class CartDiscoveryWatcher:
         if info is None or not info.addresses or info.port is None:
             return
 
-        robot_prefix = f"10.{self.config.team_number // 100}.{self.config.team_number % 100}."
         candidate_urls: list[str] = []
         for raw_addr in info.addresses:
             try:
                 ip = socket.inet_ntoa(raw_addr)
             except OSError:
                 continue
-            if ip.startswith("127.") or ip.startswith("169.254.") or ip.startswith(robot_prefix):
+            if ip.startswith("127.") or ip.startswith("169.254."):
                 continue
             url = f"http://{ip}:{info.port}"
             if url not in candidate_urls:

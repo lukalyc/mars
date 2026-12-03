@@ -30,7 +30,7 @@ def priority_for_file(category: str, relative_path: str) -> int:
     Tier 2: Field-side match video
     Tier 3: Limelight clips (.mp4 before .avi), manifests, bootlogs
     """
-    if category == "robot_log" or relative_path == "manifest.json":
+    if category in ("robot_log", "hoot_log", "ds_log") or relative_path == "manifest.json":
         return 10
     if category == "field_video":
         return 20

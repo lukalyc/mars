@@ -299,20 +299,53 @@ export function App() {
           </div>
 
           {/* Google Shared Drive Upload */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-            <div className="flex items-center justify-between">
+          <div
+            className={`rounded-2xl border p-4 ${
+              status?.upload_failed_count
+                ? "border-rose-500/60 bg-rose-950/20"
+                : status?.upload_active_file
+                  ? "border-sky-500/60 bg-sky-950/25"
+                  : status?.rclone_available
+                    ? "border-emerald-500/40 bg-slate-900"
+                    : "border-slate-800 bg-slate-900"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-bold text-slate-200">
                 <CloudUpload className="h-5 w-5 text-emerald-400" />
-                Shared Drive Queue
+                Google Drive Sync
               </div>
-              <button
-                type="button"
-                onClick={retryUploads}
-                className="flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-bold text-slate-200 hover:bg-slate-700"
-              >
-                <RefreshCw className="h-3 w-3" />
-                Retry
-              </button>
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                    !status?.rclone_available
+                      ? "bg-amber-500/20 text-amber-300"
+                      : status.upload_active_file
+                        ? "bg-sky-500/20 text-sky-300"
+                        : status.upload_failed_count > 0
+                          ? "bg-rose-500/20 text-rose-300"
+                          : "bg-emerald-500/20 text-emerald-300"
+                  }`}
+                >
+                  {!status?.rclone_available
+                    ? "NO RCLONE"
+                    : status.upload_active_file
+                      ? "SYNCING"
+                      : status.upload_failed_count > 0
+                        ? "ATTENTION"
+                        : (status.upload_pending_count ?? 0) === 0
+                          ? "SYNCED"
+                          : "QUEUED"}
+                </span>
+                <button
+                  type="button"
+                  onClick={retryUploads}
+                  className="flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-bold text-slate-200 hover:bg-slate-700"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry
+                </button>
+              </div>
             </div>
             <div className="mt-2 text-xs text-slate-300">
               {status?.upload_active_file
@@ -356,7 +389,7 @@ export function App() {
                 <tr>
                   <th className="py-3 pr-4">Match</th>
                   <th className="py-3 pr-4">Event</th>
-                  <th className="py-3 pr-4">WPILib Logs</th>
+                  <th className="py-3 pr-4">Robot & DS Logs</th>
                   <th className="py-3 pr-4">Field Video</th>
                   <th className="py-3 pr-4">Limelight</th>
                   <th className="py-3 pr-4">Google Drive</th>
@@ -366,18 +399,34 @@ export function App() {
               <tbody className="divide-y divide-slate-800">
                 {visibleMatches.map((m) => {
                   const logs = m.files.filter((f) => f.category === "robot_log");
+                  const hoots = m.files.filter((f) => f.category === "hoot_log");
+                  const dsLogs = m.files.filter((f) => f.category === "ds_log");
                   const fv = m.files.filter((f) => f.category === "field_video");
                   const ll = m.files.filter((f) => f.category === "limelight_video");
+                  const canOpenAScope = logs.length > 0 || hoots.length > 0;
                   return (
                     <tr key={m.bundle_id} className="hover:bg-slate-800/40">
                       <td className="py-3 pr-4 font-black text-sky-300">{m.display_name}</td>
                       <td className="py-3 pr-4 text-slate-300">{m.event_dir}</td>
                       <td className="py-3 pr-4">
-                        {logs.length > 0 ? (
-                          <span className="text-xs font-semibold text-emerald-300">
-                            {logs.length} file{logs.length > 1 ? "s" : ""} (
-                            {formatBytes(logs.reduce((s, f) => s + f.size_bytes, 0))})
-                          </span>
+                        {logs.length > 0 || hoots.length > 0 || dsLogs.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5 text-xs font-semibold">
+                            {logs.length > 0 && (
+                              <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+                                {logs.length} wpilog ({formatBytes(logs.reduce((s, f) => s + f.size_bytes, 0))})
+                              </span>
+                            )}
+                            {hoots.length > 0 && (
+                              <span className="rounded bg-sky-500/15 px-2 py-0.5 text-sky-300">
+                                {hoots.length} hoot ({formatBytes(hoots.reduce((s, f) => s + f.size_bytes, 0))})
+                              </span>
+                            )}
+                            {dsLogs.length > 0 && (
+                              <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+                                {dsLogs.length} DS
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           "—"
                         )}
@@ -416,7 +465,7 @@ export function App() {
                         <div className="inline-flex gap-2">
                           <button
                             type="button"
-                            disabled={logs.length === 0}
+                            disabled={!canOpenAScope}
                             onClick={() => openAdvantageScope(m.bundle_id)}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-black text-slate-950 disabled:opacity-40 hover:bg-sky-400"
                           >

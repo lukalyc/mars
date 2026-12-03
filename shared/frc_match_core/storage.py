@@ -66,11 +66,14 @@ class StreamingAtomicWriter:
         dest: Path,
         expected_size: int | None = None,
         expected_sha256: str | None = None,
+        *,
+        allow_larger: bool = False,
     ) -> None:
         self.dest = dest
         self.part_path = dest.parent / f".{dest.name}.part"
         self.expected_size = expected_size
         self.expected_sha256 = expected_sha256
+        self.allow_larger = allow_larger
         self._hasher = hashlib.sha256()
         self._bytes_written = 0
         self._handle: Any = None
@@ -104,11 +107,17 @@ class StreamingAtomicWriter:
         self._handle.close()
         self._handle = None
 
-        if self.expected_size is not None and self._bytes_written != self.expected_size:
-            raise ValueError(
-                f"Size mismatch for {self.dest.name}: wrote {self._bytes_written} bytes, "
-                f"expected {self.expected_size}"
+        if self.expected_size is not None:
+            size_bad = (
+                self._bytes_written < self.expected_size
+                if self.allow_larger
+                else self._bytes_written != self.expected_size
             )
+            if size_bad:
+                raise ValueError(
+                    f"Size mismatch for {self.dest.name}: wrote {self._bytes_written} bytes, "
+                    f"expected {'>= ' if self.allow_larger else ''}{self.expected_size}"
+                )
 
         digest = self._hasher.hexdigest()
         if self.expected_sha256 is not None and digest.lower() != self.expected_sha256.lower():
@@ -278,6 +287,8 @@ class BundleStore:
 
         manifest.sync_state.cart_nvme = "complete"
         if reset_downstream_sync and changed:
+            if manifest.sync_state.debrief_devices == "complete":
+                manifest.sync_state.debrief_devices = "pending"
             if manifest.sync_state.shuttle_ssd == "complete":
                 manifest.sync_state.shuttle_ssd = "pending"
             if manifest.sync_state.pit_pc == "complete":

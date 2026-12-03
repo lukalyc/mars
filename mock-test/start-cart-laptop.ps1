@@ -13,6 +13,32 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Disable Windows Console QuickEdit so clicking inside the terminal never freezes Python!
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleHelper {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    public static void DisableQuickEdit() {
+        IntPtr handle = GetStdHandle(-10);
+        if (GetConsoleMode(handle, out uint mode)) {
+            mode &= ~0x0040u; // ENABLE_QUICK_EDIT_MODE
+            mode |= 0x0080u;  // ENABLE_EXTENDED_FLAGS
+            SetConsoleMode(handle, mode);
+        }
+    }
+}
+"@ -ErrorAction SilentlyContinue
+    [ConsoleHelper]::DisableQuickEdit()
+} catch {}
+
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $RepoRoot
 
@@ -67,8 +93,16 @@ if (-not $fw) {
     Write-Warning "Firewall rule 'Team118-CartHub-HTTP-8080' not found. If the Pit PC cannot reach http://10.1.18.250:8080, run once as Admin with -ConfigureNic or allow TCP 8080."
 }
 
+$wifiConflict = Get-NetRoute -DestinationPrefix "10.1.18.0/24" -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_.InterfaceAlias -like "*Wi-Fi*" }
+if ($wifiConflict) {
+    Write-Warning "Wi-Fi currently has a competing route for 10.1.18.0/24 (NextHop $($wifiConflict.NextHop), Metric $($wifiConflict.RouteMetric))."
+    Write-Warning "Turn Wi-Fi OFF while plugged into the testbed/Pit switch so Windows always routes 10.1.18.x out your wired Ethernet adapter!"
+}
+
 Write-Host "Cart UI        : http://127.0.0.1:8080" -ForegroundColor Cyan
 Write-Host "DS Browser View: http://10.1.18.250:8080/ds" -ForegroundColor Cyan
+Write-Host "Log File       : .\logs\mock_cart_hub\cart-hub.log" -ForegroundColor Cyan
 Write-Host "Press Ctrl+C in this window to stop Cart Hub.`n" -ForegroundColor DarkGray
 
 # Open browser after brief delay so uvicorn binds port 8080

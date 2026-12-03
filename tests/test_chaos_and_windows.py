@@ -353,24 +353,29 @@ async def test_shared_volume_discovery_and_shuttle_media_isolation(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_mdns_filters_robot_subnet_and_pit_tries_reachable_address(
+async def test_single_nic_mdns_advertises_team_subnet_and_pit_tries_reachable_address(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     fake_addrinfo = [
         (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0)),
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.1.18.50", 0)),
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.1.18.99", 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.10.20", 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.1.18.250", 0)),
         (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.50.10", 0)),
     ]
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: fake_addrinfo)
-    ips = [
+    # Single-NIC default keeps 10.1.18.250 and filters loopback/link-local
+    ips_default = [socket.inet_ntoa(b) for b in _local_ipv4_addresses()]
+    assert ips_default == ["10.1.18.250", "192.168.50.10"]
+
+    # Explicit exclusion still works if configured
+    ips_filtered = [
         socket.inet_ntoa(b)
         for b in _local_ipv4_addresses(
-            exclude_ips={"10.1.18.50"},
+            exclude_ips={"10.1.18.250"},
             exclude_prefixes=("127.", "169.254.", "10.1.18."),
         )
     ]
-    assert ips == ["192.168.50.10"]
+    assert ips_filtered == ["192.168.50.10"]
 
     pit_cfg = PitConfig(
         archive_root=str(tmp_path / "pit_archive"),
@@ -387,7 +392,7 @@ async def test_mdns_filters_robot_subnet_and_pit_tries_reachable_address(
 
     async def fake_sync(url: str) -> int:
         tried_urls.append(url)
-        if "192.168.50.99" in url:
+        if "10.1.18.250" in url:
             raise OSError("Unreachable interface")
         return 1
 
@@ -397,8 +402,7 @@ async def test_mdns_filters_robot_subnet_and_pit_tries_reachable_address(
         async def async_get_service_info(self, *args: object, **kwargs: object) -> object:
             return SimpleNamespace(
                 addresses=[
-                    socket.inet_aton("10.1.18.50"),
-                    socket.inet_aton("192.168.50.99"),
+                    socket.inet_aton("10.1.18.250"),
                     socket.inet_aton("192.168.50.10"),
                 ],
                 port=8080,
@@ -411,7 +415,7 @@ async def test_mdns_filters_robot_subnet_and_pit_tries_reachable_address(
         "Team118-CartHub._frc-carthub._tcp.local.",
         1,  # ServiceStateChange.Added
     )
-    assert tried_urls == ["http://192.168.50.99:8080", "http://192.168.50.10:8080"]
+    assert tried_urls == ["http://10.1.18.250:8080", "http://192.168.50.10:8080"]
 
 
 @pytest.mark.asyncio
@@ -464,3 +468,62 @@ async def test_diagnostics_bundle_endpoints(tmp_path: Path) -> None:
         assert body["service"] == "pit-agent"
         assert "ledger_summary" in body
         assert body["disk_archive_free_gb"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_live_growing_wpilog_pulled_once_per_session_and_batch_non_fms(tmp_path: Path) -> None:
+    """Real roboRIO keeps appending to active .wpilog while disabled: must not crash or re-pull."""
+    rio_logs = tmp_path / "rio_logs"
+    rio_logs.mkdir()
+    now = time.time()
+
+    old_july = rio_logs / "FRC_20260706_190153.wpilog"
+    recent_a = rio_logs / "FRC_20261203_021000.wpilog"
+    active_b = rio_logs / "FRC_20261203_022000.wpilog"
+    for fpath, age_sec in ((old_july, 30 * 86_400), (recent_a, 600), (active_b, 5)):
+        fpath.write_bytes(b"WPILOG" + os.urandom(60_000))
+        os.utime(fpath, (now - age_sec, now - age_sec))
+
+    # Verify StreamingAtomicWriter allow_larger commits growing file but still rejects truncation
+    grow_dest = tmp_path / "grow.wpilog"
+    with StreamingAtomicWriter(grow_dest, expected_size=100, allow_larger=True) as w:
+        w.write(b"x" * 120)
+    assert grow_dest.read_bytes() == b"x" * 120
+
+    trunc_dest = tmp_path / "trunc.wpilog"
+    with pytest.raises(ValueError, match="Size mismatch"):
+        with StreamingAtomicWriter(trunc_dest, expected_size=100, allow_larger=True) as w:
+            w.write(b"x" * 80)
+    assert not trunc_dest.exists()
+
+    async with MockRoboRioServer(logs_dir=rio_logs) as rio_srv:
+        cfg = CartConfig(
+            data_dir=str(tmp_path / "cart_data"),
+            roborio_host=rio_srv.host,
+            roborio_port=rio_srv.port,
+            limelights=[],
+            auto_pull_non_fms_logs=True,
+            fms_log_max_age_days=7,
+            scan_system_drives=False,
+            enable_mdns=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+            enable_mass_storage_adapter=False,
+        )
+        ctrl = CartHubController(cfg)
+        await ctrl.initialize()
+
+        # Both recent non-FMS logs pull together in ONE batch; 30-day-old July log is skipped
+        pulled_first = await ctrl.robot_worker.sync_once()
+        assert pulled_first == 2
+        assert ctrl.state.roborio_state.status == "complete"
+        assert ctrl.store.get_bundle("UNMATCHED_20260706_190153") is None
+
+        # Simulate WPILib appending 15 bytes to the active log while robot sits disabled on cart
+        with open(active_b, "ab") as fh:
+            fh.write(b"0123456789abcde")
+        ctrl.robot_worker._last_sftp_scan_monotonic = 0.0  # force rescan immediately
+
+        # Must NOT re-pull the same active file during the same connection session!
+        pulled_again = await ctrl.robot_worker.sync_once()
+        assert pulled_again == 0

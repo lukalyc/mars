@@ -266,7 +266,9 @@ def create_app(
         bdir, manifest = found
         logs = [f for f in manifest.files if f.category == "robot_log"]
         if not logs:
-            raise HTTPException(status_code=404, detail="No .wpilog file in this bundle")
+            logs = [f for f in manifest.files if f.category == "hoot_log"]
+        if not logs:
+            raise HTTPException(status_code=404, detail="No .wpilog or .hoot file in this bundle")
         target_log = bdir / logs[-1].relative_path
         launched = open_wpilog_in_advantagescope(target_log, ctrl.config.advantagescope_exe)
         if not launched:
@@ -341,7 +343,7 @@ def main() -> None:
     configure_logging("pit-agent", Path(cfg.log_dir) if cfg.log_dir else None)
 
     app = create_app(cfg, start_workers=True)
-    uvicorn.run(app, host=cfg.dashboard_host, port=cfg.dashboard_port, log_level="info")
+    uvicorn.run(app, host=cfg.dashboard_host, port=cfg.dashboard_port, log_level="info", log_config=None)
 
 
 if __name__ == "__main__":

@@ -56,9 +56,10 @@ class CartMdnsAdvertiser:
     async def start(self) -> None:
         try:
             self._aiozc = AsyncZeroconf()
+            # Single-NIC flat 10.TE.AM.0/24 architecture: advertise on all non-loopback/non-link-local IPv4s
             addresses = _local_ipv4_addresses(
                 exclude_ips=self.exclude_ips,
-                exclude_prefixes=("127.", "169.254.", self._robot_prefix),
+                exclude_prefixes=("127.", "169.254."),
             )
             self._info = ServiceInfo(
                 SERVICE_TYPE,

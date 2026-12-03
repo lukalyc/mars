@@ -49,6 +49,16 @@ def configure_logging(
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
 
+    # Silence noisy third-party per-poll chatter so real transfers & errors stand out
+    for noisy in ("asyncssh", "asyncssh.sftp", "httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    # Ensure uvicorn loggers propagate into the root console + rotating file handlers
+    for uv_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(uv_name)
+        uv_logger.handlers.clear()
+        uv_logger.propagate = True
+
     return log_file
 
 

@@ -319,6 +319,8 @@ export function App() {
               {filteredMatches.map((m) => {
                 const isSelected = selectedMatch?.bundle_id === m.bundle_id;
                 const logCount = m.files.filter((f) => f.category === "robot_log").length;
+                const hootCount = m.files.filter((f) => f.category === "hoot_log").length;
+                const dsCount = m.files.filter((f) => f.category === "ds_log").length;
                 const videoCount = m.files.filter((f) => f.category === "field_video").length;
                 const llCount = m.files.filter((f) => f.category === "limelight_video").length;
                 return (
@@ -339,7 +341,17 @@ export function App() {
                     <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-bold">
                       {logCount > 0 && (
                         <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
-                          {logCount} log{logCount > 1 ? "s" : ""}
+                          {logCount} wpilog
+                        </span>
+                      )}
+                      {hootCount > 0 && (
+                        <span className="rounded bg-amber-500/20 px-2 py-0.5 text-amber-300">
+                          {hootCount} hoot
+                        </span>
+                      )}
+                      {dsCount > 0 && (
+                        <span className="rounded bg-slate-700/80 px-2 py-0.5 text-slate-200">
+                          {dsCount} DS
                         </span>
                       )}
                       {videoCount > 0 && (
@@ -558,7 +570,9 @@ export function App() {
                   <div className="mx-auto max-w-4xl space-y-2 p-4">
                     {selectedMatch.files.map((f) => {
                       const href =
-                        f.category === "robot_log"
+                        f.category === "robot_log" ||
+                        f.category === "hoot_log" ||
+                        f.category === "ds_log"
                           ? encodedLogDownloadUrl(f.relative_path)
                           : encodedMediaUrl(f.relative_path);
                       return (

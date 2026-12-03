@@ -9,6 +9,7 @@ import mimetypes
 import platform
 import shutil
 import socket
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,14 +21,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
+    BundleFileEntry,
     BundleStore,
     LimelightConfig,
+    StreamingAtomicWriter,
     TransferLedger,
     cleanup_part_files,
     configure_logging,
     parse_manual_match_label,
     tail_log_file,
 )
+from frc_match_core.models import utc_now
 from pydantic import BaseModel
 
 from .config import CartConfig, load_cart_config, save_cart_config
@@ -87,6 +91,24 @@ class DownloadClipsRequest(BaseModel):
     clip_ids: list[str]
 
 
+class DebriefHeartbeatRequest(BaseModel):
+    device_id: str
+    label: str = ""
+    status: str = "idle"
+    synced_bundle_id: str | None = None
+    synced_display_name: str | None = None
+    progress_pct: float = 0.0
+    files_synced: int = 0
+    detail: str = ""
+
+
+class DebriefAckRequest(BaseModel):
+    device_id: str
+    label: str = ""
+    bundle_id: str
+    files_synced: int = 0
+
+
 class ConfigUpdateRequest(BaseModel):
     team_number: int | None = None
     default_event_code: str | None = None
@@ -95,6 +117,7 @@ class ConfigUpdateRequest(BaseModel):
     limelights: list[LimelightConfig] | None = None
     auto_pull_fms_logs: bool | None = None
     auto_pull_non_fms_logs: bool | None = None
+    auto_pull_hoot_logs: bool | None = None
     auto_pull_limelights: bool | None = None
     auto_pull_media: bool | None = None
     audio_chimes: bool | None = None
@@ -126,7 +149,6 @@ class CartHubController:
         self.mdns = CartMdnsAdvertiser(
             config.team_number,
             config.http_port,
-            exclude_ips={config.cart_robot_ip},
         )
         self._tasks: list[asyncio.Task[Any]] = []
         self._initialized = False
@@ -405,6 +427,7 @@ def create_app(
                 "event_code": item.event_code,
                 "match_id": item.match_id,
                 "on_cart": item.on_cart,
+                "log_kind": item.log_kind,
             }
             for item in logs
         ]
@@ -441,6 +464,97 @@ def create_app(
         filename = file.filename or "field_upload.mp4"
         entry = await ctrl.media_worker.ingest_uploaded_stream(filename, file.file)
         return entry.model_dump(mode="json")
+
+    @app.post("/api/ds/upload")
+    async def upload_ds_log(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+        """Ingest a Driver Station log (.dslog / .dsevents / applicable DS file) into the active bundle."""
+        client_ip = request.client.host if request.client else "driver-station"
+        ctrl.state.mark_ds_seen(client_ip)
+        safe_name = Path(file.filename or "driverstation.dslog").name
+        bdir, manifest = await ctrl.state.get_or_create_active_bundle()
+        rel_path = f"driverstation/{safe_name}"
+        dest = bdir / rel_path
+
+        with StreamingAtomicWriter(dest) as writer:
+            while True:
+                chunk = file.file.read(256 * 1024)
+                if not chunk:
+                    break
+                writer.write(chunk)
+        bytes_written, sha256 = writer.bytes_written, writer.sha256
+
+        entry = BundleFileEntry(
+            relative_path=rel_path,
+            category="ds_log",
+            source_device=f"ds-{client_ip}",
+            original_filename=safe_name,
+            size_bytes=bytes_written,
+            sha256=sha256,
+            ingested_at=utc_now(),
+        )
+        ctrl.store.record_file(bdir, entry)
+        await ctrl.ledger.mark_ingested(
+            source_id=f"ds:{client_ip}",
+            original_name=safe_name,
+            size_bytes=bytes_written,
+            mtime_epoch=time.time(),
+            sha256=sha256,
+            bundle_id=manifest.bundle_id,
+            relative_path=rel_path,
+        )
+        ctrl.state.ds_logs_ingested += 1
+        ctrl.state.shuttle_sync_event.set()
+        logger.info(
+            "Ingested DS log %s (%.1f KB) from %s -> %s",
+            safe_name,
+            bytes_written / 1024,
+            client_ip,
+            manifest.bundle_id,
+        )
+        await ctrl.state.notify(force=True)
+        return {"bundle_id": manifest.bundle_id, "file": entry.model_dump(mode="json")}
+
+    @app.post("/api/debrief/heartbeat")
+    async def debrief_heartbeat(request: Request, body: DebriefHeartbeatRequest) -> dict[str, Any]:
+        """Receive live sync status from a cart-docked flight crew debrief tablet."""
+        client_ip = request.client.host if request.client else None
+        valid_status = body.status if body.status in ("idle", "syncing", "ready", "error", "unplugged") else "idle"
+        dev = ctrl.state.update_debrief_device(
+            device_id=body.device_id,
+            label=body.label or body.device_id,
+            ip=client_ip,
+            status=valid_status,  # type: ignore[arg-type]
+            synced_bundle_id=body.synced_bundle_id,
+            synced_display_name=body.synced_display_name,
+            progress_pct=body.progress_pct,
+            files_synced=body.files_synced,
+            detail=body.detail,
+        )
+        await ctrl.state.notify(force=False)
+        return dev.model_dump(mode="json")
+
+    @app.post("/api/debrief/ack")
+    async def debrief_ack(request: Request, body: DebriefAckRequest) -> dict[str, Any]:
+        """Mark a debrief tablet ready to unplug once it finishes pulling a match bundle."""
+        client_ip = request.client.host if request.client else None
+        found = ctrl.store.get_bundle(body.bundle_id)
+        display_name = found[1].display_name if found else body.bundle_id
+        if found is not None:
+            ctrl.store.update_sync_state(body.bundle_id, debrief_devices="complete")
+        dev = ctrl.state.update_debrief_device(
+            device_id=body.device_id,
+            label=body.label or body.device_id,
+            ip=client_ip,
+            status="ready",
+            synced_bundle_id=body.bundle_id,
+            synced_display_name=display_name,
+            progress_pct=100.0,
+            files_synced=body.files_synced,
+            detail=f"{display_name} synced · Ready to grab",
+        )
+        logger.info("Debrief device '%s' (%s) ready for %s", dev.label, client_ip, body.bundle_id)
+        await ctrl.state.notify(force=True)
+        return dev.model_dump(mode="json")
 
     @app.post("/api/shuttle/eject")
     async def eject_shuttle() -> dict[str, str]:
@@ -558,7 +672,7 @@ def main() -> None:
     configure_logging("cart-hub", Path(cfg.log_dir) if cfg.log_dir else None)
 
     app = create_app(cfg, config_path=args.config, start_workers=True)
-    uvicorn.run(app, host=cfg.http_host, port=cfg.http_port, log_level="info")
+    uvicorn.run(app, host=cfg.http_host, port=cfg.http_port, log_level="info", log_config=None)
 
 
 if __name__ == "__main__":

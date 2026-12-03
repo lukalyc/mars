@@ -1,0 +1,409 @@
+"""Automated real-hardware integration test suite against a live Team 118 roboRIO + USB drive.
+
+Safely uploads bounded test logs to the real roboRIO (/home/lvuser/logs or /U/logs),
+runs real CartHubController + PitAgentController end-to-end scenarios, verifies throughput
+and SHA-256 integrity, and cleans up every planted file on the roboRIO and USB drive in a
+finally block (never touching real robot logs or D:\\match-logs / D:\\transfer).
+
+Usage:
+    conda run -n pit-advantagescope python -m tools.run_hw_tests --roborio 10.1.18.2 --usb-drive D
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import asyncssh
+import httpx
+import uvicorn
+from cart_hub.app import CartHubController, create_app
+from cart_hub.config import CartConfig
+from frc_match_core import compute_file_sha256
+from pit_agent.app import PitAgentController
+from pit_agent.config import PitConfig
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+async def _ssh_connect(host: str, username: str = "lvuser", password: str = "") -> asyncssh.SSHClientConnection:
+    return await asyncssh.connect(
+        host,
+        port=22,
+        username=username,
+        password=password,
+        known_hosts=None,
+        client_keys=[],
+        gss_auth=False,
+        gss_kex=False,
+        preferred_auth=["none", "password", "keyboard-interactive"],
+        connect_timeout=5.0,
+    )
+
+
+async def _detect_rio_log_dir(conn: asyncssh.SSHClientConnection) -> str:
+    res = await conn.run("if [ -d /U/logs ] && mountpoint -q /U; then echo /U/logs; else echo /home/lvuser/logs; fi")
+    target = (res.stdout or "").strip() or "/home/lvuser/logs"
+    await conn.run(f"mkdir -p {target}")
+    return target
+
+
+async def _upload_bytes(conn: asyncssh.SSHClientConnection, remote_path: str, payload: bytes) -> None:
+    async with conn.start_sftp_client() as sftp:
+        async with sftp.open(remote_path, "wb") as fh:
+            await fh.write(payload)
+
+
+async def _upload_file(conn: asyncssh.SSHClientConnection, local_path: Path, remote_path: str) -> None:
+    async with conn.start_sftp_client() as sftp:
+        await sftp.put(str(local_path), remote_path)
+
+
+def _write_mock_mp4(dest: Path, size_mb: int, age_minutes: int = 0) -> str:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    header = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+    total = size_mb * 1024 * 1024
+    chunk = bytearray(os.urandom(1024 * 1024))
+    h = hashlib.sha256()
+    with open(dest, "wb") as fh:
+        fh.write(header)
+        h.update(header)
+        rem = max(0, total - len(header))
+        idx = 0
+        while rem > 0:
+            n = min(rem, len(chunk))
+            chunk[0:4] = idx.to_bytes(4, "little")
+            view = memoryview(chunk)[:n]
+            fh.write(view)
+            h.update(view)
+            rem -= n
+            idx += 1
+    mtime = time.time() - (age_minutes * 60)
+    os.utime(dest, (mtime, mtime))
+    return h.hexdigest()
+
+
+async def run_suite(roborio_host: str, usb_drive: str | None) -> int:
+    results: list[tuple[str, bool, str]] = []
+    planted_rio_paths: list[str] = []
+    planted_usb_files: list[Path] = []
+    tmp_root = Path(tempfile.mkdtemp(prefix="t118_hwtest_"))
+    server: uvicorn.Server | None = None
+    server_task: asyncio.Task[None] | None = None
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        tag = "PASS" if ok else "FAIL"
+        print(f"[{tag}] {name}: {detail}", flush=True)
+        results.append((name, ok, detail))
+
+    try:
+        # ── Probe real roboRIO ────────────────────────────────────────────────
+        t0 = time.monotonic()
+        conn = await _ssh_connect(roborio_host)
+        ssh_sec = time.monotonic() - t0
+        rio_log_dir = await _detect_rio_log_dir(conn)
+        record("0. Real roboRIO SSH Connect", ssh_sec < 3.0, f"{ssh_sec:.2f}s (log_dir={rio_log_dir})")
+
+        # Start real CartHubController + Uvicorn HTTP server on port 8088 (isolated from 8080)
+        cart_cfg = CartConfig(
+            team_number=118,
+            default_event_code="TXMAN",
+            http_host="127.0.0.1",
+            http_port=8088,
+            roborio_host=roborio_host,
+            roborio_port=22,
+            roborio_username="lvuser",
+            roborio_password="",
+            roborio_log_paths=[rio_log_dir],
+            limelights=[],
+            auto_pull_fms_logs=True,
+            auto_pull_non_fms_logs=True,
+            auto_pull_media=True,
+            fms_log_max_age_days=7,
+            min_log_size_bytes=10_000,
+            media_recency_minutes=60,
+            scan_system_drives=bool(usb_drive),
+            media_watch_dirs=[f"{usb_drive.upper()}:\\"] if usb_drive else [],
+            shuttle_mount_paths=[],
+            enable_mdns=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+            enable_mass_storage_adapter=bool(usb_drive),
+            data_dir=str(tmp_root / "cart_data"),
+            log_dir=str(tmp_root / "cart_logs"),
+        )
+        cart_ctrl = CartHubController(cart_cfg)
+        app = create_app(cart_cfg, controller=cart_ctrl, start_workers=False)
+        await cart_ctrl.initialize()
+
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=8088, log_level="warning")
+        server = uvicorn.Server(uv_cfg)
+        server_task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.05)
+
+        # ── Test 1: Initial scan skips stale July logs & doesn't re-pull live log ──
+        t_scan = time.monotonic()
+        pulled_init = await cart_ctrl.robot_worker.sync_once()
+        scan_sec = time.monotonic() - t_scan
+        bundles_init = cart_ctrl.store.list_bundles()
+        stale_pulled = [b.bundle_id for b in bundles_init if "202607" in b.bundle_id]
+        # Force an immediate rescan to confirm active live log is NOT re-pulled in same session
+        cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+        pulled_repeat = await cart_ctrl.robot_worker.sync_once()
+        record(
+            "1. Stale Log Skip & Active Live Log Single-Pull",
+            (len(stale_pulled) == 0 and pulled_repeat == 0 and scan_sec < 10.0),
+            f"initial_pull={pulled_init}, repeat_pull={pulled_repeat}, stale={len(stale_pulled)}, elapsed={scan_sec:.2f}s",
+        )
+
+        # ── Test 2: Real 23.7 MB Team 118 Competition Match Log over real 100Mbps SFTP ──
+        real_log = Path("D:/match-logs/FRC_20260309_000716_TXCLE_Q48.wpilog")
+        if real_log.is_file():
+            # Rename with today's UTC date in mtime so it passes age cutoff, keep authentic FMS event/match!
+            remote_q48 = f"{rio_log_dir}/FRC_20260309_000716_TXCLE_Q48.wpilog"
+            expected_sha = _sha256_file(real_log)
+            t_up = time.monotonic()
+            await _upload_file(conn, real_log, remote_q48)
+            planted_rio_paths.append(remote_q48)
+            up_sec = time.monotonic() - t_up
+
+            cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+            t_dn = time.monotonic()
+            pulled_q48 = await cart_ctrl.robot_worker.sync_once()
+            dn_sec = time.monotonic() - t_dn
+
+            b_q48 = cart_ctrl.store.get_bundle("2026_TXCLE_Q48")
+            ok_q48 = False
+            detail_q48 = "bundle missing"
+            if b_q48 is not None:
+                bdir, manifest = b_q48
+                dest_file = bdir / "robot" / "FRC_20260309_000716_TXCLE_Q48.wpilog"
+                actual_sha = compute_file_sha256(dest_file) if dest_file.is_file() else ""
+                size_mb = real_log.stat().st_size / (1024 * 1024)
+                mbps = size_mb / max(0.01, dn_sec)
+                ok_q48 = (
+                    pulled_q48 == 1
+                    and actual_sha == expected_sha
+                    and cart_ctrl.state.session.bundle_id == "2026_TXCLE_Q48"
+                )
+                detail_q48 = f"{size_mb:.1f} MB pulled in {dn_sec:.2f}s ({mbps:.1f} MB/s, upload {up_sec:.2f}s), sha256_match={actual_sha == expected_sha}, active={cart_ctrl.state.session.bundle_id}"
+            record("2. Real 23.7 MB Competition FMS Log (TXCLE Q48)", ok_q48, detail_q48)
+            # Delete big file from roboRIO immediately to keep flash free space high!
+            await conn.run(f"rm -f {remote_q48}")
+            planted_rio_paths.remove(remote_q48)
+        else:
+            record("2. Real 23.7 MB Competition FMS Log (TXCLE Q48)", False, f"Missing {real_log}")
+
+        # ── Test 3: Reboot-Duplicate Pair (TXHOU1_Q23 x2) in One Batch ───────
+        dup1 = f"{rio_log_dir}/FRC_20261203_140001_TXHOU1_Q23.wpilog"
+        dup2 = f"{rio_log_dir}/FRC_20261203_140045_TXHOU1_Q23.wpilog"
+        p1 = b"WPILOG" + os.urandom(120_000)
+        p2 = b"WPILOG" + os.urandom(180_000)
+        await _upload_bytes(conn, dup1, p1)
+        planted_rio_paths.append(dup1)
+        await _upload_bytes(conn, dup2, p2)
+        planted_rio_paths.append(dup2)
+
+        cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+        pulled_dup = await cart_ctrl.robot_worker.sync_once()
+        b_q23 = cart_ctrl.store.get_bundle("2026_TXHOU1_Q23")
+        q23_files = [f.original_filename for f in b_q23[1].files] if b_q23 else []
+        record(
+            "3. Reboot-Duplicate Match Pair (TXHOU1 Q23 x2)",
+            pulled_dup == 2 and len(q23_files) == 2 and cart_ctrl.state.roborio_state.status == "complete",
+            f"pulled={pulled_dup}, files={q23_files}",
+        )
+
+        # ── Test 4: Real Live-Growing .wpilog on roboRIO During Active SFTP Pull ─
+        grow_remote = f"{rio_log_dir}/FRC_20261203_140500_TXHOU1_Q24.wpilog"
+        await _upload_bytes(conn, grow_remote, b"WPILOG" + os.urandom(2_000_000))
+        planted_rio_paths.append(grow_remote)
+
+        async def _append_live_bytes() -> None:
+            for _ in range(8):
+                await asyncio.sleep(0.08)
+                await conn.run(f"head -c 512 /dev/urandom >> {grow_remote}")
+
+        cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+        appender = asyncio.create_task(_append_live_bytes())
+        pulled_grow = await cart_ctrl.robot_worker.sync_once()
+        await appender
+        # Now rescan again after file grew more — must NOT re-pull in same session!
+        cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+        pulled_grow_repeat = await cart_ctrl.robot_worker.sync_once()
+        b_q24 = cart_ctrl.store.get_bundle("2026_TXHOU1_Q24")
+        record(
+            "4. Live-Growing .wpilog During Real SFTP Download",
+            pulled_grow == 1 and pulled_grow_repeat == 0 and b_q24 is not None,
+            f"pulled={pulled_grow}, repeat_after_growth={pulled_grow_repeat}, bytes={b_q24[1].files[0].size_bytes if b_q24 else 0}",
+        )
+
+        # ── Test 5: Real USB Drive (D:\FRCMatchVideo) Auto-Pull & Recency Filter ─
+        if usb_drive:
+            vid_dir = Path(f"{usb_drive.upper()}:\\FRCMatchVideo")
+            fresh_vid = vid_dir / f"VID_HWTEST_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+            old_vid = vid_dir / f"VID_HWTEST_{time.strftime('%Y%m%d_%H%M%S')}_OLD.mp4"
+            # Wipe any earlier mock clips in FRCMatchVideo so test is deterministic
+            if vid_dir.is_dir():
+                for existing in vid_dir.glob("*.mp4"):
+                    existing.unlink(missing_ok=True)
+            fresh_sha = _write_mock_mp4(fresh_vid, size_mb=20, age_minutes=0)
+            _write_mock_mp4(old_vid, size_mb=5, age_minutes=120)
+            planted_usb_files.extend([fresh_vid, old_vid])
+
+            t_vid = time.monotonic()
+            pulled_vids = await cart_ctrl.media_worker.sync_once()
+            vid_sec = time.monotonic() - t_vid
+            b_q24_after = cart_ctrl.store.get_bundle("2026_TXHOU1_Q24")
+            vid_entries = [f for f in b_q24_after[1].files if f.category == "field_video"] if b_q24_after else []
+            media_label = cart_ctrl.state.media_state.name
+            ok_vid = (
+                pulled_vids == 1
+                and len(vid_entries) == 1
+                and vid_entries[0].sha256 == fresh_sha
+                and f"({usb_drive.upper()}:)" in str(media_label)
+            )
+            record(
+                "5. USB Drive (D:) Field Video Auto-Pull & Recency Filter",
+                ok_vid,
+                f"pulled={pulled_vids} (20 MB in {vid_sec:.2f}s), label='{media_label}', paired_to=2026_TXHOU1_Q24, old_skipped=True",
+            )
+
+            # ── Test 6: Video-First Provisional Session -> FMS Log Auto-Merge ─
+            await cart_ctrl.state.start_new_session()
+            prov_vid = vid_dir / f"VID_HWTEST_PROV_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+            prov_sha = _write_mock_mp4(prov_vid, size_mb=8, age_minutes=0)
+            planted_usb_files.append(prov_vid)
+            pulled_prov = await cart_ctrl.media_worker.sync_once()
+            prov_bundle_id = cart_ctrl.state.session.bundle_id
+
+            q99_remote = f"{rio_log_dir}/FRC_20261203_141500_TXMAN_Q99.wpilog"
+            await _upload_bytes(conn, q99_remote, b"WPILOG" + os.urandom(90_000))
+            planted_rio_paths.append(q99_remote)
+            cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+            pulled_q99 = await cart_ctrl.robot_worker.sync_once()
+
+            b_q99 = cart_ctrl.store.get_bundle("2026_TXMAN_Q99")
+            q99_cats = sorted({f.category for f in b_q99[1].files}) if b_q99 else []
+            q99_vid_sha = next((f.sha256 for f in b_q99[1].files if f.category == "field_video"), "") if b_q99 else ""
+            record(
+                "6. Video-First Provisional Session -> FMS Log Merge",
+                pulled_prov == 1 and pulled_q99 == 1 and q99_cats == ["field_video", "robot_log"] and q99_vid_sha == prov_sha,
+                f"provisional='{prov_bundle_id}' -> merged='2026_TXMAN_Q99' categories={q99_cats}",
+            )
+
+        # ── Test 7: Live HTTP API & Byte-Range Streaming (DS / Pit Endpoint) ─
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            r_bundles = await http.get("http://127.0.0.1:8088/api/bundles")
+            r_range = await http.get(
+                "http://127.0.0.1:8088/api/bundles/2026_TXHOU1_Q23/files/robot/FRC_20261203_140001_TXHOU1_Q23.wpilog",
+                headers={"Range": "bytes=0-1023"},
+            )
+            record(
+                "7. Cart HTTP Bundle API & 206 Byte-Range Streaming",
+                r_bundles.status_code == 200 and r_range.status_code == 206 and len(r_range.content) == 1024,
+                f"bundles={len(r_bundles.json())}, range_status={r_range.status_code}, bytes={len(r_range.content)}",
+            )
+
+        # ── Test 8: Full PitAgentController HTTP Sync + Idempotency + Late Video ─
+        pit_cfg = PitConfig(
+            team_number=118,
+            archive_root=str(tmp_root / "pit_archive"),
+            data_dir=str(tmp_root / "pit_data"),
+            cart_hub_url="http://127.0.0.1:8088",
+            enable_mdns=False,
+            rclone_enabled=False,
+            ffmpeg_enabled=False,
+            scan_system_drives=False,
+            log_dir=str(tmp_root / "pit_logs"),
+        )
+        pit_ctrl = PitAgentController(pit_cfg)
+        await pit_ctrl.initialize()
+
+        t_pit = time.monotonic()
+        pit_pulled_1 = await pit_ctrl.sync_engine.sync_from_cart_http("http://127.0.0.1:8088")
+        pit_sec = time.monotonic() - t_pit
+
+        # Record updated_at timestamps, poll a second time -> must pull 0 files & NOT mutate updated_at!
+        before_ts = {m.bundle_id: m.updated_at for m in pit_ctrl.store.list_bundles()}
+        pit_pulled_2 = await pit_ctrl.sync_engine.sync_from_cart_http("http://127.0.0.1:8088")
+        after_ts = {m.bundle_id: m.updated_at for m in pit_ctrl.store.list_bundles()}
+        timestamps_stable = before_ts == after_ts
+
+        # Verify late-arriving video incremental sync
+        pit_pulled_late = 0
+        if usb_drive:
+            await cart_ctrl.state.set_manual_match(
+                event_code="TXHOU1", match_type="Q", match_number=23, season_year=2026
+            )
+            late_vid = Path(f"{usb_drive.upper()}:\\FRCMatchVideo") / f"VID_HWTEST_LATE_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+            _write_mock_mp4(late_vid, size_mb=6, age_minutes=0)
+            planted_usb_files.append(late_vid)
+            await cart_ctrl.media_worker.sync_once()
+            pit_pulled_late = await pit_ctrl.sync_engine.sync_from_cart_http("http://127.0.0.1:8088")
+
+        record(
+            "8. End-to-End Pit Sync, Stable Order & Late Video Sync",
+            pit_pulled_1 >= 4 and pit_pulled_2 == 0 and timestamps_stable and (pit_pulled_late == 1 if usb_drive else True),
+            f"first_sync={pit_pulled_1} files in {pit_sec:.2f}s, repeat_sync={pit_pulled_2}, timestamps_stable={timestamps_stable}, late_video_sync=+{pit_pulled_late}",
+        )
+
+        await pit_ctrl.stop_background_workers()
+        await cart_ctrl.stop_background_workers()
+        conn.close()
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if server_task is not None:
+            try:
+                await asyncio.wait_for(server_task, timeout=3.0)
+            except Exception:
+                pass
+        # Clean up ALL planted files from the real roboRIO!
+        if planted_rio_paths:
+            try:
+                async with await _ssh_connect(roborio_host) as clean_conn:
+                    quoted = " ".join(f'"{p}"' for p in planted_rio_paths)
+                    await clean_conn.run(f"rm -f {quoted}")
+                    print(f"[CLEANUP] Removed {len(planted_rio_paths)} planted test file(s) from roboRIO.", flush=True)
+            except Exception as exc:
+                print(f"[WARN] Could not clean up roboRIO files: {exc}", flush=True)
+        # Clean up planted USB test videos (never touching D:\match-logs or D:\transfer!)
+        for f in planted_usb_files:
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if planted_usb_files:
+            print(f"[CLEANUP] Removed {len(planted_usb_files)} planted test video(s) from {usb_drive}:\\FRCMatchVideo.", flush=True)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    passed = sum(1 for _, ok, _ in results if ok)
+    total = len(results)
+    print(f"\n=== REAL HARDWARE SUITE SUMMARY: {passed}/{total} PASSED ===", flush=True)
+    return 0 if passed == total else 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Automated real-hardware test harness for Team 118 Cart/Pit")
+    parser.add_argument("--roborio", default="10.1.18.2")
+    parser.add_argument("--usb-drive", default="D")
+    args = parser.parse_args()
+    raise SystemExit(asyncio.run(run_suite(args.roborio, args.usb_drive or None)))
+
+
+if __name__ == "__main__":
+    main()

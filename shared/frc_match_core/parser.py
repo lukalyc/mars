@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 
 MatchType = Literal["P", "Q", "E"]
@@ -117,3 +119,104 @@ def parse_manual_match_label(label: str) -> tuple[MatchType, int] | None:
     if mnum <= 0 or mtype not in ("P", "Q", "E"):
         return None
     return (mtype, mnum)  # type: ignore[return-value]
+
+
+_INLINE_EVENT_MATCH_REGEX = re.compile(
+    r"^(?:(?P<year>20\d{2})[_\-])?(?P<event>[A-Za-z]{2,}[A-Za-z0-9]*)[_\-](?P<match_type>[PQE])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    re.IGNORECASE,
+)
+_INLINE_MATCH_ONLY_REGEX = re.compile(
+    r"(?:^|[_\-\s])(?P<match_type>[PQE])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedMatchHint:
+    """Explicit match label read from a custom Android `.match.json` sidecar or tagged filename."""
+
+    match_type: MatchType
+    match_number: int
+    event_code: str | None = None
+    season_year: int | None = None
+    source: Literal["sidecar", "filename"] = "filename"
+
+    @property
+    def match_id(self) -> str:
+        return f"{self.match_type}{self.match_number}"
+
+
+def is_hoot_log(filename: str) -> bool:
+    """Return True if filename is a CTRE Phoenix `.hoot` log."""
+    return filename.lower().endswith(".hoot")
+
+
+def is_ds_log(filename: str) -> bool:
+    """Return True if filename is an FRC Driver Station log (`.dslog` or `.dsevents`)."""
+    lower = filename.lower()
+    return lower.endswith(".dslog") or lower.endswith(".dsevents")
+
+
+def parse_video_match_label(
+    filename: str,
+    sidecar_path: Path | None = None,
+    *,
+    default_event: str | None = None,
+) -> ParsedMatchHint | None:
+    """Extract an explicit match label from a `<clip>.match.json` sidecar or tagged filename.
+
+    Supports the planned custom Android match-labeling app sidecar format:
+        {"event_code": "TXMAN", "match_type": "Q", "match_number": 42, "season_year": 2026}
+    as well as tagged video filenames such as `TXMAN_Q42_VID_20260329_143012.mp4` or `Q42_clip.mp4`.
+    """
+    fallback_ev = default_event.strip().upper() if default_event else None
+
+    if sidecar_path is not None and sidecar_path.is_file():
+        try:
+            raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                raw_type = str(raw.get("match_type") or "").strip().upper()
+                raw_num = raw.get("match_number")
+                if not raw_type and isinstance(raw.get("match_label"), str):
+                    parsed_manual = parse_manual_match_label(raw["match_label"])
+                    if parsed_manual is not None:
+                        raw_type, raw_num = parsed_manual
+                if raw_type in ("P", "Q", "E") and raw_num is not None and int(raw_num) > 0:
+                    ev = str(raw.get("event_code") or "").strip().upper() or fallback_ev
+                    yr = int(raw["season_year"]) if raw.get("season_year") else None
+                    return ParsedMatchHint(
+                        match_type=raw_type,  # type: ignore[arg-type]
+                        match_number=int(raw_num),
+                        event_code=ev,
+                        season_year=yr,
+                        source="sidecar",
+                    )
+        except Exception:
+            pass
+
+    stem = Path(filename).stem
+    m = _INLINE_EVENT_MATCH_REGEX.search(stem)
+    if m:
+        ev = m.group("event").upper()
+        if ev not in ("VID", "IMG", "MOV", "CLIP", "FIELD", "MATCH", "GOPRO"):
+            yr = int(m.group("year")) if m.group("year") else None
+            return ParsedMatchHint(
+                match_type=m.group("match_type").upper(),  # type: ignore[arg-type]
+                match_number=int(m.group("match_num")),
+                event_code=ev,
+                season_year=yr,
+                source="filename",
+            )
+
+    m2 = _INLINE_MATCH_ONLY_REGEX.search(stem)
+    if m2:
+        mnum = int(m2.group("match_num"))
+        if mnum > 0:
+            return ParsedMatchHint(
+                match_type=m2.group("match_type").upper(),  # type: ignore[arg-type]
+                match_number=mnum,
+                event_code=fallback_ev,
+                source="filename",
+            )
+
+    return None

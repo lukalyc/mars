@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from frc_match_core import BundleFileEntry, StreamingAtomicWriter, list_candidate_volume_roots
+from frc_match_core import (
+    BundleFileEntry,
+    StreamingAtomicWriter,
+    list_candidate_volume_roots,
+    parse_video_match_label,
+)
 from frc_match_core.models import utc_now
 
 from ..config import CartConfig
@@ -141,11 +146,12 @@ class MassStorageAdapter(MediaIngestAdapter):
             return []
         devices: list[MediaDevice] = []
         for root in self._candidate_roots(config):
+            drive_tag = root.name or str(root).rstrip("\\/")
             devices.append(
                 MediaDevice(
                     adapter_name=self.name,
-                    device_id=f"storage:{root.name}",
-                    label=f"SD/USB ({root.name})",
+                    device_id=f"storage:{drive_tag}",
+                    label=f"SD/USB ({drive_tag})",
                     root_path=root,
                 )
             )
@@ -556,7 +562,23 @@ class MediaIngestWorker:
                     if not item[2].on_cart and item[2].mtime_epoch >= cutoff
                 ]
                 recent_unsynced.sort(key=lambda item: item[2].mtime_epoch, reverse=True)
-                to_pull = recent_unsynced[:1] if recent_unsynced else []
+                labeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
+                unlabeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
+                for item in recent_unsynced:
+                    adapter, _dev, clip = item
+                    local_src = Path(clip.remote_path) if adapter.name == "mass_storage" else None
+                    sidecar = (
+                        local_src.with_name(f"{local_src.stem}.match.json")
+                        if local_src is not None
+                        else None
+                    )
+                    if parse_video_match_label(clip.filename, sidecar_path=sidecar) is not None:
+                        labeled.append(item)
+                    else:
+                        unlabeled.append(item)
+                # Pull all recent explicitly match-labeled clips (each routes to its own match),
+                # plus at most the single newest unlabeled clip for the active match.
+                to_pull = labeled + unlabeled[:1]
             else:
                 to_pull = []
 
@@ -583,17 +605,50 @@ class MediaIngestWorker:
             media.status = "complete"
             media.progress_pct = 100.0
             media.eta_seconds = 0.0
-            media.detail = "Safe to unplug · Give tablet to flight crew"
+            media.detail = "Safe to unplug field media"
             self.state.shuttle_sync_event.set()
             await self.state.notify(force=True)
             return pulled
+
+    async def _resolve_bundle_for_video(
+        self, clip_filename: str, local_video_path: Path | None = None
+    ):
+        """If the video has an explicit `.match.json` sidecar or tagged match filename, file directly."""
+        sidecar = (
+            local_video_path.with_name(f"{local_video_path.stem}.match.json")
+            if local_video_path is not None
+            else None
+        )
+        hint = parse_video_match_label(clip_filename, sidecar_path=sidecar)
+        if hint is not None:
+            event_code = hint.event_code or self.state.session.event_code or self.state.config.default_event_code
+            season_year = hint.season_year or self.state.session.season_year
+            logger.info(
+                "Matched labeled field video %s -> %s_%s %s",
+                clip_filename,
+                season_year,
+                event_code,
+                hint.match_id,
+            )
+            return self.state.store.ensure_bundle(
+                event_code=event_code,
+                season_year=season_year,
+                match_type=hint.match_type,
+                match_number=hint.match_number,
+                display_name=hint.match_id,
+                event_dir=f"{season_year}_{event_code}",
+                match_dir=hint.match_id,
+                bundle_id=f"{season_year}_{event_code}_{hint.match_id}",
+            )
+        return await self.state.get_or_create_active_bundle()
 
     async def _pull_one(
         self, adapter: MediaIngestAdapter, dev: MediaDevice, clip: MediaClip
     ) -> None:
         cfg = self.state.config
         media = self.state.media_state
-        bdir, manifest = await self.state.get_or_create_active_bundle()
+        local_src = Path(clip.remote_path) if adapter.name == "mass_storage" else None
+        bdir, manifest = await self._resolve_bundle_for_video(clip.filename, local_video_path=local_src)
 
         target_name = self._build_target_filename(
             manifest.event_code, manifest.display_name, clip.filename
@@ -654,7 +709,7 @@ class MediaIngestWorker:
     ) -> BundleFileEntry:
         """Fallback HTTP upload endpoint handler for field video."""
         media = self.state.media_state
-        bdir, manifest = await self.state.get_or_create_active_bundle()
+        bdir, manifest = await self._resolve_bundle_for_video(filename)
         target_name = self._build_target_filename(manifest.event_code, manifest.display_name, filename)
         rel_path = f"video/{target_name}"
         dest = bdir / rel_path

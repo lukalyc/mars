@@ -55,6 +55,23 @@ class DeviceTransferState(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
+class DebriefDeviceState(BaseModel):
+    """Live sync state for a cart-docked flight crew debrief tablet (e.g., Lenovo X12 / Duet)."""
+
+    device_id: str
+    label: str
+    ip: str | None = None
+    connected: bool = True
+    status: Literal["idle", "syncing", "ready", "error", "unplugged"] = "idle"
+    synced_bundle_id: str | None = None
+    synced_display_name: str | None = None
+    progress_pct: float = 0.0
+    files_synced: int = 0
+    ready_to_unplug: bool = False
+    detail: str = "Docked · Waiting for match bundle"
+    last_seen_at: datetime = Field(default_factory=utc_now)
+
+
 class ActiveMatchSession(BaseModel):
     """Tracks which match incoming Limelight and Field Video files belong to."""
 
@@ -103,6 +120,11 @@ class CartLiveStatus(BaseModel):
 
     ds_connected: bool = False
     ds_ip: str | None = None
+    ds_logs_ingested: int = 0
+
+    debrief_devices: list[DebriefDeviceState] = Field(default_factory=list)
+    debrief_any_ready: bool = False
+    debrief_ready_labels: list[str] = Field(default_factory=list)
 
     match_count: int = 0
     disk_cart_free_gb: float = 0.0
@@ -169,6 +191,9 @@ class CartRuntimeState:
         self.pit_last_seen_mono: float = 0.0
         self.ds_last_seen_mono: float = 0.0
         self.ds_ip: str | None = None
+        self.ds_logs_ingested: int = 0
+        self.debrief_devices: dict[str, DebriefDeviceState] = {}
+        self.debrief_last_seen_mono: dict[str, float] = {}
 
         self._broadcast_cb: BroadcastFn | None = None
         self._last_broadcast_mono = 0.0
@@ -200,6 +225,39 @@ class CartRuntimeState:
     def mark_ds_seen(self, ip: str) -> None:
         self.ds_last_seen_mono = time.monotonic()
         self.ds_ip = ip
+
+    def update_debrief_device(
+        self,
+        *,
+        device_id: str,
+        label: str,
+        ip: str | None,
+        status: Literal["idle", "syncing", "ready", "error", "unplugged"],
+        synced_bundle_id: str | None = None,
+        synced_display_name: str | None = None,
+        progress_pct: float = 0.0,
+        files_synced: int = 0,
+        detail: str = "",
+    ) -> DebriefDeviceState:
+        now_mono = time.monotonic()
+        self.debrief_last_seen_mono[device_id] = now_mono
+        ready = status == "ready"
+        dev = DebriefDeviceState(
+            device_id=device_id,
+            label=label or device_id,
+            ip=ip,
+            connected=True,
+            status=status,
+            synced_bundle_id=synced_bundle_id,
+            synced_display_name=synced_display_name,
+            progress_pct=round(progress_pct, 1),
+            files_synced=files_synced,
+            ready_to_unplug=ready,
+            detail=detail or ("Ready to grab for debrief" if ready else "Syncing match bundle..."),
+            last_seen_at=utc_now(),
+        )
+        self.debrief_devices[device_id] = dev
+        return dev
 
     async def notify(self, force: bool = False) -> None:
         """Broadcast live status snapshot, throttling high-frequency chunk updates."""
@@ -446,6 +504,26 @@ class CartRuntimeState:
             f"Pit Online · {unsynced_pit} pending" if pit_connected else f"Plug into Pit Ethernet ({unsynced_pit} pending)"
         )
 
+        # Evaluate docked debrief tablets; mark silent devices (>12s) as unplugged
+        debrief_list: list[DebriefDeviceState] = []
+        ready_labels: list[str] = []
+        for dev_id in sorted(self.debrief_devices.keys()):
+            dev = self.debrief_devices[dev_id]
+            last_seen = self.debrief_last_seen_mono.get(dev_id, 0.0)
+            is_online = (now_mono - last_seen) < 12.0 if last_seen else False
+            if not is_online:
+                dev = dev.model_copy(
+                    update={
+                        "connected": False,
+                        "status": "unplugged",
+                        "ready_to_unplug": False,
+                        "detail": "Unplugged (in flight crew debrief)",
+                    }
+                )
+            elif dev.ready_to_unplug:
+                ready_labels.append(dev.label)
+            debrief_list.append(dev)
+
         return CartLiveStatus(
             team_number=self.config.team_number,
             event_code=self.session.event_code or self.config.default_event_code,
@@ -465,6 +543,10 @@ class CartRuntimeState:
             unsynced_pit_bundles=unsynced_pit,
             ds_connected=ds_connected,
             ds_ip=self.ds_ip if ds_connected else None,
+            ds_logs_ingested=self.ds_logs_ingested,
+            debrief_devices=debrief_list,
+            debrief_any_ready=len(ready_labels) > 0,
+            debrief_ready_labels=ready_labels,
             match_count=len(manifests),
             disk_cart_free_gb=round(cart_usage.free / (1024**3), 1),
             disk_cart_total_gb=round(cart_usage.total / (1024**3), 1),

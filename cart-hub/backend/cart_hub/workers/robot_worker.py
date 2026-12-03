@@ -14,8 +14,9 @@ from pathlib import Path
 import asyncssh
 from frc_match_core import (
     BundleFileEntry,
-    StreamingAtomicWriter,
+    compute_file_sha256,
     is_boot_stub,
+    is_hoot_log,
     parse_wpilog_filename,
 )
 from frc_match_core.models import utc_now
@@ -39,6 +40,7 @@ class RemoteLogFile:
     event_code: str | None = None
     match_id: str | None = None
     on_cart: bool = False
+    log_kind: str = "wpilog"  # "wpilog" | "hoot"
 
 
 ProgressCb = Callable[[int, int, float], None]
@@ -89,12 +91,42 @@ class RoboRioSftpAdapter(RobotLogAdapter):
             username=config.roborio_username,
             password=config.roborio_password,
             known_hosts=None,
+            client_keys=[],
+            gss_auth=False,
+            gss_kex=False,
+            preferred_auth=["none", "password", "keyboard-interactive"],
             connect_timeout=3.0,
         )
 
     async def list_logs(self, config: CartConfig) -> list[RemoteLogFile]:
         discovered: list[RemoteLogFile] = []
         seen_keys: set[tuple[str, int]] = set()
+
+        def _record_entry(directory: str, name: str, size: int, mtime: float) -> None:
+            is_wpilog = name.endswith(".wpilog")
+            is_hoot = is_hoot_log(name)
+            if not (is_wpilog or is_hoot):
+                return
+            dedup_key = (name, size)
+            if dedup_key in seen_keys:
+                return
+            seen_keys.add(dedup_key)
+
+            parsed = parse_wpilog_filename(name) if is_wpilog else None
+            remote_path = f"{directory.rstrip('/')}/{name}"
+            discovered.append(
+                RemoteLogFile(
+                    filename=name,
+                    remote_path=remote_path,
+                    size_bytes=size,
+                    mtime_epoch=mtime,
+                    is_fms=bool(parsed and parsed.is_fms),
+                    is_stub=is_boot_stub(size, config.min_log_size_bytes),
+                    event_code=parsed.event_code if parsed else None,
+                    match_id=parsed.match_id if parsed else None,
+                    log_kind="hoot" if is_hoot else "wpilog",
+                )
+            )
 
         async with await self._connect(config) as conn:
             async with conn.start_sftp_client() as sftp:
@@ -104,34 +136,43 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                     except (asyncssh.SFTPError, OSError):
                         continue
 
+                    subdirs_to_scan: list[str] = []
                     for entry in entries:
                         name = entry.filename
-                        if not isinstance(name, str) or not name.endswith(".wpilog"):
+                        if not isinstance(name, str) or name in (".", ".."):
                             continue
                         attrs = entry.attrs
                         if attrs.permissions is not None and stat.S_ISDIR(attrs.permissions):
+                            if not name.startswith("."):
+                                subdirs_to_scan.append(f"{directory.rstrip('/')}/{name}")
                             continue
-                        size = int(attrs.size or 0)
-                        mtime = float(attrs.mtime or 0.0)
-                        dedup_key = (name, size)
-                        if dedup_key in seen_keys:
-                            continue
-                        seen_keys.add(dedup_key)
-
-                        parsed = parse_wpilog_filename(name)
-                        remote_path = f"{directory.rstrip('/')}/{name}"
-                        discovered.append(
-                            RemoteLogFile(
-                                filename=name,
-                                remote_path=remote_path,
-                                size_bytes=size,
-                                mtime_epoch=mtime,
-                                is_fms=bool(parsed and parsed.is_fms),
-                                is_stub=is_boot_stub(size, config.min_log_size_bytes),
-                                event_code=parsed.event_code if parsed else None,
-                                match_id=parsed.match_id if parsed else None,
-                            )
+                        _record_entry(
+                            directory,
+                            name,
+                            int(attrs.size or 0),
+                            float(attrs.mtime or 0.0),
                         )
+
+                    # Scan 1-level nested subdirectories for CTRE .hoot logs (e.g. /home/lvuser/logs/<timestamp>/*.hoot)
+                    # Only inspect the 8 newest subdirs to keep roboRIO scan latency fast (<1s)
+                    for subdir in sorted(subdirs_to_scan, reverse=True)[:8]:
+                        try:
+                            sub_entries = await sftp.readdir(subdir)
+                        except (asyncssh.SFTPError, OSError):
+                            continue
+                        for sub_entry in sub_entries:
+                            sname = sub_entry.filename
+                            if not isinstance(sname, str) or not is_hoot_log(sname):
+                                continue
+                            sattrs = sub_entry.attrs
+                            if sattrs.permissions is not None and stat.S_ISDIR(sattrs.permissions):
+                                continue
+                            _record_entry(
+                                subdir,
+                                sname,
+                                int(sattrs.size or 0),
+                                float(sattrs.mtime or 0.0),
+                            )
 
         discovered.sort(key=lambda item: (item.mtime_epoch, item.filename), reverse=True)
         return discovered
@@ -144,20 +185,44 @@ class RoboRioSftpAdapter(RobotLogAdapter):
         progress_cb: ProgressCb | None = None,
     ) -> tuple[int, str]:
         started = time.monotonic()
-        async with await self._connect(config) as conn:
-            async with conn.start_sftp_client() as sftp:
-                async with StreamingAtomicWriter(dest, expected_size=remote_file.size_bytes) as writer:
-                    async with sftp.open(remote_file.remote_path, "rb") as remote_handle:
-                        while True:
-                            chunk = await remote_handle.read(256 * 1024)
-                            if not chunk:
-                                break
-                            writer.write(chunk)
-                            if progress_cb is not None:
-                                elapsed = max(0.001, time.monotonic() - started)
-                                speed_mbps = (writer.bytes_written / (1024 * 1024)) / elapsed
-                                progress_cb(writer.bytes_written, remote_file.size_bytes, speed_mbps)
-                return writer.bytes_written, writer.sha256
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part_path = dest.parent / f".{dest.name}.part"
+        if part_path.exists():
+            part_path.unlink(missing_ok=True)
+
+        def _on_sftp_progress(_src: bytes, _dst: bytes, copied: int, total: int) -> None:
+            if progress_cb is not None:
+                elapsed = max(0.001, time.monotonic() - started)
+                speed_mbps = (copied / (1024 * 1024)) / elapsed
+                progress_cb(copied, max(total, remote_file.size_bytes), speed_mbps)
+
+        try:
+            async with await self._connect(config) as conn:
+                async with conn.start_sftp_client() as sftp:
+                    # Pipelined SFTP get (~6.6 MB/s vs ~3.7-4.8 MB/s serial read on real roboRIO)
+                    await sftp.get(
+                        remote_file.remote_path,
+                        str(part_path),
+                        block_size=65536,
+                        max_requests=64,
+                        progress_handler=_on_sftp_progress,
+                    )
+
+            bytes_written = part_path.stat().st_size
+            # allow_larger: WPILib DataLogManager keeps appending to the active .wpilog while powered on
+            if bytes_written < remote_file.size_bytes:
+                raise ValueError(
+                    f"Size mismatch for {dest.name}: wrote {bytes_written} bytes, "
+                    f"expected >= {remote_file.size_bytes}"
+                )
+
+            sha256 = compute_file_sha256(part_path)
+            part_path.replace(dest)
+            return bytes_written, sha256
+        except Exception:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            raise
 
 
 class RobotLogWorker:
@@ -169,6 +234,9 @@ class RobotLogWorker:
         self._stop_event = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self._was_connected = False
+        self._last_sftp_scan_monotonic = 0.0
+        self._idle_rescan_interval = 10.0
+        self._pulled_this_session: set[str] = set()
         self._cached_remote_logs: list[RemoteLogFile] = []
 
     @property
@@ -177,11 +245,16 @@ class RobotLogWorker:
 
     async def list_remote_logs(self) -> list[RemoteLogFile]:
         cfg = self.state.config
+        t0 = time.monotonic()
         logs = await self.adapter.list_logs(cfg)
         for item in logs:
-            item.on_cart = await self.state.ledger.is_ingested(
-                self.source_id, item.filename, item.size_bytes
-            )
+            if item.filename in self._pulled_this_session:
+                item.on_cart = True
+            else:
+                item.on_cart = await self.state.ledger.is_ingested(
+                    self.source_id, item.filename, item.size_bytes
+                )
+        logger.debug("Listed %d logs on roboRIO in %.2fs", len(logs), time.monotonic() - t0)
         self._cached_remote_logs = logs
         return logs
 
@@ -193,7 +266,10 @@ class RobotLogWorker:
 
             if not await self.adapter.is_reachable(cfg):
                 if self._was_connected:
+                    logger.info("roboRIO (%s) disconnected", cfg.roborio_host)
                     self._was_connected = False
+                    self._last_sftp_scan_monotonic = 0.0
+                    self._pulled_this_session.clear()
                     rio.connected = False
                     rio.status = "idle"
                     rio.files_completed = 0
@@ -211,6 +287,8 @@ class RobotLogWorker:
             freshly_connected = not self._was_connected
             self._was_connected = True
             rio.connected = True
+            if freshly_connected:
+                logger.info("roboRIO (%s) connected; scanning logs...", cfg.roborio_host)
             if freshly_connected or rio.status == "idle":
                 rio.status = "connecting"
                 rio.files_completed = 0
@@ -218,9 +296,24 @@ class RobotLogWorker:
                 rio.error = None
                 rio.detail = "Scanning /U/logs..."
                 await self.state.notify(force=True)
+            elif (
+                force_manual_paths is None
+                and rio.status == "complete"
+                and (time.monotonic() - self._last_sftp_scan_monotonic) < self._idle_rescan_interval
+            ):
+                # Robot is still connected & already synced; avoid opening a fresh SSH/SFTP session every 1.5s
+                return 0
 
             try:
+                scan_t0 = time.monotonic()
                 logs = await self.list_remote_logs()
+                self._last_sftp_scan_monotonic = time.monotonic()
+                if freshly_connected:
+                    logger.info(
+                        "Listed %d logs on roboRIO in %.2fs",
+                        len(logs),
+                        self._last_sftp_scan_monotonic - scan_t0,
+                    )
             except Exception as exc:
                 logger.warning("Failed to list roboRIO logs: %s", exc)
                 rio.status = "error"
@@ -234,23 +327,41 @@ class RobotLogWorker:
                 to_pull = [item for item in logs if item.remote_path in wanted_set]
             else:
                 unsynced = [item for item in logs if not item.on_cart and not item.is_stub]
-                fms_unsynced = [item for item in unsynced if item.is_fms] if cfg.auto_pull_fms_logs else []
-                if cfg.fms_log_max_age_days > 0:
-                    cutoff_epoch = time.time() - (cfg.fms_log_max_age_days * 86_400)
-                    fms_unsynced = [
-                        item
-                        for item in fms_unsynced
-                        if item.mtime_epoch <= 0 or item.mtime_epoch >= cutoff_epoch
-                    ]
+                cutoff_epoch = (
+                    time.time() - (cfg.fms_log_max_age_days * 86_400)
+                    if cfg.fms_log_max_age_days > 0
+                    else 0.0
+                )
+
+                def _within_age(item: RemoteLogFile) -> bool:
+                    return cutoff_epoch <= 0.0 or item.mtime_epoch <= 0 or item.mtime_epoch >= cutoff_epoch
+
+                fms_unsynced = (
+                    [item for item in unsynced if item.log_kind == "wpilog" and item.is_fms and _within_age(item)]
+                    if cfg.auto_pull_fms_logs
+                    else []
+                )
+                non_fms_recent = [
+                    item for item in unsynced if item.log_kind == "wpilog" and not item.is_fms and _within_age(item)
+                ]
+                hoot_recent = (
+                    [item for item in unsynced if item.log_kind == "hoot" and _within_age(item)]
+                    if cfg.auto_pull_hoot_logs
+                    else []
+                )
+
                 if fms_unsynced:
-                    # Pull newest-first so the just-finished match finishes immediately and sets ActiveMatchSession
-                    to_pull = fms_unsynced
-                elif cfg.auto_pull_non_fms_logs and unsynced:
-                    to_pull = [unsynced[0]]
+                    # Pull newest-first .wpilog (sets ActiveMatchSession) followed by recent .hoot logs in one batch
+                    to_pull = fms_unsynced + hoot_recent
+                elif cfg.auto_pull_non_fms_logs and (non_fms_recent or hoot_recent):
+                    # Pull ALL recent unsynced non-FMS + .hoot logs in one batch before signaling safe-to-power-off
+                    to_pull = non_fms_recent + hoot_recent
+                elif hoot_recent:
+                    to_pull = hoot_recent
                 else:
                     to_pull = []
 
-                non_fms_avail = [item for item in unsynced if not item.is_fms]
+                non_fms_avail = [item for item in unsynced if item.log_kind == "wpilog" and not item.is_fms]
                 rio.extra["available_non_fms"] = [
                     {
                         "filename": item.filename,
@@ -276,22 +387,40 @@ class RobotLogWorker:
                 return 0
 
             downloaded_count = 0
+            total_in_batch = len(to_pull)
             for idx, remote_file in enumerate(to_pull):
-                await self._download_one(remote_file, activate_session=(idx == 0))
+                await self._download_one(
+                    remote_file,
+                    activate_session=(idx == 0),
+                    batch_index=idx + 1,
+                    batch_total=total_in_batch,
+                )
+                self._pulled_this_session.add(remote_file.filename)
                 downloaded_count += 1
 
             rio.status = "complete"
             rio.progress_pct = 100.0
             rio.eta_seconds = 0.0
-            rio.detail = f"Done · {rio.current_file or to_pull[-1].filename}"
+            rio.detail = (
+                f"Done · {downloaded_count} files"
+                if downloaded_count > 1
+                else f"Done · {rio.current_file or to_pull[-1].filename}"
+            )
             self.state.shuttle_sync_event.set()
             await self.state.notify(force=True)
             return downloaded_count
 
-    async def _download_one(self, remote_file: RemoteLogFile, *, activate_session: bool = True) -> None:
+    async def _download_one(
+        self,
+        remote_file: RemoteLogFile,
+        *,
+        activate_session: bool = True,
+        batch_index: int = 1,
+        batch_total: int = 1,
+    ) -> None:
         cfg = self.state.config
         rio = self.state.roborio_state
-        parsed = parse_wpilog_filename(remote_file.filename)
+        parsed = parse_wpilog_filename(remote_file.filename) if remote_file.log_kind == "wpilog" else None
 
         if parsed and parsed.is_fms:
             bdir, manifest = await self.state.resolve_bundle_for_fms_log(
@@ -309,6 +438,7 @@ class RobotLogWorker:
                 bundle_id=f"UNMATCHED_{parsed.match_dir}",
             )
         else:
+            # CTRE .hoot logs (and any non-standard robot logs) attach to the active match bundle
             bdir, manifest = await self.state.get_or_create_active_bundle()
 
         rel_path = f"robot/{remote_file.filename}"
@@ -320,16 +450,29 @@ class RobotLogWorker:
         rio.bytes_done = 0
         rio.progress_pct = 0.0
         rio.error = None
-        rio.detail = f"Pulling {remote_file.filename}"
+        prefix = f"({batch_index}/{batch_total}) " if batch_total > 1 else ""
+        rio.detail = f"Pulling {prefix}{remote_file.filename}"
+        size_label = (
+            f"{remote_file.size_bytes / (1024 * 1024):.1f} MB"
+            if remote_file.size_bytes >= 1024 * 1024
+            else f"{remote_file.size_bytes / 1024:.1f} KB"
+        )
+        logger.info(
+            "Pulling roboRIO log %s%s (%s) -> %s",
+            prefix,
+            remote_file.filename,
+            size_label,
+            manifest.bundle_id,
+        )
         await self.state.notify(force=True)
 
         loop = asyncio.get_running_loop()
 
         def on_progress(done: int, total: int, speed_mbps: float) -> None:
             rio.bytes_done = done
-            rio.bytes_total = total
+            rio.bytes_total = max(total, done)
             rio.speed_mbps = round(speed_mbps, 2)
-            rio.progress_pct = round((done / total) * 100.0, 1) if total > 0 else 100.0
+            rio.progress_pct = round((done / max(total, done)) * 100.0, 1) if max(total, done) > 0 else 100.0
             if speed_mbps > 0.05 and total > done:
                 rio.eta_seconds = round(((total - done) / (1024 * 1024)) / speed_mbps, 1)
             else:
@@ -337,10 +480,22 @@ class RobotLogWorker:
             loop.create_task(self.state.notify(force=False))
 
         bytes_written, sha256 = await self.adapter.download_log(cfg, remote_file, dest, on_progress)
+        written_label = (
+            f"{bytes_written / (1024 * 1024):.1f} MB"
+            if bytes_written >= 1024 * 1024
+            else f"{bytes_written / 1024:.1f} KB"
+        )
+        logger.info(
+            "Completed roboRIO log %s (%s @ %.1f MB/s, sha256=%s)",
+            remote_file.filename,
+            written_label,
+            rio.speed_mbps,
+            sha256[:12],
+        )
 
         entry = BundleFileEntry(
             relative_path=rel_path,
-            category="robot_log",
+            category="hoot_log" if remote_file.log_kind == "hoot" else "robot_log",
             source_device=f"roborio-{cfg.roborio_host}",
             original_filename=remote_file.filename,
             size_bytes=bytes_written,

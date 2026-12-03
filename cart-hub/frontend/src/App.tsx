@@ -8,6 +8,7 @@ import {
   PlusCircle,
   RefreshCw,
   Settings,
+  Tablet,
   Usb,
   Volume2,
   VolumeX,
@@ -21,6 +22,7 @@ import type {
   CardStatus,
   CartConfig,
   CartLiveStatus,
+  DebriefDeviceState,
   DeviceTransferState,
   DiagnosticsSnapshot,
   MatchManifest,
@@ -147,6 +149,55 @@ function DeviceRow({ device }: { device: DeviceTransferState }) {
   );
 }
 
+function DebriefDeviceRow({ device }: { device: DebriefDeviceState }) {
+  const dotColor =
+    device.ready_to_unplug || device.status === "ready"
+      ? "bg-ok"
+      : device.status === "syncing"
+        ? "bg-active animate-pulse"
+        : device.status === "error"
+          ? "bg-err"
+          : device.connected
+            ? "bg-active"
+            : "bg-border-strong";
+
+  return (
+    <div className="rounded-md border border-border-subtle bg-inset p-3 text-left">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className={`h-2 w-2 shrink-0 rounded-sm ${dotColor}`} />
+          <span className="truncate text-sm font-bold text-ink-primary">{device.label}</span>
+          {device.synced_display_name && (
+            <span className="rounded-sm border border-active-border bg-active-surface px-1.5 py-0.5 text-[11px] font-black text-active-text">
+              {device.synced_display_name}
+            </span>
+          )}
+        </div>
+        <span className="shrink-0 text-xs font-semibold text-ink-muted">
+          {device.status === "syncing"
+            ? `${device.progress_pct.toFixed(0)}%`
+            : device.ready_to_unplug
+              ? "READY TO GRAB"
+              : device.status.toUpperCase()}
+        </span>
+      </div>
+      <div className="mt-1 truncate font-mono text-xs text-ink-muted">
+        {device.detail || (device.connected ? "Docked on cart Ethernet" : "Unplugged")}
+      </div>
+      {(device.status === "syncing" || device.ready_to_unplug) && (
+        <div className="mt-2 h-2 w-full overflow-hidden rounded-sm bg-surface-alt">
+          <div
+            className={`h-full transition-all duration-200 ${
+              device.ready_to_unplug ? "bg-ok" : "bg-active"
+            }`}
+            style={{ width: `${Math.min(100, Math.max(0, device.progress_pct))}%` }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function App() {
   if (window.location.pathname.startsWith("/ds")) {
     return <DriverStationView />;
@@ -167,6 +218,7 @@ export function App() {
 
   const prevSafeRobotRef = useRef(false);
   const prevSafeMediaRef = useRef(false);
+  const prevDebriefReadyRef = useRef(false);
 
   const refreshBundles = async () => {
     try {
@@ -204,9 +256,13 @@ export function App() {
         if (!prevSafeRobotRef.current && next.robot_safe_to_power_off) {
           playCompletionChime("robot");
         }
+        if (!prevDebriefReadyRef.current && next.debrief_any_ready) {
+          playCompletionChime("debrief");
+        }
       }
       prevSafeRobotRef.current = next.robot_safe_to_power_off;
       prevSafeMediaRef.current = next.media_safe_to_unplug;
+      prevDebriefReadyRef.current = Boolean(next.debrief_any_ready);
       setStatus(next);
     };
 
@@ -301,6 +357,15 @@ export function App() {
     if (resp.ok) setConfig(await resp.json());
   };
 
+  const debriefDevices = status?.debrief_devices ?? [];
+  const debriefCardStatus: CardStatus = status?.debrief_any_ready
+    ? "complete"
+    : debriefDevices.some((d) => d.status === "syncing")
+      ? "transferring"
+      : debriefDevices.some((d) => d.status === "error")
+        ? "error"
+        : "idle";
+
   const shuttleCardStatus: CardStatus =
     status?.shuttle_state === "safe_to_pull" || status?.shuttle_state === "synced"
       ? "complete"
@@ -362,6 +427,7 @@ export function App() {
               }`}
             />
             DS: {status?.ds_connected ? "Connected" : "Idle"}
+            {(status?.ds_logs_ingested ?? 0) > 0 && ` (${status?.ds_logs_ingested})`}
           </div>
 
           <button
@@ -399,52 +465,107 @@ export function App() {
       <main className="min-h-0 flex-1 overflow-y-auto p-4">
         {tab === "live" && (
           <div className="grid h-full min-h-[420px] grid-cols-1 gap-4 md:grid-cols-12">
-            {/* Primary Left Workspace: Robot & Limelights */}
-            <section
-              className={`flex flex-col overflow-hidden rounded-lg border-2 bg-surface md:col-span-7 ${cardBorderColors(
-                status?.robot_card_status ?? "idle"
-              )}`}
-            >
-              <div
-                className={`flex items-center justify-between gap-3 border-b px-4 py-3 ${cardHeaderColors(
+            {/* Primary Left Workspace: Robot & Limelights + Flight Crew Debrief Tablets */}
+            <div className="flex flex-col gap-4 md:col-span-7">
+              <section
+                className={`flex flex-1 flex-col overflow-hidden rounded-lg border-2 bg-surface ${cardBorderColors(
                   status?.robot_card_status ?? "idle"
                 )}`}
               >
-                <h2 className="text-base font-black">Robot & Limelights</h2>
-                <span className="rounded-sm border border-current px-2 py-1 text-xs font-bold uppercase">
-                  {formatCardStatus(status?.robot_card_status ?? "idle")}
-                </span>
-              </div>
+                <div
+                  className={`flex items-center justify-between gap-3 border-b px-4 py-3 ${cardHeaderColors(
+                    status?.robot_card_status ?? "idle"
+                  )}`}
+                >
+                  <h2 className="text-base font-black">Robot & Limelights</h2>
+                  <span className="rounded-sm border border-current px-2 py-1 text-xs font-bold uppercase">
+                    {formatCardStatus(status?.robot_card_status ?? "idle")}
+                  </span>
+                </div>
 
-              <div className="flex flex-1 flex-col justify-between gap-4 p-4 text-left">
-                <div className="space-y-3 overflow-y-auto">
-                  {status?.robot_safe_to_power_off && (
-                    <div className="rounded-md border-2 border-ok-border bg-ok p-4 text-left text-ink-inverse">
-                      <div className="flex items-center gap-2 text-lg font-black">
+                <div className="flex flex-1 flex-col justify-between gap-4 p-4 text-left">
+                  <div className="space-y-3 overflow-y-auto">
+                    {status?.robot_safe_to_power_off && (
+                      <div className="rounded-md border-2 border-ok-border bg-ok p-4 text-left text-ink-inverse">
+                        <div className="flex items-center gap-2 text-lg font-black">
+                          <CheckCircle2 className="h-6 w-6 shrink-0" />
+                          <span>Safe to power off robot</span>
+                        </div>
+                        <p className="mt-1 text-xs font-bold">
+                          Robot logs (.wpilog / .hoot) and Limelight clips verified on cart storage.
+                        </p>
+                      </div>
+                    )}
+
+                    {(status?.robot_devices ?? []).map((dev) => (
+                      <DeviceRow key={dev.id} device={dev} />
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowBrowseLogs(true)}
+                    className="flex h-14 w-full items-center justify-between rounded-md border border-border-strong bg-surface-alt px-4 text-left text-base font-bold text-ink-primary active:bg-surface-hover"
+                  >
+                    <span>Browse roboRIO logs</span>
+                    <span className="text-xs font-semibold text-ink-muted">Manual select</span>
+                  </button>
+                </div>
+              </section>
+
+              {/* Flight Crew Debrief Tablets */}
+              <section
+                className={`flex flex-col overflow-hidden rounded-lg border-2 bg-surface ${cardBorderColors(
+                  debriefCardStatus
+                )}`}
+              >
+                <div
+                  className={`flex items-center justify-between gap-3 border-b px-4 py-3 ${cardHeaderColors(
+                    debriefCardStatus
+                  )}`}
+                >
+                  <h2 className="flex items-center gap-2 text-base font-black">
+                    <Tablet className="h-4 w-4" />
+                    Flight Crew Debrief Tablets
+                  </h2>
+                  <span className="rounded-sm border border-current px-2 py-1 text-xs font-bold uppercase">
+                    {status?.debrief_any_ready
+                      ? `${status.debrief_ready_labels.length} Ready`
+                      : formatCardStatus(debriefCardStatus)}
+                  </span>
+                </div>
+
+                <div className="space-y-3 p-4 text-left">
+                  {status?.debrief_any_ready && (
+                    <div className="rounded-md border-2 border-ok-border bg-ok p-3 text-left text-ink-inverse">
+                      <div className="flex items-center gap-2 text-base font-black">
                         <CheckCircle2 className="h-6 w-6 shrink-0" />
-                        <span>Safe to power off robot</span>
+                        <span>
+                          Safe to unplug debrief tablet — Grab{" "}
+                          {status.debrief_ready_labels.join(", ")}
+                        </span>
                       </div>
                       <p className="mt-1 text-xs font-bold">
-                        Robot logs and Limelight clips verified on cart storage.
+                        Latest match bundle synced to docked flight crew tablet(s).
                       </p>
                     </div>
                   )}
 
-                  {(status?.robot_devices ?? []).map((dev) => (
-                    <DeviceRow key={dev.id} device={dev} />
-                  ))}
+                  {debriefDevices.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {debriefDevices.map((dev) => (
+                        <DebriefDeviceRow key={dev.device_id} device={dev} />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-md border border-dashed border-border-strong bg-inset p-3 text-left text-sm text-ink-secondary">
+                      Dock Lenovo debrief tablets via single USB-C Ethernet + PD cable to auto-sync
+                      match bundles for immediate drive-team review.
+                    </div>
+                  )}
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => setShowBrowseLogs(true)}
-                  className="flex h-14 w-full items-center justify-between rounded-md border border-border-strong bg-surface-alt px-4 text-left text-base font-bold text-ink-primary active:bg-surface-hover"
-                >
-                  <span>Browse roboRIO logs</span>
-                  <span className="text-xs font-semibold text-ink-muted">Manual select</span>
-                </button>
-              </div>
-            </section>
+              </section>
+            </div>
 
             {/* Right Stacked Rail */}
             <div className="flex flex-col gap-4 md:col-span-5">
@@ -572,7 +693,7 @@ export function App() {
                       <div className="text-xs text-ink-muted">
                         Driver Station URL:{" "}
                         <span className="font-mono text-active-text">
-                          http://{config?.cart_robot_ip ?? "10.1.18.50"}:8080/ds
+                          http://{config?.cart_robot_ip ?? "10.1.18.250"}:8080/ds
                         </span>
                       </div>
                     </div>
@@ -642,6 +763,8 @@ export function App() {
                 <tbody className="divide-y divide-border-subtle">
                   {bundles.map((b) => {
                     const logs = b.files.filter((f) => f.category === "robot_log");
+                    const hoots = b.files.filter((f) => f.category === "hoot_log");
+                    const dsLogs = b.files.filter((f) => f.category === "ds_log");
                     const ll = b.files.filter((f) => f.category === "limelight_video");
                     const fv = b.files.filter((f) => f.category === "field_video");
                     return (
@@ -650,10 +773,24 @@ export function App() {
                         <td className="px-4 py-3 text-ink-secondary">{b.event_code}</td>
                         <td className="px-4 py-3 text-ink-muted">{formatTime(b.updated_at)}</td>
                         <td className="px-4 py-3">
-                          {logs.length > 0 ? (
-                            <span className="rounded-sm border border-ok-border bg-ok-surface px-2 py-1 text-xs font-bold text-ok-text">
-                              {logs.length} file{logs.length > 1 ? "s" : ""}
-                            </span>
+                          {logs.length > 0 || hoots.length > 0 || dsLogs.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {logs.length > 0 && (
+                                <span className="rounded-sm border border-ok-border bg-ok-surface px-2 py-1 text-xs font-bold text-ok-text">
+                                  {logs.length} wpilog
+                                </span>
+                              )}
+                              {hoots.length > 0 && (
+                                <span className="rounded-sm border border-active-border bg-active-surface px-2 py-1 text-xs font-bold text-active-text">
+                                  {hoots.length} hoot
+                                </span>
+                              )}
+                              {dsLogs.length > 0 && (
+                                <span className="rounded-sm border border-border-strong bg-surface-alt px-2 py-1 text-xs font-bold text-ink-secondary">
+                                  {dsLogs.length} DS
+                                </span>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-xs text-ink-muted">None</span>
                           )}
@@ -776,7 +913,7 @@ export function App() {
                 <div className="text-sm font-bold text-ink-primary">Driver Station Access</div>
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                   <span className="font-mono text-sm text-active-text">
-                    http://{config?.cart_robot_ip ?? "10.1.18.50"}:8080/ds
+                    http://{config?.cart_robot_ip ?? "10.1.18.250"}:8080/ds
                   </span>
                   <a
                     href="/ds"
@@ -801,6 +938,7 @@ export function App() {
                       [
                         ["auto_pull_fms_logs", "Auto-copy FMS match logs"],
                         ["auto_pull_non_fms_logs", "Auto-copy non-FMS logs"],
+                        ["auto_pull_hoot_logs", "Auto-copy CTRE .hoot logs"],
                         ["auto_pull_limelights", "Auto-copy Limelight clips"],
                         ["auto_pull_media", "Auto-copy field video"],
                         ["audio_chimes", "Completion audio chimes"],

@@ -44,6 +44,21 @@ export interface ActiveMatchSession {
   started_at: string | null;
 }
 
+export interface DebriefDeviceState {
+  device_id: string;
+  label: string;
+  ip: string | null;
+  status: "idle" | "syncing" | "ready" | "error" | "unplugged";
+  connected: boolean;
+  ready_to_unplug: boolean;
+  synced_bundle_id: string | null;
+  synced_display_name: string | null;
+  progress_pct: number;
+  files_synced: number;
+  detail: string;
+  last_seen_at: string;
+}
+
 export interface CartLiveStatus {
   team_number: number;
   event_code: string;
@@ -63,6 +78,10 @@ export interface CartLiveStatus {
   unsynced_pit_bundles: number;
   ds_connected: boolean;
   ds_ip: string | null;
+  ds_logs_ingested: number;
+  debrief_devices: DebriefDeviceState[];
+  debrief_any_ready: boolean;
+  debrief_ready_labels: string[];
   match_count: number;
   disk_cart_free_gb: number;
   disk_cart_total_gb: number;
@@ -76,6 +95,8 @@ export interface BundleFileEntry {
   relative_path: string;
   category:
     | "robot_log"
+    | "hoot_log"
+    | "ds_log"
     | "limelight_video"
     | "limelight_manifest"
     | "limelight_bootlog"
@@ -103,6 +124,7 @@ export interface MatchManifest {
   sync_state: {
     cart_nvme: string;
     shuttle_ssd: string;
+    debrief_devices?: string;
     pit_pc: string;
     google_drive: string;
   };
@@ -113,6 +135,7 @@ export interface RemoteLogFile {
   remote_path: string;
   size_bytes: number;
   mtime_epoch: number;
+  log_kind?: "wpilog" | "hoot";
   is_fms: boolean;
   is_stub: boolean;
   event_code: string | null;
@@ -146,6 +169,7 @@ export interface CartConfig {
   limelights: LimelightConfig[];
   auto_pull_fms_logs: boolean;
   auto_pull_non_fms_logs: boolean;
+  auto_pull_hoot_logs: boolean;
   auto_pull_limelights: boolean;
   auto_pull_media: boolean;
   audio_chimes: boolean;

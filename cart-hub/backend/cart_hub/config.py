@@ -14,7 +14,7 @@ class CartConfig(BaseModel):
 
     team_number: int = DEFAULT_TEAM_NUMBER
     default_event_code: str = "TXHOU"
-    cart_robot_ip: str = "10.1.18.50"
+    cart_robot_ip: str = "10.1.18.250"
     http_host: str = "0.0.0.0"
     http_port: int = 8080
 
@@ -23,7 +23,13 @@ class CartConfig(BaseModel):
     roborio_username: str = "lvuser"
     roborio_password: str = ""
     roborio_log_paths: list[str] = Field(
-        default_factory=lambda: ["/U/logs", "/media/sda1/logs", "/home/lvuser/logs"]
+        default_factory=lambda: [
+            "/U/logs",
+            "/media/sda1/logs",
+            "/home/lvuser/logs",
+            "/U/ctre-logs",
+            "/home/lvuser/ctre-logs",
+        ]
     )
 
     limelights: list[LimelightConfig] = Field(
@@ -38,6 +44,7 @@ class CartConfig(BaseModel):
 
     auto_pull_fms_logs: bool = True
     auto_pull_non_fms_logs: bool = False
+    auto_pull_hoot_logs: bool = True
     auto_pull_limelights: bool = True
     auto_pull_media: bool = True
     audio_chimes: bool = True

@@ -106,14 +106,18 @@ class PitSyncEngine:
                 resp.raise_for_status()
                 remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
 
+                was_connected = self.status.cart_connected
+                prev_detail = self.status.cart_detail
                 self.status.cart_connected = True
                 self.status.cart_url = base
-                self.status.cart_syncing = True
-                self.status.cart_detail = f"Connected ({len(remote_manifests)} bundles)"
-                await self._notify()
+                if not was_connected:
+                    logger.info("Connected to Cart Hub at %s (%d bundles)", base, len(remote_manifests))
+                    self.status.cart_syncing = True
+                    self.status.cart_detail = f"Connected ({len(remote_manifests)} bundles)"
+                    await self._notify()
 
                 for rmanifest in remote_manifests:
-                    bdir, _ = self.store.ensure_bundle(
+                    bdir, existing_local = self.store.ensure_bundle(
                         event_code=rmanifest.event_code,
                         season_year=rmanifest.season_year,
                         match_type=rmanifest.match_type,
@@ -143,8 +147,15 @@ class PitSyncEngine:
                             newly_added.append(entry)
                             continue
 
+                        self.status.cart_syncing = True
                         self.status.cart_detail = f"Pulling {rmanifest.display_name}: {entry.original_filename}"
                         await self._notify()
+                        logger.info(
+                            "Pulling from Cart Hub: %s / %s (%.1f MB)",
+                            rmanifest.bundle_id,
+                            entry.relative_path,
+                            entry.size_bytes / (1024 * 1024),
+                        )
 
                         encoded_rel = quote(entry.relative_path.replace("\\", "/"), safe="/")
                         file_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
@@ -168,24 +179,37 @@ class PitSyncEngine:
                         )
                         pulled_count += 1
                         newly_added.append(entry)
+                        logger.info(
+                            "Synced from Cart Hub: %s / %s (sha256=%s)",
+                            rmanifest.bundle_id,
+                            entry.relative_path,
+                            entry.sha256[:12],
+                        )
 
-                    local_manifest = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
+                    local_manifest = existing_local
+                    if newly_added or existing_local.sync_state.pit_pc != "complete":
+                        updated = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
+                        if updated is not None:
+                            local_manifest = updated
                     if local_manifest and newly_added and self._on_files_ingested is not None:
                         await self._on_files_ingested(bdir, local_manifest, newly_added)
 
-                    # Acknowledge Pit sync back to Cart Hub
-                    try:
-                        await client.post(f"{base}/api/bundles/{rmanifest.bundle_id}/ack-pit-sync")
-                    except Exception:
-                        pass
+                    # Only acknowledge Pit sync back to Cart Hub when Cart still thinks Pit is pending
+                    if newly_added or rmanifest.sync_state.pit_pc != "complete":
+                        try:
+                            await client.post(f"{base}/api/bundles/{rmanifest.bundle_id}/ack-pit-sync")
+                        except Exception:
+                            pass
 
                 self.status.cart_syncing = False
-                self.status.cart_detail = (
+                new_detail = (
                     f"Synced · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
                     if pulled_count > 0
                     else "Connected · Up to date"
                 )
-                await self._notify()
+                self.status.cart_detail = new_detail
+                if not was_connected or pulled_count > 0 or prev_detail != new_detail:
+                    await self._notify()
                 return pulled_count
             finally:
                 self.status.cart_syncing = False

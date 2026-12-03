@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field
 
 FileCategory = Literal[
     "robot_log",
+    "hoot_log",
+    "ds_log",
     "limelight_video",
     "limelight_manifest",
     "limelight_bootlog",
@@ -40,6 +42,7 @@ class SyncState(BaseModel):
     """High-level synchronization state across storage tiers."""
 
     cart_nvme: SyncStatus = "pending"
+    debrief_devices: SyncStatus = "pending"
     shuttle_ssd: SyncStatus = "pending"
     pit_pc: SyncStatus = "pending"
     google_drive: SyncStatus = "pending"
