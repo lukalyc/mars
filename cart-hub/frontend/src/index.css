@@ -1,115 +1,201 @@
 @import "tailwindcss";
 
 :root {
-  /* Surfaces */
-  --bg-canvas: #0a0b0d;
-  --bg-surface: #12151a;
-  --bg-surface-alt: #1b2028;
-  --bg-surface-hover: #252c37;
-  --bg-inset: #0d0f13;
-  --bg-scrim: rgba(10, 11, 13, 0.9);
+  /* Extracted directly from design/cart-screen.pen ($hig-* tokens) */
+  --hig-bg-canvas: #0a0b0e;
+  --hig-bg-topbar: #111318;
+  --hig-bg-surface: #16181f;
+  --hig-bg-surface-raised: #1f222b;
+  --hig-bg-control: #282c37;
+  --hig-bg-inset: #0e1015;
+  --hig-bg-scrim: rgba(10, 11, 14, 0.78);
 
-  /* Borders */
-  --border-subtle: #2a313d;
-  --border-strong: #465063;
+  --hig-sep-hairline: #ffffff14;
+  --hig-sep-subtle: #ffffff1f;
+  --hig-sep-strong: #ffffff38;
 
-  /* Ink */
-  --text-primary: #f5f7fa;
-  --text-secondary: #c5cdd8;
-  --text-muted: #8b95a5;
-  --text-inverse: #0a0b0d;
+  --hig-ink-primary: #f5f6f8;
+  --hig-ink-secondary: #a6adba;
+  --hig-ink-tertiary: #788090;
+  --hig-ink-disabled: #586070;
+  --hig-ink-inverse: #0a0b0e;
 
-  /* Brand & Signal Colors */
-  --accent-brand: #f5b800;
-  --accent-brand-hover: #ffcc33;
+  --hig-brand: #f5f6f8;
+  --hig-brand-surface: #ffffff1a;
 
-  --status-active: #38bdf8;
-  --status-active-hover: #7dd3fc;
-  --status-active-surface: #0b2436;
-  --status-active-border: #38bdf8;
-  --status-active-text: #7dd3fc;
+  --hig-active: #38bdf8;
+  --hig-active-surface: #0d243a;
+  --hig-active-surface-hi: #123250;
+  --hig-active-border: #38bdf870;
+  --hig-active-text: #93dcfd;
 
-  --status-ok: #22c55e;
-  --status-ok-hover: #4ade80;
-  --status-ok-surface: #0b2615;
-  --status-ok-border: #22c55e;
-  --status-ok-text: #86efac;
+  --hig-ok: #30d158;
+  --hig-ok-deep: #24b348;
+  --hig-ok-surface: #0e2918;
+  --hig-ok-border: #30d15870;
+  --hig-ok-text: #7ce89a;
+  --hig-ok-ink: #051a0b;
 
-  --status-warn: #f59e0b;
-  --status-warn-hover: #fbbf24;
-  --status-warn-surface: #2b1d06;
-  --status-warn-border: #f59e0b;
-  --status-warn-text: #fcd34d;
+  --hig-warn: #ff9f0a;
+  --hig-warn-surface: #2e1e08;
+  --hig-warn-border: #ff9f0a75;
+  --hig-warn-text: #ffd17a;
 
-  --status-err: #ef4444;
-  --status-err-surface: #2d0e11;
-  --status-err-border: #ef4444;
-  --status-err-text: #fca5a5;
+  --hig-err: #ff453a;
+  --hig-err-surface: #301114;
+  --hig-err-border: #ff453a75;
+  --hig-err-text: #ff9e98;
 
-  --status-pull: #22d3ee;
-  --status-pull-border: #67e8f9;
+  --hig-font-ui: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --hig-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Strict 3-step border-radius scale */
-  --ui-radius-sm: 4px;
-  --ui-radius-md: 6px;
-  --ui-radius-lg: 8px;
+  /* Concentric radii (24px card - 12px inset = 12px tile; 16px well - 4px inset = 12px pill) */
+  --hig-r-card: 24px;
+  --hig-r-well: 16px;
+  --hig-r-tile: 12px;
+  --hig-r-control: 12px;
+  --hig-r-badge: 10px;
+  --hig-r-sm: 8px;
+  --hig-r-pill: 999px;
 
-  /* Strict 4px/8px spacing scale */
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-6: 24px;
+  /* Layered Apple Dark elevation shadows */
+  --hig-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.22), 0 12px 28px rgba(0, 0, 0, 0.25);
+  --hig-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.22), 0 4px 10px rgba(0, 0, 0, 0.16);
+  --hig-shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.45), 0 24px 56px rgba(0, 0, 0, 0.45);
+
+  /* Custom Apple / Emil easing curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Legacy alias variables preserved for backward compatibility with existing modal components */
+  --bg-canvas: var(--hig-bg-canvas);
+  --bg-surface: var(--hig-bg-surface);
+  --bg-surface-alt: var(--hig-bg-surface-raised);
+  --bg-surface-hover: var(--hig-bg-control);
+  --bg-inset: var(--hig-bg-inset);
+  --bg-scrim: var(--hig-bg-scrim);
+  --border-subtle: var(--hig-sep-hairline);
+  --border-strong: var(--hig-sep-subtle);
+  --text-primary: var(--hig-ink-primary);
+  --text-secondary: var(--hig-ink-secondary);
+  --text-muted: var(--hig-ink-tertiary);
+  --text-inverse: var(--hig-ink-inverse);
+  --accent-brand: var(--hig-brand);
+  --status-active: var(--hig-active);
+  --status-active-hover: var(--hig-active-text);
+  --status-active-surface: var(--hig-active-surface);
+  --status-active-border: var(--hig-active-border);
+  --status-active-text: var(--hig-active-text);
+  --status-ok: var(--hig-ok);
+  --status-ok-hover: var(--hig-ok-text);
+  --status-ok-surface: var(--hig-ok-surface);
+  --status-ok-border: var(--hig-ok-border);
+  --status-ok-text: var(--hig-ok-text);
+  --status-warn: var(--hig-warn);
+  --status-warn-hover: var(--hig-warn-text);
+  --status-warn-surface: var(--hig-warn-surface);
+  --status-warn-border: var(--hig-warn-border);
+  --status-warn-text: var(--hig-warn-text);
+  --status-err: var(--hig-err);
+  --status-err-surface: var(--hig-err-surface);
+  --status-err-border: var(--hig-err-border);
+  --status-err-text: var(--hig-err-text);
 }
 
 @theme inline {
-  --color-canvas: var(--bg-canvas);
-  --color-surface: var(--bg-surface);
-  --color-surface-alt: var(--bg-surface-alt);
-  --color-surface-hover: var(--bg-surface-hover);
-  --color-inset: var(--bg-inset);
-  --color-scrim: var(--bg-scrim);
+  --color-hig-canvas: var(--hig-bg-canvas);
+  --color-hig-topbar: var(--hig-bg-topbar);
+  --color-hig-surface: var(--hig-bg-surface);
+  --color-hig-surface-raised: var(--hig-bg-surface-raised);
+  --color-hig-control: var(--hig-bg-control);
+  --color-hig-inset: var(--hig-bg-inset);
+  --color-hig-scrim: var(--hig-bg-scrim);
 
-  --color-border-subtle: var(--border-subtle);
-  --color-border-strong: var(--border-strong);
+  --color-hig-sep-hairline: var(--hig-sep-hairline);
+  --color-hig-sep-subtle: var(--hig-sep-subtle);
+  --color-hig-sep-strong: var(--hig-sep-strong);
 
-  --color-ink-primary: var(--text-primary);
-  --color-ink-secondary: var(--text-secondary);
-  --color-ink-muted: var(--text-muted);
-  --color-ink-inverse: var(--text-inverse);
+  --color-hig-ink-primary: var(--hig-ink-primary);
+  --color-hig-ink-secondary: var(--hig-ink-secondary);
+  --color-hig-ink-tertiary: var(--hig-ink-tertiary);
+  --color-hig-ink-disabled: var(--hig-ink-disabled);
+  --color-hig-ink-inverse: var(--hig-ink-inverse);
 
-  --color-brand: var(--accent-brand);
-  --color-brand-hover: var(--accent-brand-hover);
+  --color-hig-brand: var(--hig-brand);
+  --color-hig-brand-surface: var(--hig-brand-surface);
 
-  --color-active: var(--status-active);
-  --color-active-hover: var(--status-active-hover);
-  --color-active-surface: var(--status-active-surface);
-  --color-active-border: var(--status-active-border);
-  --color-active-text: var(--status-active-text);
+  --color-hig-active: var(--hig-active);
+  --color-hig-active-surface: var(--hig-active-surface);
+  --color-hig-active-surface-hi: var(--hig-active-surface-hi);
+  --color-hig-active-border: var(--hig-active-border);
+  --color-hig-active-text: var(--hig-active-text);
 
-  --color-ok: var(--status-ok);
-  --color-ok-hover: var(--status-ok-hover);
-  --color-ok-surface: var(--status-ok-surface);
-  --color-ok-border: var(--status-ok-border);
-  --color-ok-text: var(--status-ok-text);
+  --color-hig-ok: var(--hig-ok);
+  --color-hig-ok-deep: var(--hig-ok-deep);
+  --color-hig-ok-surface: var(--hig-ok-surface);
+  --color-hig-ok-border: var(--hig-ok-border);
+  --color-hig-ok-text: var(--hig-ok-text);
+  --color-hig-ok-ink: var(--hig-ok-ink);
 
-  --color-warn: var(--status-warn);
-  --color-warn-hover: var(--status-warn-hover);
-  --color-warn-surface: var(--status-warn-surface);
-  --color-warn-border: var(--status-warn-border);
-  --color-warn-text: var(--status-warn-text);
+  --color-hig-warn: var(--hig-warn);
+  --color-hig-warn-surface: var(--hig-warn-surface);
+  --color-hig-warn-border: var(--hig-warn-border);
+  --color-hig-warn-text: var(--hig-warn-text);
 
-  --color-err: var(--status-err);
-  --color-err-surface: var(--status-err-surface);
-  --color-err-border: var(--status-err-border);
-  --color-err-text: var(--status-err-text);
+  --color-hig-err: var(--hig-err);
+  --color-hig-err-surface: var(--hig-err-surface);
+  --color-hig-err-border: var(--hig-err-border);
+  --color-hig-err-text: var(--hig-err-text);
 
-  --color-pull: var(--status-pull);
-  --color-pull-border: var(--status-pull-border);
+  /* Backward-compatible Tailwind aliases */
+  --color-canvas: var(--hig-bg-canvas);
+  --color-surface: var(--hig-bg-surface);
+  --color-surface-alt: var(--hig-bg-surface-raised);
+  --color-surface-hover: var(--hig-bg-control);
+  --color-inset: var(--hig-bg-inset);
+  --color-scrim: var(--hig-bg-scrim);
+  --color-border-subtle: var(--hig-sep-hairline);
+  --color-border-strong: var(--hig-sep-subtle);
+  --color-ink-primary: var(--hig-ink-primary);
+  --color-ink-secondary: var(--hig-ink-secondary);
+  --color-ink-muted: var(--hig-ink-tertiary);
+  --color-ink-inverse: var(--hig-ink-inverse);
+  --color-brand: var(--hig-brand);
+  --color-active: var(--hig-active);
+  --color-active-hover: var(--hig-active-text);
+  --color-active-surface: var(--hig-active-surface);
+  --color-active-border: var(--hig-active-border);
+  --color-active-text: var(--hig-active-text);
+  --color-ok: var(--hig-ok);
+  --color-ok-hover: var(--hig-ok-text);
+  --color-ok-surface: var(--hig-ok-surface);
+  --color-ok-border: var(--hig-ok-border);
+  --color-ok-text: var(--hig-ok-text);
+  --color-warn: var(--hig-warn);
+  --color-warn-hover: var(--hig-warn-text);
+  --color-warn-surface: var(--hig-warn-surface);
+  --color-warn-border: var(--hig-warn-border);
+  --color-warn-text: var(--hig-warn-text);
+  --color-err: var(--hig-err);
+  --color-err-surface: var(--hig-err-surface);
+  --color-err-border: var(--hig-err-border);
+  --color-err-text: var(--hig-err-text);
 
-  --radius-sm: var(--ui-radius-sm);
-  --radius-md: var(--ui-radius-md);
-  --radius-lg: var(--ui-radius-lg);
+  --font-sans: var(--hig-font-ui);
+  --font-mono: var(--hig-font-mono);
+
+  --radius-hig-card: var(--hig-r-card);
+  --radius-hig-well: var(--hig-r-well);
+  --radius-hig-tile: var(--hig-r-tile);
+  --radius-hig-control: var(--hig-r-control);
+  --radius-hig-badge: var(--hig-r-badge);
+  --radius-hig-sm: var(--hig-r-sm);
+  --radius-hig-pill: var(--hig-r-pill);
+
+  --shadow-hig-card: var(--hig-shadow-card);
+  --shadow-hig-control: var(--hig-shadow-control);
+  --shadow-hig-overlay: var(--hig-shadow-overlay);
 }
 
 @layer base {
@@ -118,8 +204,113 @@
   #root {
     height: 100%;
     width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--hig-font-ui);
     touch-action: manipulation;
-    background-color: var(--bg-canvas);
-    color: var(--text-primary);
+    -webkit-tap-highlight-color: transparent;
+    background-color: var(--hig-bg-canvas);
+    color: var(--hig-ink-primary);
+  }
+}
+
+/* Semantic surface treatments matching cart-screen.pen */
+.hig-verdict-ok {
+  background: linear-gradient(180deg, var(--hig-ok) 0%, var(--hig-ok-deep) 100%);
+  color: var(--hig-ok-ink);
+  box-shadow: var(--hig-shadow-control);
+}
+
+.hig-verdict-active {
+  background: linear-gradient(180deg, var(--hig-active-surface-hi) 0%, var(--hig-active-surface) 100%);
+  border: 1px solid var(--hig-active-border);
+}
+
+.hig-verdict-warn {
+  background: linear-gradient(180deg, rgba(255, 159, 10, 0.24) 0%, var(--hig-warn-surface) 100%);
+  border: 1px solid var(--hig-warn-border);
+}
+
+.hig-verdict-err {
+  background: linear-gradient(180deg, rgba(255, 69, 58, 0.24) 0%, var(--hig-err-surface) 100%);
+  border: 1px solid var(--hig-err-border);
+}
+
+.hig-tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Zero-latency tactile touch feedback (hover strictly gated to fine pointer devices) */
+.hig-pressable {
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 140ms var(--ease-out);
+  will-change: transform;
+}
+
+.hig-pressable:focus-visible {
+  outline: 2px solid var(--hig-active);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hig-hover-surface:hover:not(:disabled) {
+    background-color: var(--hig-bg-control);
+    border-color: var(--hig-sep-strong);
+  }
+
+  .hig-hover-row:hover {
+    background-color: rgba(255, 255, 255, 0.04);
+  }
+}
+
+/* Modal / Popover origin-aware spring entry via @starting-style */
+.hig-modal-backdrop {
+  background-color: var(--hig-bg-scrim);
+  backdrop-filter: blur(12px) saturate(140%);
+  transition: opacity 200ms var(--ease-out);
+}
+
+.hig-modal-sheet {
+  transform-origin: center center;
+  transition: transform 240ms var(--ease-out), opacity 180ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+}
+
+.hig-popover-top-right {
+  transform-origin: top right;
+  transition: transform 200ms var(--ease-out), opacity 160ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.94) translateY(-6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hig-pressable,
+  .hig-modal-backdrop,
+  .hig-modal-sheet,
+  .hig-popover-top-right {
+    transition-duration: 120ms !important;
+    transition-property: opacity !important;
+    transform: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .hig-modal-backdrop {
+    backdrop-filter: none;
+    background-color: rgba(10, 11, 14, 0.94);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --hig-sep-hairline: #ffffff38;
+    --hig-sep-subtle: #ffffff52;
+    --hig-sep-strong: #ffffff80;
+    --hig-ink-tertiary: #a6adba;
   }
 }

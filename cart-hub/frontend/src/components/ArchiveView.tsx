@@ -1,0 +1,382 @@
+import {
+  AlertTriangle,
+  ChevronRight,
+  CircleCheck,
+  CirclePlus,
+  FolderOpen,
+  RefreshCw,
+} from "lucide-react";
+import type { BundleFileEntry, MatchManifest } from "../types";
+import { formatBytes, formatTime } from "../utils";
+import { PressableButton } from "./PressableButton";
+
+interface ArchiveViewProps {
+  bundles: MatchManifest[];
+  selectedBundleId: string | null;
+  onSelectBundle: (bundle: MatchManifest) => void;
+  onOpenBundleDetail: (bundle: MatchManifest) => void;
+  onRefresh: () => void;
+  onStartNewSession: () => void;
+  freeGb: number;
+  pendingPitCount: number;
+  refreshing?: boolean;
+}
+
+function summarizeBundle(b: MatchManifest): string {
+  const wpilog = b.files.filter((f) => f.category === "robot_log").length;
+  const hoot = b.files.filter((f) => f.category === "hoot_log").length;
+  const ll = b.files.filter((f) => f.category === "limelight_video").length;
+  const fv = b.files.filter((f) => f.category === "field_video");
+  const fvBytes = fv.reduce((s, f) => s + f.size_bytes, 0);
+
+  const parts: string[] = [];
+  if (wpilog > 0) parts.push(wpilog > 1 ? `${wpilog} WPILib` : "WPILib");
+  if (hoot > 0) parts.push(hoot > 1 ? `${hoot} Hoot` : "Hoot");
+  if (ll > 0) parts.push(`${ll} LL`);
+  if (fv.length > 0) {
+    parts.push(
+      parts.length === 0
+        ? `Field video only · ${formatBytes(fvBytes)}`
+        : `${formatBytes(fvBytes)} video`
+    );
+  }
+  return parts.length > 0 ? parts.join(" · ") : `${b.files.length} files saved`;
+}
+
+function formatManifestRows(files: BundleFileEntry[]) {
+  const rows: { key: string; name: string; kind: string; sizeBytes: number }[] = [];
+
+  const wpilogs = files.filter((f) => f.category === "robot_log");
+  if (wpilogs.length > 0) {
+    rows.push({
+      key: "robot_log",
+      name: "Robot telemetry",
+      kind: wpilogs.length > 1 ? `${wpilogs.length} files (.wpilog)` : ".wpilog",
+      sizeBytes: wpilogs.reduce((s, f) => s + f.size_bytes, 0),
+    });
+  }
+
+  const hoots = files.filter((f) => f.category === "hoot_log");
+  if (hoots.length > 0) {
+    rows.push({
+      key: "hoot_log",
+      name: "CANivore log",
+      kind: hoots.length > 1 ? `${hoots.length} files (.hoot)` : "CTRE .hoot",
+      sizeBytes: hoots.reduce((s, f) => s + f.size_bytes, 0),
+    });
+  }
+
+  const dsLogs = files.filter((f) => f.category === "ds_log");
+  if (dsLogs.length > 0) {
+    rows.push({
+      key: "ds_log",
+      name: "Driver Station",
+      kind: `${dsLogs.length} file${dsLogs.length === 1 ? "" : "s"} (.dslog)`,
+      sizeBytes: dsLogs.reduce((s, f) => s + f.size_bytes, 0),
+    });
+  }
+
+  const lls = files.filter((f) => f.category === "limelight_video");
+  lls.forEach((f, idx) => {
+    const label = f.source_device || (idx === 0 ? "Limelight Front" : `Limelight ${idx + 1}`);
+    const ext = f.original_filename.split(".").pop() || "avi";
+    rows.push({
+      key: `ll-${f.relative_path}`,
+      name: label,
+      kind: `Match clip (.${ext})`,
+      sizeBytes: f.size_bytes,
+    });
+  });
+
+  const fvs = files.filter((f) => f.category === "field_video");
+  if (fvs.length > 0) {
+    rows.push({
+      key: "field_video",
+      name: "Field video",
+      kind: "Android capture (.mp4)",
+      sizeBytes: fvs.reduce((s, f) => s + f.size_bytes, 0),
+    });
+  }
+
+  if (rows.length === 0) {
+    return files.slice(0, 6).map((f) => ({
+      key: f.relative_path,
+      name: f.original_filename,
+      kind: f.category,
+      sizeBytes: f.size_bytes,
+    }));
+  }
+
+  return rows.slice(0, 6);
+}
+
+export function ArchiveView({
+  bundles,
+  selectedBundleId,
+  onSelectBundle,
+  onOpenBundleDetail,
+  onRefresh,
+  onStartNewSession,
+  freeGb,
+  pendingPitCount,
+  refreshing = false,
+}: ArchiveViewProps) {
+  const selected =
+    bundles.find((b) => b.bundle_id === selectedBundleId) ?? bundles[0] ?? null;
+
+  const manifestRows = selected ? formatManifestRows(selected.files) : [];
+  const shuttleSynced = selected?.sync_state.shuttle_ssd === "complete";
+  const pitSynced = selected?.sync_state.pit_pc === "complete";
+
+  return (
+    <div className="flex min-h-full w-full flex-col gap-5 p-6">
+      {/* Header Row */}
+      <div className="flex shrink-0 items-center justify-between gap-4">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary">
+            Match archive
+          </h1>
+          <p className="text-[15px] text-hig-ink-secondary hig-tabular">
+            {bundles.length} matches saved · {freeGb} GB free · {pendingPitCount} pending Pit sync
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <PressableButton
+            onClick={onRefresh}
+            data-testid="archive-refresh-btn"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+          >
+            <RefreshCw
+              className={`h-[18px] w-[18px] text-hig-ink-secondary ${
+                refreshing ? "animate-spin" : ""
+              }`}
+            />
+            <span>Refresh list</span>
+          </PressableButton>
+
+          <PressableButton
+            onClick={onStartNewSession}
+            data-testid="archive-new-session-btn"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-brand pl-[18px] pr-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+          >
+            <CirclePlus className="h-[18px] w-[18px]" />
+            <span>Start new session</span>
+          </PressableButton>
+        </div>
+      </div>
+
+      {/* Master-Detail Split (756px list / 452px manifest) */}
+      <div className="flex min-h-0 flex-1 gap-6">
+        {/* Left: Match List Card */}
+        <section
+          aria-label="Recorded matches"
+          className="flex min-h-[480px] w-[61.4%] min-w-[540px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+        >
+          <div
+            role="listbox"
+            aria-label="Match archive list"
+            className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
+          >
+            {bundles.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center rounded-hig-tile border border-dashed border-hig-sep-subtle bg-hig-inset p-8 text-[15px] text-hig-ink-tertiary">
+                No match bundles recorded yet.
+              </div>
+            ) : (
+              bundles.map((b, idx) => {
+                const isSel = selected?.bundle_id === b.bundle_id;
+                const isAllSynced =
+                  b.sync_state.pit_pc === "complete" &&
+                  b.sync_state.shuttle_ssd === "complete";
+                const isPitPending = b.sync_state.pit_pc !== "complete";
+
+                return (
+                  <PressableButton
+                    key={b.bundle_id}
+                    role="option"
+                    aria-selected={isSel}
+                    data-testid={`match-row-${b.display_name.toLowerCase()}`}
+                    pressedScale={0.985}
+                    onClick={() => onSelectBundle(b)}
+                    className={`flex h-[88px] w-full shrink-0 items-center justify-between rounded-hig-tile pr-5 text-left ${
+                      isSel
+                        ? "border-[1.5px] border-hig-sep-strong bg-hig-surface-raised pl-3 shadow-hig-control"
+                        : `pl-7 hig-hover-row ${
+                            idx < bundles.length - 1
+                              ? "border-b border-hig-sep-hairline rounded-b-none"
+                              : ""
+                          }`
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      {isSel && (
+                        <span
+                          aria-hidden="true"
+                          className="h-11 w-1 shrink-0 rounded-full bg-hig-brand"
+                        />
+                      )}
+
+                      <span
+                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-extrabold hig-tabular ${
+                          isSel
+                            ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
+                            : isPitPending
+                              ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                              : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
+                        }`}
+                      >
+                        {b.display_name}
+                      </span>
+
+                      <div className="ml-1 flex min-w-0 flex-col gap-1">
+                        <span
+                          className={`truncate text-[16px] text-hig-ink-primary ${
+                            isSel ? "font-semibold" : "font-medium"
+                          }`}
+                        >
+                          {summarizeBundle(b)}
+                        </span>
+                        <span className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                          Updated {formatTime(b.updated_at)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="ml-3 flex shrink-0 items-center gap-3">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[13px] font-semibold ${
+                          isAllSynced
+                            ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                            : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                        }`}
+                      >
+                        {isAllSynced ? (
+                          <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
+                        ) : (
+                          <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
+                        )}
+                        <span>{isAllSynced ? "All synced" : "Pit pending"}</span>
+                      </span>
+
+                      <ChevronRight
+                        className={`h-[18px] w-[18px] ${
+                          isSel ? "text-hig-brand" : "text-hig-ink-tertiary"
+                        }`}
+                      />
+                    </div>
+                  </PressableButton>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center justify-between border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
+            <span className="text-hig-ink-tertiary hig-tabular">
+              Showing {Math.min(bundles.length, 6)} latest of {bundles.length} matches
+            </span>
+            <span className="text-hig-ink-secondary">Tap a match to inspect files</span>
+          </div>
+        </section>
+
+        {/* Right: Selected Match Manifest Card */}
+        <section
+          aria-label="Selected match manifest"
+          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+        >
+          {selected ? (
+            <>
+              <div className="flex min-h-0 flex-1 flex-col gap-4">
+                {/* Header */}
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[13px] font-medium text-hig-ink-tertiary">
+                      Selected match
+                    </span>
+                    <h2 className="text-[26px] font-extrabold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
+                      {selected.display_name} · {selected.event_code}
+                    </h2>
+                  </div>
+                  <span className="shrink-0 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-2.5 py-1.5 font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
+                    {formatTime(selected.updated_at)}
+                  </span>
+                </div>
+
+                {/* Sync Capsules (44px tall) */}
+                <div className="grid grid-cols-2 gap-3">
+                  {[
+                    { key: "USB shuttle", ok: shuttleSynced },
+                    { key: "Pit PC", ok: pitSynced },
+                  ].map((item) => (
+                    <div
+                      key={item.key}
+                      className={`flex h-11 items-center justify-between rounded-hig-control border px-3.5 ${
+                        item.ok
+                          ? "border-hig-ok-border bg-hig-ok-surface"
+                          : "border-hig-warn-border bg-hig-warn-surface"
+                      }`}
+                    >
+                      <span className="text-[13px] font-medium text-hig-ink-secondary">
+                        {item.key}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-[13px] font-bold ${
+                          item.ok ? "text-hig-ok-text" : "text-hig-warn-text"
+                        }`}
+                      >
+                        {item.ok ? (
+                          <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
+                        ) : (
+                          <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
+                        )}
+                        <span>{item.ok ? "Synced" : "Pending"}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Files Manifest List */}
+                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+                  {manifestRows.map((row, idx) => (
+                    <div
+                      key={row.key}
+                      className={`flex h-[60px] shrink-0 items-center justify-between gap-3 ${
+                        idx < manifestRows.length - 1
+                          ? "border-b border-hig-sep-hairline"
+                          : ""
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-col gap-0.5">
+                        <span className="truncate text-[16px] font-semibold text-hig-ink-primary">
+                          {row.name}
+                        </span>
+                        <span className="truncate font-mono text-[13px] text-hig-ink-tertiary">
+                          {row.kind}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[15px] font-semibold text-hig-ink-secondary hig-tabular">
+                        {formatBytes(row.sizeBytes)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <PressableButton
+                onClick={() => onOpenBundleDetail(selected)}
+                data-testid="open-match-files-btn"
+                className="mt-4 flex h-[54px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control bg-hig-brand text-[16px] font-bold text-hig-ink-inverse shadow-hig-control"
+              >
+                <FolderOpen className="h-5 w-5" />
+                <span>Open {selected.display_name} files</span>
+              </PressableButton>
+            </>
+          ) : (
+            <div className="flex flex-1 items-center justify-center text-[15px] text-hig-ink-tertiary">
+              Select a match to inspect its files.
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

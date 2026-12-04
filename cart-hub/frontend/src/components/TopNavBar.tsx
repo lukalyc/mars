@@ -1,0 +1,222 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Activity, FolderArchive } from "lucide-react";
+import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import { PressableButton } from "./PressableButton";
+import {
+  ChimeToggleButton,
+  DsStatusButton,
+  PitStatusButton,
+  SystemCogButton,
+  UsbShuttleButton,
+  type DsVisualState,
+  type PitVisualState,
+  type UsbVisualState,
+} from "./TopBarControls";
+
+export type CartViewTab = "live" | "archive" | "system";
+
+interface TopNavBarProps {
+  activeTab: CartViewTab;
+  onSelectTab: (tab: CartViewTab) => void;
+  teamNumber: number;
+  eventCode: string;
+  matchCount: number;
+  usbState: UsbVisualState;
+  usbRemainingFiles: number;
+  usbProgressPct: number;
+  usbPopoverOpen: boolean;
+  onUsbClick: () => void;
+  pitState: PitVisualState;
+  pitPendingCount: number;
+  onPitClick: () => void;
+  dsState: DsVisualState;
+  dsCount: number;
+  onDsClick: () => void;
+  chimesEnabled: boolean;
+  onChimesToggle: () => void;
+  onSystemToggle: () => void;
+}
+
+export function TopNavBar({
+  activeTab,
+  onSelectTab,
+  teamNumber,
+  eventCode,
+  matchCount,
+  usbState,
+  usbRemainingFiles,
+  usbProgressPct,
+  usbPopoverOpen,
+  onUsbClick,
+  pitState,
+  pitPendingCount,
+  onPitClick,
+  dsState,
+  dsCount,
+  onDsClick,
+  chimesEnabled,
+  onChimesToggle,
+  onSystemToggle,
+}: TopNavBarProps) {
+  const liveRef = useRef<HTMLButtonElement>(null);
+  const archiveRef = useRef<HTMLButtonElement>(null);
+  const [pillRect, setPillRect] = useState<{ left: number; width: number } | null>(null);
+  const prevTabRef = useRef<CartViewTab>(activeTab);
+  const shouldAnimate = prevTabRef.current !== activeTab && pillRect !== null;
+
+  const measureActivePill = useCallback(() => {
+    const activeEl =
+      activeTab === "live"
+        ? liveRef.current
+        : activeTab === "archive"
+          ? archiveRef.current
+          : null;
+    if (activeEl) {
+      setPillRect({ left: activeEl.offsetLeft, width: activeEl.offsetWidth });
+    }
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    measureActivePill();
+  }, [measureActivePill, matchCount]);
+
+  useEffect(() => {
+    prevTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    if (fonts?.ready) {
+      fonts.ready.then(measureActivePill);
+    }
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(measureActivePill)
+        : null;
+    if (ro && liveRef.current) ro.observe(liveRef.current);
+    if (ro && archiveRef.current) ro.observe(archiveRef.current);
+    return () => ro?.disconnect();
+  }, [measureActivePill]);
+
+  const springLeft = useSpringValue(
+    pillRect?.left ?? 4,
+    APPLE_SPRINGS.segment,
+    !shouldAnimate
+  );
+  const springWidth = useSpringValue(
+    pillRect?.width ?? 108,
+    APPLE_SPRINGS.segment,
+    !shouldAnimate
+  );
+  const pillVisible = (activeTab === "live" || activeTab === "archive") && pillRect !== null;
+
+  return (
+    <header className="relative z-30 flex h-[80px] w-full shrink-0 items-center justify-between border-b border-hig-sep-hairline bg-hig-topbar px-6">
+      {/* Left: Team 118 mark, Event Code, Segmented Live/Archive Navigation */}
+      <div className="flex items-center gap-4">
+        <div
+          className="flex h-[52px] w-[68px] shrink-0 items-center justify-center rounded-hig-control bg-hig-brand shadow-hig-control"
+          aria-label={`Team ${teamNumber}`}
+        >
+          <span className="text-[20px] font-extrabold tracking-[-0.02em] text-hig-ink-inverse hig-tabular">
+            {teamNumber}
+          </span>
+        </div>
+
+        <span className="min-w-[56px] font-mono text-[16px] font-bold tracking-[0.025em] text-hig-ink-secondary hig-tabular">
+          {eventCode}
+        </span>
+
+        <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
+
+        <nav
+          aria-label="Primary Cart Views"
+          role="tablist"
+          className="relative flex h-[56px] items-center gap-1 rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1"
+        >
+          {/* Interruptible spring-gliding active segment pill (concentric 16px well -> 12px pill) */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1 bottom-1 rounded-hig-control bg-hig-brand shadow-hig-control transition-opacity duration-150"
+            style={{
+              transform: `translate3d(${springLeft.toFixed(1)}px, 0, 0)`,
+              width: `${springWidth.toFixed(1)}px`,
+              opacity: pillVisible ? 1 : 0,
+              left: 0,
+            }}
+          />
+
+          <PressableButton
+            ref={liveRef}
+            role="tab"
+            aria-selected={activeTab === "live"}
+            data-testid="nav-tab-live"
+            pressedScale={0.975}
+            onClick={() => onSelectTab("live")}
+            className={`relative z-10 flex h-12 items-center gap-2 rounded-hig-control px-[22px] text-[16px] font-semibold ${
+              activeTab === "live"
+                ? "text-hig-ink-inverse"
+                : "text-hig-ink-secondary"
+            }`}
+          >
+            <Activity className="h-5 w-5 shrink-0" />
+            <span>Live</span>
+          </PressableButton>
+
+          <PressableButton
+            ref={archiveRef}
+            role="tab"
+            aria-selected={activeTab === "archive"}
+            data-testid="nav-tab-archive"
+            pressedScale={0.975}
+            onClick={() => onSelectTab("archive")}
+            className={`relative z-10 flex h-12 items-center gap-2.5 rounded-hig-control pl-5 pr-[18px] text-[16px] font-semibold ${
+              activeTab === "archive"
+                ? "text-hig-ink-inverse"
+                : "text-hig-ink-secondary"
+            }`}
+          >
+            <FolderArchive className="h-5 w-5 shrink-0" />
+            <span>Archive</span>
+            <span
+              className={`inline-flex min-w-[32px] items-center justify-center rounded-full px-2 py-[3px] font-mono text-[13px] font-bold leading-none hig-tabular ${
+                activeTab === "archive"
+                  ? "bg-[#0A0B0E1F] text-hig-ink-inverse"
+                  : "bg-hig-control text-hig-ink-primary"
+              }`}
+            >
+              {matchCount}
+            </span>
+          </PressableButton>
+        </nav>
+      </div>
+
+      {/* Right: Abstracted Top-Bar Status & Utility Controls */}
+      <div className="flex items-center gap-3">
+        <UsbShuttleButton
+          state={usbState}
+          remainingFiles={usbRemainingFiles}
+          progressPct={usbProgressPct}
+          ariaExpanded={usbPopoverOpen}
+          onClick={onUsbClick}
+        />
+        <PitStatusButton
+          state={pitState}
+          pendingCount={pitPendingCount}
+          onClick={onPitClick}
+        />
+        <DsStatusButton
+          state={dsState}
+          count={dsCount}
+          onClick={onDsClick}
+        />
+        <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
+        <ChimeToggleButton enabled={chimesEnabled} onClick={onChimesToggle} />
+        <SystemCogButton
+          active={activeTab === "system"}
+          onClick={onSystemToggle}
+        />
+      </div>
+    </header>
+  );
+}

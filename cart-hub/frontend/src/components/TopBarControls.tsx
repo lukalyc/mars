@@ -1,0 +1,471 @@
+import {
+  ArrowUp,
+  Check,
+  Laptop,
+  Minus,
+  Server,
+  Settings,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import type { ReactNode } from "react";
+import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import { PressableButton } from "./PressableButton";
+import { UsbGlyph } from "./UsbGlyph";
+
+export type UsbVisualState = "ready" | "syncing" | "missing" | "ejected" | "disabled";
+export type PitVisualState = "online" | "pending" | "offline" | "disabled";
+export type DsVisualState = "connected" | "none";
+
+interface UsbShuttleButtonProps {
+  state: UsbVisualState;
+  remainingFiles?: number;
+  progressPct?: number;
+  onClick?: () => void;
+  ariaExpanded?: boolean;
+}
+
+export function UsbShuttleButton({
+  state,
+  remainingFiles = 3,
+  progressPct = 68,
+  onClick,
+  ariaExpanded,
+}: UsbShuttleButtonProps) {
+  const animatedPct = useSpringValue(
+    Math.min(100, Math.max(4, progressPct)),
+    APPLE_SPRINGS.meter
+  );
+
+  const styles: Record<
+    UsbVisualState,
+    {
+      frame: string;
+      glyph: string;
+      badgeBg: string;
+      badgeInk: string;
+      badgeContent: ReactNode;
+      label: string;
+    }
+  > = {
+    ready: {
+      frame:
+        "border-[1.5px] border-hig-ok-border bg-hig-ok-surface shadow-hig-control",
+      glyph: "text-hig-ok",
+      badgeBg: "bg-hig-ok",
+      badgeInk: "text-hig-ok-ink",
+      badgeContent: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: "USB shuttle ready to pull. Tap for safe eject.",
+    },
+    syncing: {
+      frame:
+        "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control",
+      glyph: "text-hig-active",
+      badgeBg: "bg-hig-active",
+      badgeInk: "text-hig-ink-inverse",
+      badgeContent: String(Math.max(1, remainingFiles)),
+      label: `USB shuttle syncing ${remainingFiles} files (${Math.round(progressPct)}%).`,
+    },
+    missing: {
+      frame:
+        "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control",
+      glyph: "text-hig-err",
+      badgeBg: "bg-hig-err",
+      badgeInk: "text-hig-ink-primary",
+      badgeContent: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: "No USB shuttle detected. Plug in drive to resume mirroring.",
+    },
+    ejected: {
+      frame:
+        "border-[1.5px] border-hig-sep-strong bg-hig-control shadow-hig-control",
+      glyph: "text-hig-brand",
+      badgeBg: "bg-hig-ok",
+      badgeInk: "text-hig-ok-ink",
+      badgeContent: <ArrowUp className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: "USB shuttle cleanly unmounted. Safe to unplug.",
+    },
+    disabled: {
+      frame:
+        "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+      glyph: "text-hig-ink-disabled opacity-65",
+      badgeBg: "bg-hig-control",
+      badgeInk: "text-hig-ink-tertiary",
+      badgeContent: <Minus className="h-[10px] w-[10px]" strokeWidth={3} />,
+      label: "USB shuttle mirroring disabled.",
+    },
+  };
+
+  const s = styles[state];
+
+  return (
+    <PressableButton
+      onClick={onClick}
+      disabled={state === "disabled"}
+      aria-label={s.label}
+      aria-expanded={ariaExpanded}
+      data-testid={`usb-shuttle-${state}`}
+      className={`relative h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
+    >
+      <span
+        className={`pointer-events-none absolute left-[13px] ${
+          state === "syncing" ? "top-[12px]" : "top-[14px]"
+        }`}
+      >
+        <UsbGlyph colorClass={s.glyph} showSlash={state === "missing"} />
+      </span>
+
+      {state === "syncing" && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-[5px] left-[10px] h-[3px] w-[52px] overflow-hidden rounded-full bg-hig-inset"
+        >
+          <span
+            className="block h-full rounded-full bg-hig-active"
+            style={{ width: `${animatedPct.toFixed(1)}%` }}
+          />
+        </span>
+      )}
+
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
+      >
+        {s.badgeContent}
+      </span>
+    </PressableButton>
+  );
+}
+
+interface PitStatusButtonProps {
+  state: PitVisualState;
+  pendingCount?: number;
+  onClick?: () => void;
+}
+
+export function PitStatusButton({
+  state,
+  pendingCount = 1,
+  onClick,
+}: PitStatusButtonProps) {
+  const styles: Record<
+    PitVisualState,
+    {
+      frame: string;
+      icon: string;
+      badgeBg: string;
+      badgeInk: string;
+      badgeContent: ReactNode;
+      label: string;
+    }
+  > = {
+    online: {
+      frame:
+        "border-[1.5px] border-hig-ok-border bg-hig-surface-raised shadow-hig-control",
+      icon: "text-hig-ok",
+      badgeBg: "bg-hig-ok",
+      badgeInk: "text-hig-ok-ink",
+      badgeContent: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: "Pit PC Ethernet link online and synced.",
+    },
+    pending: {
+      frame:
+        "border-[1.5px] border-hig-warn-border bg-hig-warn-surface shadow-hig-control",
+      icon: "text-hig-warn",
+      badgeBg: "bg-hig-warn",
+      badgeInk: "text-hig-ink-inverse",
+      badgeContent: String(Math.max(1, pendingCount)),
+      label: `Pit PC Ethernet warning: ${pendingCount} match pending sync.`,
+    },
+    offline: {
+      frame:
+        "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control",
+      icon: "text-hig-err",
+      badgeBg: "bg-hig-err",
+      badgeInk: "text-hig-ink-primary",
+      badgeContent: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: "Pit PC Ethernet link offline.",
+    },
+    disabled: {
+      frame:
+        "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+      icon: "text-hig-ink-disabled",
+      badgeBg: "bg-hig-control",
+      badgeInk: "text-hig-ink-tertiary",
+      badgeContent: <Minus className="h-[10px] w-[10px]" strokeWidth={3} />,
+      label: "Pit PC uplink disabled.",
+    },
+  };
+
+  const s = styles[state];
+
+  return (
+    <PressableButton
+      onClick={onClick}
+      disabled={state === "disabled"}
+      aria-label={s.label}
+      data-testid={`pit-uplink-${state}`}
+      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+    >
+      <Server className={`h-[22px] w-[22px] -translate-x-0.5 translate-y-0.5 ${s.icon}`} />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
+      >
+        {s.badgeContent}
+      </span>
+    </PressableButton>
+  );
+}
+
+interface DsStatusButtonProps {
+  state: DsVisualState;
+  count?: number;
+  onClick?: () => void;
+}
+
+export function DsStatusButton({
+  state,
+  count = 2,
+  onClick,
+}: DsStatusButtonProps) {
+  const connected = state === "connected";
+  return (
+    <PressableButton
+      onClick={onClick}
+      aria-label={
+        connected
+          ? `Driver Station connected (${count} files ingested)`
+          : "No Driver Station laptops connected"
+      }
+      data-testid={`ds-status-${state}`}
+      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${
+        connected
+          ? "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control"
+          : "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset"
+      }`}
+    >
+      <Laptop
+        className={`h-[22px] w-[22px] -translate-x-0.5 translate-y-0.5 ${
+          connected ? "text-hig-active" : "text-hig-ink-disabled"
+        }`}
+      />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${
+          connected
+            ? "bg-hig-active text-hig-ink-inverse"
+            : "bg-hig-control text-hig-ink-tertiary"
+        }`}
+      >
+        {connected ? Math.max(1, count) : 0}
+      </span>
+    </PressableButton>
+  );
+}
+
+interface ChimeToggleButtonProps {
+  enabled: boolean;
+  onClick?: () => void;
+}
+
+export function ChimeToggleButton({ enabled, onClick }: ChimeToggleButtonProps) {
+  return (
+    <PressableButton
+      role="switch"
+      aria-checked={enabled}
+      aria-label={enabled ? "Completion chimes on. Tap to mute." : "Completion chimes muted. Tap to enable."}
+      onClick={onClick}
+      data-testid={`chime-${enabled ? "on" : "muted"}`}
+      className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control ${
+        enabled
+          ? "border-[1.5px] border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
+          : "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset text-hig-ink-disabled"
+      }`}
+    >
+      {enabled ? (
+        <Volume2 className="h-[22px] w-[22px]" />
+      ) : (
+        <VolumeX className="h-[22px] w-[22px]" />
+      )}
+    </PressableButton>
+  );
+}
+
+interface SystemCogButtonProps {
+  active: boolean;
+  onClick?: () => void;
+}
+
+export function SystemCogButton({ active, onClick }: SystemCogButtonProps) {
+  return (
+    <PressableButton
+      aria-label="System and settings"
+      aria-pressed={active}
+      onClick={onClick}
+      data-testid={`system-cog-${active ? "active" : "default"}`}
+      className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border-[1.5px] shadow-hig-control ${
+        active
+          ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
+          : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
+      }`}
+    >
+      <Settings className="h-[22px] w-[22px]" />
+    </PressableButton>
+  );
+}
+
+interface UsbFeedbackOverlayProps {
+  state: UsbVisualState;
+  matchCount: number;
+  remainingFiles?: number;
+  progressPct?: number;
+  etaText?: string;
+  onEject: () => void;
+  onRescan: () => void;
+  onDismiss: () => void;
+}
+
+/**
+ * Origin-aware contextual USB feedback popover matching Cart — Abstracted Icon States — Apple HIG.
+ * Anchored top-right beneath the USB shuttle control with zero permanent clutter.
+ */
+export function UsbFeedbackOverlay({
+  state,
+  matchCount,
+  remainingFiles = 3,
+  progressPct = 68,
+  etaText = "~4s left",
+  onEject,
+  onRescan,
+  onDismiss,
+}: UsbFeedbackOverlayProps) {
+  const animatedPct = useSpringValue(
+    Math.min(100, Math.max(0, progressPct)),
+    APPLE_SPRINGS.meter
+  );
+
+  if (state === "ejected") {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-ok-border bg-hig-ok-surface px-4 py-3 shadow-hig-overlay"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <UsbShuttleButton state="ejected" />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              Safe to pull USB shuttle
+            </div>
+            <div className="text-[13px] text-hig-ok-text hig-tabular">
+              {matchCount} matches verified · Drive unmounted
+            </div>
+          </div>
+        </div>
+        <PressableButton
+          onClick={onDismiss}
+          data-testid="toast-eject-dismiss"
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control bg-hig-ok px-[18px] text-[14px] font-bold text-hig-ok-ink"
+        >
+          Dismiss
+        </PressableButton>
+      </div>
+    );
+  }
+
+  if (state === "syncing") {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] flex-col gap-3 rounded-hig-tile border-[1.5px] border-hig-active-border bg-hig-active-surface px-4 py-3 shadow-hig-overlay"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3.5">
+            <UsbShuttleButton
+              state="syncing"
+              remainingFiles={remainingFiles}
+              progressPct={progressPct}
+            />
+            <div className="min-w-0">
+              <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+                Mirroring {remainingFiles} files to USB shuttle
+              </div>
+              <div className="text-[13px] text-hig-active-text hig-tabular">
+                Hold unplug until icon turns green · {etaText}
+              </div>
+            </div>
+          </div>
+          <span className="shrink-0 font-mono text-[22px] font-bold text-hig-active hig-tabular">
+            {Math.round(progressPct)}%
+          </span>
+        </div>
+        <div className="h-2 w-full overflow-hidden rounded-full bg-hig-inset">
+          <div
+            className="h-full rounded-full bg-hig-active"
+            style={{ width: `${animatedPct.toFixed(1)}%` }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (state === "missing") {
+    return (
+      <div
+        role="alert"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-err-border bg-hig-err-surface px-4 py-3 shadow-hig-overlay"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <UsbShuttleButton state="missing" />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              No USB shuttle detected
+            </div>
+            <div className="text-[13px] text-hig-err-text">
+              Plug in drive to resume mirroring
+            </div>
+          </div>
+        </div>
+        <PressableButton
+          onClick={onRescan}
+          data-testid="toast-usb-rescan"
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+        >
+          Rescan
+        </PressableButton>
+      </div>
+    );
+  }
+
+  // Ready state popover: one-tap safe eject
+  return (
+    <div
+      role="dialog"
+      aria-label="USB shuttle controls"
+      className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-ok-border bg-hig-ok-surface px-4 py-3 shadow-hig-overlay"
+    >
+      <div className="flex min-w-0 items-center gap-3.5">
+        <UsbShuttleButton state="ready" />
+        <div className="min-w-0">
+          <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+            USB shuttle mirrored &amp; ready
+          </div>
+          <div className="text-[13px] text-hig-ok-text hig-tabular">
+            {matchCount} matches verified · Tap eject before pulling
+          </div>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <PressableButton
+          onClick={onEject}
+          data-testid="toast-usb-eject"
+          className="flex h-12 items-center justify-center rounded-hig-control bg-hig-ok px-[18px] text-[14px] font-bold text-hig-ok-ink"
+        >
+          Eject USB
+        </PressableButton>
+      </div>
+    </div>
+  );
+}

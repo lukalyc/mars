@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Delete, X } from "lucide-react";
+import { PressableButton } from "./PressableButton";
 
 interface Props {
   title: string;
@@ -47,44 +48,50 @@ export function MatchKeypadModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-scrim p-4">
-      <div className="w-full max-w-lg rounded-lg border border-border-strong bg-surface p-4 text-left">
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <h2 className="text-xl font-bold text-ink-primary">{title}</h2>
-          <button
-            type="button"
+    <div
+      className="hig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-6"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="hig-modal-sheet w-full max-w-lg rounded-hig-card border border-hig-sep-subtle bg-hig-surface p-6 text-left shadow-hig-overlay">
+        <div className="mb-5 flex items-center justify-between gap-3">
+          <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">
+            {title}
+          </h2>
+          <PressableButton
             onClick={onClose}
             aria-label="Close match keypad"
-            className="flex h-12 w-12 items-center justify-center rounded-md border border-border-strong bg-surface-alt text-ink-primary active:bg-surface-hover"
+            className="flex h-12 w-12 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
           >
-            <X className="h-6 w-6" />
-          </button>
+            <X className="h-5 w-5" />
+          </PressableButton>
         </div>
 
         <div className="mb-4 grid grid-cols-3 gap-3">
-          <div className="col-span-2 rounded-md border border-border-subtle bg-inset px-4 py-3 text-left">
-            <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+          <div className="col-span-2 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3 text-left">
+            <div className="text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">
               Match
             </div>
-            <div className="text-4xl font-black tracking-tight text-active-text">
+            <div className="font-mono text-[40px] font-extrabold leading-tight tracking-[-0.03em] text-hig-active hig-tabular">
               {matchType}
               {digits || "_"}
             </div>
           </div>
-          <div className="rounded-md border border-border-subtle bg-inset px-3 py-2 text-left">
-            <label className="block text-xs font-semibold uppercase text-ink-muted">
+          <label className="rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-3.5 py-3 text-left focus-within:border-hig-active">
+            <span className="block text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">
               Event
-            </label>
+            </span>
             <input
               value={eventCode}
               onChange={(e) => setEventCode(e.target.value.toUpperCase())}
-              className="mt-1 w-full bg-transparent text-lg font-bold text-ink-primary outline-none"
+              className="mt-1.5 w-full bg-transparent font-mono text-[18px] font-bold text-hig-ink-primary outline-none"
               maxLength={10}
             />
-          </div>
+          </label>
         </div>
 
-        <div className="mb-4 grid grid-cols-3 gap-2">
+        <div className="mb-4 grid grid-cols-3 gap-2 rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1.5">
           {(
             [
               ["P", "Practice"],
@@ -92,46 +99,43 @@ export function MatchKeypadModal({
               ["E", "Elims"],
             ] as const
           ).map(([code, label]) => (
-            <button
+            <PressableButton
               key={code}
-              type="button"
               onClick={() => setMatchType(code)}
-              className={`h-14 rounded-md text-base font-bold transition ${
+              className={`h-12 rounded-hig-control text-[15px] font-bold ${
                 matchType === code
-                  ? "bg-active text-ink-inverse"
-                  : "border border-border-strong bg-surface-alt text-ink-primary active:bg-surface-hover"
+                  ? "bg-hig-brand text-hig-ink-inverse shadow-hig-control"
+                  : "text-hig-ink-secondary hig-hover-row"
               }`}
             >
               {code} {label}
-            </button>
+            </PressableButton>
           ))}
         </div>
 
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-3 gap-2.5">
           {["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "DEL"].map((key) => (
-            <button
+            <PressableButton
               key={key}
-              type="button"
               onClick={() => {
                 if (key === "CLR") setDigits("");
                 else if (key === "DEL") setDigits((d) => d.slice(0, -1));
                 else appendDigit(key);
               }}
-              className="flex h-14 items-center justify-center rounded-md border border-border-strong bg-surface-alt text-2xl font-bold text-ink-primary active:bg-surface-hover"
+              className="flex h-14 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised font-mono text-[22px] font-bold text-hig-ink-primary shadow-hig-control hig-hover-surface hig-tabular"
             >
-              {key === "DEL" ? <Delete className="h-7 w-7" /> : key}
-            </button>
+              {key === "DEL" ? <Delete className="h-6 w-6" /> : key}
+            </PressableButton>
           ))}
         </div>
 
-        <button
-          type="button"
+        <PressableButton
           disabled={!digits || Number(digits) <= 0 || saving}
           onClick={handleSave}
-          className="mt-4 h-14 w-full rounded-md bg-ok text-lg font-black text-ink-inverse disabled:opacity-40 active:bg-ok-hover"
+          className="hig-verdict-ok mt-5 flex h-14 w-full items-center justify-center rounded-hig-control text-[17px] font-extrabold text-hig-ok-ink disabled:opacity-40"
         >
-          {saving ? "Saving..." : `Save match ${matchType}${digits || ""}`}
-        </button>
+          {saving ? "Saving…" : `Save match ${matchType}${digits || ""}`}
+        </PressableButton>
       </div>
     </div>
   );

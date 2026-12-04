@@ -1,0 +1,523 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  Cpu,
+  Download,
+  HardDrive,
+  Lock,
+  Pencil,
+  RefreshCw,
+  Server,
+  Tablet,
+} from "lucide-react";
+import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import type { CartConfig, CartLiveStatus, DiagnosticsSnapshot } from "../types";
+import { PressableButton } from "./PressableButton";
+
+interface SystemViewProps {
+  status: CartLiveStatus | null;
+  config: CartConfig | null;
+  diag: DiagnosticsSnapshot | null;
+  onRunDiagnostics: () => void;
+  onBackToLive: () => void;
+  onToggleSetting: (field: keyof CartConfig, val: boolean) => void;
+  onSaveIdentity: (teamNumber: number, defaultEventCode: string, roborioHost: string) => void;
+  checking?: boolean;
+}
+
+function AccessibleSwitch({
+  checked,
+  label,
+  description,
+  testId,
+  showDivider,
+  onToggle,
+}: {
+  checked: boolean;
+  label: string;
+  description: string;
+  testId: string;
+  showDivider: boolean;
+  onToggle: () => void;
+}) {
+  const thumbX = useSpringValue(checked ? 28 : 0, APPLE_SPRINGS.toggle);
+
+  return (
+    <PressableButton
+      role="switch"
+      aria-checked={checked}
+      aria-label={`${label}, ${checked ? "on" : "off"}`}
+      data-testid={testId}
+      pressedScale={0.99}
+      onClick={onToggle}
+      className={`flex min-h-[56px] w-full flex-1 items-center justify-between gap-4 py-2 text-left ${
+        showDivider ? "border-b border-hig-sep-hairline" : ""
+      }`}
+    >
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="text-[17px] font-semibold leading-snug text-hig-ink-primary">
+          {label}
+        </span>
+        <span className="truncate text-[14px] text-hig-ink-tertiary">{description}</span>
+      </div>
+
+      <div className="flex h-12 shrink-0 items-center gap-3">
+        <span
+          className={`min-w-[26px] text-right text-[14px] font-semibold ${
+            checked ? "text-hig-ok-text" : "text-hig-ink-tertiary"
+          }`}
+        >
+          {checked ? "On" : "Off"}
+        </span>
+
+        {/* 64x36 tactile switch track with color-blind-safe | (On) and ○ (Off) glyphs */}
+        <span
+          aria-hidden="true"
+          className={`relative inline-flex h-9 w-16 items-center rounded-full border-[1.5px] transition-colors duration-150 ${
+            checked
+              ? "border-hig-ok bg-hig-ok"
+              : "border-hig-sep-strong bg-hig-control"
+          }`}
+        >
+          {/* On vertical bar cue */}
+          <span
+            className="pointer-events-none absolute left-[14px] h-3 w-[2.5px] rounded-full bg-hig-ok-ink transition-opacity duration-150"
+            style={{ opacity: checked ? 1 : 0 }}
+          />
+          {/* Off hollow circle cue */}
+          <span
+            className="pointer-events-none absolute right-[10px] h-3 w-3 rounded-full border-2 border-hig-ink-tertiary transition-opacity duration-150"
+            style={{ opacity: checked ? 0 : 1 }}
+          />
+          {/* Spring-gliding 28px thumb */}
+          <span
+            className={`pointer-events-none absolute left-[3px] h-7 w-7 rounded-full shadow-hig-control ${
+              checked ? "bg-hig-brand" : "bg-hig-ink-secondary"
+            }`}
+            style={{ transform: `translate3d(${thumbX.toFixed(1)}px, 0, 0)` }}
+          />
+        </span>
+      </div>
+    </PressableButton>
+  );
+}
+
+function IdentityConfigTile({
+  label,
+  value,
+  testId,
+  readOnly = false,
+  uppercase = false,
+  onCommit,
+}: {
+  label: string;
+  value: string;
+  testId: string;
+  readOnly?: boolean;
+  uppercase?: boolean;
+  onCommit?: (next: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+
+  if (readOnly) {
+    return (
+      <div
+        data-testid={testId}
+        aria-label={`${label}: ${value} (locked)`}
+        className="flex h-16 items-center justify-between gap-2 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-4"
+      >
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-[12px] font-medium text-hig-ink-tertiary">{label}</span>
+          <span className="truncate font-mono text-[16px] font-bold text-hig-ink-secondary hig-tabular">
+            {value}
+          </span>
+        </div>
+        <Lock className="h-4 w-4 shrink-0 text-hig-ink-tertiary" aria-hidden="true" />
+      </div>
+    );
+  }
+
+  return (
+    <label
+      data-testid={testId}
+      onClick={() => inputRef.current?.focus()}
+      className="flex h-16 cursor-text items-center justify-between gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 shadow-hig-control transition-colors focus-within:border-hig-active"
+    >
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-[12px] font-medium text-hig-ink-tertiary">{label}</span>
+        <input
+          ref={inputRef}
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(uppercase ? e.target.value.toUpperCase() : e.target.value)}
+          onBlur={() => {
+            const trimmed = draft.trim();
+            if (trimmed && trimmed !== value) onCommit?.(trimmed);
+            else setDraft(value);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.currentTarget.blur();
+            }
+          }}
+          className="w-full bg-transparent font-mono text-[16px] font-bold text-hig-ink-primary outline-none hig-tabular"
+        />
+      </div>
+      <Pencil className="h-4 w-4 shrink-0 text-hig-ink-secondary" />
+    </label>
+  );
+}
+
+export function SystemView({
+  status,
+  config,
+  diag,
+  onRunDiagnostics,
+  onBackToLive,
+  onToggleSetting,
+  onSaveIdentity,
+  checking = false,
+}: SystemViewProps) {
+  const cartIp = config?.cart_robot_ip ?? "10.1.18.250";
+  const roborioHost = config?.roborio_host ?? "10.1.18.2";
+  const roborioOk = Boolean(diag?.roborio_reachable);
+  const pitOk = Boolean(status?.pit_connected);
+  const mediaConnected =
+    Boolean(diag?.adb_devices && diag.adb_devices.length > 0) ||
+    Boolean(status?.media_device?.connected);
+  const shuttleOk =
+    status?.shuttle_state === "synced" ||
+    status?.shuttle_state === "safe_to_pull" ||
+    Boolean(diag?.shuttle_mount);
+
+  const hardwareRows = [
+    {
+      name: "roboRIO",
+      sub: roborioHost,
+      icon: Cpu,
+      ok: roborioOk,
+      status: roborioOk ? "Reachable" : "Unreachable",
+    },
+    {
+      name: "Pit PC",
+      sub: "10.1.18.240 · 118PITPC",
+      icon: Server,
+      ok: pitOk,
+      status: pitOk ? "Online" : "Offline",
+    },
+    {
+      name: "Media tablet",
+      sub:
+        diag?.adb_devices && diag.adb_devices.length > 0
+          ? `${diag.adb_devices[0]} (ADB)`
+          : "No ADB device attached",
+      icon: Tablet,
+      ok: mediaConnected,
+      status: mediaConnected ? "Connected" : "Idle",
+    },
+    {
+      name: "USB shuttle",
+      sub: diag?.shuttle_mount
+        ? `${diag.shuttle_mount}${
+            status?.disk_shuttle_free_gb != null
+              ? ` · ${status.disk_shuttle_free_gb} GB free`
+              : ""
+          }`
+        : "Not mounted",
+      icon: HardDrive,
+      ok: shuttleOk,
+      status:
+        status?.shuttle_state === "synced"
+          ? "Synced"
+          : status?.shuttle_state === "syncing"
+            ? "Syncing"
+            : shuttleOk
+              ? "Mounted"
+              : "Missing",
+    },
+  ];
+
+  const healthyCount = hardwareRows.filter((r) => r.ok).length;
+  const freeGb = status?.disk_cart_free_gb ?? 394;
+  const totalGb = Math.max(1, status?.disk_cart_total_gb ?? 512);
+  const usedPct = Math.min(100, Math.max(4, Math.round(((totalGb - freeGb) / totalGb) * 100)));
+
+  const rules: { field: keyof CartConfig; name: string; desc: string }[] = [
+    {
+      field: "auto_pull_fms_logs",
+      name: "FMS match logs",
+      desc: "Pull verified .wpilog files automatically",
+    },
+    {
+      field: "auto_pull_non_fms_logs",
+      name: "Non-FMS logs",
+      desc: "Include pit tests and practice runs",
+    },
+    {
+      field: "auto_pull_hoot_logs",
+      name: "CTRE .hoot logs",
+      desc: "Pull Phoenix 6 CANivore telemetry",
+    },
+    {
+      field: "auto_pull_limelights",
+      name: "Limelight clips",
+      desc: "Pull front and back camera footage",
+    },
+    {
+      field: "auto_pull_media",
+      name: "Field video",
+      desc: "Pull video clips from connected tablet",
+    },
+    {
+      field: "audio_chimes",
+      name: "Completion chimes",
+      desc: "Play chime when safe to unplug",
+    },
+  ];
+
+  const activeRulesCount = config
+    ? rules.filter((r) => Boolean(config[r.field])).length
+    : 0;
+
+  return (
+    <div className="flex min-h-full w-full flex-col gap-5 p-6">
+      {/* Header Row */}
+      <div className="flex shrink-0 items-center justify-between gap-4">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary">
+            System &amp; settings
+          </h1>
+          <p className="text-[15px] text-hig-ink-secondary hig-tabular">
+            Opened from the top-right settings cog · Cart Hub {cartIp}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <PressableButton
+            onClick={onRunDiagnostics}
+            data-testid="system-run-check"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+          >
+            <RefreshCw
+              className={`h-[18px] w-[18px] text-hig-ink-secondary ${
+                checking ? "animate-spin" : ""
+              }`}
+            />
+            <span>Run check</span>
+          </PressableButton>
+
+          <PressableButton
+            onClick={onBackToLive}
+            data-testid="system-back-live"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-brand pl-[18px] pr-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+          >
+            <ArrowLeft className="h-[18px] w-[18px]" />
+            <span>Back to Live</span>
+          </PressableButton>
+        </div>
+      </div>
+
+      {/* Two-Column Split (520px Hardware / flex-1 Automation) */}
+      <div className="flex min-h-0 flex-1 items-stretch gap-6">
+        {/* Left Column: Hardware & Connections + Driver Station Portal */}
+        <div className="flex w-[42.2%] min-w-[440px] flex-col gap-5">
+          <section
+            aria-label="Hardware and connections"
+            className="flex min-h-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+          >
+            <div className="flex min-h-0 flex-1 flex-col gap-3">
+              <div className="flex shrink-0 items-center justify-between gap-2">
+                <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
+                  Hardware &amp; connections
+                </h2>
+                <span
+                  className={`inline-flex items-center rounded-full border px-3 py-[5px] font-mono text-[12px] font-bold hig-tabular ${
+                    healthyCount === hardwareRows.length
+                      ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                      : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                  }`}
+                >
+                  {healthyCount} of {hardwareRows.length} healthy
+                </span>
+              </div>
+
+              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+                {hardwareRows.map((row, idx) => {
+                  const Icon = row.icon;
+                  const isFault =
+                    !row.ok &&
+                    (row.status === "Missing" ||
+                      row.status === "Offline" ||
+                      row.status === "Unreachable");
+                  return (
+                    <div
+                      key={row.name}
+                      className={`flex min-h-[58px] flex-1 items-center justify-between gap-3 py-2 ${
+                        idx < hardwareRows.length - 1
+                          ? "border-b border-hig-sep-hairline"
+                          : ""
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-3.5">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-hig-badge border border-hig-sep-hairline bg-hig-surface-raised">
+                          <Icon className="h-5 w-5 text-hig-ink-secondary" />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <span className="text-[16px] font-semibold text-hig-ink-primary">
+                            {row.name}
+                          </span>
+                          <span className="truncate font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                            {row.sub}
+                          </span>
+                        </div>
+                      </div>
+
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-[5px] text-[13px] font-semibold ${
+                          row.ok
+                            ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                            : isFault
+                              ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
+                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                        }`}
+                      >
+                        {row.ok ? (
+                          <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
+                        ) : (
+                          <CircleAlert
+                            className={`h-3.5 w-3.5 ${
+                              isFault ? "text-hig-err" : "text-hig-ink-tertiary"
+                            }`}
+                          />
+                        )}
+                        <span>{row.status}</span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* NVMe Storage Bar */}
+            <div className="flex shrink-0 flex-col gap-2.5 border-t border-hig-sep-hairline pt-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[15px] font-semibold text-hig-ink-primary">
+                  Cart NVMe storage
+                </span>
+                <span className="font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
+                  {freeGb} / {totalGb} GB free
+                </span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-hig-inset">
+                <div
+                  className="h-full rounded-full bg-hig-brand"
+                  style={{ width: `${usedPct}%` }}
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* Driver Station Portal Card (concentric 24px / 12px) */}
+          <section
+            aria-label="Driver Station portal"
+            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+          >
+            <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
+              <h2 className="text-[17px] font-semibold text-hig-ink-primary">
+                Driver Station portal
+              </h2>
+              <span className="font-mono text-[13px] font-semibold text-hig-active-text hig-tabular">
+                {cartIp}:8080/ds
+              </span>
+            </div>
+
+            <a
+              href="/ds"
+              data-testid="open-ds-downloads"
+              className="hig-pressable hig-hover-surface flex h-[52px] w-full items-center justify-between rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-5 shadow-hig-control"
+            >
+              <span className="flex items-center gap-2.5 text-[16px] font-semibold text-hig-ink-primary">
+                <Download className="h-5 w-5 text-hig-ink-secondary" />
+                <span>Open DS downloads</span>
+              </span>
+              <ChevronRight className="h-5 w-5 text-hig-ink-tertiary" />
+            </a>
+          </section>
+        </div>
+
+        {/* Right Column: Auto-Ingest Rules + Cart Identity Config */}
+        <section
+          aria-label="Auto-ingest rules and cart identity"
+          className="flex min-w-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+        >
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
+                Auto-ingest rules
+              </h2>
+              <span className="inline-flex items-center rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-[5px] font-mono text-[13px] font-semibold text-hig-ok-text hig-tabular">
+                {activeRulesCount} of {rules.length} active
+              </span>
+            </div>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              {rules.map((r, idx) => (
+                <AccessibleSwitch
+                  key={r.field}
+                  label={r.name}
+                  description={r.desc}
+                  checked={Boolean(config?.[r.field])}
+                  testId={`toggle-${r.field}`}
+                  showDivider={idx < rules.length - 1}
+                  onToggle={() => {
+                    if (config) onToggleSetting(r.field, !Boolean(config[r.field]));
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+
+          {config && (
+            <div className="grid shrink-0 grid-cols-3 gap-3 border-t border-hig-sep-hairline pt-4">
+              <IdentityConfigTile
+                label="Team number"
+                value={String(config.team_number)}
+                readOnly
+                testId="config-team-number"
+              />
+              <IdentityConfigTile
+                label="Default event"
+                value={config.default_event_code}
+                uppercase
+                testId="config-default-event"
+                onCommit={(v) =>
+                  onSaveIdentity(config.team_number, v || "TXMAN", config.roborio_host)
+                }
+              />
+              <IdentityConfigTile
+                label="roboRIO host"
+                value={config.roborio_host}
+                testId="config-roborio-host"
+                onCommit={(v) =>
+                  onSaveIdentity(
+                    config.team_number,
+                    config.default_event_code,
+                    v || "10.1.18.2"
+                  )
+                }
+              />
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
