@@ -20,7 +20,7 @@ const USB_SPECS: {
     state: "ready",
     role: "DEFAULT / READY",
     roleClass: "text-hig-ok-text",
-    cue: "Green · check · solid",
+    cue: "White · check · solid",
     title: "Ready to pull",
     desc: "All matches mirrored. Tap icon to cleanly unmount USB shuttle.",
   },
@@ -28,7 +28,7 @@ const USB_SPECS: {
     state: "syncing",
     role: "ACTIVE",
     roleClass: "text-hig-active-text",
-    cue: "Blue · count · bar",
+    cue: "White · count · bar",
     title: "Syncing files",
     desc: "Badge shows files left; micro-bar tracks live transfer.",
   },
@@ -60,7 +60,7 @@ const USB_SPECS: {
 
 export function IconStatesPreview() {
   return (
-    <div className="flex h-screen w-screen flex-col gap-5 overflow-hidden bg-hig-canvas p-7 text-hig-ink-primary">
+    <div className="flex h-screen w-screen flex-col gap-5 overflow-hidden stars p-7 text-hig-ink-primary">
       {/* Header */}
       <div className="flex items-end justify-between gap-4">
         <div className="flex flex-col gap-1">
@@ -82,7 +82,7 @@ export function IconStatesPreview() {
           <span className="rounded-full border border-hig-active-border bg-hig-active-surface px-2.5 py-1.5 font-mono text-[11px] font-semibold text-hig-active-text">
             Active
           </span>
-          <span className="rounded-full border border-dashed border-hig-sep-subtle bg-hig-inset px-2.5 py-1.5 font-mono text-[11px] font-semibold text-hig-ink-tertiary">
+          <span className="rounded-full bg-hig-inset px-2.5 py-1.5 font-mono text-[11px] font-semibold text-hig-ink-tertiary">
             Disabled (dashed)
           </span>
           <span className="rounded-full border border-hig-err-border bg-hig-err-surface px-2.5 py-1.5 font-mono text-[11px] font-semibold text-hig-err-text">
@@ -92,7 +92,7 @@ export function IconStatesPreview() {
       </div>
 
       {/* USB Shuttle 5-State Spec Card */}
-      <section className="flex flex-col gap-3 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card">
+      <section className="flex flex-col gap-3 rounded-hig-card border border-hig-sep-hairline hig-glass p-3">
         <div className="flex items-center justify-between px-2 pt-1.5 pb-0.5">
           <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-hig-ink-primary">
             USB shuttle icon states (domain vector · replaces 420px column)
@@ -129,7 +129,7 @@ export function IconStatesPreview() {
       {/* Bottom Split */}
       <div className="flex min-h-0 flex-1 gap-6">
         {/* Left: Secondary top-bar abstractions */}
-        <section className="flex w-[636px] shrink-0 flex-col gap-3 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-5 shadow-hig-card">
+        <section className="flex w-[636px] shrink-0 flex-col gap-3 rounded-hig-card border border-hig-sep-hairline hig-glass p-5">
           <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-hig-ink-primary">
             Secondary top-bar abstractions
           </h2>
@@ -186,7 +186,7 @@ export function IconStatesPreview() {
         </section>
 
         {/* Right: On-tap feedback overlays */}
-        <section className="flex min-w-0 flex-1 flex-col gap-3.5 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-5 shadow-hig-card">
+        <section className="flex min-w-0 flex-1 flex-col gap-3.5 rounded-hig-card border border-hig-sep-hairline hig-glass p-5">
           <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-hig-ink-primary">
             On-tap feedback (zero permanent clutter)
           </h2>

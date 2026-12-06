@@ -1,71 +1,149 @@
 @import "tailwindcss";
 
+/*
+ * Robonauts 118 "High-Contrast Starfield" theme.
+ * Black / white / gray carry the interface; gold is a rare SOLID accent;
+ * red/blue mean alliance only (red-text doubles as warning/error).
+ * Every text/background pair meets WCAG AA.
+ * Shared verbatim with pit-agent/dashboard/src/index.css — keep them in sync.
+ */
 :root {
-  /* Extracted directly from design/cart-screen.pen ($hig-* tokens) */
-  --hig-bg-canvas: #0a0b0e;
-  --hig-bg-topbar: #111318;
-  --hig-bg-surface: #16181f;
-  --hig-bg-surface-raised: #1f222b;
-  --hig-bg-control: #282c37;
-  --hig-bg-inset: #0e1015;
-  --hig-bg-scrim: rgba(10, 11, 14, 0.78);
+  /* ---- Spec tokens (§1) ---- */
+  --ink: #0a0a0a;
+  --raised: #262626;
+  --border: #333333;
+  --divider: #262626;
+  --text-hi: #ffffff;
+  --text: #f5f5f5;
+  --text-2: #d4d4d4;
+  --muted: #a3a3a3;
+  --subtle: #8a8a8a; /* never darker for text */
+  --disabled-bg: #1a1a1a;
+  --disabled-fg: #6b6b6b;
 
-  --hig-sep-hairline: #ffffff14;
-  --hig-sep-subtle: #ffffff1f;
-  --hig-sep-strong: #ffffff38;
+  --glass: rgba(28, 28, 28, 0.42);
+  --glass-dense: rgba(28, 28, 28, 0.55); /* cards heavy with --subtle text */
+  --glass-edge: rgba(255, 255, 255, 0.09);
+  --glass-tile: rgba(255, 255, 255, 0.05);
+  --glass-head: rgba(10, 10, 10, 0.45);
 
-  --hig-ink-primary: #f5f6f8;
-  --hig-ink-secondary: #a6adba;
-  --hig-ink-tertiary: #788090;
-  --hig-ink-disabled: #586070;
-  --hig-ink-inverse: #0a0b0e;
+  --gold: #d4a017; /* SOLID fill only, always with --ink bold text */
 
-  --hig-brand: #f5f6f8;
-  --hig-brand-surface: #ffffff1a;
+  --red: #c8102e; /* fill only; white text */
+  --blue: #0033a0; /* fill only; white text — never text or thin lines */
+  --green: #1fa34a; /* status cap only: safe */
+  --red-text: #ff5a6e; /* red text/icons on dark; warnings/errors */
+  --blue-text: #5b9bff;
 
-  --hig-active: #38bdf8;
-  --hig-active-surface: #0d243a;
-  --hig-active-surface-hi: #123250;
-  --hig-active-border: #38bdf870;
-  --hig-active-text: #93dcfd;
+  --track: #2a2a2a;
 
-  --hig-ok: #30d158;
-  --hig-ok-deep: #24b348;
-  --hig-ok-surface: #0e2918;
-  --hig-ok-border: #30d15870;
-  --hig-ok-text: #7ce89a;
-  --hig-ok-ink: #051a0b;
+  --font-display: "Space Grotesk", "Inter", -apple-system, "Segoe UI", sans-serif;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --hig-warn: #ff9f0a;
-  --hig-warn-surface: #2e1e08;
-  --hig-warn-border: #ff9f0a75;
-  --hig-warn-text: #ffd17a;
+  /* ---- Semantic --hig-* layer consumed by components, mapped onto the spec ---- */
+  --hig-bg-canvas: var(--ink);
+  --hig-bg-topbar: var(--glass-head);
+  --hig-bg-surface: var(--glass);
+  --hig-bg-surface-raised: var(--raised);
+  --hig-bg-control: var(--border); /* badges/chips sitting on --raised controls */
+  --hig-bg-inset: var(--glass-tile);
+  --hig-bg-scrim: rgba(10, 10, 10, 0.8);
 
-  --hig-err: #ff453a;
-  --hig-err-surface: #301114;
-  --hig-err-border: #ff453a75;
-  --hig-err-text: #ff9e98;
+  --hig-sep-hairline: var(--glass-edge);
+  --hig-sep-subtle: var(--border);
+  --hig-sep-strong: rgba(255, 255, 255, 0.22);
 
-  --hig-font-ui: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --hig-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --hig-ink-primary: var(--text);
+  --hig-ink-secondary: var(--text-2);
+  --hig-ink-tertiary: var(--subtle);
+  --hig-ink-disabled: var(--disabled-fg);
+  --hig-ink-inverse: var(--ink);
 
-  --hig-r-card: 24px;
-  --hig-r-well: 16px;
+  --hig-brand: var(--text);
+  --hig-brand-surface: var(--glass-tile);
+
+  /* In progress: white, built from weight not hue */
+  --hig-active: var(--text-hi);
+  --hig-active-surface: var(--glass-tile);
+  --hig-active-surface-hi: var(--glass-tile);
+  --hig-active-border: var(--glass-edge);
+  --hig-active-text: var(--text-2);
+
+  /* Complete / verified: white; the big "safe" verdict is the gold highlight */
+  --hig-ok: var(--text-hi);
+  --hig-ok-deep: var(--text);
+  --hig-ok-surface: var(--glass-tile);
+  --hig-ok-border: var(--glass-edge);
+  --hig-ok-text: var(--text);
+  --hig-ok-ink: var(--ink);
+
+  /* Warning & error: --red-text on dark, solid --red when filled */
+  --hig-warn: var(--red-text);
+  --hig-warn-surface: var(--glass-tile);
+  --hig-warn-border: var(--glass-edge);
+  --hig-warn-text: var(--red-text);
+
+  --hig-err: var(--red-text);
+  --hig-err-surface: var(--glass-tile);
+  --hig-err-border: var(--glass-edge);
+  --hig-err-text: var(--red-text);
+
+  --hig-alert: var(--red);
+
+  --hig-font-ui: var(--font-ui);
+  --hig-font-mono: var(--font-code);
+
+  /* Shape (§6): cards 16, tiles 12, controls 10, pills 999 */
+  --hig-r-card: 16px;
+  --hig-r-well: 14px;
   --hig-r-tile: 12px;
-  --hig-r-control: 12px;
-  --hig-r-badge: 10px;
+  --hig-r-control: 10px;
+  --hig-r-badge: 999px;
   --hig-r-sm: 8px;
   --hig-r-pill: 999px;
 
-  --hig-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.22), 0 12px 28px rgba(0, 0, 0, 0.25);
-  --hig-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.22), 0 4px 10px rgba(0, 0, 0, 0.16);
-  --hig-shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.45), 0 24px 56px rgba(0, 0, 0, 0.45);
+  /* No drop shadows, glows or gradient washes */
+  --hig-shadow-card: none;
+  --hig-shadow-control: none;
+  --hig-shadow-overlay: none;
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Legacy aliases kept for older modal components */
+  --bg-canvas: var(--hig-bg-canvas);
+  --bg-surface: var(--hig-bg-surface);
+  --bg-surface-alt: var(--hig-bg-surface-raised);
+  --bg-surface-hover: var(--hig-bg-control);
+  --bg-inset: var(--hig-bg-inset);
+  --bg-scrim: var(--hig-bg-scrim);
+  --border-subtle: var(--hig-sep-hairline);
+  --border-strong: var(--hig-sep-subtle);
+  --text-primary: var(--hig-ink-primary);
+  --text-secondary: var(--hig-ink-secondary);
+  --text-muted: var(--hig-ink-tertiary);
+  --text-inverse: var(--hig-ink-inverse);
+  --accent-brand: var(--hig-brand);
 }
 
 @theme inline {
+  /* Spec tokens as utilities: bg-gold, text-red-text, bg-raised … */
+  --color-ink: var(--ink);
+  --color-raised: var(--raised);
+  --color-gold: var(--gold);
+  --color-red: var(--red);
+  --color-blue: var(--blue);
+  --color-red-text: var(--red-text);
+  --color-blue-text: var(--blue-text);
+  --color-track: var(--track);
+  --color-text-hi: var(--text-hi);
+  --color-muted: var(--muted);
+  --color-subtle: var(--subtle);
+  --color-disabled-bg: var(--disabled-bg);
+  --color-disabled-fg: var(--disabled-fg);
+
   --color-hig-canvas: var(--hig-bg-canvas);
   --color-hig-topbar: var(--hig-bg-topbar);
   --color-hig-surface: var(--hig-bg-surface);
@@ -110,8 +188,26 @@
   --color-hig-err-border: var(--hig-err-border);
   --color-hig-err-text: var(--hig-err-text);
 
-  --font-sans: var(--hig-font-ui);
-  --font-mono: var(--hig-font-mono);
+  --color-hig-alert: var(--hig-alert);
+
+  /* Backward-compatible Tailwind aliases */
+  --color-canvas: var(--hig-bg-canvas);
+  --color-surface: var(--hig-bg-surface);
+  --color-surface-alt: var(--hig-bg-surface-raised);
+  --color-surface-hover: var(--hig-bg-control);
+  --color-inset: var(--hig-bg-inset);
+  --color-scrim: var(--hig-bg-scrim);
+  --color-border-subtle: var(--hig-sep-hairline);
+  --color-border-strong: var(--hig-sep-subtle);
+  --color-ink-primary: var(--hig-ink-primary);
+  --color-ink-secondary: var(--hig-ink-secondary);
+  --color-ink-muted: var(--hig-ink-tertiary);
+  --color-ink-inverse: var(--hig-ink-inverse);
+  --color-brand: var(--hig-brand);
+
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-code);
+  --font-display: var(--font-display);
 
   --radius-hig-card: var(--hig-r-card);
   --radius-hig-well: var(--hig-r-well);
@@ -134,33 +230,186 @@
     width: 100%;
     margin: 0;
     padding: 0;
-    font-family: var(--hig-font-ui);
+    font-family: var(--font-ui);
+    font-size: 15px;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
-    background-color: var(--hig-bg-canvas);
-    color: var(--hig-ink-primary);
+    background-color: var(--ink);
+    color: var(--text);
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    font-weight: 700;
+    color: var(--text-hi);
   }
 }
 
+/* ---- Starfield (§3) — apply once, to the page root ---- */
+.stars {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--ink);
+}
+
+/* Parallax: two star layers drift upward at different speeds (near = faster) */
+.stars::before,
+.stars::after {
+  content: "";
+  position: fixed;
+  top: -40px; /* overscan for the mouse parallax */
+  left: -40px; /* side overscan for the mouse parallax */
+  right: -40px;
+  bottom: calc(-1 * var(--tile-h)); /* one tile of overscan so the loop is seamless */
+  z-index: -1;
+  pointer-events: none;
+  background-repeat: repeat;
+  background-size: var(--tile-w) var(--tile-h);
+  will-change: transform, translate;
+  /* --star-px / --star-py (-1..1) follow the mouse; set in main.tsx */
+  transition: translate 600ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Tiles are larger than the screen and differ in size, so repeats never line up into columns */
+.stars::before {
+  --tile-w: 1720px;
+  --tile-h: 1180px;
+  background-image: url("./assets/stars-far.svg");
+  translate: calc(var(--star-px, 0) * 14px) calc(var(--star-py, 0) * 10px);
+  animation: star-drift 568s linear infinite; /* ~2.1px/s */
+}
+
+.stars::after {
+  --tile-w: 1560px;
+  --tile-h: 1060px;
+  background-image: url("./assets/stars-near.svg");
+  background-position: 170px 90px;
+  translate: calc(var(--star-px, 0) * 36px) calc(var(--star-py, 0) * 26px);
+  animation: star-drift 233s linear infinite; /* ~4.5px/s */
+}
+
+@keyframes star-drift {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, calc(-1 * var(--tile-h)), 0);
+  }
+}
+
+/* Sky events (spawned by src/sky.ts): satellites and shooting stars, behind the UI */
+.sky-satellite,
+.sky-meteor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: -1;
+  pointer-events: none;
+  will-change: transform, opacity;
+  opacity: 0;
+}
+
+.sky-satellite {
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background-color: #ffffff;
+}
+
+.sky-meteor {
+  height: 1.5px;
+  border-radius: 999px;
+  transform-origin: 100% 50%;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.55) 60%, #ffffff);
+}
+
+/* Bright head */
+.sky-meteor::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  translate: 0 -50%;
+  border-radius: 999px;
+  background-color: #ffffff;
+}
+
+/* Four-point burnout twinkle */
+.sky-twinkle,
+.sky-satellite,
+.sky-meteor {
+  position: fixed;
+}
+
+.sky-twinkle {
+  top: 0;
+  left: 0;
+  z-index: -1;
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath fill='%23fff' d='M9 0Q10.4 7.6 18 9Q10.4 10.4 9 18Q7.6 10.4 0 9Q7.6 7.6 9 0Z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* ---- Glass surfaces (§4) ---- */
+.hig-glass {
+  background-color: var(--glass);
+  -webkit-backdrop-filter: blur(2.5px);
+  backdrop-filter: blur(2.5px);
+}
+
+.hig-glass-dense {
+  background-color: var(--glass-dense);
+  -webkit-backdrop-filter: blur(2.5px);
+  backdrop-filter: blur(2.5px);
+}
+
+.hig-header {
+  background-color: var(--glass-head);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  border-bottom: 1px solid var(--divider);
+}
+
+/* Team 118 wordmark: Nasalization lettering pre-outlined to SVG (no font file shipped) */
+.hig-team-mark {
+  display: block;
+  background: url("./assets/team-118-mark.svg") center / contain no-repeat;
+}
+
+/* ---- Eyebrow labels (§6) ---- */
+.hig-eyebrow {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--subtle);
+}
+
+/* ---- Verdict planes ---- */
+/* The single "now / safe" highlight: solid gold, ink text */
 .hig-verdict-ok {
-  background: linear-gradient(180deg, var(--hig-ok) 0%, var(--hig-ok-deep) 100%);
-  color: var(--hig-ok-ink);
-  box-shadow: var(--hig-shadow-control);
+  background-color: var(--gold);
+  color: var(--ink);
 }
 
-.hig-verdict-active {
-  background: linear-gradient(180deg, var(--hig-active-surface-hi) 0%, var(--hig-active-surface) 100%);
-  border: 1px solid var(--hig-active-border);
+/* Secondary "done" highlight (e.g. tablets ready): solid white, ink text */
+.hig-verdict-done {
+  background-color: var(--text);
+  color: var(--ink);
 }
 
-.hig-verdict-warn {
-  background: linear-gradient(180deg, rgba(255, 159, 10, 0.24) 0%, var(--hig-warn-surface) 100%);
-  border: 1px solid var(--hig-warn-border);
-}
-
+.hig-verdict-active,
+.hig-verdict-warn,
 .hig-verdict-err {
-  background: linear-gradient(180deg, rgba(255, 69, 58, 0.24) 0%, var(--hig-err-surface) 100%);
-  border: 1px solid var(--hig-err-border);
+  background-color: var(--glass-tile);
 }
 
 .hig-tabular {
@@ -168,20 +417,202 @@
   font-feature-settings: "tnum" 1;
 }
 
+/* ---- Buttons (§5) ---- */
+.hig-btn-primary {
+  background-color: var(--gold);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.hig-btn-secondary {
+  background-color: var(--text);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.hig-btn-tertiary {
+  background-color: var(--raised);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Gold top caps on foreground grey controls and tiles (not the glass backers) */
+.bg-hig-surface-raised:not(.rounded-full):not(.rounded-hig-badge),
+.hig-verdict-active,
+.hig-verdict-warn,
+.hig-verdict-err,
+.bg-hig-inset:not(.overflow-y-auto):not(.rounded-hig-well):not(.rounded-full):not(.rounded-hig-badge):not(.rounded-hig-sm) {
+  &:not(button, a, input, select, label, textarea) {
+    box-shadow: inset 0 3px 0 var(--gold);
+  }
+}
+
+/* Red left cap: active match control */
+.hig-cap-red {
+  box-shadow: inset 6px 0 0 var(--red);
+}
+
+/* Status lamps: at-a-glance unplug state inside status chips.
+   safe = steady green, hold = pulsing red, error = steady red. Ink ring keeps them crisp on gold/white. */
+.hig-lamp {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 2px solid var(--ink);
+  background-color: var(--red);
+}
+
+.hig-lamp-lg {
+  width: 16px;
+  height: 16px;
+}
+
+.hig-lamp[data-state="safe"] {
+  background-color: var(--green);
+}
+
+.hig-lamp[data-state="hold"] {
+  animation: lamp-pulse 1.1s ease-in-out infinite alternate;
+}
+
+@keyframes lamp-pulse {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.3;
+  }
+}
+
+/* ---- Dropdown (select) ---- */
+.hig-select {
+  cursor: pointer;
+  outline: none;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.hig-select:hover {
+  background-color: #2e2e2e;
+}
+
+.hig-select:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.hig-select-chevron {
+  transition: rotate 200ms var(--ease-out);
+}
+
+/* Fallback list colours where the picker can't be styled */
+.hig-select option {
+  background-color: #161616;
+  color: var(--text);
+}
+
+/* Customizable select (Chromium): styled picker that matches the glass UI */
+@supports (appearance: base-select) {
+  .hig-select,
+  .hig-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .hig-select {
+    display: flex;
+    align-items: center;
+    border: none;
+  }
+
+  .hig-select::picker-icon {
+    display: none; /* the lucide chevron is used instead */
+  }
+
+  .hig-select:open {
+    background-color: #2e2e2e;
+  }
+
+  .hig-select:open + .hig-select-chevron {
+    rotate: 180deg;
+  }
+
+  .hig-select::picker(select) {
+    min-width: anchor-size(width);
+    margin-top: 8px;
+    padding: 6px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 14px;
+    background-color: rgba(22, 22, 22, 0.96);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    color: var(--text);
+    opacity: 1;
+    translate: 0 0;
+    transition:
+      opacity 160ms var(--ease-out),
+      translate 200ms var(--ease-out),
+      overlay 200ms allow-discrete,
+      display 200ms allow-discrete;
+  }
+
+  .hig-select:open::picker(select) {
+    @starting-style {
+      opacity: 0;
+      translate: 0 -6px;
+    }
+  }
+
+  .hig-select option {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: 10px;
+    background-color: transparent;
+    color: var(--text-2);
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  }
+
+  .hig-select option + option {
+    margin-top: 2px;
+  }
+
+  .hig-select option:hover,
+  .hig-select option:focus-visible {
+    background-color: var(--raised);
+    color: var(--text-hi);
+    outline: none;
+  }
+
+  .hig-select option:checked {
+    background-color: var(--text);
+    color: var(--ink);
+  }
+
+  .hig-select option::checkmark {
+    display: none;
+  }
+}
+
+/* Instant touch feedback (hover only on fine pointers) */
 .hig-pressable {
   transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 140ms var(--ease-out);
   will-change: transform;
 }
 
 .hig-pressable:focus-visible {
-  outline: 2px solid var(--hig-active);
+  outline: 2px solid var(--text);
   outline-offset: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .hig-hover-surface:hover:not(:disabled) {
-    background-color: var(--hig-bg-control);
-    border-color: var(--hig-sep-strong);
+    background-color: var(--border);
   }
 
   .hig-hover-row:hover {
@@ -189,7 +620,31 @@
   }
 }
 
+/* ---- Modal / popover ---- */
+.hig-modal-backdrop {
+  background-color: var(--hig-bg-scrim);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  transition: opacity 200ms var(--ease-out);
+}
+
+.hig-modal-sheet {
+  background-color: rgba(24, 24, 24, 0.82);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  transform-origin: center center;
+  transition: transform 240ms var(--ease-out), opacity 180ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+}
+
 .hig-popover-top-right {
+  /* USB shuttle popup: near-opaque so it reads over busy content */
+  background-color: rgba(22, 22, 22, 0.94);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
   transform-origin: top right;
   transition: transform 200ms var(--ease-out), opacity 160ms var(--ease-out);
   @starting-style {
@@ -199,7 +654,23 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .hig-select-chevron,
+  .hig-select::picker(select) {
+    transition: none;
+  }
+
+  .hig-lamp[data-state="hold"] {
+    animation: none;
+  }
+
+  .stars::before,
+  .stars::after {
+    animation: none;
+  }
+
   .hig-pressable,
+  .hig-modal-backdrop,
+  .hig-modal-sheet,
   .hig-popover-top-right {
     transition-duration: 120ms !important;
     transition-property: opacity !important;
@@ -207,11 +678,27 @@
   }
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  .hig-glass,
+  .hig-glass-dense,
+  .hig-header,
+  .hig-modal-sheet {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: #161616;
+  }
+
+  .hig-modal-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: rgba(10, 10, 10, 0.94);
+  }
+}
+
 @media (prefers-contrast: more) {
   :root {
-    --hig-sep-hairline: #ffffff38;
-    --hig-sep-subtle: #ffffff52;
-    --hig-sep-strong: #ffffff80;
-    --hig-ink-tertiary: #a6adba;
+    --glass: rgba(28, 28, 28, 0.7);
+    --glass-edge: rgba(255, 255, 255, 0.22);
+    --hig-ink-tertiary: var(--muted);
   }
 }
