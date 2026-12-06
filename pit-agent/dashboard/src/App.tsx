@@ -396,7 +396,7 @@ export function App() {
   const slideOffsetPx = reducedMotion ? 0 : (tabIndex - springTabIndex) * 28;
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-hig-canvas text-hig-ink-primary">
+    <div className="stars flex h-screen w-screen flex-col overflow-hidden text-hig-ink-primary">
       <PitTopNavBar
         activeTab={tab}
         onSelectTab={(next) => {
@@ -474,7 +474,7 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className="hig-popover-top-right fixed right-6 bottom-6 z-40 rounded-hig-control border border-hig-active-border bg-hig-active-surface px-4 py-3 text-[14px] font-semibold text-hig-active-text shadow-hig-overlay"
+          className="hig-popover-top-right fixed right-6 bottom-6 z-40 rounded-hig-control border border-hig-active-border bg-hig-active-surface px-4 py-3 text-[14px] font-semibold text-hig-active-text"
         >
           {toast}
         </div>

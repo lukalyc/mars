@@ -40,7 +40,7 @@ export function PitCartLinkButton({
     { frame: string; icon: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
   > = {
     online: {
-      frame: "border-[1.5px] border-hig-ok-border bg-hig-surface-raised shadow-hig-control",
+      frame: "border border-hig-ok-border bg-hig-surface-raised",
       icon: "text-hig-ok",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -48,7 +48,7 @@ export function PitCartLinkButton({
       label: "Cart Ethernet link online",
     },
     syncing: {
-      frame: "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control",
+      frame: "border border-hig-active-border bg-hig-active-surface",
       icon: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
@@ -56,15 +56,15 @@ export function PitCartLinkButton({
       label: `Cart Ethernet syncing ${count} bundles`,
     },
     waiting: {
-      frame: "border-[1.5px] border-hig-warn-border bg-hig-warn-surface shadow-hig-control",
+      frame: "border border-hig-warn-border bg-hig-warn-surface",
       icon: "text-hig-warn",
-      badgeBg: "bg-hig-warn",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-inverse",
       badge: <Timer className="h-[11px] w-[11px]" strokeWidth={2.8} />,
       label: "Waiting for Cart Ethernet connection",
     },
     disabled: {
-      frame: "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+      frame: " bg-hig-inset",
       icon: "text-hig-ink-disabled",
       badgeBg: "bg-hig-control",
       badgeInk: "text-hig-ink-tertiary",
@@ -121,7 +121,7 @@ export function PitShuttleButton({
     { frame: string; glyph: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
   > = {
     safe_to_remove: {
-      frame: "border-[1.5px] border-hig-ok-border bg-hig-ok-surface shadow-hig-control",
+      frame: "border border-hig-ok-border bg-hig-ok-surface",
       glyph: "text-hig-ok",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -129,7 +129,7 @@ export function PitShuttleButton({
       label: "USB shuttle safe to remove",
     },
     syncing: {
-      frame: "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control",
+      frame: "border border-hig-active-border bg-hig-active-surface",
       glyph: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
@@ -137,15 +137,15 @@ export function PitShuttleButton({
       label: `Copying ${remainingCount} bundles from USB shuttle`,
     },
     missing: {
-      frame: "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control",
+      frame: "border border-hig-err-border bg-hig-err-surface",
       glyph: "text-hig-err",
-      badgeBg: "bg-hig-err",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-primary",
       badge: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "Shuttle SSD fault or missing",
     },
     disabled: {
-      frame: "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+      frame: " bg-hig-inset",
       glyph: "text-hig-ink-disabled opacity-65",
       badgeBg: "bg-hig-control",
       badgeInk: "text-hig-ink-tertiary",
@@ -204,7 +204,7 @@ export function PitFfmpegButton({
     { frame: string; icon: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
   > = {
     ready: {
-      frame: "border-[1.5px] border-hig-ok-border bg-hig-surface-raised shadow-hig-control",
+      frame: "border border-hig-ok-border bg-hig-surface-raised",
       icon: "text-hig-ok",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -212,7 +212,7 @@ export function PitFfmpegButton({
       label: "FFmpeg transcoder ready",
     },
     transcoding: {
-      frame: "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control",
+      frame: "border border-hig-active-border bg-hig-active-surface",
       icon: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
@@ -220,15 +220,15 @@ export function PitFfmpegButton({
       label: `FFmpeg converting (${queuedCount} queued)`,
     },
     missing: {
-      frame: "border-[1.5px] border-hig-warn-border bg-hig-warn-surface shadow-hig-control",
+      frame: "border border-hig-warn-border bg-hig-warn-surface",
       icon: "text-hig-warn",
-      badgeBg: "bg-hig-warn",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-inverse",
       badge: <AlertTriangle className="h-[11px] w-[11px]" strokeWidth={2.8} />,
       label: "FFmpeg binary not installed",
     },
     disabled: {
-      frame: "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+      frame: " bg-hig-inset",
       icon: "text-hig-ink-disabled",
       badgeBg: "bg-hig-control",
       badgeInk: "text-hig-ink-tertiary",
@@ -285,7 +285,7 @@ export function PitDriveSyncButton({
     { frame: string; icon: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
   > = {
     synced: {
-      frame: "border-[1.5px] border-hig-ok-border bg-hig-surface-raised shadow-hig-control",
+      frame: "border border-hig-ok-border bg-hig-surface-raised",
       icon: "text-hig-ok",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -293,7 +293,7 @@ export function PitDriveSyncButton({
       label: "Google Shared Drive synced",
     },
     uploading: {
-      frame: "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control",
+      frame: "border border-hig-active-border bg-hig-active-surface",
       icon: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
@@ -301,15 +301,15 @@ export function PitDriveSyncButton({
       label: `Uploading to Google Shared Drive (${pendingCount} pending)`,
     },
     attention: {
-      frame: "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control",
+      frame: "border border-hig-err-border bg-hig-err-surface",
       icon: "text-hig-err",
-      badgeBg: "bg-hig-err",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-primary",
       badge: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "Google Drive upload fault",
     },
     disabled: {
-      frame: "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+      frame: " bg-hig-inset",
       icon: "text-hig-ink-disabled",
       badgeBg: "bg-hig-control",
       badgeInk: "text-hig-ink-tertiary",
@@ -609,7 +609,7 @@ export function PitFeedbackOverlay({
       <div
         role="status"
         aria-live="polite"
-        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-ok-border bg-hig-ok-surface px-4 py-3.5 shadow-hig-overlay"
+        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-ok-border bg-hig-ok-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
           <PitShuttleButton state="safe_to_remove" />
@@ -637,7 +637,7 @@ export function PitFeedbackOverlay({
       <div
         role="status"
         aria-live="polite"
-        className="hig-popover-top-right flex w-full flex-col gap-3 rounded-hig-tile border-[1.5px] border-hig-active-border bg-hig-active-surface px-4 py-3.5 shadow-hig-overlay"
+        className="hig-popover-top-right flex w-full flex-col gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5"
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3.5">
@@ -668,7 +668,7 @@ export function PitFeedbackOverlay({
   return (
     <div
       role="alert"
-      className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-err-border bg-hig-err-surface px-4 py-3.5 shadow-hig-overlay"
+      className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5"
     >
       <div className="flex min-w-0 items-center gap-3.5">
         <PitDriveSyncButton state="attention" />

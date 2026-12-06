@@ -372,7 +372,7 @@ export function App() {
     : (tabIndex(tab) - activeTabProgress) * 28;
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-hig-canvas text-hig-ink-primary">
+    <div className="stars flex h-screen w-screen flex-col overflow-hidden text-hig-ink-primary">
       <TopNavBar
         activeTab={tab}
         onSelectTab={handleSelectTab}
@@ -530,10 +530,10 @@ export function App() {
             if (e.target === e.currentTarget) setSelectedBundleDetail(null);
           }}
         >
-          <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-2xl flex-col rounded-hig-card border border-hig-sep-subtle bg-hig-surface p-6 text-left shadow-hig-overlay">
+          <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-2xl flex-col rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
             <div className="mb-4 flex items-center justify-between gap-3">
               <div>
-                <h3 className="text-[22px] font-extrabold tracking-[-0.02em] text-hig-ink-primary hig-tabular">
+                <h3 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary hig-tabular">
                   {selectedBundleDetail.display_name} · {selectedBundleDetail.event_code}
                 </h3>
                 <div className="font-mono text-[13px] text-hig-ink-tertiary">
@@ -543,7 +543,7 @@ export function App() {
               <PressableButton
                 onClick={() => setSelectedBundleDetail(null)}
                 aria-label="Close bundle details"
-                className="flex h-12 w-12 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
+                className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
               >
                 <X className="h-5 w-5" />
               </PressableButton>
@@ -553,7 +553,7 @@ export function App() {
               {selectedBundleDetail.files.map((f) => (
                 <div
                   key={f.relative_path}
-                  className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline bg-hig-surface px-4 py-3"
+                  className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline hig-glass px-4 py-3"
                 >
                   <div className="min-w-0">
                     <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
@@ -573,13 +573,13 @@ export function App() {
             <div className="mt-5 flex justify-end gap-3">
               <PressableButton
                 onClick={() => setReassignBundle(selectedBundleDetail)}
-                className="flex h-[52px] items-center justify-center rounded-hig-control border border-hig-warn-border bg-hig-warn-surface px-5 text-[15px] font-bold text-hig-warn-text"
+                className="flex h-[52px] items-center justify-center rounded-hig-control hig-btn-tertiary px-5 text-[15px] hig-hover-surface"
               >
                 Change match label
               </PressableButton>
               <PressableButton
                 onClick={() => setSelectedBundleDetail(null)}
-                className="flex h-[52px] items-center justify-center rounded-hig-control bg-hig-brand px-6 text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+                className="flex h-[52px] items-center justify-center rounded-hig-control hig-btn-primary px-6 text-[15px]"
               >
                 Done
               </PressableButton>

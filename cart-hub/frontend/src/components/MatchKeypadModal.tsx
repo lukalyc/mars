@@ -54,7 +54,7 @@ export function MatchKeypadModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="hig-modal-sheet w-full max-w-lg rounded-hig-card border border-hig-sep-subtle bg-hig-surface p-6 text-left shadow-hig-overlay">
+      <div className="hig-modal-sheet w-full max-w-lg rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
         <div className="mb-5 flex items-center justify-between gap-3">
           <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">
             {title}
@@ -62,7 +62,7 @@ export function MatchKeypadModal({
           <PressableButton
             onClick={onClose}
             aria-label="Close match keypad"
-            className="flex h-12 w-12 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
+            className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
           >
             <X className="h-5 w-5" />
           </PressableButton>
@@ -73,7 +73,7 @@ export function MatchKeypadModal({
             <div className="text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">
               Match
             </div>
-            <div className="font-mono text-[40px] font-extrabold leading-tight tracking-[-0.03em] text-hig-active hig-tabular">
+            <div className="font-mono text-[40px] font-bold leading-tight tracking-[-0.03em] text-hig-active hig-tabular">
               {matchType}
               {digits || "_"}
             </div>
@@ -104,7 +104,7 @@ export function MatchKeypadModal({
               onClick={() => setMatchType(code)}
               className={`h-12 rounded-hig-control text-[15px] font-bold ${
                 matchType === code
-                  ? "bg-hig-brand text-hig-ink-inverse shadow-hig-control"
+                  ? "bg-hig-brand text-hig-ink-inverse"
                   : "text-hig-ink-secondary hig-hover-row"
               }`}
             >
@@ -122,7 +122,7 @@ export function MatchKeypadModal({
                 else if (key === "DEL") setDigits((d) => d.slice(0, -1));
                 else appendDigit(key);
               }}
-              className="flex h-14 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised font-mono text-[22px] font-bold text-hig-ink-primary shadow-hig-control hig-hover-surface hig-tabular"
+              className="flex h-14 items-center justify-center rounded-hig-control bg-hig-surface-raised font-mono text-[22px] font-bold text-hig-ink-primary hig-hover-surface hig-tabular"
             >
               {key === "DEL" ? <Delete className="h-6 w-6" /> : key}
             </PressableButton>
@@ -132,7 +132,7 @@ export function MatchKeypadModal({
         <PressableButton
           disabled={!digits || Number(digits) <= 0 || saving}
           onClick={handleSave}
-          className="hig-verdict-ok mt-5 flex h-14 w-full items-center justify-center rounded-hig-control text-[17px] font-extrabold text-hig-ok-ink disabled:opacity-40"
+          className="hig-btn-primary mt-5 flex h-14 w-full items-center justify-center rounded-hig-control text-[17px]"
         >
           {saving ? "Saving…" : `Save match ${matchType}${digits || ""}`}
         </PressableButton>
