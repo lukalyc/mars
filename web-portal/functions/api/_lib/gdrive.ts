@@ -28,6 +28,12 @@ export interface PortalMatchSummary {
 }
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+const INLINE_VIDEO_TYPES: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+};
 let cachedToken: { token: string; expiresAtMs: number } | null = null;
 
 function base64UrlEncode(data: Uint8Array | string): string {
@@ -163,7 +169,11 @@ export async function getRootFolderId(env: Env, token: string): Promise<string> 
       rootName
     )}' and mimeType = '${FOLDER_MIME}' and trashed = false`
   );
-  return hits[0]?.id ?? driveId;
+  // Never fall back to the whole Shared Drive: only the match archive folder is published
+  if (!hits[0]) {
+    throw new Error(`Root folder '${rootName}' not found in the Shared Drive`);
+  }
+  return hits[0].id;
 }
 
 export async function resolvePathToItem(
@@ -335,17 +345,25 @@ export async function streamDriveFileByPath(
     { headers: upstreamHeaders }
   );
 
-  const respHeaders = withCorsHeaders();
-  for (const key of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+  const respHeaders = withCorsHeaders({ "Cache-Control": "private, max-age=300" });
+  for (const key of ["content-length", "content-range", "accept-ranges"]) {
     const val = upstream.headers.get(key);
     if (val) respHeaders.set(key, val);
   }
   if (!respHeaders.has("accept-ranges")) {
     respHeaders.set("accept-ranges", "bytes");
   }
-  if (item.name.endsWith(".mp4")) respHeaders.set("content-type", "video/mp4");
-  else if (item.name.endsWith(".mov")) respHeaders.set("content-type", "video/quicktime");
-  else if (item.name.endsWith(".wpilog")) respHeaders.set("content-type", "application/octet-stream");
+  // Never trust Drive's content type: match files come from USB drives, phones and cameras, and
+  // an uploaded .html/.svg must not run as a page on the portal origin.
+  const lower = item.name.toLowerCase();
+  const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".")) : "";
+  const videoType = INLINE_VIDEO_TYPES[ext];
+  respHeaders.set("content-type", videoType ?? "application/octet-stream");
+  respHeaders.set(
+    "content-disposition",
+    `${videoType ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(item.name)}`
+  );
+  respHeaders.set("content-security-policy", "default-src 'none'; sandbox");
 
   return new Response(upstream.body, {
     status: upstream.status,
