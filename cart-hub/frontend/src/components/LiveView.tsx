@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  Check,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -26,15 +25,17 @@ function SpringProgressTrack({
   pct,
   colorClass,
   heightClass = "h-2",
+  trackClass = "bg-track",
 }: {
   pct: number;
   colorClass: string;
   heightClass?: string;
+  trackClass?: string;
 }) {
   const clamped = Math.min(100, Math.max(0, pct));
   const animated = useSpringValue(clamped, APPLE_SPRINGS.meter);
   return (
-    <div className={`w-full overflow-hidden rounded-full bg-hig-inset ${heightClass}`}>
+    <div className={`w-full overflow-hidden rounded-full ${trackClass} ${heightClass}`}>
       <div
         className={`h-full rounded-full ${colorClass}`}
         style={{ width: `${animated.toFixed(1)}%` }}
@@ -134,10 +135,10 @@ function ChannelRow({
             : isActive
               ? "bg-hig-active"
               : isError
-                ? "bg-hig-err"
+                ? "bg-hig-alert"
                 : isWarn
-                  ? "bg-hig-warn"
-                  : "bg-hig-control"
+                  ? "bg-hig-alert"
+                  : "bg-track"
         }
       />
     </div>
@@ -154,15 +155,15 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
       <div className="hig-verdict-ok flex min-h-[164px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[17px] font-bold text-hig-ok-ink">{device.label}</span>
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#051A0B24] px-2.5 py-1 font-mono text-[13px] font-bold text-hig-ok-ink hig-tabular">
-            <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={3} />
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[rgba(0,0,0,0.16)] px-2.5 py-1 font-mono text-[13px] font-bold text-hig-ok-ink hig-tabular">
+            <span className="hig-lamp" data-state="safe" aria-hidden />
             <span>{device.synced_display_name ?? "Match"} ready</span>
           </span>
         </div>
 
         <div className="flex items-center gap-3">
           <Tablet className="h-7 w-7 shrink-0 text-hig-ok-ink" />
-          <span className="text-[28px] font-extrabold leading-tight tracking-[-0.02em] text-hig-ok-ink">
+          <span className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-hig-ok-ink">
             Grab tablet
           </span>
         </div>
@@ -176,14 +177,17 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
 
   if (isSyncing) {
     return (
-      <div className="hig-verdict-active flex min-h-[164px] flex-1 flex-col justify-between rounded-hig-tile border-[1.5px] border-hig-active-border px-6 py-5">
+      <div className="hig-verdict-active flex min-h-[164px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <Tablet className="h-[22px] w-[22px] shrink-0 text-hig-active" />
             <span className="text-[18px] font-bold text-hig-ink-primary">{device.label}</span>
           </div>
-          <span className="min-w-[68px] text-right font-mono text-[28px] font-bold leading-none text-hig-active hig-tabular">
-            {Math.round(device.progress_pct)}%
+          <span className="flex items-center gap-2.5">
+            <span className="hig-lamp hig-lamp-lg" data-state="hold" aria-hidden />
+            <span className="min-w-[68px] text-right font-mono text-[28px] font-bold leading-none text-hig-active hig-tabular">
+              {Math.round(device.progress_pct)}%
+            </span>
           </span>
         </div>
 
@@ -202,10 +206,8 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
 
   return (
     <div
-      className={`flex flex-1 flex-col justify-between rounded-hig-tile border px-6 py-5 ${
-        isError
-          ? "hig-verdict-err"
-          : "border-dashed border-hig-sep-subtle bg-hig-inset"
+      className={`flex flex-1 flex-col justify-between rounded-hig-tile px-6 py-5 ${
+        isError ? "hig-verdict-err" : "bg-hig-inset"
       }`}
     >
       <div className="flex items-center justify-between gap-2">
@@ -220,10 +222,11 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
         <span
           className={`rounded-full px-2.5 py-1 font-mono text-[12px] font-bold uppercase ${
             isError
-              ? "bg-hig-err text-hig-ink-primary"
-              : "bg-hig-control text-hig-ink-tertiary"
+              ? "bg-hig-alert text-hig-ink-primary"
+              : "bg-hig-control text-hig-ink-secondary"
           }`}
         >
+          {isError && <span className="hig-lamp mr-1.5 align-[-1px]" data-state="error" aria-hidden />}
           {isError ? "Fault" : device.connected ? "Docked" : "Unplugged"}
         </span>
       </div>
@@ -307,15 +310,7 @@ export function LiveView({
         {/* Match & Power Verdict Hero Card */}
         <section
           aria-label="Active match and robot power verdict"
-          className={`flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border-[1.5px] bg-hig-surface p-3 shadow-hig-card ${
-            robotSafe
-              ? "border-hig-ok-border"
-              : robotError
-                ? "border-hig-err-border"
-                : robotTransferring
-                  ? "border-hig-active-border"
-                  : "border-hig-sep-hairline"
-          }`}
+          className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           {/* Header Row: Switch Match Control + Locked-Width Telemetry Readout */}
           <div className="flex items-center justify-between gap-4 px-3 py-2">
@@ -323,15 +318,13 @@ export function LiveView({
               onClick={onOpenMatchKeypad}
               data-testid="switch-match-btn"
               aria-label={`Switch active match ${matchLabel}`}
-              className="flex h-[68px] items-center gap-4 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[22px] pr-5 shadow-hig-control hig-hover-surface"
+              className="flex h-[68px] items-center gap-4 rounded-hig-control bg-hig-surface-raised pl-[22px] pr-5 hig-hover-surface hig-cap-red"
             >
-              <span className="min-w-[72px] text-left font-mono text-[36px] font-extrabold leading-none tracking-[-0.03em] text-hig-ink-primary hig-tabular">
+              <span className="min-w-[72px] text-left font-mono text-[36px] font-bold leading-none tracking-[-0.03em] text-red-text hig-tabular">
                 {matchLabel}
               </span>
               <span className="flex flex-col text-left">
-                <span className="text-[13px] font-medium leading-tight text-hig-ink-tertiary">
-                  Active match
-                </span>
+                <span className="hig-eyebrow leading-tight">Active match</span>
                 <span className="text-[15px] font-semibold leading-tight text-hig-brand">
                   Switch match
                 </span>
@@ -396,7 +389,7 @@ export function LiveView({
                 )}
                 <h2
                   className={`text-[28px] font-bold leading-tight tracking-[-0.02em] ${
-                    robotSafe ? "font-extrabold text-hig-ok-ink" : "text-hig-ink-primary"
+                    robotSafe ? "font-bold text-hig-ok-ink" : "text-hig-ink-primary"
                   }`}
                 >
                   {robotSafe
@@ -412,15 +405,21 @@ export function LiveView({
               <span
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 font-mono text-[12px] font-bold tracking-[0.05em] hig-tabular ${
                   robotSafe
-                    ? "bg-[#051A0B24] text-hig-ok-ink"
+                    ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
                     : robotError
-                      ? "bg-hig-err text-hig-ink-primary"
+                      ? "bg-hig-alert text-hig-ink-primary"
                       : robotTransferring
                         ? "bg-hig-active text-hig-ink-inverse"
                         : "bg-hig-control text-hig-ink-secondary"
                 }`}
               >
-                {robotSafe && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                {(robotSafe || robotError || robotTransferring) && (
+                  <span
+                    className="hig-lamp"
+                    data-state={robotSafe ? "safe" : robotError ? "error" : "hold"}
+                    aria-hidden
+                  />
+                )}
                 <span>
                   {robotSafe
                     ? "VERIFIED"
@@ -451,13 +450,14 @@ export function LiveView({
               pct={aggregatePct}
               colorClass={
                 robotSafe
-                  ? "bg-hig-ok-ink/80"
+                  ? "bg-ink"
                   : robotError
-                    ? "bg-hig-err"
+                    ? "bg-hig-alert"
                     : robotTransferring
                       ? "bg-hig-active"
-                      : "bg-hig-control"
+                      : "bg-track"
               }
+              trackClass={robotSafe ? "bg-[rgba(0,0,0,0.16)]" : "bg-track"}
               heightClass="h-3"
             />
           </div>
@@ -466,7 +466,7 @@ export function LiveView({
         {/* Robot & Limelights Breakdown Card */}
         <section
           aria-label="Robot and Limelight channels"
-          className="flex min-h-[340px] flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface px-6 pt-6 pb-4 shadow-hig-card"
+          className="flex min-h-[340px] flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass px-6 pt-6 pb-4"
         >
           <div className="flex min-h-0 flex-col gap-2">
             <div className="flex items-center justify-between pb-2">
@@ -494,7 +494,7 @@ export function LiveView({
                   />
                 ))
               ) : (
-                <div className="flex flex-1 items-center justify-center rounded-hig-tile border border-dashed border-hig-sep-subtle bg-hig-inset p-6 text-[15px] text-hig-ink-secondary">
+                <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-6 text-[15px] text-hig-ink-secondary">
                   Waiting for roboRIO and Limelight telemetry channels…
                 </div>
               )}
@@ -504,7 +504,7 @@ export function LiveView({
           <PressableButton
             onClick={onOpenBrowseLogs}
             data-testid="browse-roborio-logs"
-            className="mt-2 flex h-[52px] w-full shrink-0 items-center justify-between rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-5 shadow-hig-control hig-hover-surface"
+            className="mt-2 flex h-[52px] w-full shrink-0 items-center justify-between rounded-hig-control bg-hig-surface-raised px-5 hig-hover-surface"
           >
             <span className="flex items-center gap-2.5 text-[16px] font-semibold text-hig-ink-primary">
               <FolderOpen className="h-5 w-5 text-hig-ink-secondary" />
@@ -520,7 +520,7 @@ export function LiveView({
         {/* Field Video Card */}
         <section
           aria-label="Field video handoff"
-          className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+          className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           <div
             className={`flex flex-col gap-2.5 rounded-hig-tile px-6 py-5 ${
@@ -544,12 +544,19 @@ export function LiveView({
               <span
                 className={`inline-flex items-center rounded-full px-2.5 py-1 font-mono text-[13px] font-bold hig-tabular ${
                   mediaSafe
-                    ? "bg-[#051A0B24] text-hig-ok-ink"
+                    ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
                     : mediaTransferring
                       ? "bg-hig-active text-hig-ink-inverse"
                       : "bg-hig-control text-hig-ink-secondary"
                 }`}
               >
+                {(mediaSafe || mediaError || mediaTransferring) && (
+                  <span
+                    className="hig-lamp mr-1.5"
+                    data-state={mediaSafe ? "safe" : mediaError ? "error" : "hold"}
+                    aria-hidden
+                  />
+                )}
                 {mediaSafe
                   ? `${formatBytes(mediaDevice?.bytes_total || mediaDevice?.bytes_done || 0)} verified`
                   : mediaTransferring
@@ -571,7 +578,7 @@ export function LiveView({
                 />
               )}
               <h2
-                className={`text-[28px] font-extrabold leading-tight tracking-[-0.02em] ${
+                className={`text-[28px] font-bold leading-tight tracking-[-0.02em] ${
                   mediaSafe ? "text-hig-ok-ink" : "text-hig-ink-primary"
                 }`}
               >
@@ -615,7 +622,7 @@ export function LiveView({
           <PressableButton
             onClick={onOpenPickMedia}
             data-testid="import-video-manual"
-            className="flex h-[52px] w-full items-center justify-between rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-5 shadow-hig-control hig-hover-surface"
+            className="flex h-[52px] w-full items-center justify-between rounded-hig-tile bg-hig-surface-raised px-5 hig-hover-surface"
           >
             <span className="flex items-center gap-2.5 text-[16px] font-semibold text-hig-ink-primary">
               <Upload className="h-5 w-5 text-hig-ink-secondary" />
@@ -628,7 +635,7 @@ export function LiveView({
         {/* Debrief Tablets Card */}
         <section
           aria-label="Debrief tablets"
-          className="flex min-h-[340px] flex-1 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+          className="flex min-h-[340px] flex-1 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           <div className="flex items-center justify-between px-3 pt-2 pb-1">
             <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
@@ -649,7 +656,7 @@ export function LiveView({
                 <DebriefTile key={dev.device_id} device={dev} />
               ))
             ) : (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-hig-tile border border-dashed border-hig-sep-subtle bg-hig-inset p-6 text-center">
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-hig-tile bg-hig-inset p-6 text-center">
                 <Tablet className="h-8 w-8 text-hig-ink-disabled" />
                 <div className="text-[16px] font-semibold text-hig-ink-primary">
                   Dock debrief tablets to sync
