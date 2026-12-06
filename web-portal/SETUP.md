@@ -141,15 +141,17 @@ Run these checks after deployment and DNS propagation:
 
 2. **Match Listing:**
    ```bash
-   curl -i -H "X-Portal-Code: $PORTAL_CODE" "https://logs.<your-team-domain>/api/matches?event=<EVENT_DIR>"
+   curl -s -c portal.cookies -H "Content-Type: application/json" -d "{\"code\":\"$PORTAL_CODE\"}" "https://logs.<your-team-domain>/api/auth"
+   curl -i -b portal.cookies "https://logs.<your-team-domain>/api/matches?event=<EVENT_DIR>"
    ```
    Confirm match bundles and file entries return as JSON.
 
 3. **Byte-Range Video Streaming:**
    ```bash
-   curl -I -H "X-Portal-Code: $PORTAL_CODE" -H "Range: bytes=0-1023" "https://logs.<your-team-domain>/api/media/<EVENT_DIR>/<MATCH_DIR>/video/<VIDEO_FILE>"
+   curl -I -b portal.cookies -H "Range: bytes=0-1023" "https://logs.<your-team-domain>/api/media/<EVENT_DIR>/<MATCH_DIR>/video/<VIDEO_FILE>"
    ```
    Confirm HTTP `206 Partial Content` and `Accept-Ranges: bytes`.
+   Delete `portal.cookies` when you're done; it holds a valid session.
 
 4. **Desktop & Mobile Browser Walkthrough:**
    - Open `https://logs.<your-team-domain>` on a desktop browser and on a mobile phone.

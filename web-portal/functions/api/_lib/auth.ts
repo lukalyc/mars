@@ -92,9 +92,8 @@ export async function isAuthorized(request: Request, env: Env): Promise<boolean>
   const expected = expectedAccessCode(env);
   if (!expected) return isPublicPortal(env);
 
-  const headerCode = request.headers.get("x-portal-code")?.trim();
-  if (headerCode && timingSafeEqual(headerCode, expected)) return true;
-
+  // Only the session cookie issued by POST /api/auth grants access, so every guess of the raw
+  // code goes through that one (delayed, rate-limited) endpoint.
   const cookieToken = parseCookie(request.headers.get("cookie"), SESSION_COOKIE);
   return Boolean(cookieToken) && timingSafeEqual(cookieToken!, await sessionToken(expected));
 }
