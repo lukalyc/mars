@@ -32,6 +32,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: "**/pyproject.toml"
 
       - name: Install & test Python packages
         shell: pwsh
@@ -68,7 +69,7 @@ jobs:
 
       - name: Resolve release version & tag
         id: meta
-        shell: powershell
+        shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_name }}".StartsWith("v")) {
               $tag = "${{ github.ref_name }}"
@@ -84,9 +85,9 @@ jobs:
               $tag = "v$ver"
               $isPre = ("${{ inputs.prerelease }}" -eq "true") -or ($ver -match "-")
           }
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
           Write-Host "Resolved release: tag=$tag version=$ver prerelease=$isPre"
 
       - name: Set up Node 20
@@ -109,7 +110,7 @@ jobs:
             -DownloadTools
 
       - name: End-to-End Smoke Test on Built Release Package
-        shell: powershell
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.meta.outputs.version }}"
@@ -146,7 +147,7 @@ jobs:
           ffmpeg_enabled: false
           scan_system_drives: false
           dashboard_dist_dir: $currentDir\frontend\pit-agent
-          "@ | Set-Content -Path $pitCfg -Encoding UTF8
+          "@ | Set-Content -Path $pitCfg -Encoding utf8NoBOM
 
           $pitProc = Start-Process -FilePath $venvPy -ArgumentList "-m pit_agent.app --config `"$pitCfg`"" -PassThru -NoNewWindow
           try {
@@ -186,7 +187,7 @@ jobs:
           scan_system_drives: false
           limelights: []
           frontend_dist_dir: $currentDir\frontend\cart-hub
-          "@ | Set-Content -Path $cartCfg -Encoding UTF8
+          "@ | Set-Content -Path $cartCfg -Encoding utf8NoBOM
 
           $cartProc = Start-Process -FilePath $venvPy -ArgumentList "-m cart_hub.app --config `"$cartCfg`"" -PassThru -NoNewWindow
           try {
@@ -213,7 +214,7 @@ jobs:
           }
 
       - name: Generate Release Notes & Publish GitHub Release
-        shell: powershell
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -222,14 +223,15 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $isPre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
           $repo = "${{ github.repository }}"
+          $shaCommit = "${{ github.sha }}"
           $zipPath = ".\releases\team118-pit-advantagescope-$ver.zip"
           $shaPath = "$zipPath.sha256"
           $shaLine = (Get-Content -Path $shaPath -Raw).Trim()
           $zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          @"
-          ## Team 118 Pit AdvantageScope $tag
+          $notesTemplate = @'
+          ## Team 118 Pit AdvantageScope __TAG__
 
           Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`) and **Cart Hub** (`cart-hub`).
           Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, and **WinSW v2.12.0** — **zero prerequisites** required on the target PC.
@@ -238,21 +240,29 @@ jobs:
 
           **Option A — Using GitHub CLI (`gh auth login` once):**
           ```powershell
-          `$p="`$env:TEMP\team118-install.ps1"; gh api repos/$repo/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content `$p -Encoding UTF8; & `$p -Version $tag
+          $p="$env:TEMP\team118-install.ps1"; gh api repos/__REPO__/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content $p -Encoding UTF8; & $p -Version __TAG__
           ```
 
           **Option B — Built-in PowerShell (prompts for read-only GitHub Token once):**
           ```powershell
-          `$t=Read-Host "GitHub Token" -AsSecureString; `$env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR(`$t)); `$p="`$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/$repo/contents/install.ps1" -Headers @{Authorization="Bearer `$env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile `$p; & `$p -Version $tag
+          $t=Read-Host "GitHub Token" -AsSecureString; $env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); $p="$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/__REPO__/contents/install.ps1" -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile $p; & $p -Version __TAG__
           ```
 
           Already installed? Open **Start Menu -> Team 118 Pit AdvantageScope -> Update to Latest Release**.
 
           ### Package Details
-          - **Archive:** `team118-pit-advantagescope-$ver.zip` ($zipSizeMb MB)
-          - **SHA-256:** ``$shaLine``
-          - **Commit:** ``${{ github.sha }}``
-          "@ | Set-Content -Path $notesPath -Encoding UTF8
+          - **Archive:** `team118-pit-advantagescope-__VER__.zip` (__SIZE__ MB)
+          - **SHA-256:** `__SHA__`
+          - **Commit:** `__COMMIT__`
+          '@
+          $notesBody = $notesTemplate.
+              Replace("__TAG__", $tag).
+              Replace("__VER__", $ver).
+              Replace("__REPO__", $repo).
+              Replace("__SIZE__", "$zipSizeMb").
+              Replace("__SHA__", $shaLine).
+              Replace("__COMMIT__", $shaCommit)
+          Set-Content -Path $notesPath -Value $notesBody -Encoding utf8NoBOM
 
           # If triggered manually via workflow_dispatch and tag doesn't exist yet, gh release create creates the tag on current commit.
           $exists = $false

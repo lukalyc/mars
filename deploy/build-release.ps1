@@ -310,7 +310,7 @@ try {
         wheelhouse_included = (-not $SkipWheelhouse)
     }
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
-    Set-Content -Path (Join-Path $StageRoot "release-manifest.json") -Value $ManifestJson -Encoding UTF8
+    [System.IO.File]::WriteAllText((Join-Path $StageRoot "release-manifest.json"), $ManifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
     $ZipName = "team118-pit-advantagescope-" + $Version + ".zip"
     $ZipPath = Join-Path $ResolvedOut $ZipName

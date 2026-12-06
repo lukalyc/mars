@@ -84,21 +84,22 @@ try {
     )
 
     if (-not $DryRun) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         foreach ($rel in $pyprojects) {
             $full = Join-Path $RepoRoot $rel
             if (Test-Path $full) {
-                $content = Get-Content -Path $full -Raw
+                $content = [System.IO.File]::ReadAllText($full)
                 $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"", 1)
-                Set-Content -Path $full -Value $updated -NoNewline -Encoding UTF8
+                [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
                 Write-Host "  Updated $rel"
             }
         }
         foreach ($rel in $pkgJsons) {
             $full = Join-Path $RepoRoot $rel
             if (Test-Path $full) {
-                $content = Get-Content -Path $full -Raw
+                $content = [System.IO.File]::ReadAllText($full)
                 $updated = [regex]::Replace($content, '(?m)^(\s*"version"\s*:\s*)"[^"]+"', "`${1}`"$Version`"", 1)
-                Set-Content -Path $full -Value $updated -NoNewline -Encoding UTF8
+                [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
                 Write-Host "  Updated $rel"
             }
         }

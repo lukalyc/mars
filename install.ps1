@@ -605,7 +605,7 @@ try {
             archive_root = $ArchiveRoot
             installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
-        Set-Content -Path $MetaFile -Value ($metaObj | ConvertTo-Json -Depth 4) -Encoding UTF8
+        [System.IO.File]::WriteAllText($MetaFile, ($metaObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 
         Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
         exit 0
@@ -720,7 +720,7 @@ try {
         archive_root = $ArchiveRoot
         installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     }
-    Set-Content -Path $MetaFile -Value ($metaObj | ConvertTo-Json -Depth 4) -Encoding UTF8
+    [System.IO.File]::WriteAllText($MetaFile, ($metaObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 
     # Step 6: Start service & run health check
     Write-Host "`nStep 6: Starting $ServiceName and running health check..." -ForegroundColor Cyan

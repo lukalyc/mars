@@ -176,7 +176,7 @@ log_dir: $LogsDir
 dashboard_dist_dir: $DashboardDist
 "@
     Invoke-Step "Write $ConfigPath" {
-        Set-Content -Path $ConfigPath -Value $defaultYaml -Encoding UTF8
+        [System.IO.File]::WriteAllText($ConfigPath, $defaultYaml, (New-Object System.Text.UTF8Encoding($false)))
     }
 }
 else {
@@ -275,7 +275,7 @@ if (-not $SkipServiceRegistration) {
             Copy-Item -Path $WinSwExe -Destination $svcExe -Force
             $xmlBody = Get-Content -Path $WinSwXmlSrc -Raw
             $xmlBody = $xmlBody.Replace("C:\Team118", $InstallRoot).Replace("C:\ProgramData\Team118", $DataRoot)
-            Set-Content -Path $svcXml -Value $xmlBody -Encoding UTF8
+            [System.IO.File]::WriteAllText($svcXml, $xmlBody, (New-Object System.Text.UTF8Encoding($false)))
             if ($null -eq $existingSvc) {
                 & $svcExe install | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "WinSW install failed for Team118-PitAgent" }

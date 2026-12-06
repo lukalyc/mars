@@ -24,15 +24,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: "**/pyproject.toml"
 
       - name: Install packages & test dependencies
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           python -m pip install pytest pytest-asyncio ruff
-          python -m pip install -e ./shared
-          python -m pip install -e ./cart-hub/backend
-          python -m pip install -e ./pit-agent
+          python -m pip install -e ./shared -e ./cart-hub/backend -e ./pit-agent
 
       - name: Run Ruff linter
         shell: pwsh
