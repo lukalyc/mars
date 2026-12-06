@@ -51,7 +51,7 @@ export function UsbShuttleButton({
   > = {
     ready: {
       frame:
-        "border-[1.5px] border-hig-ok-border bg-hig-ok-surface shadow-hig-control",
+        "border border-hig-ok-border bg-hig-ok-surface",
       glyph: "text-hig-ok",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -60,7 +60,7 @@ export function UsbShuttleButton({
     },
     syncing: {
       frame:
-        "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control",
+        "border border-hig-active-border bg-hig-active-surface",
       glyph: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
@@ -69,16 +69,16 @@ export function UsbShuttleButton({
     },
     missing: {
       frame:
-        "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control",
+        "border border-hig-err-border bg-hig-err-surface",
       glyph: "text-hig-err",
-      badgeBg: "bg-hig-err",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-primary",
       badgeContent: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "No USB shuttle detected. Plug in drive to resume mirroring.",
     },
     ejected: {
       frame:
-        "border-[1.5px] border-hig-sep-strong bg-hig-control shadow-hig-control",
+        "border border-hig-sep-strong bg-hig-control",
       glyph: "text-hig-brand",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -87,7 +87,7 @@ export function UsbShuttleButton({
     },
     disabled: {
       frame:
-        "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+        " bg-hig-inset",
       glyph: "text-hig-ink-disabled opacity-65",
       badgeBg: "bg-hig-control",
       badgeInk: "text-hig-ink-tertiary",
@@ -161,7 +161,7 @@ export function PitStatusButton({
   > = {
     online: {
       frame:
-        "border-[1.5px] border-hig-ok-border bg-hig-surface-raised shadow-hig-control",
+        "border border-hig-ok-border bg-hig-surface-raised",
       icon: "text-hig-ok",
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
@@ -170,25 +170,25 @@ export function PitStatusButton({
     },
     pending: {
       frame:
-        "border-[1.5px] border-hig-warn-border bg-hig-warn-surface shadow-hig-control",
+        "border border-hig-warn-border bg-hig-warn-surface",
       icon: "text-hig-warn",
-      badgeBg: "bg-hig-warn",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-inverse",
       badgeContent: String(Math.max(1, pendingCount)),
       label: `Pit PC Ethernet warning: ${pendingCount} match pending sync.`,
     },
     offline: {
       frame:
-        "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control",
+        "border border-hig-err-border bg-hig-err-surface",
       icon: "text-hig-err",
-      badgeBg: "bg-hig-err",
+      badgeBg: "bg-hig-alert",
       badgeInk: "text-hig-ink-primary",
       badgeContent: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "Pit PC Ethernet link offline.",
     },
     disabled: {
       frame:
-        "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset",
+        " bg-hig-inset",
       icon: "text-hig-ink-disabled",
       badgeBg: "bg-hig-control",
       badgeInk: "text-hig-ink-tertiary",
@@ -241,8 +241,8 @@ export function DsStatusButton({
       data-testid={`ds-status-${state}`}
       className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${
         connected
-          ? "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control"
-          : "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset"
+          ? "border border-hig-active-border bg-hig-active-surface"
+          : " bg-hig-inset"
       }`}
     >
       <Laptop
@@ -255,7 +255,7 @@ export function DsStatusButton({
         className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${
           connected
             ? "bg-hig-active text-hig-ink-inverse"
-            : "bg-hig-control text-hig-ink-tertiary"
+            : "bg-hig-control text-hig-ink-secondary"
         }`}
       >
         {connected ? Math.max(1, count) : 0}
@@ -279,8 +279,8 @@ export function ChimeToggleButton({ enabled, onClick }: ChimeToggleButtonProps) 
       data-testid={`chime-${enabled ? "on" : "muted"}`}
       className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control ${
         enabled
-          ? "border-[1.5px] border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
-          : "border-[1.5px] border-dashed border-hig-sep-subtle bg-hig-inset text-hig-ink-disabled"
+          ? "border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+          : " bg-hig-inset text-hig-ink-disabled"
       }`}
     >
       {enabled ? (
@@ -304,7 +304,7 @@ export function SystemCogButton({ active, onClick }: SystemCogButtonProps) {
       aria-pressed={active}
       onClick={onClick}
       data-testid={`system-cog-${active ? "active" : "default"}`}
-      className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border-[1.5px] shadow-hig-control ${
+      className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border ${
         active
           ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
           : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
@@ -350,7 +350,7 @@ export function UsbFeedbackOverlay({
       <div
         role="status"
         aria-live="polite"
-        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-ok-border bg-hig-ok-surface px-4 py-3 shadow-hig-overlay"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border border-hig-ok-border bg-hig-ok-surface px-4 py-3"
       >
         <div className="flex min-w-0 items-center gap-3.5">
           <UsbShuttleButton state="ejected" />
@@ -379,7 +379,7 @@ export function UsbFeedbackOverlay({
       <div
         role="status"
         aria-live="polite"
-        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] flex-col gap-3 rounded-hig-tile border-[1.5px] border-hig-active-border bg-hig-active-surface px-4 py-3 shadow-hig-overlay"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] flex-col gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3"
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3.5">
@@ -393,7 +393,7 @@ export function UsbFeedbackOverlay({
                 Mirroring {remainingFiles} files to USB shuttle
               </div>
               <div className="text-[13px] text-hig-active-text hig-tabular">
-                Hold unplug until icon turns green · {etaText}
+                Hold unplug until the check appears · {etaText}
               </div>
             </div>
           </div>
@@ -415,7 +415,7 @@ export function UsbFeedbackOverlay({
     return (
       <div
         role="alert"
-        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-err-border bg-hig-err-surface px-4 py-3 shadow-hig-overlay"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3"
       >
         <div className="flex min-w-0 items-center gap-3.5">
           <UsbShuttleButton state="missing" />
@@ -444,7 +444,7 @@ export function UsbFeedbackOverlay({
     <div
       role="dialog"
       aria-label="USB shuttle controls"
-      className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border-[1.5px] border-hig-ok-border bg-hig-ok-surface px-4 py-3 shadow-hig-overlay"
+      className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border border-hig-ok-border bg-hig-ok-surface px-4 py-3"
     >
       <div className="flex min-w-0 items-center gap-3.5">
         <UsbShuttleButton state="ready" />

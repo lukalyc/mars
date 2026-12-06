@@ -111,16 +111,20 @@ export function TopNavBar({
   const pillVisible = (activeTab === "live" || activeTab === "archive") && pillRect !== null;
 
   return (
-    <header className="relative z-30 flex h-[80px] w-full shrink-0 items-center justify-between border-b border-hig-sep-hairline bg-hig-topbar px-6">
+    <header className="relative z-30 flex h-[80px] w-full shrink-0 items-center justify-between hig-header px-6">
       {/* Left: Team 118 mark, Event Code, Segmented Live/Archive Navigation */}
       <div className="flex items-center gap-4">
         <div
-          className="flex h-[52px] w-[68px] shrink-0 items-center justify-center rounded-hig-control bg-hig-brand shadow-hig-control"
+          className="flex h-[52px] shrink-0 items-center justify-center"
           aria-label={`Team ${teamNumber}`}
         >
-          <span className="text-[20px] font-extrabold tracking-[-0.02em] text-hig-ink-inverse hig-tabular">
-            {teamNumber}
-          </span>
+          {teamNumber === 118 ? (
+            <span className="hig-team-mark h-[28px] w-[55px]" aria-hidden />
+          ) : (
+            <span className="font-mono text-[24px] font-bold text-hig-ink-primary hig-tabular">
+              {teamNumber}
+            </span>
+          )}
         </div>
 
         <span className="min-w-[56px] font-mono text-[16px] font-bold tracking-[0.025em] text-hig-ink-secondary hig-tabular">
@@ -137,7 +141,7 @@ export function TopNavBar({
           {/* Interruptible spring-gliding active segment pill (concentric 16px well -> 12px pill) */}
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute top-1 bottom-1 rounded-hig-control bg-hig-brand shadow-hig-control transition-opacity duration-150"
+            className="pointer-events-none absolute top-1 bottom-1 rounded-hig-control bg-hig-brand transition-opacity duration-150"
             style={{
               transform: `translate3d(${springLeft.toFixed(1)}px, 0, 0)`,
               width: `${springWidth.toFixed(1)}px`,
@@ -181,7 +185,7 @@ export function TopNavBar({
             <span
               className={`inline-flex min-w-[32px] items-center justify-center rounded-full px-2 py-[3px] font-mono text-[13px] font-bold leading-none hig-tabular ${
                 activeTab === "archive"
-                  ? "bg-[#0A0B0E1F] text-hig-ink-inverse"
+                  ? "bg-[rgba(0,0,0,0.12)] text-hig-ink-inverse"
                   : "bg-hig-control text-hig-ink-primary"
               }`}
             >

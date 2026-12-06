@@ -76,7 +76,7 @@ function AccessibleSwitch({
         {/* 64x36 tactile switch track with color-blind-safe | (On) and ○ (Off) glyphs */}
         <span
           aria-hidden="true"
-          className={`relative inline-flex h-9 w-16 items-center rounded-full border-[1.5px] transition-colors duration-150 ${
+          className={`relative inline-flex h-9 w-16 items-center rounded-full border transition-colors duration-150 ${
             checked
               ? "border-hig-ok bg-hig-ok"
               : "border-hig-sep-strong bg-hig-control"
@@ -94,8 +94,8 @@ function AccessibleSwitch({
           />
           {/* Spring-gliding 28px thumb */}
           <span
-            className={`pointer-events-none absolute left-[3px] h-7 w-7 rounded-full shadow-hig-control ${
-              checked ? "bg-hig-brand" : "bg-hig-ink-secondary"
+            className={`pointer-events-none absolute left-[3px] h-7 w-7 rounded-full ${
+              checked ? "bg-ink" : "bg-hig-ink-secondary"
             }`}
             style={{ transform: `translate3d(${thumbX.toFixed(1)}px, 0, 0)` }}
           />
@@ -149,7 +149,7 @@ function IdentityConfigTile({
     <label
       data-testid={testId}
       onClick={() => inputRef.current?.focus()}
-      className="flex h-16 cursor-text items-center justify-between gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 shadow-hig-control transition-colors focus-within:border-hig-active"
+      className="flex h-16 cursor-text items-center justify-between gap-2 rounded-hig-control bg-hig-surface-raised px-4 transition-colors focus-within:border-hig-active"
     >
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="text-[12px] font-medium text-hig-ink-tertiary">{label}</span>
@@ -304,7 +304,7 @@ export function SystemView({
           <PressableButton
             onClick={onRunDiagnostics}
             data-testid="system-run-check"
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
           >
             <RefreshCw
               className={`h-[18px] w-[18px] text-hig-ink-secondary ${
@@ -317,7 +317,7 @@ export function SystemView({
           <PressableButton
             onClick={onBackToLive}
             data-testid="system-back-live"
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-brand pl-[18px] pr-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control hig-btn-secondary pl-[18px] pr-[22px] text-[15px]"
           >
             <ArrowLeft className="h-[18px] w-[18px]" />
             <span>Back to Live</span>
@@ -331,7 +331,7 @@ export function SystemView({
         <div className="flex w-[42.2%] min-w-[440px] flex-col gap-5">
           <section
             aria-label="Hardware and connections"
-            className="flex min-h-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+            className="flex min-h-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
           >
             <div className="flex min-h-0 flex-1 flex-col gap-3">
               <div className="flex shrink-0 items-center justify-between gap-2">
@@ -367,7 +367,7 @@ export function SystemView({
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-3.5">
-                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-hig-badge border border-hig-sep-hairline bg-hig-surface-raised">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-hig-badge bg-hig-surface-raised">
                           <Icon className="h-5 w-5 text-hig-ink-secondary" />
                         </div>
                         <div className="flex min-w-0 flex-col gap-0.5">
@@ -428,7 +428,7 @@ export function SystemView({
           {/* Driver Station Portal Card (concentric 24px / 12px) */}
           <section
             aria-label="Driver Station portal"
-            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
           >
             <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
               <h2 className="text-[17px] font-semibold text-hig-ink-primary">
@@ -442,7 +442,7 @@ export function SystemView({
             <a
               href="/ds"
               data-testid="open-ds-downloads"
-              className="hig-pressable hig-hover-surface flex h-[52px] w-full items-center justify-between rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-5 shadow-hig-control"
+              className="hig-pressable hig-hover-surface flex h-[52px] w-full items-center justify-between rounded-hig-tile bg-hig-surface-raised px-5"
             >
               <span className="flex items-center gap-2.5 text-[16px] font-semibold text-hig-ink-primary">
                 <Download className="h-5 w-5 text-hig-ink-secondary" />
@@ -456,7 +456,7 @@ export function SystemView({
         {/* Right Column: Auto-Ingest Rules + Cart Identity Config */}
         <section
           aria-label="Auto-ingest rules and cart identity"
-          className="flex min-w-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+          className="flex min-w-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
         >
           <div className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="flex shrink-0 items-center justify-between gap-2">

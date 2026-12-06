@@ -59,18 +59,18 @@ export function DriverStationView() {
   };
 
   return (
-    <div className="min-h-screen overflow-y-auto bg-canvas p-6 text-left text-ink-primary">
+    <div className="stars min-h-screen overflow-y-auto p-6 text-left text-ink-primary">
       <div className="mx-auto max-w-4xl space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border-subtle bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-hig-card border border-hig-sep-hairline hig-glass p-4">
           <div>
-            <h1 className="text-2xl font-black text-ink-primary">
+            <h1 className="text-2xl font-bold text-ink-primary">
               Driver Station Hub
             </h1>
             <p className="mt-1 text-sm text-ink-muted">
               Download cached match logs (.wpilog, .hoot) and video, or push .dslog / .dsevents files to the Cart Hub.
             </p>
             {uploadStatus && (
-              <p className="mt-2 text-xs font-bold text-ok-text">{uploadStatus}</p>
+              <p className="mt-2 text-xs font-bold text-hig-ok-text">{uploadStatus}</p>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -86,14 +86,14 @@ export function DriverStationView() {
               type="button"
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
-              className="flex h-12 items-center gap-2 rounded-md bg-active px-4 text-sm font-black text-ink-inverse hover:bg-active-hover disabled:opacity-50"
+              className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-primary px-4 text-sm"
             >
               <Upload className="h-4 w-4" />
               {uploading ? "Uploading..." : "Upload DS logs"}
             </button>
             <a
               href="/"
-              className="flex h-12 items-center gap-2 rounded-md border border-border-strong bg-surface-alt px-4 font-bold text-ink-primary hover:bg-surface-hover"
+              className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-4"
             >
               <ArrowLeft className="h-5 w-5" />
               Back to kiosk
@@ -102,11 +102,11 @@ export function DriverStationView() {
         </div>
 
         {loading && bundles.length === 0 ? (
-          <div className="rounded-lg border border-border-subtle bg-surface p-6 text-left text-sm text-ink-muted">
+          <div className="rounded-hig-card border border-hig-sep-hairline hig-glass p-6 text-left text-sm text-ink-muted">
             Loading cached matches...
           </div>
         ) : bundles.length === 0 ? (
-          <div className="rounded-lg border border-border-subtle bg-surface p-6 text-left text-sm text-ink-muted">
+          <div className="rounded-hig-card border border-hig-sep-hairline hig-glass p-6 text-left text-sm text-ink-muted">
             No cached matches on this Cart Hub yet.
           </div>
         ) : (
@@ -124,17 +124,17 @@ export function DriverStationView() {
               return (
                 <div
                   key={b.bundle_id}
-                  className="overflow-hidden rounded-lg border border-border-subtle bg-surface"
+                  className="overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-inset px-4 py-3">
                     <div className="flex items-center gap-3">
-                      <span className="rounded-sm border border-active-border bg-active-surface px-3 py-1 text-base font-black text-active-text">
+                      <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-base font-bold text-hig-ink-primary">
                         {b.display_name}
                       </span>
                       <span className="font-semibold text-ink-secondary">{b.event_code}</span>
                       <span className="text-sm text-ink-muted">{formatTime(b.updated_at)}</span>
                     </div>
-                    <span className="flex items-center gap-2 text-xs font-bold text-ok-text">
+                    <span className="flex items-center gap-2 text-xs font-bold text-hig-ok-text">
                       <CheckCircle2 className="h-4 w-4" />
                       On cart
                     </span>
@@ -157,7 +157,7 @@ export function DriverStationView() {
                         <a
                           href={`/api/bundles/${encodeURIComponent(b.bundle_id)}/files/${f.relative_path}?role=ds`}
                           download={f.original_filename}
-                          className="flex h-10 items-center gap-2 rounded-md bg-active px-4 text-sm font-black text-ink-inverse hover:bg-active-hover"
+                          className="flex h-10 items-center gap-2 rounded-hig-control hig-btn-secondary px-4 text-sm"
                         >
                           <Download className="h-4 w-4" />
                           Download log
@@ -181,7 +181,7 @@ export function DriverStationView() {
                         <a
                           href={`/api/bundles/${encodeURIComponent(b.bundle_id)}/files/${f.relative_path}?role=ds`}
                           download={f.original_filename}
-                          className="flex h-10 items-center gap-2 rounded-md border border-border-strong bg-surface-alt px-3 text-xs font-bold text-ink-primary hover:bg-surface-hover"
+                          className="flex h-10 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3 text-xs"
                         >
                           <Download className="h-4 w-4" />
                           Download video

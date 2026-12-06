@@ -75,7 +75,7 @@ export function PickMediaModal({ onClose, onDone }: Props) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-3xl flex-col rounded-hig-card border border-hig-sep-subtle bg-hig-surface p-6 text-left shadow-hig-overlay">
+      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-3xl flex-col rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">
@@ -89,14 +89,14 @@ export function PickMediaModal({ onClose, onDone }: Props) {
             <PressableButton
               onClick={loadClips}
               aria-label="Refresh media clips"
-              className="flex h-12 w-12 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
+              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
             >
               <RefreshCw className={`h-5 w-5 ${loading ? "animate-spin" : ""}`} />
             </PressableButton>
             <PressableButton
               onClick={onClose}
               aria-label="Close media picker"
-              className="flex h-12 w-12 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary shadow-hig-control hig-hover-surface"
+              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
             >
               <X className="h-5 w-5" />
             </PressableButton>
@@ -120,7 +120,7 @@ export function PickMediaModal({ onClose, onDone }: Props) {
                     className={`flex min-h-16 w-full items-center justify-between rounded-hig-control border px-4 py-3 text-left ${
                       isSel
                         ? "border-hig-active-border bg-hig-active-surface"
-                        : "border-hig-sep-hairline bg-hig-surface hig-hover-row"
+                        : "border-hig-sep-hairline hig-glass hig-hover-row"
                     }`}
                   >
                     <div className="flex items-center gap-3.5 overflow-hidden">
@@ -162,7 +162,7 @@ export function PickMediaModal({ onClose, onDone }: Props) {
         </div>
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-          <label className="hig-pressable hig-hover-surface flex h-[52px] cursor-pointer items-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-5 text-[15px] font-semibold text-hig-ink-primary shadow-hig-control">
+          <label className="hig-pressable hig-hover-surface flex h-[52px] cursor-pointer items-center gap-2.5 rounded-hig-control bg-hig-surface-raised px-5 text-[15px] font-semibold text-hig-ink-primary">
             <Upload className="h-5 w-5 text-hig-ink-secondary" />
             <span>Upload video file</span>
             <input
@@ -176,7 +176,7 @@ export function PickMediaModal({ onClose, onDone }: Props) {
           <PressableButton
             disabled={selected.size === 0 || uploading}
             onClick={pullSelected}
-            className="hig-verdict-ok h-[52px] rounded-hig-control px-6 text-[16px] font-extrabold text-hig-ok-ink disabled:opacity-40 hig-tabular"
+            className="hig-btn-primary h-[52px] rounded-hig-control px-6 text-[16px] hig-tabular"
           >
             {uploading ? "Copying…" : `Copy selected (${selected.size})`}
           </PressableButton>
