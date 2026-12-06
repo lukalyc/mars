@@ -177,7 +177,7 @@ export function MatchesView({
               onChange={(e) => onEventFilterChange(e.target.value)}
               aria-label="Filter matches by event"
               data-testid="pit-event-filter"
-              className="h-full appearance-none rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[18px] pr-10 font-mono text-[14px] font-bold text-hig-ink-primary shadow-hig-control outline-none focus:border-hig-active hig-tabular"
+              className="hig-select h-full min-w-[196px] appearance-none rounded-hig-control bg-hig-surface-raised pl-[18px] pr-11 font-mono text-[14px] font-bold text-hig-ink-primary hig-tabular"
             >
               <option value="ALL">All Events</option>
               {events.map((ev) => (
@@ -186,13 +186,13 @@ export function MatchesView({
                 </option>
               ))}
             </select>
-            <ChevronDown className="pointer-events-none absolute right-3.5 h-4 w-4 text-hig-ink-tertiary" />
+            <ChevronDown className="hig-select-chevron pointer-events-none absolute right-4 h-[18px] w-[18px] text-hig-ink-secondary" strokeWidth={2.4} />
           </div>
 
           <PressableButton
             onClick={onSyncCartNow}
             data-testid="pit-sync-cart-now"
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-brand pl-[18px] pr-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control hig-btn-secondary pl-[18px] pr-[22px] text-[15px]"
           >
             <RefreshCw
               className={`h-[18px] w-[18px] ${syncingCart ? "animate-spin" : ""}`}
@@ -207,7 +207,7 @@ export function MatchesView({
         {/* Left: Match List Card */}
         <section
           aria-label="Synced match list"
-          className="flex min-h-[480px] w-[63.2%] min-w-[560px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+          className="flex min-h-[480px] w-[63.2%] min-w-[560px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           <div
             role="listbox"
@@ -215,7 +215,7 @@ export function MatchesView({
             className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
           >
             {matches.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center rounded-hig-tile border border-dashed border-hig-sep-subtle bg-hig-inset p-8 text-center text-[15px] text-hig-ink-tertiary">
+              <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-center text-[15px] text-hig-ink-tertiary">
                 No matches synced yet. Plug the Cart Hub into Pit Ethernet or insert FRC_SHUTTLE.
               </div>
             ) : (
@@ -232,7 +232,7 @@ export function MatchesView({
                     onClick={() => onSelectBundle(m)}
                     className={`flex h-[92px] w-full shrink-0 items-center justify-between rounded-hig-tile pr-5 text-left ${
                       isSel
-                        ? "border-[1.5px] border-hig-sep-strong bg-hig-surface-raised pl-3 shadow-hig-control"
+                        ? "border border-hig-sep-strong bg-hig-surface-raised pl-3"
                         : `pl-7 hig-hover-row ${
                             idx < matches.length - 1
                               ? "border-b border-hig-sep-hairline rounded-b-none"
@@ -249,7 +249,7 @@ export function MatchesView({
                       )}
 
                       <span
-                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-extrabold hig-tabular ${
+                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-bold hig-tabular ${
                           isSel
                             ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
                             : !isUploaded
@@ -315,17 +315,17 @@ export function MatchesView({
         {/* Right: Selected Match Pit Inspector */}
         <section
           aria-label="Selected match pit inspector"
-          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
         >
           {selected ? (
             <>
               <div className="flex min-h-0 flex-1 flex-col gap-4">
                 <div className="flex shrink-0 items-start justify-between gap-3">
                   <div className="flex flex-col gap-1">
-                    <span className="text-[13px] font-medium text-hig-ink-tertiary">
+                    <span className="hig-eyebrow">
                       Selected match
                     </span>
-                    <h2 className="text-[26px] font-extrabold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
+                    <h2 className="text-[26px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
                       {selected.display_name} · {selected.event_dir}
                     </h2>
                   </div>
@@ -403,7 +403,7 @@ export function MatchesView({
                   disabled={!canOpenAScope}
                   onClick={() => onOpenAdvantageScope(selected.bundle_id)}
                   data-testid="pit-open-advantagescope"
-                  className="flex h-[54px] w-full items-center justify-center gap-2.5 rounded-hig-control bg-hig-brand text-[16px] font-bold text-hig-ink-inverse shadow-hig-control disabled:opacity-40"
+                  className="flex h-[54px] w-full items-center justify-center gap-2.5 rounded-hig-control hig-btn-primary text-[16px]"
                 >
                   <ExternalLink className="h-5 w-5" />
                   <span>Open {selected.display_name} in AdvantageScope</span>
@@ -412,7 +412,7 @@ export function MatchesView({
                 <PressableButton
                   onClick={() => onOpenFolder(selected.bundle_id)}
                   data-testid="pit-open-folder"
-                  className="flex h-[52px] w-full items-center justify-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+                  className="flex h-[52px] w-full items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
                 >
                   <FolderOpen className="h-5 w-5 text-hig-ink-secondary" />
                   <span>Open local folder</span>
