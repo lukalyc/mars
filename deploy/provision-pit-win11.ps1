@@ -241,6 +241,15 @@ if (-not $SkipSsh -and $IsAdmin) {
             $pubKey = (Get-Content -Path $AuthorizedSshKeyPath -Raw).Trim()
             Add-Content -Path $adminKeys -Value $pubKey
             & icacls $adminKeys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+
+            # Key installed: turn off password logins so SSH can't be brute-forced (issue #2)
+            $sshdConfig = "C:\ProgramData\ssh\sshd_config"
+            if (Test-Path $sshdConfig) {
+                $lines = Get-Content -Path $sshdConfig | Where-Object { $_ -notmatch '^\s*#?\s*(PasswordAuthentication|KbdInteractiveAuthentication)\b' }
+                $lines = @("PasswordAuthentication no", "KbdInteractiveAuthentication no") + $lines
+                [System.IO.File]::WriteAllLines($sshdConfig, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+                Restart-Service -Name sshd -ErrorAction SilentlyContinue
+            }
         }
     }
 }
