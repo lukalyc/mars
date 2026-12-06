@@ -148,8 +148,15 @@ function localDevArchivePlugin(): Plugin {
         if (pathname.startsWith("/api/logs/") || pathname.startsWith("/api/media/")) {
           const prefix = pathname.startsWith("/api/logs/") ? "/api/logs/" : "/api/media/";
           const rel = decodeURIComponent(pathname.slice(prefix.length));
+          const rootResolved = path.resolve(archiveRoot);
+          const inside = (p: string) => p === rootResolved || p.startsWith(rootResolved + path.sep);
           const canonicalCandidate = path.resolve(archiveRoot, rel);
           const flatCandidate = path.resolve(archiveRoot, path.basename(rel));
+          if (!inside(canonicalCandidate) || !inside(flatCandidate)) {
+            res.statusCode = 404;
+            res.end("Not found");
+            return;
+          }
           const target = fs.existsSync(canonicalCandidate)
             ? canonicalCandidate
             : fs.existsSync(flatCandidate)

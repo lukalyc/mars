@@ -13,6 +13,7 @@ param(
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
     [string]$AuthorizedSshKeyPath = "",
+    [string]$PairingToken = "",
     [bool]$CreateDesktopShortcuts = $true,
     [bool]$CreateStartMenuShortcuts = $true,
     [switch]$ForceConfig,
@@ -139,12 +140,14 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $rioIp = "10.$teamHigh.$teamLow.2"
     $ll1Ip = "10.$teamHigh.$teamLow.11"
     $ll2Ip = "10.$teamHigh.$teamLow.12"
+    $pairingYamlVal = if ($PairingToken) { "`"$PairingToken`"" } else { '""' }
     $defaultYaml = @"
 team_number: $TeamNumber
 default_event_code: $EventCode
 cart_robot_ip: $RobotIp
 http_host: 0.0.0.0
 http_port: $HttpPort
+pairing_token: $pairingYamlVal
 roborio_host: $rioIp
 roborio_port: 22
 roborio_username: lvuser
@@ -269,8 +272,20 @@ if (-not $SkipSsh -and $IsAdmin) {
         if ($AuthorizedSshKeyPath -and (Test-Path $AuthorizedSshKeyPath)) {
             $adminKeys = "C:\ProgramData\ssh\administrators_authorized_keys"
             $pubKey = (Get-Content -Path $AuthorizedSshKeyPath -Raw).Trim()
-            Add-Content -Path $adminKeys -Value $pubKey
+            $existingKeys = if (Test-Path $adminKeys) { Get-Content -Path $adminKeys -Raw } else { "" }
+            if ($pubKey -and -not $existingKeys.Contains($pubKey)) {
+                Add-Content -Path $adminKeys -Value $pubKey
+            }
             & icacls $adminKeys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+
+            # Key installed: turn off password logins so SSH can't be brute-forced (Win32-OpenSSH compatible)
+            $sshdConfig = "C:\ProgramData\ssh\sshd_config"
+            if (Test-Path $sshdConfig) {
+                $lines = Get-Content -Path $sshdConfig | Where-Object { $_ -notmatch '^\s*#?\s*(PasswordAuthentication|PubkeyAuthentication|KbdInteractiveAuthentication)\b' }
+                $lines = @("PasswordAuthentication no", "PubkeyAuthentication yes") + $lines
+                [System.IO.File]::WriteAllLines($sshdConfig, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+                Restart-Service -Name sshd -ErrorAction SilentlyContinue
+            }
         }
     }
 }

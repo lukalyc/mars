@@ -21,6 +21,7 @@ from frc_match_core import (
     parse_video_match_label,
 )
 from frc_match_core.models import utc_now
+from frc_match_core.storage import safe_join
 
 from ..config import CartConfig
 from ..state import CartRuntimeState
@@ -463,7 +464,8 @@ class MediaIngestWorker:
         self._was_connected = False
 
     def _build_target_filename(self, event_code: str, match_label: str, original_name: str) -> str:
-        ext = Path(original_name).suffix.lower() or ".mp4"
+        raw_ext = Path(original_name).suffix.lower()
+        ext = raw_ext if raw_ext in VIDEO_EXTENSIONS else ".mp4"
         stamp = utc_now().strftime("%Y%m%d_%H%M%S")
         clean_match = match_label if match_label not in ("READY", "PENDING") else "UNMATCHED"
         return f"field_{event_code}_{clean_match}_{stamp}{ext}"
@@ -654,7 +656,7 @@ class MediaIngestWorker:
             manifest.event_code, manifest.display_name, clip.filename
         )
         rel_path = f"video/{target_name}"
-        dest = bdir / rel_path
+        dest = safe_join(bdir, rel_path)
 
         media.status = "transferring"
         media.current_file = clip.filename
@@ -712,7 +714,7 @@ class MediaIngestWorker:
         bdir, manifest = await self._resolve_bundle_for_video(filename)
         target_name = self._build_target_filename(manifest.event_code, manifest.display_name, filename)
         rel_path = f"video/{target_name}"
-        dest = bdir / rel_path
+        dest = safe_join(bdir, rel_path)
 
         media.connected = True
         media.status = "transferring"

@@ -7,6 +7,7 @@ import asyncio
 import logging
 import mimetypes
 import platform
+import re
 import shutil
 import socket
 import time
@@ -18,6 +19,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import (
+    Depends,
     FastAPI,
     File,
     Form,
@@ -27,7 +29,6 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
@@ -44,10 +45,20 @@ from frc_match_core import (
     launch_detached_deploy,
     normalize_version,
     parse_manual_match_label,
+    parse_semver,
     tail_log_file,
+    verify_release_signature,
+)
+from frc_match_core.http_security import (
+    PAIRING_TOKEN_HEADER,
+    RequestGuardMiddleware,
+    compute_cart_identity_proof,
+    is_loopback_client,
+    verify_pairing_token,
 )
 from frc_match_core.models import utc_now
-from pydantic import BaseModel
+from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment, validate_event_code
+from pydantic import BaseModel, field_validator
 
 from .config import CartConfig, load_cart_config, save_cart_config
 from .mdns import CartMdnsAdvertiser
@@ -94,9 +105,20 @@ class WebSocketHub:
                     self._clients.discard(ws)
 
 
+def _check_event_code(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return validate_event_code(value.strip().upper())
+    except UnsafePathError as exc:
+        raise ValueError("Event code must be 1-24 letters or digits (e.g. TXHOU)") from exc
+
+
 class SetMatchRequest(BaseModel):
     match_label: str
     event_code: str | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
 
 
 class DownloadPathsRequest(BaseModel):
@@ -138,6 +160,18 @@ class ConfigUpdateRequest(BaseModel):
     auto_pull_media: bool | None = None
     audio_chimes: bool | None = None
     ffmpeg_enabled: bool | None = None
+
+    _event_code_ok = field_validator("default_event_code")(_check_event_code)
+
+    @field_validator("limelights")
+    @classmethod
+    def _limelight_names_ok(cls, value: list[LimelightConfig] | None) -> list[LimelightConfig] | None:
+        for ll in value or []:
+            try:
+                safe_path_segment(ll.name)
+            except UnsafePathError as exc:
+                raise ValueError(f"Invalid Limelight name: {ll.name!r}") from exc
+        return value
 
 
 DeployExecutor = Callable[..., Path]
@@ -271,12 +305,28 @@ def create_app(
     app = FastAPI(title="Team 118 Cart Hub API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    @app.exception_handler(UnsafePathError)
+    async def _unsafe_path(_: Request, exc: UnsafePathError) -> JSONResponse:
+        logger.warning("Rejected unsafe path: %s", exc)
+        return JSONResponse({"detail": "Invalid name or path"}, status_code=400)
+
+    # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
+    # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
+    app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
+
+    def require_kiosk(request: Request) -> None:
+        """Touchscreen-only actions: the kiosk browser runs on the Cart itself (loopback)."""
+        client = request.client.host if request.client else None
+        if not is_loopback_client(client, ctrl.config.control_allowed_ips):
+            raise HTTPException(status_code=403, detail="Only available on the Cart touchscreen")
+
+    def require_paired_pit(request: Request) -> None:
+        """When pairing_token is configured, require a matching X-Team118-Pair-Token from the Pit PC."""
+        if not verify_pairing_token(request.headers.get(PAIRING_TOKEN_HEADER), ctrl.config.pairing_token):
+            raise HTTPException(status_code=403, detail="Pit pairing token required")
+
+    kiosk_only = [Depends(require_kiosk)]
+    paired_pit_only = [Depends(require_paired_pit)]
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -284,6 +334,8 @@ def create_app(
             "status": "ok",
             "team_number": ctrl.config.team_number,
             "version": ctrl.state.app_version,
+            "pairing_required": bool(ctrl.config.pairing_token.strip()),
+            "pairing_proof": compute_cart_identity_proof(ctrl.config.pairing_token),
         }
 
     @app.get("/api/version")
@@ -305,12 +357,21 @@ def create_app(
         )
         return resp.model_dump(mode="json")
 
-    @app.post("/api/update/notify")
-    async def notify_update_available(offer: UpdateOfferPayload) -> dict[str, Any]:
+    @app.post("/api/update/notify", dependencies=paired_pit_only)
+    async def notify_update_available(offer: UpdateOfferPayload, request: Request) -> dict[str, Any]:
         """Called by connected Pit PC to advertise whether a newer release is available."""
         ctrl.state.mark_pit_seen(sync_completed=False)
+        sender_ip = request.client.host if request.client else None
         latest = normalize_version(offer.latest_version)
+
+        # Never let another host cancel or mutate an active/confirmed update handshake
+        if ctrl.state.update_state in ("requested", "transferring", "installing", "restarting"):
+            if sender_ip != ctrl.state.update_confirmed_ip:
+                raise HTTPException(status_code=409, detail="Update already confirmed for another Pit host.")
+            return await get_version()
+
         if is_newer_version(latest, ctrl.state.app_version):
+            ctrl.state.update_offer_ip = sender_ip
             ctrl.state.update_available_version = latest
             ctrl.state.update_release_notes = offer.release_notes
             ctrl.state.update_asset_size_mb = offer.asset_size_mb
@@ -319,15 +380,16 @@ def create_app(
                 ctrl.state.update_detail = f"v{latest} ready via Pit PC"
                 ctrl.state.update_error = None
         else:
-            if ctrl.state.update_state in ("available", "requested"):
+            if ctrl.state.update_state == "available":
                 ctrl.state.update_state = "idle"
                 ctrl.state.update_available_version = None
                 ctrl.state.update_requested_version = None
+                ctrl.state.update_offer_ip = None
                 ctrl.state.update_detail = ""
         await ctrl.state.notify(force=True)
         return await get_version()
 
-    @app.post("/api/update/request")
+    @app.post("/api/update/request", dependencies=kiosk_only)
     async def request_update_from_pit() -> dict[str, Any]:
         """Triggered from the Cart touchscreen to ask the connected Pit PC to push the update."""
         live = await ctrl.state.build_live_status()
@@ -338,26 +400,64 @@ def create_app(
             raise HTTPException(status_code=400, detail="No newer update is currently available.")
         ctrl.state.update_state = "requested"
         ctrl.state.update_requested_version = target_ver
+        # Only the Pit whose offer the operator just confirmed may deliver the package
+        ctrl.state.update_confirmed_ip = ctrl.state.update_offer_ip
         ctrl.state.update_detail = f"Requesting v{target_ver} from Pit PC…"
         ctrl.state.update_error = None
         await ctrl.state.notify(force=True)
         return {"status": "requested", "version": target_ver}
 
-    @app.post("/api/update/dismiss")
+    @app.post("/api/update/dismiss", dependencies=kiosk_only)
     async def dismiss_update() -> dict[str, Any]:
         ctrl.state.update_dismissed_version = ctrl.state.update_available_version
         await ctrl.state.notify(force=True)
         return {"status": "dismissed", "version": ctrl.state.update_dismissed_version}
 
-    @app.post("/api/update/apply", status_code=202)
+    @app.post("/api/update/apply", status_code=202, dependencies=paired_pit_only)
     async def apply_update_package(
+        request: Request,
         package: UploadFile = File(...),
         version: str = Form("unknown"),
         sha256: str = Form(""),
+        signature: str = Form(""),
     ) -> dict[str, Any]:
-        """Receive a verified release zip from the Pit PC and launch atomic Cart deployment."""
-        ctrl.state.mark_pit_seen(sync_completed=False)
+        """Receive a signed release zip from the Pit PC and launch atomic Cart deployment.
+
+        Enforces three independent layers before running `deploy/deploy.ps1`:
+        1. Valid semver + SHA-256 + Ed25519 release signature verified against the maintainer public key.
+        2. Explicit operator confirmation on the Cart touchscreen (`/api/update/request`, loopback-only)
+           bound to the offering Pit IP (and optional shared `pairing_token`).
+        3. Server-generated archive path (client filename is never used on disk).
+        """
         clean_ver = normalize_version(version)
+        expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
+        if parse_semver(clean_ver) is None or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise HTTPException(status_code=400, detail="A valid version and SHA-256 are required.")
+        if not verify_release_signature(
+            clean_ver,
+            expected,
+            signature,
+            public_key_b64=ctrl.config.release_signing_public_key,
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Release package failed Ed25519 signature verification.",
+            )
+        sender_ip = request.client.host if request.client else None
+        if (
+            ctrl.state.update_state != "requested"
+            or ctrl.state.update_requested_version != clean_ver
+            or sender_ip is None
+            or sender_ip != ctrl.state.update_confirmed_ip
+        ):
+            if clean_ver == ctrl.state.update_available_version and ctrl.state.update_state != "requested":
+                ctrl.state.update_detail = f"v{clean_ver} ready · tap Update on the Cart to install"
+                await ctrl.state.notify(force=True)
+            raise HTTPException(
+                status_code=409,
+                detail="Confirm this update on the Cart touchscreen first.",
+            )
+        ctrl.state.mark_pit_seen(sync_completed=False)
         ctrl.state.update_state = "transferring"
         ctrl.state.update_detail = f"Receiving v{clean_ver} from Pit PC…"
         ctrl.state.update_error = None
@@ -365,8 +465,7 @@ def create_app(
 
         updates_dir = ctrl.config.data_root_dir / "updates" / "incoming"
         updates_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = Path(package.filename or f"team118-pit-advantagescope-{clean_ver}.zip").name
-        dest_zip = updates_dir / safe_name
+        dest_zip = updates_dir / f"team118-pit-advantagescope-{clean_ver}.zip"
 
         try:
             with StreamingAtomicWriter(dest_zip) as writer:
@@ -383,8 +482,7 @@ def create_app(
             await ctrl.state.notify(force=True)
             raise HTTPException(status_code=500, detail=ctrl.state.update_error) from exc
 
-        expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
-        if expected and actual_sha != expected:
+        if actual_sha != expected:
             dest_zip.unlink(missing_ok=True)
             ctrl.state.update_state = "error"
             ctrl.state.update_error = f"SHA-256 mismatch (expected {expected[:12]}, got {actual_sha[:12]})"
@@ -456,6 +554,7 @@ def create_app(
     async def list_bundles(request: Request, role: str | None = None) -> Response:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
+            require_paired_pit(request)
             ctrl.state.mark_pit_seen(sync_completed=False)
             await ctrl.state.notify(force=False)
         elif client_role == "ds":
@@ -474,7 +573,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Bundle not found")
         return found[1].model_dump(mode="json")
 
-    @app.post("/api/bundles/{bundle_id}/ack-pit-sync")
+    @app.post("/api/bundles/{bundle_id}/ack-pit-sync", dependencies=paired_pit_only)
     async def ack_pit_sync(bundle_id: str) -> dict[str, Any]:
         updated = ctrl.store.update_sync_state(bundle_id, pit_pc="complete")
         if updated is None:
@@ -542,7 +641,7 @@ def create_app(
             headers={"Accept-Ranges": "bytes"},
         )
 
-    @app.post("/api/session/match")
+    @app.post("/api/session/match", dependencies=kiosk_only)
     async def set_active_match(body: SetMatchRequest) -> dict[str, Any]:
         parsed = parse_manual_match_label(body.match_label)
         if parsed is None:
@@ -557,12 +656,12 @@ def create_app(
         )
         return manifest.model_dump(mode="json")
 
-    @app.post("/api/session/new")
+    @app.post("/api/session/new", dependencies=kiosk_only)
     async def new_session() -> dict[str, str]:
         await ctrl.state.start_new_session()
         return {"status": "ok"}
 
-    @app.post("/api/bundles/{bundle_id}/reassign")
+    @app.post("/api/bundles/{bundle_id}/reassign", dependencies=kiosk_only)
     async def reassign_bundle(bundle_id: str, body: SetMatchRequest) -> dict[str, Any]:
         parsed = parse_manual_match_label(body.match_label)
         if parsed is None:
@@ -574,11 +673,13 @@ def create_app(
         if found is None:
             raise HTTPException(status_code=404, detail="Source bundle not found")
         src_manifest = found[1]
-        event_code = (
-            body.event_code
-            or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
-            or ctrl.config.default_event_code
-        ).upper()
+        event_code = validate_event_code(
+            (
+                body.event_code
+                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
+                or ctrl.config.default_event_code
+            ).upper()
+        )
         display = f"{mtype}{mnum}"
         _, merged = ctrl.store.merge_bundle(
             bundle_id,
@@ -593,7 +694,7 @@ def create_app(
         await ctrl.state.notify(force=True)
         return merged.model_dump(mode="json")
 
-    @app.get("/api/robot/logs")
+    @app.get("/api/robot/logs", dependencies=kiosk_only)
     async def list_robot_logs() -> list[dict[str, Any]]:
         try:
             logs = await ctrl.robot_worker.list_remote_logs()
@@ -615,12 +716,12 @@ def create_app(
             for item in logs
         ]
 
-    @app.post("/api/robot/download")
+    @app.post("/api/robot/download", dependencies=kiosk_only)
     async def download_robot_logs(body: DownloadPathsRequest) -> dict[str, int]:
         count = await ctrl.robot_worker.sync_once(force_manual_paths=body.remote_paths)
         return {"downloaded": count}
 
-    @app.get("/api/media/clips")
+    @app.get("/api/media/clips", dependencies=kiosk_only)
     async def list_media_clips() -> list[dict[str, Any]]:
         clips = await ctrl.media_worker.list_all_clips()
         return [
@@ -637,12 +738,12 @@ def create_app(
             for c in clips
         ]
 
-    @app.post("/api/media/download")
+    @app.post("/api/media/download", dependencies=kiosk_only)
     async def download_media_clips(body: DownloadClipsRequest) -> dict[str, int]:
         count = await ctrl.media_worker.sync_once(force_clip_ids=body.clip_ids)
         return {"downloaded": count}
 
-    @app.post("/api/media/upload")
+    @app.post("/api/media/upload", dependencies=kiosk_only)
     async def upload_media_clip(file: UploadFile = File(...)) -> dict[str, Any]:
         filename = file.filename or "field_upload.mp4"
         entry = await ctrl.media_worker.ingest_uploaded_stream(filename, file.file)
@@ -653,10 +754,10 @@ def create_app(
         """Ingest a Driver Station log (.dslog / .dsevents / applicable DS file) into the active bundle."""
         client_ip = request.client.host if request.client else "driver-station"
         ctrl.state.mark_ds_seen(client_ip)
-        safe_name = Path(file.filename or "driverstation.dslog").name
+        safe_name = safe_path_segment(Path((file.filename or "driverstation.dslog").replace("\\", "/")).name)
         bdir, manifest = await ctrl.state.get_or_create_active_bundle()
         rel_path = f"driverstation/{safe_name}"
-        dest = bdir / rel_path
+        dest = safe_join(bdir, rel_path)
 
         with StreamingAtomicWriter(dest) as writer:
             while True:
@@ -739,15 +840,15 @@ def create_app(
         await ctrl.state.notify(force=True)
         return dev.model_dump(mode="json")
 
-    @app.post("/api/shuttle/eject")
+    @app.post("/api/shuttle/eject", dependencies=kiosk_only)
     async def eject_shuttle() -> dict[str, str]:
         return await ctrl.shuttle_worker.safe_eject()
 
-    @app.get("/api/config")
+    @app.get("/api/config", dependencies=kiosk_only)
     async def get_config() -> dict[str, Any]:
         return ctrl.config.to_public_dict()
 
-    @app.put("/api/config")
+    @app.put("/api/config", dependencies=kiosk_only)
     async def update_config(body: ConfigUpdateRequest) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
         for key, value in updates.items():
@@ -761,7 +862,7 @@ def create_app(
         await ctrl.state.notify(force=True)
         return ctrl.config.to_public_dict()
 
-    @app.get("/api/diagnostics")
+    @app.get("/api/diagnostics", dependencies=kiosk_only)
     async def diagnostics() -> dict[str, Any]:
         rio_ok = await ctrl.robot_worker.adapter.is_reachable(ctrl.config)
         ll_results: dict[str, bool] = {}
@@ -803,7 +904,7 @@ def create_app(
             else None,
         }
 
-    @app.get("/api/diagnostics/bundle")
+    @app.get("/api/diagnostics/bundle", dependencies=kiosk_only)
     async def diagnostics_bundle() -> dict[str, Any]:
         diag = await diagnostics()
         live = await ctrl.state.build_live_status()

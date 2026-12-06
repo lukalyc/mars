@@ -16,6 +16,7 @@ from frc_match_core import (
     TransferLedger,
     compute_file_sha256,
 )
+from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment
 
 from .config import PitConfig
 from .sync_engine import PitLiveStatus
@@ -89,6 +90,9 @@ class CloudUploadWorker:
         remote = self.config.rclone_remote.rstrip("/")
         root = self.config.rclone_root_folder.strip("/")
         rel = relative_path.replace("\\", "/").lstrip("/")
+        # Names come from the Cart manifest: keep uploads inside the configured Drive folder
+        for part in [event_dir, match_dir, *rel.split("/")]:
+            safe_path_segment(part)
         if root:
             return f"{remote}/{root}/{event_dir}/{match_dir}/{rel}"
         return f"{remote}/{event_dir}/{match_dir}/{rel}"
@@ -98,7 +102,11 @@ class CloudUploadWorker:
             return 0
         added = 0
         for entry in manifest.files:
-            local_file = bundle_dir / entry.relative_path
+            try:
+                local_file = safe_join(bundle_dir, entry.relative_path)
+            except UnsafePathError:
+                logger.warning("Skipping unsafe cloud upload path in %s: %r", manifest.bundle_id, entry.relative_path)
+                continue
             if not local_file.is_file():
                 continue
             if await self.ledger.is_synced(

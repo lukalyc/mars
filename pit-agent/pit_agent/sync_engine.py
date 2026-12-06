@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from frc_match_core import (
@@ -20,6 +20,12 @@ from frc_match_core import (
     UpdateWorkflowState,
     compute_file_sha256,
 )
+from frc_match_core.http_security import (
+    PAIRING_TOKEN_HEADER,
+    compute_cart_identity_proof,
+    split_host,
+)
+from frc_match_core.storage import UnsafePathError, safe_join
 from pydantic import BaseModel
 
 from .config import PitConfig
@@ -104,6 +110,38 @@ class PitSyncEngine:
             return False
         return compute_file_sha256(local_path) == entry.sha256
 
+    def cart_auth_headers(self) -> dict[str, str]:
+        token = self.config.pairing_token.strip()
+        return {PAIRING_TOKEN_HEADER: token} if token else {}
+
+    def is_cart_url_allowed(self, base_url: str) -> bool:
+        """Return True iff ``base_url`` is permitted by ``allowed_cart_hosts`` (when configured)."""
+        allowed = {split_host(h) for h in self.config.allowed_cart_hosts if h.strip()}
+        if not allowed:
+            return True
+        if self.config.cart_hub_url:
+            allowed.add(split_host(urlsplit(self.config.cart_hub_url).netloc))
+        host = split_host(urlsplit(base_url).netloc)
+        return bool(host) and host in allowed
+
+    async def verify_cart_trust(self, base_url: str, client: httpx.AsyncClient) -> None:
+        """Verify Cart host allowlist and optional cryptographic pairing proof before syncing."""
+        base = base_url.rstrip("/")
+        if not self.is_cart_url_allowed(base):
+            raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
+        token = self.config.pairing_token.strip()
+        if not token:
+            return
+        expected_proof = compute_cart_identity_proof(token)
+        resp = await client.get(f"{base}/api/health", headers=self.cart_auth_headers())
+        resp.raise_for_status()
+        payload = resp.json()
+        actual_proof = str(payload.get("pairing_proof") or "")
+        import hmac
+
+        if not actual_proof or not hmac.compare_digest(actual_proof, expected_proof):
+            raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+
     async def sync_from_cart_http(
         self,
         base_url: str,
@@ -117,7 +155,11 @@ class PitSyncEngine:
             client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0))
             pulled_count = 0
             try:
-                resp = await client.get(f"{base}/api/bundles", params={"role": "pit"})
+                await self.verify_cart_trust(base, client)
+                auth_headers = self.cart_auth_headers()
+                resp = await client.get(
+                    f"{base}/api/bundles", params={"role": "pit"}, headers=auth_headers
+                )
                 resp.raise_for_status()
                 remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
 
@@ -132,20 +174,29 @@ class PitSyncEngine:
                     await self._notify()
 
                 for rmanifest in remote_manifests:
-                    bdir, existing_local = self.store.ensure_bundle(
-                        event_code=rmanifest.event_code,
-                        season_year=rmanifest.season_year,
-                        match_type=rmanifest.match_type,
-                        match_number=rmanifest.match_number,
-                        display_name=rmanifest.display_name,
-                        event_dir=rmanifest.event_dir,
-                        match_dir=rmanifest.match_dir,
-                        bundle_id=rmanifest.bundle_id,
-                    )
+                    # Manifests come over the network: reject names that would escape the archive
+                    try:
+                        bdir, existing_local = self.store.ensure_bundle(
+                            event_code=rmanifest.event_code,
+                            season_year=rmanifest.season_year,
+                            match_type=rmanifest.match_type,
+                            match_number=rmanifest.match_number,
+                            display_name=rmanifest.display_name,
+                            event_dir=rmanifest.event_dir,
+                            match_dir=rmanifest.match_dir,
+                            bundle_id=rmanifest.bundle_id,
+                        )
+                    except UnsafePathError as exc:
+                        logger.warning("Skipping unsafe Cart bundle %r: %s", rmanifest.bundle_id, exc)
+                        continue
 
                     newly_added: list[BundleFileEntry] = []
                     for entry in rmanifest.files:
-                        dest = bdir / entry.relative_path
+                        try:
+                            dest = safe_join(bdir, entry.relative_path)
+                        except UnsafePathError as exc:
+                            logger.warning("Skipping unsafe Cart file in %s: %s", rmanifest.bundle_id, exc)
+                            continue
                         if await self.ledger.is_synced(
                             rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
                         ) and dest.is_file():
@@ -178,7 +229,7 @@ class PitSyncEngine:
                             dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
                         ) as writer:
                             async with client.stream(
-                                "GET", file_url, params={"role": "pit"}
+                                "GET", file_url, params={"role": "pit"}, headers=auth_headers
                             ) as stream_resp:
                                 stream_resp.raise_for_status()
                                 async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
@@ -212,7 +263,10 @@ class PitSyncEngine:
                     # Only acknowledge Pit sync back to Cart Hub when Cart still thinks Pit is pending
                     if newly_added or rmanifest.sync_state.pit_pc != "complete":
                         try:
-                            await client.post(f"{base}/api/bundles/{rmanifest.bundle_id}/ack-pit-sync")
+                            await client.post(
+                                f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync",
+                                headers=auth_headers,
+                            )
                         except Exception:
                             pass
 
@@ -265,22 +319,30 @@ class PitSyncEngine:
             pulled_count = 0
 
             for smanifest in shuttle_manifests:
-                sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
-                bdir, _ = self.store.ensure_bundle(
-                    event_code=smanifest.event_code,
-                    season_year=smanifest.season_year,
-                    match_type=smanifest.match_type,
-                    match_number=smanifest.match_number,
-                    display_name=smanifest.display_name,
-                    event_dir=smanifest.event_dir,
-                    match_dir=smanifest.match_dir,
-                    bundle_id=smanifest.bundle_id,
-                )
+                try:
+                    sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
+                    bdir, _ = self.store.ensure_bundle(
+                        event_code=smanifest.event_code,
+                        season_year=smanifest.season_year,
+                        match_type=smanifest.match_type,
+                        match_number=smanifest.match_number,
+                        display_name=smanifest.display_name,
+                        event_dir=smanifest.event_dir,
+                        match_dir=smanifest.match_dir,
+                        bundle_id=smanifest.bundle_id,
+                    )
+                except UnsafePathError as exc:
+                    logger.warning("Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc)
+                    continue
 
                 newly_added: list[BundleFileEntry] = []
                 for entry in smanifest.files:
-                    src = sdir / entry.relative_path
-                    dest = bdir / entry.relative_path
+                    try:
+                        src = safe_join(sdir, entry.relative_path)
+                        dest = safe_join(bdir, entry.relative_path)
+                    except UnsafePathError as exc:
+                        logger.warning("Skipping unsafe shuttle file in %s: %s", smanifest.bundle_id, exc)
+                        continue
                     if not src.is_file():
                         continue
                     if await self.ledger.is_synced(

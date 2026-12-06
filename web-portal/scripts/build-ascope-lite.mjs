@@ -9,6 +9,11 @@ const PORTAL_ROOT = path.resolve(SCRIPT_DIR, "..");
 const VENDOR_DIR = path.join(PORTAL_ROOT, "vendor", "AdvantageScope");
 const OUTPUT_DIR = path.join(PORTAL_ROOT, "public", "ascope");
 const ASCOPE_REPO = "https://github.com/Mechanical-Advantage/AdvantageScope.git";
+// Pin a reviewed upstream release instead of building whatever is on the default branch.
+const ASCOPE_REF = process.env.ASCOPE_REF || "v26.0.2";
+if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]*$/.test(ASCOPE_REF)) {
+  throw new Error(`Invalid ASCOPE_REF: ${ASCOPE_REF}`);
+}
 
 function run(cmd, cwd) {
   console.log(`\n> ${cmd}`);
@@ -26,10 +31,11 @@ function main() {
   fs.mkdirSync(path.dirname(VENDOR_DIR), { recursive: true });
 
   if (!fs.existsSync(path.join(VENDOR_DIR, ".git"))) {
-    run(`git clone --depth 1 ${ASCOPE_REPO} "${VENDOR_DIR}"`, PORTAL_ROOT);
+    run(`git clone --depth 1 --branch ${ASCOPE_REF} ${ASCOPE_REPO} "${VENDOR_DIR}"`, PORTAL_ROOT);
   } else {
     run("git checkout -- .", VENDOR_DIR);
-    run("git pull --ff-only", VENDOR_DIR);
+    run(`git fetch --depth 1 origin tag ${ASCOPE_REF}`, VENDOR_DIR);
+    run(`git checkout --detach ${ASCOPE_REF}`, VENDOR_DIR);
   }
 
   const liteMainPath = path.join(VENDOR_DIR, "src", "main", "lite", "main.ts");

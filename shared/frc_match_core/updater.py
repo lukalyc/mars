@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.metadata
 import json
 import logging
@@ -13,6 +14,8 @@ import zipfile
 from pathlib import Path
 from typing import Literal
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import BaseModel
 
 from .storage import compute_file_sha256
@@ -20,6 +23,63 @@ from .storage import compute_file_sha256
 logger = logging.getLogger(__name__)
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.]([0-9A-Za-z._-]+))?$")
+
+# Maintainer Ed25519 public key (raw 32 bytes, base64) paired with CI secret RELEASE_SIGNING_PRIVATE_KEY.
+RELEASE_SIGNING_PUBLIC_KEY_B64 = "PTWd0L7v9LuVYewFEJ70GUZjwUYGUDx5L4UQNW0EcvM="
+
+
+def release_signing_message(version: str, sha256: str) -> bytes:
+    """Canonical message signed for an official Team 118 release archive."""
+    clean_ver = normalize_version(version)
+    clean_sha = sha256.strip().split()[0].lower()
+    return f"team118-release-v1:{clean_ver}:{clean_sha}".encode("ascii")
+
+
+def sign_release_digest(version: str, sha256: str, private_key_b64: str) -> str:
+    """Sign ``(version, sha256)`` with a raw 32-byte base64 Ed25519 private key."""
+    raw_priv = base64.b64decode(private_key_b64.strip())
+    if len(raw_priv) != 32:
+        raise ValueError("Ed25519 private key must be 32 raw bytes (base64-encoded).")
+    key = Ed25519PrivateKey.from_private_bytes(raw_priv)
+    sig = key.sign(release_signing_message(version, sha256))
+    return base64.b64encode(sig).decode("ascii")
+
+
+def verify_release_signature(
+    version: str,
+    sha256: str,
+    signature_b64: str | None,
+    *,
+    public_key_b64: str | None = None,
+) -> bool:
+    """Verify an Ed25519 release signature over ``(version, sha256)``."""
+    if not signature_b64 or not signature_b64.strip():
+        return False
+    pub_b64 = (public_key_b64 or RELEASE_SIGNING_PUBLIC_KEY_B64).strip()
+    try:
+        raw_pub = base64.b64decode(pub_b64)
+        raw_sig = base64.b64decode(signature_b64.strip())
+        if len(raw_pub) != 32 or len(raw_sig) != 64:
+            return False
+        pub = Ed25519PublicKey.from_public_bytes(raw_pub)
+        pub.verify(raw_sig, release_signing_message(version, sha256))
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+def require_valid_release_signature(
+    version: str,
+    sha256: str,
+    signature_b64: str | None,
+    *,
+    public_key_b64: str | None = None,
+) -> None:
+    """Raise ``ValueError`` unless ``signature_b64`` is a valid Ed25519 signature for ``(version, sha256)``."""
+    if not verify_release_signature(version, sha256, signature_b64, public_key_b64=public_key_b64):
+        raise ValueError(
+            f"Release v{normalize_version(version)} failed Ed25519 signature verification."
+        )
 
 
 def normalize_version(raw: str | None) -> str:
@@ -178,14 +238,24 @@ def launch_detached_deploy(
             with zf.open(member) as src, open(target, "wb") as dst:
                 dst.write(src.read())
 
+    if role not in ("Cart", "Pit"):
+        raise ValueError(f"Unknown role: {role!r}")
+
+    def ps_quote(value: object) -> str:
+        """Single-quoted PowerShell literal: a ' inside a path must not end the string."""
+        return "'" + str(value).replace("'", "''") + "'"
+
     runner_ps1 = staging_dir / f"run-ota-{role.lower()}.ps1"
     runner_body = (
         "$ErrorActionPreference = 'Continue'\n"
         "Start-Sleep -Seconds 2\n"
-        f"$logFile = '{str(log_file)}'\n"
-        f"'[' + (Get-Date).ToString('s') + '] Starting OTA deploy for {role} from {pkg}' | Out-File -FilePath $logFile -Append -Encoding ascii\n"
-        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{str(extracted_deploy)}' "
-        f"-Role {role} -Package '{str(pkg)}' -InstallRoot '{str(install_root)}' -DataRoot '{str(data_root)}' *>> $logFile\n"
+        f"$logFile = {ps_quote(log_file)}\n"
+        f"$pkgPath = {ps_quote(pkg)}\n"
+        f"('[' + (Get-Date).ToString('s') + '] Starting OTA deploy for {role} from ' + $pkgPath)"
+        " | Out-File -FilePath $logFile -Append -Encoding ascii\n"
+        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {ps_quote(extracted_deploy)} "
+        f"-Role {role} -Package $pkgPath -InstallRoot {ps_quote(install_root)} "
+        f"-DataRoot {ps_quote(data_root)} *>> $logFile\n"
         "$code = $LASTEXITCODE\n"
         "'[' + (Get-Date).ToString('s') + '] OTA deploy exited with code ' + $code | Out-File -FilePath $logFile -Append -Encoding ascii\n"
     )
@@ -234,14 +304,19 @@ def launch_detached_deploy(
     return log_file
 
 
-def read_local_github_token(explicit_token_file: str | Path | None = None) -> str:
+def read_local_github_token(
+    explicit_token_file: str | Path | None = None,
+    *,
+    allow_gh_cli: bool = False,
+) -> str:
     """Resolve a GitHub token for private-repo OTA downloads.
 
     Resolution order:
     1. ``GITHUB_TOKEN`` / ``GH_TOKEN`` environment variables
     2. Explicit ``github_token_file`` (or ``C:\\ProgramData\\Team118\\github-token.txt``)
-    3. ``gh auth token`` if GitHub CLI is installed & authenticated
-    4. User Windows DPAPI encrypted token at ``%LOCALAPPDATA%\\Team118\\github-token.dat``
+    3. User Windows DPAPI encrypted token at ``%LOCALAPPDATA%\\Team118\\github-token.dat``
+    4. Optional ``gh auth token`` fallback ONLY when ``allow_gh_cli=True`` (disabled by default
+       for background services so a developer's broad personal CLI token isn't handed to a daemon)
     """
     for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
         val = os.environ.get(env_key, "").strip()
@@ -262,20 +337,6 @@ def read_local_github_token(explicit_token_file: str | Path | None = None) -> st
                     return tok
             except OSError:
                 continue
-
-    # Try GitHub CLI (`gh auth token`)
-    try:
-        proc = subprocess.run(
-            ["gh", "auth", "token"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip().splitlines()[0].strip()
-    except Exception:
-        pass
 
     # Try per-user Windows DPAPI encrypted token written by install.ps1
     if platform.system() == "Windows":
@@ -301,5 +362,20 @@ def read_local_github_token(explicit_token_file: str | Path | None = None) -> st
                         return proc.stdout.strip()
                 except Exception:
                     pass
+
+    # Explicit opt-in only (never enabled automatically for the background Pit Agent service)
+    if allow_gh_cli:
+        try:
+            proc = subprocess.run(
+                ["gh", "auth", "token"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip().splitlines()[0].strip()
+        except Exception:
+            pass
 
     return ""

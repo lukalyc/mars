@@ -12,6 +12,7 @@ import httpx
 from frc_match_core import BundleFileEntry, StreamingAtomicWriter
 from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
+from frc_match_core.storage import safe_join, safe_path_segment
 
 from ..state import CartRuntimeState
 
@@ -110,8 +111,9 @@ class LimelightWorker:
         source_id = f"limelight:{ll_cfg.name}"
 
         bdir, manifest = await self.state.get_or_create_active_bundle()
-        rel_path = f"limelight/{ll_cfg.name}/{filename}"
-        dest = bdir / rel_path
+        # Recording names come from the network device: never let them leave the bundle folder
+        rel_path = f"limelight/{safe_path_segment(ll_cfg.name)}/{safe_path_segment(filename)}"
+        dest = safe_join(bdir, rel_path)
 
         ll_state.status = "transferring"
         ll_state.current_file = filename

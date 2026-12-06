@@ -45,6 +45,8 @@ export function patchLiteMainTs(source) {
     sendMessage(hubPort, "open-files", { files: [initialPortalLog], merge: false });
   }
   window.addEventListener("message", (event) => {
+    // Only the portal page that embeds this frame (same origin) may open logs
+    if (event.origin !== window.location.origin) return;
     if (event.data && event.data.type === "open-log" && typeof event.data.file === "string") {
       sendMessage(hubPort, "open-files", { files: [event.data.file], merge: false });
     }

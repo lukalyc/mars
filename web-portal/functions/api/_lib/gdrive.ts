@@ -1,4 +1,4 @@
-import { withCorsHeaders, type Env } from "./auth";
+import { serverErrorResponse, withSecurityHeaders, type Env } from "./auth";
 
 interface DriveItem {
   id: string;
@@ -28,6 +28,12 @@ export interface PortalMatchSummary {
 }
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+const INLINE_VIDEO_TYPES: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+};
 let cachedToken: { token: string; expiresAtMs: number } | null = null;
 
 function base64UrlEncode(data: Uint8Array | string): string {
@@ -154,7 +160,10 @@ async function driveQuery(env: Env, token: string, q: string): Promise<DriveItem
 export async function getRootFolderId(env: Env, token: string): Promise<string> {
   const driveId = env.GOOGLE_SHARED_DRIVE_ID!.trim();
   const rootName = (env.GOOGLE_ROOT_FOLDER_NAME ?? "FRC_MatchData").trim();
-  if (!rootName) return driveId;
+  // Never fall back to the whole Shared Drive, even if GOOGLE_ROOT_FOLDER_NAME is empty/whitespace
+  if (!rootName) {
+    throw new Error("GOOGLE_ROOT_FOLDER_NAME must not be empty");
+  }
 
   const hits = await driveQuery(
     env,
@@ -163,7 +172,11 @@ export async function getRootFolderId(env: Env, token: string): Promise<string> 
       rootName
     )}' and mimeType = '${FOLDER_MIME}' and trashed = false`
   );
-  return hits[0]?.id ?? driveId;
+  // Never fall back to the whole Shared Drive: only the match archive folder is published
+  if (!hits[0]) {
+    throw new Error(`Root folder '${rootName}' not found in the Shared Drive`);
+  }
+  return hits[0].id;
 }
 
 export async function resolvePathToItem(
@@ -321,7 +334,7 @@ export async function streamDriveFileByPath(
   const token = await getAccessToken(env);
   const item = await resolvePathToItem(env, token, segments);
   if (!item || item.mimeType === FOLDER_MIME) {
-    return new Response("File not found", { status: 404, headers: withCorsHeaders() });
+    return new Response("File not found", { status: 404, headers: withSecurityHeaders() });
   }
 
   const upstreamHeaders = new Headers({ Authorization: `Bearer ${token}` });
@@ -335,17 +348,39 @@ export async function streamDriveFileByPath(
     { headers: upstreamHeaders }
   );
 
-  const respHeaders = withCorsHeaders();
-  for (const key of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+  if (!upstream.ok && upstream.status !== 206) {
+    if (upstream.status === 404) {
+      return new Response("File not found", { status: 404, headers: withSecurityHeaders() });
+    }
+    if (upstream.status === 416) {
+      return new Response("Range not satisfiable", { status: 416, headers: withSecurityHeaders() });
+    }
+    const errText = await upstream.text().catch(() => "");
+    return serverErrorResponse(
+      new Error(`Google Drive media fetch failed (${upstream.status}): ${errText.slice(0, 200)}`),
+      "Failed to load file"
+    );
+  }
+
+  const respHeaders = withSecurityHeaders({ "Cache-Control": "private, max-age=300" });
+  for (const key of ["content-length", "content-range", "accept-ranges"]) {
     const val = upstream.headers.get(key);
     if (val) respHeaders.set(key, val);
   }
   if (!respHeaders.has("accept-ranges")) {
     respHeaders.set("accept-ranges", "bytes");
   }
-  if (item.name.endsWith(".mp4")) respHeaders.set("content-type", "video/mp4");
-  else if (item.name.endsWith(".mov")) respHeaders.set("content-type", "video/quicktime");
-  else if (item.name.endsWith(".wpilog")) respHeaders.set("content-type", "application/octet-stream");
+  // Never trust Drive's content type: match files come from USB drives, phones and cameras, and
+  // an uploaded .html/.svg must not run as a page on the portal origin.
+  const lower = item.name.toLowerCase();
+  const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".")) : "";
+  const videoType = INLINE_VIDEO_TYPES[ext];
+  respHeaders.set("content-type", videoType ?? "application/octet-stream");
+  respHeaders.set(
+    "content-disposition",
+    `${videoType ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(item.name)}`
+  );
+  respHeaders.set("content-security-policy", "default-src 'none'; sandbox");
 
   return new Response(upstream.body, {
     status: upstream.status,

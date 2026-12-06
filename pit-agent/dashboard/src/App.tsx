@@ -342,7 +342,14 @@ export function App() {
     try {
       const resp = await fetch("/api/updates/apply-cart", { method: "POST" });
       if (resp.ok) {
-        showToast("Pushed update to Cart Hub — Cart is restarting…");
+        const data = await resp.json().catch(() => ({}));
+        if (data?.status === "awaiting_cart_confirmation") {
+          showToast(
+            `Tap "Update Cart Now" on the Cart touchscreen to install v${data.version ?? ""}.`
+          );
+        } else {
+          showToast("Pushed update to Cart Hub — Cart is restarting…");
+        }
         await refreshUpdates();
       } else {
         const err = await resp.json().catch(() => ({ detail: "Cart update failed" }));
@@ -362,7 +369,14 @@ export function App() {
     try {
       const resp = await fetch("/api/updates/apply-all", { method: "POST" });
       if (resp.ok) {
-        showToast("Updating Cart Hub & Pit Station…");
+        const data = await resp.json().catch(() => ({}));
+        if (data?.cart?.status === "awaiting_cart_confirmation") {
+          showToast(
+            'Pit Station is updating… Tap "Update Cart Now" on the Cart touchscreen to confirm Cart.'
+          );
+        } else {
+          showToast("Updating Cart Hub & Pit Station…");
+        }
         await refreshUpdates();
       } else {
         const err = await resp.json().catch(() => ({ detail: "Update failed" }));

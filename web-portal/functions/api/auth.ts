@@ -1,29 +1,40 @@
-import { isAuthorized, jsonResponse, withCorsHeaders, type Env } from "./_lib/auth";
+import {
+  expectedAccessCode,
+  isAuthorized,
+  isPublicPortal,
+  jsonResponse,
+  sessionCookie,
+  sessionToken,
+  verifyAccessCode,
+  withSecurityHeaders,
+  type Env,
+} from "./_lib/auth";
 
 export const onRequestOptions: PagesFunction<Env> = async () => {
-  return new Response(null, { status: 204, headers: withCorsHeaders() });
+  return new Response(null, { status: 204, headers: withSecurityHeaders() });
 };
 
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
-  const expected = (env.PORTAL_ACCESS_CODE ?? "").trim();
   return jsonResponse({
-    authRequired: Boolean(expected),
-    authorized: isAuthorized(request, env),
+    authRequired: !isPublicPortal(env),
+    authorized: await isAuthorized(request, env),
   });
 };
 
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
-  const expected = (env.PORTAL_ACCESS_CODE ?? "").trim();
-  if (!expected) {
+  if (isPublicPortal(env)) {
     return jsonResponse({ authorized: true, authRequired: false });
   }
-  const body = (await request.json().catch(() => ({}))) as { code?: string };
-  if (body.code?.trim() !== expected) {
+  const expected = expectedAccessCode(env);
+  if (!expected) {
+    return jsonResponse({ authorized: false, error: "Portal access code is not configured" }, 503);
+  }
+  const body = (await request.json().catch(() => ({}))) as { code?: unknown };
+  const code = typeof body.code === "string" ? body.code.trim() : "";
+  if (!code || !(await verifyAccessCode(code, expected))) {
+    // Slow down guessing; pair with a Cloudflare rate-limiting rule on /api/auth (see SETUP.md)
+    await new Promise((resolve) => setTimeout(resolve, 750));
     return jsonResponse({ authorized: false, error: "Invalid access code" }, 401);
   }
-  const headers = withCorsHeaders({
-    "Content-Type": "application/json; charset=utf-8",
-    "Set-Cookie": `portal_auth=${encodeURIComponent(expected)}; Path=/; Max-Age=604800; SameSite=Lax; Secure`,
-  });
-  return new Response(JSON.stringify({ authorized: true }), { status: 200, headers });
+  return jsonResponse({ authorized: true }, 200, { "Set-Cookie": sessionCookie(await sessionToken(expected)) });
 };
