@@ -14,10 +14,10 @@ Built for touch screens read from across a pit, so everything is large, bold and
 | Path | What it is |
 |---|---|
 | `reference/theme.css` | Full working theme for Tailwind v4: tokens, `--hig-*` semantic layer, glass, buttons, caps, lamps, starfield, dropdown, reduced-motion/transparency. Start from this. |
-| `assets/stars-far.svg`, `assets/stars-near.svg` | Seamless star tiles (far 1720×1180, near 1560×1060); every star twinkles on its own timer (CSS inside the SVG). |
+| `assets/stars-far.svg`, `assets/stars-near.svg` | Static reference star tiles (far 1720×1180, near 1560×1060). Do **not** embed CSS `@keyframes` or `<feGaussianBlur>` inside SVGs used as CSS backgrounds (triggers 5-core CPU re-rasterization in Firefox). |
 | `assets/team-118-mark.svg` | "118" in Nasalization, pre-outlined to paths, white fill. |
-| `scripts/gen_stars_parallax.py` | Regenerates the two star tiles: `python gen_stars_parallax.py <out-dir>...` |
-| `scripts/sky.ts` | Random sky events: call `startSkyEvents()` once from `main.tsx`. |
+| `scripts/gen_stars_parallax.py` | Regenerates the two static star tiles: `python gen_stars_parallax.py <out-dir>...` |
+| `scripts/sky.ts` | Canvas starfield (parallax drift, per-star twinkle, mouse easing) + random sky events: call `startSkyEvents()` once from `main.tsx`. |
 | `scripts/outline_118.py` | Outlines text from an OTF to SVG: `PYTHONPATH=<fonttools> python outline_118.py "Nasalization Rg.otf" 118 out.svg` |
 
 ## Apply it
@@ -27,7 +27,7 @@ Built for touch screens read from across a pit, so everything is large, bold and
 2. Load fonts: `Inter:400;500;600;700`, `JetBrains Mono:500;600;700`, `Space Grotesk:600;700`
    (Google Fonts link, or self-host for offline kiosks).
 3. Put `stars` on the page root and `bg-ink` on `<body>`.
-4. Add the mouse parallax listener (below) to the app entry (`main.tsx`).
+4. Call `startSkyEvents()` once from `main.tsx` (mounts the `<canvas class="sky-canvas">` starfield, mouse parallax, satellites, and shooting stars).
 5. Restyle components with the rules below, then screenshot every view and check them against the checklist.
 
 ## Tokens
@@ -81,34 +81,21 @@ Fonts: Space Grotesk 700 for headings, Inter for UI, JetBrains Mono for every nu
   (`appearance: base-select`): dark rounded panel, 44px mono option rows, white selected row, flipped chevron.
 
 **Starfield**
-- `.stars` root with two fixed pseudo-element layers (`stars-far.svg`, `stars-near.svg`) and 40px overscan
-  on the top and sides, plus one tile height at the bottom. Tiles are larger than the screen and differ in size
-  per layer: small repeated tiles line stars up into visible vertical columns.
+- `.stars` root with a single fixed `<canvas class="sky-canvas">` mounted by `scripts/sky.ts`. Renders two seamless parallax layers (far `1720×1180` dots, near `1560×1060` four-point sparkles + dots) using pre-rendered offscreen sprites (zero per-frame blur, zero animated-SVG CPU re-rasterization in Firefox).
 - Each star has a 1 in 20 chance of gold (`#D4A017`) and 1 in 40 of FIRST blue-banner blue (`#0066B3`, drawn
   slightly larger so it reads); the rest are white.
-- Drifts upward: far ~2.1px/s (568s per tile), near ~4.5px/s (233s per tile). Every star twinkles; four-point stars also glint (scale) and
-  have a 0.8px blur.
-- Mouse parallax moves layers **with** the mouse: far ±14px × ±10px, near ±36px × ±26px, eased 600ms.
-  Mouse only (touch kiosks are unaffected); everything stops under `prefers-reduced-motion`.
+- Drifts upward: far ~2.1px/s (568s per tile), near ~4.5px/s (233s per tile). Every star twinkles on its own timer; four-point stars also glint (scale) and have subtle softness baked into the sprite.
+- Idle loop paces at ~20 FPS (ramping to 60 FPS only while mouse parallax is settling) and pauses completely when `document.hidden` or `prefers-reduced-motion: reduce` is active.
+- Mouse parallax moves layers **with** the mouse inside `sky.ts` (zero `:root` CSS var mutations): far ±14px × ±10px, near ±36px × ±26px, smoothly eased. Mouse only (touch kiosks are unaffected); everything stops under `prefers-reduced-motion`.
 - Sky events (`scripts/sky.ts`): a satellite (steady 3px dot) crosses the whole screen at 170–260px/s every 9–22s;
   a shooting star (thin 1.5px streak, 80–160px, bright head) follows a gentle arc for 160–340px over 1–1.5s, then burns out in a
   four-point twinkle, every 3.5–9s.
   Spawned into `.stars` behind the UI, skipped when the tab is hidden or reduced motion is on.
 
 ```ts
-// main.tsx — star parallax
-if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-  let frame = 0;
-  window.addEventListener("pointermove", (e) => {
-    if (e.pointerType !== "mouse" || frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      const root = document.documentElement.style;
-      root.setProperty("--star-px", ((e.clientX / window.innerWidth) * 2 - 1).toFixed(3));
-      root.setProperty("--star-py", ((e.clientY / window.innerHeight) * 2 - 1).toFixed(3));
-    });
-  });
-}
+// main.tsx — mounts canvas starfield, mouse parallax, satellites, and shooting stars
+import { startSkyEvents } from "./sky";
+startSkyEvents();
 ```
 
 ## Branding: Nasalization
