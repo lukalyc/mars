@@ -56,6 +56,7 @@ from .workers.limelight_worker import LimelightWorker
 from .workers.media_worker import MediaIngestAdapter, MediaIngestWorker
 from .workers.robot_worker import RobotLogAdapter, RobotLogWorker
 from .workers.shuttle_worker import ShuttleMirrorWorker
+from .workers.transcode_worker import CartTranscodeWorker, TranscodeExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,7 @@ class ConfigUpdateRequest(BaseModel):
     auto_pull_limelights: bool | None = None
     auto_pull_media: bool | None = None
     audio_chimes: bool | None = None
+    ffmpeg_enabled: bool | None = None
 
 
 DeployExecutor = Callable[..., Path]
@@ -152,6 +154,7 @@ class CartHubController:
         robot_adapter: RobotLogAdapter | None = None,
         media_adapters: list[MediaIngestAdapter] | None = None,
         deploy_executor: DeployExecutor | None = None,
+        transcode_executor: TranscodeExecutor | None = None,
     ) -> None:
         self.config = config
         self.config_path = config_path
@@ -162,8 +165,13 @@ class CartHubController:
         self.ws_hub = WebSocketHub()
         self.state.set_broadcast_callback(self.ws_hub.broadcast)
 
+        self.transcode_worker = CartTranscodeWorker(
+            self.state, transcode_executor=transcode_executor
+        )
         self.robot_worker = RobotLogWorker(self.state, adapter=robot_adapter)
-        self.limelight_worker = LimelightWorker(self.state)
+        self.limelight_worker = LimelightWorker(
+            self.state, on_video_ingested=self.transcode_worker.enqueue_bundle_entry
+        )
         self.media_worker = MediaIngestWorker(self.state, adapters=media_adapters)
         self.shuttle_worker = ShuttleMirrorWorker(self.state)
         self.mdns = CartMdnsAdvertiser(
@@ -188,6 +196,7 @@ class CartHubController:
                 asyncio.create_task(self.limelight_worker.run(), name="limelight_worker"),
                 asyncio.create_task(self.media_worker.run(), name="media_worker"),
                 asyncio.create_task(self.shuttle_worker.run(), name="shuttle_worker"),
+                asyncio.create_task(self.transcode_worker.run(), name="transcode_worker"),
             ]
         if self.config.enable_mdns:
             await self.mdns.start()
@@ -197,6 +206,7 @@ class CartHubController:
         self.limelight_worker.stop()
         self.media_worker.stop()
         self.shuttle_worker.stop()
+        self.transcode_worker.stop()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -443,7 +453,7 @@ def create_app(
             await ctrl.ws_hub.disconnect(ws)
 
     @app.get("/api/bundles")
-    async def list_bundles(request: Request, role: str | None = None) -> list[dict[str, Any]]:
+    async def list_bundles(request: Request, role: str | None = None) -> Response:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             ctrl.state.mark_pit_seen(sync_completed=False)
@@ -452,7 +462,10 @@ def create_app(
             host = request.client.host if request.client else "10.1.18.5"
             ctrl.state.mark_ds_seen(host)
             await ctrl.state.notify(force=False)
-        return [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
+        payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
+        pending = ctrl.transcode_worker.pending_bundle_ids()
+        headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
+        return JSONResponse(content=payload, headers=headers)
 
     @app.get("/api/bundles/{bundle_id}")
     async def get_bundle(bundle_id: str) -> dict[str, Any]:
@@ -740,6 +753,9 @@ def create_app(
         for key, value in updates.items():
             setattr(ctrl.config, key, value)
         ctrl.state.rebuild_limelight_states()
+        ctrl.state.ffmpeg_available = ctrl.transcode_worker.is_ffmpeg_available()
+        if updates.get("ffmpeg_enabled") is True:
+            await ctrl.transcode_worker.enqueue_existing_pending()
         if ctrl.config_path:
             save_cart_config(ctrl.config_path, ctrl.config)
         await ctrl.state.notify(force=True)
@@ -772,6 +788,7 @@ def create_app(
             except Exception:
                 pass
 
+        ffmpeg_path = shutil.which(ctrl.config.ffmpeg_executable)
         return {
             "hostname": socket.gethostname(),
             "roborio_reachable": rio_ok,
@@ -779,6 +796,8 @@ def create_app(
             "adb_installed": shutil.which("adb") is not None,
             "adb_devices": adb_devices,
             "ifuse_installed": shutil.which("ifuse") is not None,
+            "ffmpeg_installed": ffmpeg_path is not None,
+            "ffmpeg_path": ffmpeg_path,
             "shuttle_mount": str(ctrl.state.shuttle_mount_root)
             if ctrl.state.shuttle_mount_root
             else None,

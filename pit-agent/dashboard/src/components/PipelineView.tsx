@@ -72,6 +72,7 @@ export function PipelineView({
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
   const shuttleSyncing = Boolean(status?.shuttle_syncing);
+  const ffmpegEnabled = status?.ffmpeg_enabled !== false;
   const ffmpegAvailable = Boolean(status?.ffmpeg_available);
   const ffmpegActive = Boolean(status?.ffmpeg_active_file);
   const driveFault = (status?.upload_failed_count ?? 0) > 0;
@@ -285,17 +286,23 @@ export function PipelineView({
               </div>
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[12px] font-bold ${
-                  ffmpegAvailable
+                  !ffmpegEnabled || ffmpegAvailable
                     ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                     : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
                 }`}
               >
-                {ffmpegAvailable ? (
+                {!ffmpegEnabled || ffmpegAvailable ? (
                   <Check className="h-3 w-3 text-hig-ok" strokeWidth={3.2} />
                 ) : (
                   <AlertTriangle className="h-3 w-3 text-hig-warn" />
                 )}
-                <span>{ffmpegAvailable ? "FFmpeg ready" : "No FFmpeg"}</span>
+                <span>
+                  {!ffmpegEnabled
+                    ? "On Cart Hub"
+                    : ffmpegAvailable
+                      ? "FFmpeg ready"
+                      : "No FFmpeg"}
+                </span>
               </span>
             </div>
 
@@ -309,18 +316,22 @@ export function PipelineView({
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 flex-col gap-1">
                   <span className="truncate font-mono text-[16px] font-bold text-hig-ink-primary">
-                    {status?.ffmpeg_active_file
-                      ? `${status.ffmpeg_active_file} → .mp4`
-                      : "Transcode queue idle"}
+                    {!ffmpegEnabled
+                      ? "Converted on Cart Hub"
+                      : status?.ffmpeg_active_file
+                        ? `${status.ffmpeg_active_file} → .mp4`
+                        : "Transcode queue idle"}
                   </span>
                   <span
                     className={`text-[14px] hig-tabular ${
                       ffmpegActive ? "text-hig-active-text" : "text-hig-ink-tertiary"
                     }`}
                   >
-                    {ffmpegActive
-                      ? `Converting MJPEG clip to H.264 for web playback · ${status?.ffmpeg_pending_count ?? 0} clip queued`
-                      : `${status?.ffmpeg_pending_count ?? 0} clips queued for H.264 web conversion`}
+                    {!ffmpegEnabled
+                      ? "Limelight rewind clips are transcoded to .mp4 on the Cart PC for driver debrief tablets."
+                      : ffmpegActive
+                        ? `Converting MJPEG clip to H.264 for web playback · ${status?.ffmpeg_pending_count ?? 0} clip queued`
+                        : `${status?.ffmpeg_pending_count ?? 0} clips queued for H.264 web conversion`}
                   </span>
                 </div>
                 {ffmpegActive && (

@@ -94,6 +94,11 @@ export interface CartLiveStatus {
   debrief_devices: DebriefDeviceState[];
   debrief_any_ready: boolean;
   debrief_ready_labels: string[];
+  ffmpeg_available?: boolean;
+  ffmpeg_active_file?: string | null;
+  ffmpeg_pending_count?: number;
+  ffmpeg_pending_bundles?: string[];
+  ffmpeg_last_error?: string | null;
   match_count: number;
   disk_cart_free_gb: number;
   disk_cart_total_gb: number;
@@ -194,6 +199,7 @@ export interface CartConfig {
   auto_pull_limelights: boolean;
   auto_pull_media: boolean;
   audio_chimes: boolean;
+  ffmpeg_enabled: boolean;
 }
 
 export interface DiagnosticsSnapshot {
@@ -203,5 +209,7 @@ export interface DiagnosticsSnapshot {
   adb_installed: boolean;
   adb_devices: string[];
   ifuse_installed: boolean;
+  ffmpeg_installed?: boolean;
+  ffmpeg_path?: string | null;
   shuttle_mount: string | null;
 }

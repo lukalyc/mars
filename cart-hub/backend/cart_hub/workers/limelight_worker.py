@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -20,8 +21,14 @@ logger = logging.getLogger(__name__)
 class LimelightWorker:
     """Polls all configured Limelights concurrently and pulls new Rewind clips."""
 
-    def __init__(self, state: CartRuntimeState) -> None:
+    def __init__(
+        self,
+        state: CartRuntimeState,
+        *,
+        on_video_ingested: Callable[[str, BundleFileEntry], Awaitable[Any]] | None = None,
+    ) -> None:
         self.state = state
+        self._on_video_ingested = on_video_ingested
         self._stop_event = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self._last_seen_sizes: dict[tuple[str, str], tuple[int, float]] = {}
@@ -154,6 +161,8 @@ class LimelightWorker:
             bundle_id=manifest.bundle_id,
             relative_path=rel_path,
         )
+        if category == "limelight_video" and self._on_video_ingested is not None:
+            await self._on_video_ingested(manifest.bundle_id, entry)
 
     async def sync_limelight(self, ll_cfg: LimelightConfig) -> int:
         if not self.state.config.auto_pull_limelights:

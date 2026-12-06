@@ -129,6 +129,12 @@ class CartLiveStatus(BaseModel):
     debrief_any_ready: bool = False
     debrief_ready_labels: list[str] = Field(default_factory=list)
 
+    ffmpeg_available: bool = False
+    ffmpeg_active_file: str | None = None
+    ffmpeg_pending_count: int = 0
+    ffmpeg_pending_bundles: list[str] = Field(default_factory=list)
+    ffmpeg_last_error: str | None = None
+
     match_count: int = 0
     disk_cart_free_gb: float = 0.0
     disk_cart_total_gb: float = 0.0
@@ -206,6 +212,12 @@ class CartRuntimeState:
         self.ds_logs_ingested: int = 0
         self.debrief_devices: dict[str, DebriefDeviceState] = {}
         self.debrief_last_seen_mono: dict[str, float] = {}
+
+        self.ffmpeg_available: bool = False
+        self.ffmpeg_active_file: str | None = None
+        self.ffmpeg_pending_count: int = 0
+        self.ffmpeg_pending_bundles: list[str] = []
+        self.ffmpeg_last_error: str | None = None
 
         self.app_version: str = get_installed_version(config.install_root)
         self.install_managed: bool = is_managed_install(config.install_root)
@@ -584,6 +596,11 @@ class CartRuntimeState:
             debrief_devices=debrief_list,
             debrief_any_ready=len(ready_labels) > 0,
             debrief_ready_labels=ready_labels,
+            ffmpeg_available=self.ffmpeg_available,
+            ffmpeg_active_file=self.ffmpeg_active_file,
+            ffmpeg_pending_count=self.ffmpeg_pending_count,
+            ffmpeg_pending_bundles=list(self.ffmpeg_pending_bundles),
+            ffmpeg_last_error=self.ffmpeg_last_error,
             match_count=len(manifests),
             disk_cart_free_gb=round(cart_usage.free / (1024**3), 1),
             disk_cart_total_gb=round(cart_usage.total / (1024**3), 1),

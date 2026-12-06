@@ -106,6 +106,9 @@ if ($Role -eq "Cart") {
 
     $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
     Add-Check -Name "ADB Binary" -Passed ($null -ne $adbCmd) -Detail $(if ($adbCmd) { $adbCmd.Source } else { "adb not on PATH (only needed for Android media tablet)" }) -Critical $false
+
+    $ffmpegCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+    Add-Check -Name "ffmpeg Binary" -Passed ($null -ne $ffmpegCmd) -Detail $(if ($ffmpegCmd) { $ffmpegCmd.Source } else { "not installed (install via: winget install Gyan.FFmpeg for debrief .mp4 conversion)" }) -Critical $false
 }
 else {
     # Check whether rclone is enabled in pit-config.yaml
@@ -124,9 +127,6 @@ else {
 
     $rcloneCmd = Get-Command rclone -ErrorAction SilentlyContinue
     Add-Check -Name "rclone Binary" -Passed ($null -ne $rcloneCmd) -Detail $(if ($rcloneCmd) { $rcloneCmd.Source } else { "not installed (install via: winget install Rclone.Rclone)" }) -Critical $false
-
-    $ffmpegCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
-    Add-Check -Name "ffmpeg Binary" -Passed ($null -ne $ffmpegCmd) -Detail $(if ($ffmpegCmd) { $ffmpegCmd.Source } else { "not installed (install via: winget install Gyan.FFmpeg)" }) -Critical $false
 
     if ($rcloneEnabled -and $null -ne $rcloneCmd) {
         try {

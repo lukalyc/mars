@@ -1,0 +1,270 @@
+"""Background FFmpeg worker on Cart Hub converting Limelight MJPEG `.avi` clips to `.mp4`.
+
+Running conversion on the Cart PC ensures driver debrief tablets receive directly playable
+H.264 (`yuv420p`) `.mp4` Limelight clips immediately over Gigabit Ethernet, while never
+blocking `robot_safe_to_power_off` once the raw `.avi` is safely verified on Cart NVMe.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+from frc_match_core import BundleFileEntry, MatchManifest, compute_file_sha256
+from frc_match_core.models import utc_now
+
+from ..state import CartRuntimeState
+
+logger = logging.getLogger(__name__)
+
+# Callable(src_avi, part_mp4_dest) -> succeeded
+TranscodeExecutor = Callable[[Path, Path], Awaitable[bool]]
+
+
+class CartTranscodeWorker:
+    """Converts ingested Limelight `.avi` rewind clips to universal H.264 `.mp4` on Cart Hub."""
+
+    def __init__(
+        self,
+        state: CartRuntimeState,
+        *,
+        transcode_executor: TranscodeExecutor | None = None,
+    ) -> None:
+        self.state = state
+        self._transcode_executor = transcode_executor
+        self._queue: asyncio.Queue[tuple[str, BundleFileEntry]] = asyncio.Queue()
+        self._queued_keys: set[tuple[str, str]] = set()
+        self._queued_bundle_ids: list[str] = []
+        self._active_bundle_id: str | None = None
+        self._stop_event = asyncio.Event()
+        self._sync_status_fields()
+
+    def is_ffmpeg_available(self) -> bool:
+        if not self.state.config.ffmpeg_enabled:
+            return False
+        if self._transcode_executor is not None:
+            return True
+        return shutil.which(self.state.config.ffmpeg_executable) is not None
+
+    def _resolve_bundle(
+        self, bundle_id: str, entry: BundleFileEntry
+    ) -> tuple[Path, MatchManifest] | None:
+        """Locate the bundle directory, following provisional -> active match merges by SHA-256."""
+        found = self.state.store.get_bundle(bundle_id)
+        if found is not None:
+            return found
+        for manifest in self.state.store.list_bundles():
+            if any(
+                f.sha256 == entry.sha256 and f.original_filename == entry.original_filename
+                for f in manifest.files
+            ):
+                bdir = self.state.store.bundle_path(manifest.event_dir, manifest.match_dir)
+                return bdir, manifest
+        return None
+
+    def pending_bundle_ids(self) -> list[str]:
+        ids: list[str] = []
+        if self._active_bundle_id:
+            ids.append(self._active_bundle_id)
+        for bid in self._queued_bundle_ids:
+            if bid not in ids:
+                ids.append(bid)
+        return ids
+
+    def _sync_status_fields(self) -> None:
+        self.state.ffmpeg_available = self.is_ffmpeg_available()
+        self.state.ffmpeg_pending_count = self._queue.qsize()
+        self.state.ffmpeg_pending_bundles = self.pending_bundle_ids()
+
+    async def enqueue_bundle_entry(self, bundle_id: str, entry: BundleFileEntry) -> bool:
+        """Queue a single Limelight `.avi` entry for background MP4 transcoding."""
+        if not self.is_ffmpeg_available():
+            self._sync_status_fields()
+            return False
+        if entry.category != "limelight_video" or not entry.original_filename.lower().endswith(".avi"):
+            return False
+
+        resolved = self._resolve_bundle(bundle_id, entry)
+        if resolved is None:
+            return False
+        _, manifest = resolved
+        mp4_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
+        if any(f.relative_path == mp4_rel for f in manifest.files):
+            return False
+
+        key = (manifest.bundle_id, entry.relative_path)
+        if key in self._queued_keys:
+            return False
+
+        self._queued_keys.add(key)
+        self._queued_bundle_ids.append(manifest.bundle_id)
+        await self._queue.put((manifest.bundle_id, entry))
+        self._sync_status_fields()
+        await self.state.notify(force=True)
+        return True
+
+    async def enqueue_existing_pending(self) -> int:
+        """Scan Cart archive and enqueue any Limelight `.avi` clips missing their `.mp4`."""
+        if not self.is_ffmpeg_available():
+            self._sync_status_fields()
+            return 0
+        added = 0
+        for manifest in self.state.store.list_bundles():
+            for entry in manifest.files:
+                if await self.enqueue_bundle_entry(manifest.bundle_id, entry):
+                    added += 1
+        return added
+
+    async def _run_ffmpeg_subprocess(self, src: Path, part_dest: Path) -> bool:
+        ffmpeg_bin = shutil.which(self.state.config.ffmpeg_executable)
+        if ffmpeg_bin is None:
+            return False
+
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(src),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            str(part_dest),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err_b = await proc.communicate()
+        if proc.returncode != 0 or not part_dest.is_file():
+            err_msg = err_b.decode(errors="replace").strip()
+            self.state.ffmpeg_last_error = f"FFmpeg failed on {src.name}: {err_msg[-240:]}"
+            logger.warning("Cart FFmpeg transcode failed for %s: %s", src.name, err_msg)
+            return False
+        return True
+
+    async def process_one(self, bundle_id: str, entry: BundleFileEntry) -> BundleFileEntry | None:
+        if not self.is_ffmpeg_available():
+            self._sync_status_fields()
+            return None
+
+        resolved = self._resolve_bundle(bundle_id, entry)
+        if resolved is None:
+            return None
+        bundle_dir, manifest = resolved
+
+        dest_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
+        if any(f.relative_path == dest_rel for f in manifest.files):
+            return None
+
+        src = bundle_dir / entry.relative_path
+        if not src.is_file():
+            return None
+
+        dest = bundle_dir / dest_rel
+        part_dest = dest.parent / f".{dest.name}.part"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if part_dest.exists():
+            part_dest.unlink(missing_ok=True)
+
+        self._active_bundle_id = manifest.bundle_id
+        self.state.ffmpeg_active_file = src.name
+        self.state.ffmpeg_last_error = None
+        self._sync_status_fields()
+        await self.state.notify(force=True)
+
+        try:
+            if self._transcode_executor is not None:
+                ok = await self._transcode_executor(src, part_dest)
+            else:
+                ok = await self._run_ffmpeg_subprocess(src, part_dest)
+
+            if not ok or not part_dest.is_file():
+                part_dest.unlink(missing_ok=True)
+                return None
+
+            # Re-resolve in case a provisional bundle was merged into a real match mid-transcode
+            post_resolved = self._resolve_bundle(manifest.bundle_id, entry)
+            if post_resolved is not None:
+                final_dir, final_manifest = post_resolved
+                final_dest = final_dir / dest_rel
+                final_dest.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                final_dir, final_manifest = bundle_dir, manifest
+                final_dest = dest
+
+            part_dest.replace(final_dest)
+            sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
+            mp4_entry = BundleFileEntry(
+                relative_path=dest_rel,
+                category="limelight_video",
+                source_device=f"{entry.source_device}:ffmpeg",
+                original_filename=final_dest.name,
+                size_bytes=final_dest.stat().st_size,
+                sha256=sha256,
+                ingested_at=utc_now(),
+            )
+            self.state.store.record_file(final_dir, mp4_entry)
+            self.state.shuttle_sync_event.set()
+            logger.info(
+                "Cart converted Limelight clip %s -> %s (%.1f MB) in %s",
+                src.name,
+                final_dest.name,
+                mp4_entry.size_bytes / (1024 * 1024),
+                final_manifest.bundle_id,
+            )
+            return mp4_entry
+        finally:
+            self._active_bundle_id = None
+            self.state.ffmpeg_active_file = None
+            self._sync_status_fields()
+            await self.state.notify(force=True)
+
+    async def drain_once(self) -> int:
+        """Process all currently queued transcode jobs synchronously (useful for tests)."""
+        converted = 0
+        while not self._queue.empty():
+            bundle_id, entry = self._queue.get_nowait()
+            self._queued_keys.discard((bundle_id, entry.relative_path))
+            if bundle_id in self._queued_bundle_ids:
+                self._queued_bundle_ids.remove(bundle_id)
+            try:
+                res = await self.process_one(bundle_id, entry)
+                if res is not None:
+                    converted += 1
+            finally:
+                self._queue.task_done()
+                self._sync_status_fields()
+        return converted
+
+    async def run(self) -> None:
+        await self.enqueue_existing_pending()
+        while not self._stop_event.is_set():
+            try:
+                bundle_id, entry = await asyncio.wait_for(self._queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            self._queued_keys.discard((bundle_id, entry.relative_path))
+            if bundle_id in self._queued_bundle_ids:
+                self._queued_bundle_ids.remove(bundle_id)
+            try:
+                await self.process_one(bundle_id, entry)
+            except Exception as exc:
+                self.state.ffmpeg_last_error = str(exc)
+                logger.exception("CartTranscodeWorker failure: %s", exc)
+            finally:
+                self._queue.task_done()
+                self._sync_status_fields()
+                await self.state.notify(force=True)
+
+    def stop(self) -> None:
+        self._stop_event.set()

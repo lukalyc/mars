@@ -30,6 +30,9 @@ auto_pull_non_fms_logs: false
 auto_pull_limelights: true
 auto_pull_media: true
 audio_chimes: true
+# Transcode Limelight MJPEG .avi clips to universal H.264 .mp4 on the Cart for debrief tablets
+ffmpeg_enabled: true
+ffmpeg_executable: ffmpeg
 
 min_log_size_bytes: 50000
 # Only auto-pull FMS logs modified within the last N days (0 = no age limit)

@@ -48,6 +48,8 @@ class CartConfig(BaseModel):
     auto_pull_limelights: bool = True
     auto_pull_media: bool = True
     audio_chimes: bool = True
+    ffmpeg_enabled: bool = True
+    ffmpeg_executable: str = "ffmpeg"
 
     min_log_size_bytes: int = 50_000
     fms_log_max_age_days: int = 3

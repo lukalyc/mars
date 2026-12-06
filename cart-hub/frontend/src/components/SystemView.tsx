@@ -7,6 +7,7 @@ import {
   CircleCheck,
   Cpu,
   Download,
+  Film,
   HardDrive,
   Lock,
   Pencil,
@@ -202,6 +203,7 @@ export function SystemView({
     status?.shuttle_state === "synced" ||
     status?.shuttle_state === "safe_to_pull" ||
     Boolean(diag?.shuttle_mount);
+  const ffmpegOk = Boolean(diag?.ffmpeg_installed ?? status?.ffmpeg_available);
 
   const hardwareRows = [
     {
@@ -248,6 +250,23 @@ export function SystemView({
               ? "Mounted"
               : "Missing",
     },
+    {
+      name: "FFmpeg transcoder",
+      sub: status?.ffmpeg_active_file
+        ? `Converting ${status.ffmpeg_active_file} → .mp4`
+        : diag?.ffmpeg_path
+          ? diag.ffmpeg_path
+          : ffmpegOk
+            ? "Limelight .avi → .mp4 ready"
+            : "Install FFmpeg for debrief tablet .mp4",
+      icon: Film,
+      ok: ffmpegOk,
+      status: status?.ffmpeg_active_file
+        ? "Converting"
+        : ffmpegOk
+          ? "Ready"
+          : "Missing",
+    },
   ];
 
   const healthyCount = hardwareRows.filter((r) => r.ok).length;
@@ -275,6 +294,11 @@ export function SystemView({
       field: "auto_pull_limelights",
       name: "Limelight clips",
       desc: "Pull front and back camera footage",
+    },
+    {
+      field: "ffmpeg_enabled",
+      name: "Convert Limelight to MP4",
+      desc: "Transcode .avi rewind clips for debrief tablets",
     },
     {
       field: "auto_pull_media",
