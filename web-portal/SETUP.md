@@ -51,7 +51,7 @@ npm run test:patch
 ```
 
 ### 3.2 Compile AdvantageScope Lite (Web Bundle)
-This clones `Mechanical-Advantage/AdvantageScope`, patches `src/main/lite/main.ts` for mobile viewport compatibility and `/api/logs` integration, compiles the WebAssembly and JavaScript bundles with `ASCOPE_DISTRIBUTION=LITE`, and outputs static assets into `web-portal/public/ascope/`:
+This clones `Mechanical-Advantage/AdvantageScope` at a pinned release (`v26.0.2`; override with `ASCOPE_REF=<tag>` after reviewing the upstream changes), patches `src/main/lite/main.ts` for mobile viewport compatibility and `/api/logs` integration, compiles the WebAssembly and JavaScript bundles with `ASCOPE_DISTRIBUTION=LITE`, and outputs static assets into `web-portal/public/ascope/`:
 
 ```bash
 npm run build:ascope
@@ -87,11 +87,17 @@ npx wrangler pages secret put GOOGLE_PRIVATE_KEY --project-name=team118-pit-adva
 npx wrangler pages secret put GOOGLE_SHARED_DRIVE_ID --project-name=team118-pit-advantagescope
 ```
 
-Optional: set a shared team passcode if you want to restrict portal access:
+**Required:** set the team access code. The portal fails closed: without `PORTAL_ACCESS_CODE` every API call returns `401` and no match data is served. Use a long random code (16+ characters), not a team number or a word.
 
 ```bash
 npx wrangler pages secret put PORTAL_ACCESS_CODE --project-name=team118-pit-advantagescope
 ```
+
+Signing in sets an `HttpOnly` session cookie derived from the code (the code itself is never stored in the browser). Changing `PORTAL_ACCESS_CODE` signs everyone out. The code is no longer accepted in the URL (`?code=`).
+
+> Publishing match data to everyone is possible but must be deliberate: leave `PORTAL_ACCESS_CODE` unset **and** set the variable `PORTAL_PUBLIC=true`.
+
+**Rate-limit sign-in attempts.** In the Cloudflare Dashboard open **Security → WAF → Rate limiting rules** for the domain and add a rule: *URI Path equals `/api/auth`* and *Method equals `POST`*, **5 requests per 1 minute per IP**, action **Block** for 10 minutes. (Free plans include one rate-limiting rule.) For named per-person access instead of a shared code, put the site behind **Cloudflare Access** (Zero Trust, free for up to 50 users) with Google sign-in.
 
 > **Note on `GOOGLE_PRIVATE_KEY`:** Paste the full PEM block including `-----BEGIN PRIVATE KEY-----` and `-----END PRIVATE KEY-----`. Both literal newline format and escaped `\n` format are supported automatically.
 
@@ -131,17 +137,17 @@ Run these checks after deployment and DNS propagation:
    ```bash
    curl -i "https://logs.<your-team-domain>/api/events"
    ```
-   Confirm HTTP `200 OK` and a JSON list containing your event folders (or `{"error":"Access code required","authRequired":true}` HTTP `401` if `PORTAL_ACCESS_CODE` is configured).
+   Confirm HTTP `401` with `{"error":"Access code required","authRequired":true}` when not signed in. After signing in through the browser, `/api/events` returns your event folders. If it returns `500 Failed to list events`, check the Pages function logs: the most common cause is `GOOGLE_ROOT_FOLDER_NAME` not matching a folder in the Shared Drive (the portal never falls back to publishing the whole drive).
 
 2. **Match Listing:**
    ```bash
-   curl -i "https://logs.<your-team-domain>/api/matches?event=<EVENT_DIR>"
+   curl -i -H "X-Portal-Code: $PORTAL_CODE" "https://logs.<your-team-domain>/api/matches?event=<EVENT_DIR>"
    ```
    Confirm match bundles and file entries return as JSON.
 
 3. **Byte-Range Video Streaming:**
    ```bash
-   curl -I -H "Range: bytes=0-1023" "https://logs.<your-team-domain>/api/media/<EVENT_DIR>/<MATCH_DIR>/video/<VIDEO_FILE>"
+   curl -I -H "X-Portal-Code: $PORTAL_CODE" -H "Range: bytes=0-1023" "https://logs.<your-team-domain>/api/media/<EVENT_DIR>/<MATCH_DIR>/video/<VIDEO_FILE>"
    ```
    Confirm HTTP `206 Partial Content` and `Accept-Ranges: bytes`.
 
