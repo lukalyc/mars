@@ -254,49 +254,14 @@
   background-color: var(--ink);
 }
 
-/* Parallax: two star layers drift upward at different speeds (near = faster) */
-.stars::before,
-.stars::after {
-  content: "";
+/* Single viewport-sized canvas rendered by src/sky.ts (avoids Firefox animated-SVG CPU burn) */
+.sky-canvas {
   position: fixed;
-  top: -40px; /* overscan for the mouse parallax */
-  left: -40px; /* side overscan for the mouse parallax */
-  right: -40px;
-  bottom: calc(-1 * var(--tile-h)); /* one tile of overscan so the loop is seamless */
+  inset: 0;
+  width: 100%;
+  height: 100%;
   z-index: -1;
   pointer-events: none;
-  background-repeat: repeat;
-  background-size: var(--tile-w) var(--tile-h);
-  will-change: transform, translate;
-  /* --star-px / --star-py (-1..1) follow the mouse; set in main.tsx */
-  transition: translate 600ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-/* Tiles are larger than the screen and differ in size, so repeats never line up into columns */
-.stars::before {
-  --tile-w: 1720px;
-  --tile-h: 1180px;
-  background-image: url("./assets/stars-far.svg");
-  translate: calc(var(--star-px, 0) * 14px) calc(var(--star-py, 0) * 10px);
-  animation: star-drift 568s linear infinite; /* ~2.1px/s */
-}
-
-.stars::after {
-  --tile-w: 1560px;
-  --tile-h: 1060px;
-  background-image: url("./assets/stars-near.svg");
-  background-position: 170px 90px;
-  translate: calc(var(--star-px, 0) * 36px) calc(var(--star-py, 0) * 26px);
-  animation: star-drift 233s linear infinite; /* ~4.5px/s */
-}
-
-@keyframes star-drift {
-  from {
-    transform: translate3d(0, 0, 0);
-  }
-  to {
-    transform: translate3d(0, calc(-1 * var(--tile-h)), 0);
-  }
 }
 
 /* Sky events (spawned by src/sky.ts): satellites and shooting stars, behind the UI */
@@ -660,11 +625,6 @@
   }
 
   .hig-lamp[data-state="hold"] {
-    animation: none;
-  }
-
-  .stars::before,
-  .stars::after {
     animation: none;
   }
 
