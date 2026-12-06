@@ -7,6 +7,7 @@ import asyncio
 import logging
 import mimetypes
 import platform
+import re
 import shutil
 import socket
 import time
@@ -18,6 +19,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import (
+    Depends,
     FastAPI,
     File,
     Form,
@@ -27,7 +29,6 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
@@ -44,8 +45,10 @@ from frc_match_core import (
     launch_detached_deploy,
     normalize_version,
     parse_manual_match_label,
+    parse_semver,
     tail_log_file,
 )
+from frc_match_core.http_security import RequestGuardMiddleware, is_loopback_client
 from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment, validate_event_code
 from pydantic import BaseModel, field_validator
@@ -300,12 +303,17 @@ def create_app(
         logger.warning("Rejected unsafe path: %s", exc)
         return JSONResponse({"detail": "Invalid name or path"}, status_code=400)
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
+    # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
+    app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
+
+    def require_kiosk(request: Request) -> None:
+        """Touchscreen-only actions: the kiosk browser runs on the Cart itself (loopback)."""
+        client = request.client.host if request.client else None
+        if not is_loopback_client(client, ctrl.config.control_allowed_ips):
+            raise HTTPException(status_code=403, detail="Only available on the Cart touchscreen")
+
+    kiosk_only = [Depends(require_kiosk)]
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -356,7 +364,7 @@ def create_app(
         await ctrl.state.notify(force=True)
         return await get_version()
 
-    @app.post("/api/update/request")
+    @app.post("/api/update/request", dependencies=kiosk_only)
     async def request_update_from_pit() -> dict[str, Any]:
         """Triggered from the Cart touchscreen to ask the connected Pit PC to push the update."""
         live = await ctrl.state.build_live_status()
@@ -372,7 +380,7 @@ def create_app(
         await ctrl.state.notify(force=True)
         return {"status": "requested", "version": target_ver}
 
-    @app.post("/api/update/dismiss")
+    @app.post("/api/update/dismiss", dependencies=kiosk_only)
     async def dismiss_update() -> dict[str, Any]:
         ctrl.state.update_dismissed_version = ctrl.state.update_available_version
         await ctrl.state.notify(force=True)
@@ -384,9 +392,25 @@ def create_app(
         version: str = Form("unknown"),
         sha256: str = Form(""),
     ) -> dict[str, Any]:
-        """Receive a verified release zip from the Pit PC and launch atomic Cart deployment."""
-        ctrl.state.mark_pit_seen(sync_completed=False)
+        """Receive a release zip from the Pit PC and launch atomic Cart deployment.
+
+        Packages are not signed yet (see issue #2), so the Cart only installs a version that
+        someone confirmed on its own touchscreen (`/api/update/request`, loopback-only) and only
+        with a SHA-256 supplied up front. The client filename is never used on disk.
+        """
         clean_ver = normalize_version(version)
+        expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
+        if parse_semver(clean_ver) is None or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise HTTPException(status_code=400, detail="A valid version and SHA-256 are required.")
+        if ctrl.state.update_state != "requested" or ctrl.state.update_requested_version != clean_ver:
+            if clean_ver == ctrl.state.update_available_version and ctrl.state.update_state != "requested":
+                ctrl.state.update_detail = f"v{clean_ver} ready · tap Update on the Cart to install"
+                await ctrl.state.notify(force=True)
+            raise HTTPException(
+                status_code=409,
+                detail="Confirm this update on the Cart touchscreen first.",
+            )
+        ctrl.state.mark_pit_seen(sync_completed=False)
         ctrl.state.update_state = "transferring"
         ctrl.state.update_detail = f"Receiving v{clean_ver} from Pit PC…"
         ctrl.state.update_error = None
@@ -394,8 +418,7 @@ def create_app(
 
         updates_dir = ctrl.config.data_root_dir / "updates" / "incoming"
         updates_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = Path(package.filename or f"team118-pit-advantagescope-{clean_ver}.zip").name
-        dest_zip = updates_dir / safe_name
+        dest_zip = updates_dir / f"team118-pit-advantagescope-{clean_ver}.zip"
 
         try:
             with StreamingAtomicWriter(dest_zip) as writer:
@@ -412,8 +435,7 @@ def create_app(
             await ctrl.state.notify(force=True)
             raise HTTPException(status_code=500, detail=ctrl.state.update_error) from exc
 
-        expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
-        if expected and actual_sha != expected:
+        if actual_sha != expected:
             dest_zip.unlink(missing_ok=True)
             ctrl.state.update_state = "error"
             ctrl.state.update_error = f"SHA-256 mismatch (expected {expected[:12]}, got {actual_sha[:12]})"
@@ -571,7 +593,7 @@ def create_app(
             headers={"Accept-Ranges": "bytes"},
         )
 
-    @app.post("/api/session/match")
+    @app.post("/api/session/match", dependencies=kiosk_only)
     async def set_active_match(body: SetMatchRequest) -> dict[str, Any]:
         parsed = parse_manual_match_label(body.match_label)
         if parsed is None:
@@ -586,12 +608,12 @@ def create_app(
         )
         return manifest.model_dump(mode="json")
 
-    @app.post("/api/session/new")
+    @app.post("/api/session/new", dependencies=kiosk_only)
     async def new_session() -> dict[str, str]:
         await ctrl.state.start_new_session()
         return {"status": "ok"}
 
-    @app.post("/api/bundles/{bundle_id}/reassign")
+    @app.post("/api/bundles/{bundle_id}/reassign", dependencies=kiosk_only)
     async def reassign_bundle(bundle_id: str, body: SetMatchRequest) -> dict[str, Any]:
         parsed = parse_manual_match_label(body.match_label)
         if parsed is None:
@@ -646,7 +668,7 @@ def create_app(
             for item in logs
         ]
 
-    @app.post("/api/robot/download")
+    @app.post("/api/robot/download", dependencies=kiosk_only)
     async def download_robot_logs(body: DownloadPathsRequest) -> dict[str, int]:
         count = await ctrl.robot_worker.sync_once(force_manual_paths=body.remote_paths)
         return {"downloaded": count}
@@ -668,7 +690,7 @@ def create_app(
             for c in clips
         ]
 
-    @app.post("/api/media/download")
+    @app.post("/api/media/download", dependencies=kiosk_only)
     async def download_media_clips(body: DownloadClipsRequest) -> dict[str, int]:
         count = await ctrl.media_worker.sync_once(force_clip_ids=body.clip_ids)
         return {"downloaded": count}
@@ -770,7 +792,7 @@ def create_app(
         await ctrl.state.notify(force=True)
         return dev.model_dump(mode="json")
 
-    @app.post("/api/shuttle/eject")
+    @app.post("/api/shuttle/eject", dependencies=kiosk_only)
     async def eject_shuttle() -> dict[str, str]:
         return await ctrl.shuttle_worker.safe_eject()
 
@@ -778,7 +800,7 @@ def create_app(
     async def get_config() -> dict[str, Any]:
         return ctrl.config.to_public_dict()
 
-    @app.put("/api/config")
+    @app.put("/api/config", dependencies=kiosk_only)
     async def update_config(body: ConfigUpdateRequest) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
         for key, value in updates.items():
@@ -834,7 +856,7 @@ def create_app(
             else None,
         }
 
-    @app.get("/api/diagnostics/bundle")
+    @app.get("/api/diagnostics/bundle", dependencies=kiosk_only)
     async def diagnostics_bundle() -> dict[str, Any]:
         diag = await diagnostics()
         live = await ctrl.state.build_live_status()

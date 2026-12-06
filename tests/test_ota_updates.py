@@ -147,15 +147,20 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
         assert cart_status["update_state"] == "available"
         assert cart_status["update_available_version"] == "1.1.0"
 
-        # 3. Trigger "Update Both" from Pit -> updates Cart first, then Pit!
+        # 3. "Update Both" from Pit: the Cart refuses unconfirmed installs (issue #2), Pit updates itself
         res = await pit_ctrl.updater.apply_both_updates(cart_url="http://cart-hub", http_client=api)
-        assert res["cart"]["status"] == "installing"
-        assert res["cart"]["sha256"] == fake_sha
+        assert res["cart"]["status"] == "awaiting_cart_confirmation"
+        assert len(cart_deploys) == 0
         assert res["pit"]["status"] == "installing"
-        assert len(cart_deploys) == 1
-        assert cart_deploys[0]["role"] == "Cart"
         assert len(pit_deploys) == 1
         assert pit_deploys[0]["role"] == "Pit"
+
+        # 4. Someone taps Update on the Cart touchscreen -> the next Pit poll pushes it
+        assert (await api.post("/api/update/request")).status_code == 200
+        await pit_ctrl.sync_engine.sync_from_cart_http("http://cart-hub", http_client=api)
+        assert len(cart_deploys) == 1
+        assert cart_deploys[0]["role"] == "Cart"
+        assert cart_deploys[0]["expected_sha256"] == fake_sha
 
 
 @pytest.mark.asyncio
@@ -220,18 +225,24 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
 
     transport = httpx.ASGITransport(app=cart_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://cart-hub") as api:
-        # Bad SHA-256 must be rejected with 400 and never invoke deploy_executor
-        bad_resp = await api.post(
-            "/api/update/apply",
-            data={"version": "1.1.0", "sha256": "0" * 64},
-            files={"package": (fake_zip.name, fake_zip.read_bytes(), "application/zip")},
-        )
-        assert bad_resp.status_code == 400
+        package = {"package": (fake_zip.name, fake_zip.read_bytes(), "application/zip")}
+
+        # Unconfirmed install is refused even with the right SHA-256 (issue #2 C1)
+        unconfirmed = await api.post("/api/update/apply", data={"version": "1.1.0", "sha256": fake_sha}, files=package)
+        assert unconfirmed.status_code == 409
+        # A missing SHA-256 is refused outright
+        no_sha = await api.post("/api/update/apply", data={"version": "1.1.0"}, files=package)
+        assert no_sha.status_code == 400
         assert len(cart_deploys) == 0
 
-        # Reset error & sync Pit -> Cart so Cart sees v1.1.0 is available
-        cart_ctrl.state.update_state = "idle"
+        # Sync Pit -> Cart so Cart sees v1.1.0 is available, then confirm on the touchscreen
         await pit_ctrl.sync_engine.sync_from_cart_http("http://cart-hub", http_client=api)
+        assert (await api.post("/api/update/request")).status_code == 200
+
+        # Bad SHA-256 must be rejected with 400 and never invoke deploy_executor
+        bad_resp = await api.post("/api/update/apply", data={"version": "1.1.0", "sha256": "0" * 64}, files=package)
+        assert bad_resp.status_code == 400
+        assert len(cart_deploys) == 0
 
         # User taps "Update Cart Now" on the Cart touchscreen
         req_resp = await api.post("/api/update/request")
