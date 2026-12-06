@@ -20,6 +20,7 @@ from frc_match_core import (
     UpdateWorkflowState,
     compute_file_sha256,
 )
+from frc_match_core.storage import UnsafePathError, safe_join
 from pydantic import BaseModel
 
 from .config import PitConfig
@@ -132,20 +133,29 @@ class PitSyncEngine:
                     await self._notify()
 
                 for rmanifest in remote_manifests:
-                    bdir, existing_local = self.store.ensure_bundle(
-                        event_code=rmanifest.event_code,
-                        season_year=rmanifest.season_year,
-                        match_type=rmanifest.match_type,
-                        match_number=rmanifest.match_number,
-                        display_name=rmanifest.display_name,
-                        event_dir=rmanifest.event_dir,
-                        match_dir=rmanifest.match_dir,
-                        bundle_id=rmanifest.bundle_id,
-                    )
+                    # Manifests come over the network: reject names that would escape the archive
+                    try:
+                        bdir, existing_local = self.store.ensure_bundle(
+                            event_code=rmanifest.event_code,
+                            season_year=rmanifest.season_year,
+                            match_type=rmanifest.match_type,
+                            match_number=rmanifest.match_number,
+                            display_name=rmanifest.display_name,
+                            event_dir=rmanifest.event_dir,
+                            match_dir=rmanifest.match_dir,
+                            bundle_id=rmanifest.bundle_id,
+                        )
+                    except UnsafePathError as exc:
+                        logger.warning("Skipping unsafe Cart bundle %r: %s", rmanifest.bundle_id, exc)
+                        continue
 
                     newly_added: list[BundleFileEntry] = []
                     for entry in rmanifest.files:
-                        dest = bdir / entry.relative_path
+                        try:
+                            dest = safe_join(bdir, entry.relative_path)
+                        except UnsafePathError as exc:
+                            logger.warning("Skipping unsafe Cart file in %s: %s", rmanifest.bundle_id, exc)
+                            continue
                         if await self.ledger.is_synced(
                             rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
                         ) and dest.is_file():
@@ -212,7 +222,9 @@ class PitSyncEngine:
                     # Only acknowledge Pit sync back to Cart Hub when Cart still thinks Pit is pending
                     if newly_added or rmanifest.sync_state.pit_pc != "complete":
                         try:
-                            await client.post(f"{base}/api/bundles/{rmanifest.bundle_id}/ack-pit-sync")
+                            await client.post(
+                                f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync"
+                            )
                         except Exception:
                             pass
 
@@ -265,22 +277,30 @@ class PitSyncEngine:
             pulled_count = 0
 
             for smanifest in shuttle_manifests:
-                sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
-                bdir, _ = self.store.ensure_bundle(
-                    event_code=smanifest.event_code,
-                    season_year=smanifest.season_year,
-                    match_type=smanifest.match_type,
-                    match_number=smanifest.match_number,
-                    display_name=smanifest.display_name,
-                    event_dir=smanifest.event_dir,
-                    match_dir=smanifest.match_dir,
-                    bundle_id=smanifest.bundle_id,
-                )
+                try:
+                    sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
+                    bdir, _ = self.store.ensure_bundle(
+                        event_code=smanifest.event_code,
+                        season_year=smanifest.season_year,
+                        match_type=smanifest.match_type,
+                        match_number=smanifest.match_number,
+                        display_name=smanifest.display_name,
+                        event_dir=smanifest.event_dir,
+                        match_dir=smanifest.match_dir,
+                        bundle_id=smanifest.bundle_id,
+                    )
+                except UnsafePathError as exc:
+                    logger.warning("Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc)
+                    continue
 
                 newly_added: list[BundleFileEntry] = []
                 for entry in smanifest.files:
-                    src = sdir / entry.relative_path
-                    dest = bdir / entry.relative_path
+                    try:
+                        src = safe_join(sdir, entry.relative_path)
+                        dest = safe_join(bdir, entry.relative_path)
+                    except UnsafePathError as exc:
+                        logger.warning("Skipping unsafe shuttle file in %s: %s", smanifest.bundle_id, exc)
+                        continue
                     if not src.is_file():
                         continue
                     if await self.ledger.is_synced(

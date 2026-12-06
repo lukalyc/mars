@@ -16,6 +16,7 @@ from frc_match_core import (
     TransferLedger,
     compute_file_sha256,
 )
+from frc_match_core.storage import safe_path_segment
 
 from .config import PitConfig
 from .sync_engine import PitLiveStatus
@@ -89,6 +90,9 @@ class CloudUploadWorker:
         remote = self.config.rclone_remote.rstrip("/")
         root = self.config.rclone_root_folder.strip("/")
         rel = relative_path.replace("\\", "/").lstrip("/")
+        # Names come from the Cart manifest: keep uploads inside the configured Drive folder
+        for part in [event_dir, match_dir, *rel.split("/")]:
+            safe_path_segment(part)
         if root:
             return f"{remote}/{root}/{event_dir}/{match_dir}/{rel}"
         return f"{remote}/{event_dir}/{match_dir}/{rel}"

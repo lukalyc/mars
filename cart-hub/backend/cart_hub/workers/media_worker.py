@@ -21,6 +21,7 @@ from frc_match_core import (
     parse_video_match_label,
 )
 from frc_match_core.models import utc_now
+from frc_match_core.storage import safe_join
 
 from ..config import CartConfig
 from ..state import CartRuntimeState
@@ -654,7 +655,7 @@ class MediaIngestWorker:
             manifest.event_code, manifest.display_name, clip.filename
         )
         rel_path = f"video/{target_name}"
-        dest = bdir / rel_path
+        dest = safe_join(bdir, rel_path)
 
         media.status = "transferring"
         media.current_file = clip.filename
@@ -712,7 +713,7 @@ class MediaIngestWorker:
         bdir, manifest = await self._resolve_bundle_for_video(filename)
         target_name = self._build_target_filename(manifest.event_code, manifest.display_name, filename)
         rel_path = f"video/{target_name}"
-        dest = bdir / rel_path
+        dest = safe_join(bdir, rel_path)
 
         media.connected = True
         media.status = "transferring"

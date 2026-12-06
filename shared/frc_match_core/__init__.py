@@ -26,9 +26,13 @@ from .parser import (
 from .storage import (
     BundleStore,
     StreamingAtomicWriter,
+    UnsafePathError,
     atomic_write_json,
     cleanup_part_files,
     compute_file_sha256,
+    safe_join,
+    safe_path_segment,
+    validate_event_code,
 )
 from .updater import (
     NodeVersionResponse,
@@ -61,6 +65,7 @@ __all__ = [
     "SyncStatus",
     "Team118Defaults",
     "TransferLedger",
+    "UnsafePathError",
     "UpdateOfferPayload",
     "UpdateWorkflowState",
     "WPILOG_REGEX",
@@ -84,6 +89,9 @@ __all__ = [
     "parse_video_match_label",
     "parse_wpilog_filename",
     "read_local_github_token",
+    "safe_join",
+    "safe_path_segment",
     "save_yaml_dict",
     "tail_log_file",
+    "validate_event_code",
 ]

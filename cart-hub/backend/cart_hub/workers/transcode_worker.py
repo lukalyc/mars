@@ -15,6 +15,7 @@ from pathlib import Path
 
 from frc_match_core import BundleFileEntry, MatchManifest, compute_file_sha256
 from frc_match_core.models import utc_now
+from frc_match_core.storage import UnsafePathError, safe_join
 
 from ..state import CartRuntimeState
 
@@ -166,11 +167,14 @@ class CartTranscodeWorker:
         if any(f.relative_path == dest_rel for f in manifest.files):
             return None
 
-        src = bundle_dir / entry.relative_path
+        try:
+            src = safe_join(bundle_dir, entry.relative_path)
+            dest = safe_join(bundle_dir, dest_rel)
+        except UnsafePathError:
+            return None
         if not src.is_file():
             return None
 
-        dest = bundle_dir / dest_rel
         part_dest = dest.parent / f".{dest.name}.part"
         dest.parent.mkdir(parents=True, exist_ok=True)
         if part_dest.exists():
@@ -196,7 +200,7 @@ class CartTranscodeWorker:
             post_resolved = self._resolve_bundle(manifest.bundle_id, entry)
             if post_resolved is not None:
                 final_dir, final_manifest = post_resolved
-                final_dest = final_dir / dest_rel
+                final_dest = safe_join(final_dir, dest_rel)
                 final_dest.parent.mkdir(parents=True, exist_ok=True)
             else:
                 final_dir, final_manifest = bundle_dir, manifest
