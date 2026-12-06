@@ -11,7 +11,7 @@ const OUTPUT_DIR = path.join(PORTAL_ROOT, "public", "ascope");
 const ASCOPE_REPO = "https://github.com/Mechanical-Advantage/AdvantageScope.git";
 // Pin a reviewed upstream release instead of building whatever is on the default branch.
 const ASCOPE_REF = process.env.ASCOPE_REF || "v26.0.2";
-if (!/^[A-Za-z0-9._\/-]+$/.test(ASCOPE_REF)) {
+if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]*$/.test(ASCOPE_REF)) {
   throw new Error(`Invalid ASCOPE_REF: ${ASCOPE_REF}`);
 }
 

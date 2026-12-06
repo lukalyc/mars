@@ -1,4 +1,4 @@
-import { withCorsHeaders, type Env } from "./auth";
+import { serverErrorResponse, withSecurityHeaders, type Env } from "./auth";
 
 interface DriveItem {
   id: string;
@@ -160,7 +160,10 @@ async function driveQuery(env: Env, token: string, q: string): Promise<DriveItem
 export async function getRootFolderId(env: Env, token: string): Promise<string> {
   const driveId = env.GOOGLE_SHARED_DRIVE_ID!.trim();
   const rootName = (env.GOOGLE_ROOT_FOLDER_NAME ?? "FRC_MatchData").trim();
-  if (!rootName) return driveId;
+  // Never fall back to the whole Shared Drive, even if GOOGLE_ROOT_FOLDER_NAME is empty/whitespace
+  if (!rootName) {
+    throw new Error("GOOGLE_ROOT_FOLDER_NAME must not be empty");
+  }
 
   const hits = await driveQuery(
     env,
@@ -331,7 +334,7 @@ export async function streamDriveFileByPath(
   const token = await getAccessToken(env);
   const item = await resolvePathToItem(env, token, segments);
   if (!item || item.mimeType === FOLDER_MIME) {
-    return new Response("File not found", { status: 404, headers: withCorsHeaders() });
+    return new Response("File not found", { status: 404, headers: withSecurityHeaders() });
   }
 
   const upstreamHeaders = new Headers({ Authorization: `Bearer ${token}` });
@@ -345,7 +348,21 @@ export async function streamDriveFileByPath(
     { headers: upstreamHeaders }
   );
 
-  const respHeaders = withCorsHeaders({ "Cache-Control": "private, max-age=300" });
+  if (!upstream.ok && upstream.status !== 206) {
+    if (upstream.status === 404) {
+      return new Response("File not found", { status: 404, headers: withSecurityHeaders() });
+    }
+    if (upstream.status === 416) {
+      return new Response("Range not satisfiable", { status: 416, headers: withSecurityHeaders() });
+    }
+    const errText = await upstream.text().catch(() => "");
+    return serverErrorResponse(
+      new Error(`Google Drive media fetch failed (${upstream.status}): ${errText.slice(0, 200)}`),
+      "Failed to load file"
+    );
+  }
+
+  const respHeaders = withSecurityHeaders({ "Cache-Control": "private, max-age=300" });
   for (const key of ["content-length", "content-range", "accept-ranges"]) {
     const val = upstream.headers.get(key);
     if (val) respHeaders.set(key, val);

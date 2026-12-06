@@ -5,13 +5,13 @@ import {
   jsonResponse,
   sessionCookie,
   sessionToken,
-  timingSafeEqual,
-  withCorsHeaders,
+  verifyAccessCode,
+  withSecurityHeaders,
   type Env,
 } from "./_lib/auth";
 
 export const onRequestOptions: PagesFunction<Env> = async () => {
-  return new Response(null, { status: 204, headers: withCorsHeaders() });
+  return new Response(null, { status: 204, headers: withSecurityHeaders() });
 };
 
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
@@ -31,7 +31,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   }
   const body = (await request.json().catch(() => ({}))) as { code?: unknown };
   const code = typeof body.code === "string" ? body.code.trim() : "";
-  if (!code || !timingSafeEqual(code, expected)) {
+  if (!code || !(await verifyAccessCode(code, expected))) {
     // Slow down guessing; pair with a Cloudflare rate-limiting rule on /api/auth (see SETUP.md)
     await new Promise((resolve) => setTimeout(resolve, 750));
     return jsonResponse({ authorized: false, error: "Invalid access code" }, 401);
