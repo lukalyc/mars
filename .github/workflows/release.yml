@@ -1,0 +1,279 @@
+name: Build & Publish Official Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0 — without leading v)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Pre-Release Quality Gate
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install & test Python packages
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-asyncio ruff
+          python -m pip install -e ./shared -e ./cart-hub/backend -e ./pit-agent
+          ruff check shared cart-hub/backend pit-agent tools tests
+          pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+
+      - name: Validate PowerShell 5.1 script syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $scripts = Get-ChildItem -Recurse -Filter "*.ps1" | Where-Object { $_.FullName -notmatch "\\node_modules\\|\\\.build-cache\\" }
+          foreach ($file in $scripts) {
+              $tokens = $null
+              $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+              if ($errors -and $errors.Count -gt 0) {
+                  throw "Syntax error in $($file.FullName): $($errors[0].Message)"
+              }
+          }
+
+  build-and-publish:
+    name: Package Self-Contained Windows 11 Release
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: powershell
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_name }}".StartsWith("v")) {
+              $tag = "${{ github.ref_name }}"
+              $ver = $tag.TrimStart("v")
+              $isPre = ($ver -match "-")
+          }
+          else {
+              $raw = "${{ inputs.version }}".Trim().TrimStart("v")
+              if ($raw -notmatch '^[0-9A-Za-z._-]+$') {
+                  throw "Invalid version '$raw'. Example: 1.0.0"
+              }
+              $ver = $raw
+              $tag = "v$ver"
+              $isPre = ("${{ inputs.prerelease }}" -eq "true") -or ($ver -match "-")
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release: tag=$tag version=$ver prerelease=$isPre"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache standalone Python 3.12 & WinSW downloads
+        uses: actions/cache@v4
+        with:
+          path: .build-cache
+          key: win-release-tools-py3.12.16-winsw2.12.0
+
+      - name: Build self-contained release zip + SHA-256
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -OutputDir .\releases `
+            -DownloadTools
+
+      - name: End-to-End Smoke Test on Built Release Package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zipPath = (Resolve-Path ".\releases\team118-pit-advantagescope-$ver.zip").Path
+          $smokeInstall = Join-Path $env:RUNNER_TEMP "smoke_install"
+          $smokeData = Join-Path $env:RUNNER_TEMP "smoke_data"
+          $smokeArchive = Join-Path $env:RUNNER_TEMP "smoke_archive"
+          New-Item -ItemType Directory -Path $smokeData, $smokeArchive -Force | Out-Null
+
+          Write-Host "Deploying built release into $smokeInstall using bundled Python..."
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 `
+            -Role Pit `
+            -Package $zipPath `
+            -InstallRoot $smokeInstall `
+            -DataRoot $smokeData `
+            -NoStart
+
+          $currentDir = Join-Path $smokeInstall "current"
+          $bundledPy = Join-Path $currentDir "python\python.exe"
+          $venvPy = Join-Path $currentDir "venv\Scripts\python.exe"
+          if (-not (Test-Path $bundledPy)) { throw "Bundled python.exe missing in deployed release!" }
+          if (-not (Test-Path $venvPy)) { throw "Release venv python.exe missing!" }
+
+          # Verify Pit Agent boots and serves API + built dashboard HTML
+          $pitCfg = Join-Path $smokeData "pit-smoke.yaml"
+          @"
+          team_number: 118
+          archive_root: $smokeArchive
+          data_dir: $smokeData\pit_agent
+          dashboard_host: 127.0.0.1
+          dashboard_port: 18090
+          enable_mdns: false
+          rclone_enabled: false
+          ffmpeg_enabled: false
+          scan_system_drives: false
+          dashboard_dist_dir: $currentDir\frontend\pit-agent
+          "@ | Set-Content -Path $pitCfg -Encoding UTF8
+
+          $pitProc = Start-Process -FilePath $venvPy -ArgumentList "-m pit_agent.app --config `"$pitCfg`"" -PassThru -NoNewWindow
+          try {
+              $ok = $false
+              for ($i = 0; $i -lt 25; $i++) {
+                  try {
+                      $h = Invoke-WebRequest -Uri "http://127.0.0.1:18090/api/health" -UseBasicParsing -TimeoutSec 2
+                      if ($h.StatusCode -eq 200) { $ok = $true; break }
+                  } catch {}
+                  Start-Sleep -Seconds 1
+              }
+              if (-not $ok) { throw "Pit Agent failed to become healthy during smoke test." }
+              $rootResp = Invoke-WebRequest -Uri "http://127.0.0.1:18090/" -UseBasicParsing -TimeoutSec 5
+              if ($rootResp.StatusCode -ne 200 -or $rootResp.Content -notmatch "<html") {
+                  throw "Pit Agent failed to serve built React dashboard HTML."
+              }
+              powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $currentDir "deploy\verify-node.ps1") `
+                -Role Pit -Port 18090 -InstallRoot $smokeInstall -DataRoot $smokeData -ArchiveRoot $smokeArchive
+              if ($LASTEXITCODE -ne 0) { throw "verify-node.ps1 failed for Pit smoke test." }
+              Write-Host "[PASS] Pit Agent smoke test succeeded." -ForegroundColor Green
+          }
+          finally {
+              if (-not $pitProc.HasExited) { Stop-Process -Id $pitProc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+          # Verify Cart Hub boots and serves API + built kiosk HTML
+          $cartCfg = Join-Path $smokeData "cart-smoke.yaml"
+          @"
+          team_number: 118
+          http_host: 127.0.0.1
+          http_port: 18080
+          data_dir: $smokeData\cart_hub
+          enable_mdns: false
+          enable_adb_adapter: false
+          enable_ifuse_adapter: false
+          enable_mass_storage_adapter: false
+          scan_system_drives: false
+          limelights: []
+          frontend_dist_dir: $currentDir\frontend\cart-hub
+          "@ | Set-Content -Path $cartCfg -Encoding UTF8
+
+          $cartProc = Start-Process -FilePath $venvPy -ArgumentList "-m cart_hub.app --config `"$cartCfg`"" -PassThru -NoNewWindow
+          try {
+              $ok = $false
+              for ($i = 0; $i -lt 25; $i++) {
+                  try {
+                      $h = Invoke-WebRequest -Uri "http://127.0.0.1:18080/api/health" -UseBasicParsing -TimeoutSec 2
+                      if ($h.StatusCode -eq 200) { $ok = $true; break }
+                  } catch {}
+                  Start-Sleep -Seconds 1
+              }
+              if (-not $ok) { throw "Cart Hub failed to become healthy during smoke test." }
+              $rootResp = Invoke-WebRequest -Uri "http://127.0.0.1:18080/" -UseBasicParsing -TimeoutSec 5
+              if ($rootResp.StatusCode -ne 200 -or $rootResp.Content -notmatch "<html") {
+                  throw "Cart Hub failed to serve built React frontend HTML."
+              }
+              powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $currentDir "deploy\verify-node.ps1") `
+                -Role Cart -Port 18080 -InstallRoot $smokeInstall -DataRoot $smokeData
+              if ($LASTEXITCODE -ne 0) { throw "verify-node.ps1 failed for Cart smoke test." }
+              Write-Host "[PASS] Cart Hub smoke test succeeded." -ForegroundColor Green
+          }
+          finally {
+              if (-not $cartProc.HasExited) { Stop-Process -Id $cartProc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Generate Release Notes & Publish GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $isPre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $repo = "${{ github.repository }}"
+          $zipPath = ".\releases\team118-pit-advantagescope-$ver.zip"
+          $shaPath = "$zipPath.sha256"
+          $shaLine = (Get-Content -Path $shaPath -Raw).Trim()
+          $zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          @"
+          ## Team 118 Pit AdvantageScope $tag
+
+          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`) and **Cart Hub** (`cart-hub`).
+          Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, and **WinSW v2.12.0** — **zero prerequisites** required on the target PC.
+
+          ### Quick Install / Update on Pit or Cart Windows 11 PC
+
+          **Option A — Using GitHub CLI (`gh auth login` once):**
+          ```powershell
+          `$p="`$env:TEMP\team118-install.ps1"; gh api repos/$repo/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content `$p -Encoding UTF8; & `$p -Version $tag
+          ```
+
+          **Option B — Built-in PowerShell (prompts for read-only GitHub Token once):**
+          ```powershell
+          `$t=Read-Host "GitHub Token" -AsSecureString; `$env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR(`$t)); `$p="`$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/$repo/contents/install.ps1" -Headers @{Authorization="Bearer `$env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile `$p; & `$p -Version $tag
+          ```
+
+          Already installed? Open **Start Menu -> Team 118 Pit AdvantageScope -> Update to Latest Release**.
+
+          ### Package Details
+          - **Archive:** `team118-pit-advantagescope-$ver.zip` ($zipSizeMb MB)
+          - **SHA-256:** ``$shaLine``
+          - **Commit:** ``${{ github.sha }}``
+          "@ | Set-Content -Path $notesPath -Encoding UTF8
+
+          # If triggered manually via workflow_dispatch and tag doesn't exist yet, gh release create creates the tag on current commit.
+          $exists = $false
+          & gh release view $tag --repo $repo 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+              Write-Host "Release $tag already exists; updating assets and notes..."
+              & gh release upload $tag $zipPath $shaPath .\install.ps1 --clobber --repo $repo
+              & gh release edit $tag --notes-file $notesPath --repo $repo
+          }
+          else {
+              $createArgs = @(
+                  "release", "create", $tag,
+                  $zipPath, $shaPath, ".\install.ps1",
+                  "--repo", $repo,
+                  "--title", "Team 118 Pit AdvantageScope $tag",
+                  "--notes-file", $notesPath,
+                  "--generate-notes"
+              )
+              if ($isPre) { $createArgs += "--prerelease" }
+              & gh @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed (exit $LASTEXITCODE)." }

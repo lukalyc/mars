@@ -1,0 +1,153 @@
+<#
+.SYNOPSIS
+Maintainer helper to cut and publish an official tagged Team 118 GitHub Release.
+Runs local lint/tests + PowerShell syntax checks, updates package versions,
+commits the version bump, creates annotated tag vX.Y.Z, and pushes to origin
+to trigger .github/workflows/release.yml.
+Windows PowerShell 5.1 compatible.
+#>
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$')]
+    [string]$Version,
+    [switch]$SkipChecks,
+    [switch]$AllowDirty,
+    [switch]$Push,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
+$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $ScriptDir)).Path
+$Tag = "v$Version"
+
+Push-Location $RepoRoot
+try {
+    Write-Host "=== Team 118 Release Helper ($Tag) ===" -ForegroundColor Cyan
+
+    # 1. Check git working tree
+    $dirty = (& git status --porcelain)
+    if ($dirty -and -not $AllowDirty) {
+        Write-Host "Working tree has uncommitted changes:" -ForegroundColor Yellow
+        $dirty | ForEach-Object { Write-Host "  $_" }
+        throw "Commit or stash changes first (or re-run with -AllowDirty)."
+    }
+
+    # Check tag doesn't already exist
+    $existingTag = (& git tag -l $Tag)
+    if ($existingTag) {
+        throw "Git tag '$Tag' already exists! Choose a higher version."
+    }
+
+    # 2. Local quality checks
+    if (-not $SkipChecks) {
+        Write-Host "`n[1/4] Validating PowerShell 5.1 script syntax..." -ForegroundColor Cyan
+        $psFiles = Get-ChildItem -Path $RepoRoot -Recurse -Filter "*.ps1" | Where-Object {
+            $_.FullName -notmatch "\\node_modules\\|\\\.build-cache\\|\\releases\\"
+        }
+        foreach ($f in $psFiles) {
+            $tokens = $null
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+                throw "PowerShell syntax error in $($f.FullName) line $($errs[0].Extent.StartLineNumber): $($errs[0].Message)"
+            }
+        }
+        Write-Host "  [OK] All $($psFiles.Count) PowerShell scripts parsed cleanly." -ForegroundColor Green
+
+        $condaPy = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+        $pyExe = if (Test-Path $condaPy) { $condaPy } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
+        if ($pyExe) {
+            Write-Host "[2/4] Running ruff & pytest..." -ForegroundColor Cyan
+            & $pyExe -m ruff check shared cart-hub/backend pit-agent tools tests
+            if ($LASTEXITCODE -ne 0) { throw "ruff check failed." }
+            & $pyExe -m pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -q
+            if ($LASTEXITCODE -ne 0) { throw "pytest failed." }
+            Write-Host "  [OK] Python lint and tests passed." -ForegroundColor Green
+        }
+        else {
+            Write-Warning "Python not found locally; skipping local pytest (GitHub Actions will still enforce it)."
+        }
+    }
+
+    # 3. Sync version across package manifests
+    Write-Host "`n[3/4] Updating version to $Version in package manifests..." -ForegroundColor Cyan
+    $pyprojects = @(
+        "shared\pyproject.toml",
+        "cart-hub\backend\pyproject.toml",
+        "pit-agent\pyproject.toml"
+    )
+    $pkgJsons = @(
+        "cart-hub\frontend\package.json",
+        "pit-agent\dashboard\package.json"
+    )
+
+    if (-not $DryRun) {
+        foreach ($rel in $pyprojects) {
+            $full = Join-Path $RepoRoot $rel
+            if (Test-Path $full) {
+                $content = Get-Content -Path $full -Raw
+                $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"", 1)
+                Set-Content -Path $full -Value $updated -NoNewline -Encoding UTF8
+                Write-Host "  Updated $rel"
+            }
+        }
+        foreach ($rel in $pkgJsons) {
+            $full = Join-Path $RepoRoot $rel
+            if (Test-Path $full) {
+                $content = Get-Content -Path $full -Raw
+                $updated = [regex]::Replace($content, '(?m)^(\s*"version"\s*:\s*)"[^"]+"', "`${1}`"$Version`"", 1)
+                Set-Content -Path $full -Value $updated -NoNewline -Encoding UTF8
+                Write-Host "  Updated $rel"
+            }
+        }
+    }
+    else {
+        Write-Host "  [DRY-RUN] Would update versions to $Version in pyproject.toml and package.json files." -ForegroundColor Yellow
+    }
+
+    # 4. Commit, tag, and push
+    Write-Host "`n[4/4] Creating annotated git tag $Tag..." -ForegroundColor Cyan
+    if ($DryRun) {
+        Write-Host "  [DRY-RUN] Would commit version bump, tag $Tag, and push to origin." -ForegroundColor Yellow
+        exit 0
+    }
+
+    $changedManifests = @()
+    foreach ($rel in ($pyprojects + $pkgJsons)) {
+        $st = (& git status --porcelain $rel)
+        if ($st) { $changedManifests += $rel }
+    }
+    if ($changedManifests.Count -gt 0) {
+        & git add $changedManifests
+        & git commit -m "Release $Tag"
+        if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
+    }
+
+    & git tag -a $Tag -m "Team 118 Pit AdvantageScope $Tag"
+    if ($LASTEXITCODE -ne 0) { throw "git tag failed." }
+
+    $shouldPush = $Push
+    if (-not $shouldPush) {
+        $ans = Read-Host "`nPush branch and tag '$Tag' to origin now (triggers GitHub Release build)? [Y/n]"
+        $shouldPush = ([string]::IsNullOrWhiteSpace($ans) -or $ans -match "^(y|yes)$")
+    }
+
+    if ($shouldPush) {
+        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+        & git push origin $branch
+        if ($LASTEXITCODE -ne 0) { throw "git push origin $branch failed." }
+        & git push origin $Tag
+        if ($LASTEXITCODE -ne 0) { throw "git push origin $Tag failed." }
+        Write-Host "`nPushed $Tag! Watch the GitHub Actions release build at:" -ForegroundColor Green
+        Write-Host "  https://github.com/lukalyc/pit-advantagescope/actions/workflows/release.yml" -ForegroundColor Cyan
+    }
+    else {
+        Write-Host "`nTag $Tag created locally. Push when ready:" -ForegroundColor Yellow
+        Write-Host "  git push origin HEAD && git push origin $Tag"
+    }
+}
+finally {
+    Pop-Location
+}

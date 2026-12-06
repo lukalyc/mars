@@ -1,0 +1,764 @@
+﻿<#
+.SYNOPSIS
+Team 118 Pit AdvantageScope — One-Command Installer & Interactive Setup Wizard.
+Downloads the latest (or specified) official GitHub Release, verifies SHA-256,
+installs the self-contained Python 3.12 runtime + packages, configures the Pit Station
+or Cart Hub interactively, registers background services, and creates Desktop & Start Menu shortcuts.
+
+Supports private GitHub repositories via:
+  - GitHub CLI (`gh auth login`), OR
+  - GitHub Personal Access Token (prompted once and stored encrypted with Windows DPAPI), OR
+  - `-GitHubToken` / `$env:GITHUB_TOKEN`, OR
+  - Offline local package via `-Package path\to\release.zip`.
+
+Windows PowerShell 5.1 compatible.
+#>
+param(
+    [string]$Repo = "lukalyc/pit-advantagescope",
+    [string]$Version = "latest",
+    [ValidateSet("", "Pit", "Cart")]
+    [string]$Role = "",
+    [string]$InstallRoot = "C:\Team118",
+    [string]$DataRoot = "C:\ProgramData\Team118",
+    [string]$ArchiveRoot = "C:\FRC_MatchData",
+    [string]$Package = "",
+    [string]$GitHubToken = "",
+    [switch]$UpdateOnly,
+    [switch]$NonInteractive,
+    [switch]$ForceConfig,
+    [switch]$SkipShortcuts
+)
+
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$TokenStoreDir = Join-Path $env:LOCALAPPDATA "Team118"
+$TokenStorePath = Join-Path $TokenStoreDir "github-token.dat"
+$MetaFile = Join-Path $DataRoot "install-meta.json"
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Write-Banner {
+    Write-Host ""
+    Write-Host "================================================================" -ForegroundColor Cyan
+    Write-Host "  Team 118 Pit AdvantageScope  |  Production Setup Wizard" -ForegroundColor Cyan
+    Write-Host "================================================================" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+function Read-Default {
+    param([string]$Prompt, [string]$Default)
+    if ($NonInteractive) { return $Default }
+    $shown = if ($Default -ne "") { "$Prompt [$Default]" } else { $Prompt }
+    $val = Read-Host $shown
+    if ([string]::IsNullOrWhiteSpace($val)) { return $Default }
+    return $val.Trim()
+}
+
+function Read-YesNo {
+    param([string]$Prompt, [bool]$Default = $true)
+    if ($NonInteractive) { return $Default }
+    $hint = if ($Default) { "[Y/n]" } else { "[y/N]" }
+    $val = Read-Host "$Prompt $hint"
+    if ([string]::IsNullOrWhiteSpace($val)) { return $Default }
+    return ($val.Trim() -match "^(y|yes)$")
+}
+
+function Get-SavedGitHubToken {
+    if (-not (Test-Path $TokenStorePath)) { return "" }
+    try {
+        $enc = (Get-Content -Path $TokenStorePath -Raw).Trim()
+        if (-not $enc) { return "" }
+        $sec = ConvertTo-SecureString $enc
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+        try {
+            return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+        }
+        finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+    catch {
+        return ""
+    }
+}
+
+function Save-GitHubToken {
+    param([string]$PlainToken)
+    if (-not $PlainToken) { return }
+    if (-not (Test-Path $TokenStoreDir)) {
+        New-Item -ItemType Directory -Path $TokenStoreDir -Force | Out-Null
+    }
+    $sec = ConvertTo-SecureString $PlainToken -AsPlainText -Force
+    $enc = ConvertFrom-SecureString $sec
+    Set-Content -Path $TokenStorePath -Value $enc -Encoding ASCII
+    Write-Host "Saved encrypted GitHub token for future 1-click updates ($TokenStorePath)." -ForegroundColor DarkGray
+}
+
+function Get-GhCliToken {
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if ($null -eq $ghCmd) { return "" }
+    try {
+        $tok = (& $ghCmd.Source auth token 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $tok) {
+            return ($tok | Select-Object -First 1).ToString().Trim()
+        }
+    }
+    catch {}
+    return ""
+}
+
+function Get-GitHubHeaders {
+    param([string]$Token = "")
+    $h = @{
+        "User-Agent" = "Team118-PitAdvantageScope-Installer"
+        "Accept"     = "application/vnd.github+json"
+    }
+    if ($Token) {
+        $h["Authorization"] = "Bearer $Token"
+    }
+    return $h
+}
+
+function Resolve-GitHubRelease {
+    param(
+        [string]$RepoSlug,
+        [string]$RequestedVersion,
+        [ref]$TokenRef
+    )
+    $apiUrl = if ($RequestedVersion -eq "latest" -or -not $RequestedVersion) {
+        "https://api.github.com/repos/$RepoSlug/releases/latest"
+    }
+    else {
+        $tag = if ($RequestedVersion.StartsWith("v")) { $RequestedVersion } else { "v$RequestedVersion" }
+        "https://api.github.com/repos/$RepoSlug/releases/tags/$tag"
+    }
+
+    # Try current token (or anonymous first in case the repo is public)
+    try {
+        $headers = Get-GitHubHeaders -Token $TokenRef.Value
+        return Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 20
+    }
+    catch {
+        $statusCode = 0
+        if ($_.Exception.Response) {
+            $statusCode = [int]$_.Exception.Response.StatusCode
+        }
+        if ($TokenRef.Value -and ($statusCode -eq 401 -or $statusCode -eq 403)) {
+            Write-Warning "Existing GitHub token was rejected (HTTP $statusCode). Re-authenticating..."
+            $TokenRef.Value = ""
+        }
+        elseif ($statusCode -ne 404 -and $statusCode -ne 401 -and $statusCode -ne 403) {
+            throw "Failed to query GitHub Releases ($apiUrl): $($_.Exception.Message)"
+        }
+    }
+
+    if ($NonInteractive) {
+        throw "Repository '$RepoSlug' requires authentication or has no published release for '$RequestedVersion'. Supply -GitHubToken, set `$env:GITHUB_TOKEN, or run 'gh auth login'."
+    }
+
+    # Interactive authentication for private repositories
+    Write-Host "`nGitHub repository '$RepoSlug' requires authentication (private repo)." -ForegroundColor Yellow
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if ($null -ne $ghCmd) {
+        Write-Host "  [1] Sign in with GitHub CLI (gh auth login) - opens browser"
+        Write-Host "  [2] Paste a GitHub Personal Access Token (Fine-grained PAT: Contents Read-only)"
+        $authChoice = Read-Default -Prompt "Choose authentication method" -Default "1"
+        if ($authChoice -eq "1") {
+            & $ghCmd.Source auth login --web --git-protocol https
+            $newTok = Get-GhCliToken
+            if ($newTok) {
+                $TokenRef.Value = $newTok
+            }
+        }
+    }
+
+    if (-not $TokenRef.Value) {
+        Write-Host "`nCreate a read-only Personal Access Token at: https://github.com/settings/personal-access-tokens/new" -ForegroundColor DarkGray
+        Write-Host "  Repository access: $RepoSlug  |  Permissions: Contents -> Read-only" -ForegroundColor DarkGray
+        $secInput = Read-Host "Enter GitHub Token (input hidden)" -AsSecureString
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secInput)
+        try {
+            $TokenRef.Value = ([Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)).Trim()
+        }
+        finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+        if (-not $TokenRef.Value) {
+            throw "No GitHub token provided."
+        }
+        if (Read-YesNo -Prompt "Save token encrypted on this PC (Windows DPAPI) for 1-click future updates?" -Default $true) {
+            Save-GitHubToken -PlainToken $TokenRef.Value
+        }
+    }
+
+    try {
+        $headers = Get-GitHubHeaders -Token $TokenRef.Value
+        return Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 20
+    }
+    catch {
+        throw "Could not fetch release '$RequestedVersion' from '$RepoSlug'. Verify the token has Contents:Read access and at least one release has been published. Error: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-GitHubAssetDownload {
+    param(
+        [Parameter(Mandatory = $true)]$Asset,
+        [Parameter(Mandatory = $true)][string]$RepoSlug,
+        [Parameter(Mandatory = $true)][string]$DestPath,
+        [string]$Token = ""
+    )
+    $tmpPath = $DestPath + ".part"
+    if (Test-Path $tmpPath) { Remove-Item -Path $tmpPath -Force }
+    $parent = Split-Path -Parent $DestPath
+    if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        if (-not $Token) {
+            Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $tmpPath -UseBasicParsing -Headers @{ "User-Agent" = "Team118-Installer" }
+        }
+        else {
+            # Private repo asset download: call GitHub API with AllowAutoRedirect=$false so we get the
+            # pre-signed S3 Location URL without forwarding the GitHub Authorization header to S3.
+            $apiAssetUrl = "https://api.github.com/repos/$RepoSlug/releases/assets/$($Asset.id)"
+            $req = [System.Net.HttpWebRequest]::Create($apiAssetUrl)
+            $req.Method = "GET"
+            $req.Accept = "application/octet-stream"
+            $req.UserAgent = "Team118-PitAdvantageScope-Installer"
+            $req.Headers.Add("Authorization", "Bearer $Token")
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 30000
+
+            $redirectUrl = ""
+            $resp = $null
+            try {
+                $resp = $req.GetResponse()
+                $code = [int]$resp.StatusCode
+                if ($code -ge 300 -and $code -lt 400) {
+                    $redirectUrl = $resp.Headers["Location"]
+                }
+                elseif ($code -eq 200) {
+                    $inStream = $resp.GetResponseStream()
+                    $outStream = [System.IO.File]::Create($tmpPath)
+                    try { $inStream.CopyTo($outStream) } finally { $outStream.Close(); $inStream.Close() }
+                }
+            }
+            catch [System.Net.WebException] {
+                $errResp = $_.Exception.Response
+                if ($null -ne $errResp) {
+                    $code = [int]$errResp.StatusCode
+                    if ($code -ge 300 -and $code -lt 400) {
+                        $redirectUrl = $errResp.Headers["Location"]
+                        $errResp.Close()
+                    }
+                    else {
+                        throw "GitHub asset API returned HTTP ${code}: $($_.Exception.Message)"
+                    }
+                }
+                else {
+                    throw
+                }
+            }
+            finally {
+                if ($null -ne $resp) { $resp.Close() }
+            }
+
+            if ($redirectUrl) {
+                $wc = New-Object System.Net.WebClient
+                try {
+                    $wc.DownloadFile($redirectUrl, $tmpPath)
+                }
+                finally {
+                    $wc.Dispose()
+                }
+            }
+        }
+    }
+    finally {
+        $ProgressPreference = $prevProgress
+    }
+
+    if (-not (Test-Path $tmpPath) -or (Get-Item $tmpPath).Length -eq 0) {
+        throw "Downloaded asset '$($Asset.name)' is empty or missing."
+    }
+    Move-Item -Path $tmpPath -Destination $DestPath -Force
+}
+
+function Select-EthernetAdapter {
+    param([string]$PurposeLabel, [string]$TargetIp)
+    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -notmatch "Wi-Fi|Wireless|Bluetooth|Loopback|vEthernet" -and
+        $_.InterfaceDescription -notmatch "Wi-Fi|Wireless|Bluetooth|Virtual|Hyper-V"
+    })
+    if ($adapters.Count -eq 0) {
+        $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)
+    }
+    if ($adapters.Count -eq 0) {
+        Write-Host "No network adapters detected; skipping NIC setup." -ForegroundColor DarkGray
+        return ""
+    }
+
+    Write-Host "`nSelect wired Ethernet adapter for $PurposeLabel (static $TargetIp/24, no gateway):" -ForegroundColor Cyan
+    Write-Host "  [0] Skip network configuration (keep current IP settings)"
+    for ($i = 0; $i -lt $adapters.Count; $i++) {
+        $a = $adapters[$i]
+        $ips = @(Get-NetIPAddress -InterfaceAlias $a.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+        $ipLabel = if ($ips.Count -gt 0) { $ips -join ", " } else { "no IPv4" }
+        Write-Host ("  [{0}] {1}  ({2}, {3}, IP: {4})" -f ($i + 1), $a.Name, $a.Status, $a.LinkSpeed, $ipLabel)
+    }
+    $pick = Read-Default -Prompt "Adapter number" -Default "0"
+    if ($pick -match "^\d+$") {
+        $idx = [int]$pick
+        if ($idx -ge 1 -and $idx -le $adapters.Count) {
+            return $adapters[$idx - 1].Name
+        }
+    }
+    return ""
+}
+
+function Try-InstallWingetTool {
+    param([string]$ExeName, [string]$WingetId, [string]$FriendlyName)
+    if (Get-Command $ExeName -ErrorAction SilentlyContinue) {
+        Write-Host "  [OK] $FriendlyName already installed." -ForegroundColor Green
+        return
+    }
+    $wg = Get-Command winget -ErrorAction SilentlyContinue
+    if ($null -eq $wg) {
+        Write-Warning "  [MISSING] $FriendlyName not found (and winget unavailable). Install manually: $WingetId"
+        return
+    }
+    if (Read-YesNo -Prompt "  $FriendlyName ($ExeName) is not installed. Install now via winget?" -Default $true) {
+        Write-Host "  Installing $FriendlyName via winget..." -ForegroundColor Cyan
+        & $wg.Source install --id $WingetId --exact --accept-source-agreements --accept-package-agreements --silent
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "  [OK] $FriendlyName installed." -ForegroundColor Green
+        }
+        else {
+            Write-Warning "  winget install for $FriendlyName returned exit code $LASTEXITCODE. You can install later with: winget install $WingetId"
+        }
+    }
+}
+
+function Find-AdvantageScopeLocal {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\AdvantageScope\AdvantageScope.exe"),
+        (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe")
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    return ""
+}
+
+function Start-And-WaitService {
+    param([string]$ServiceName, [int]$Port)
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($null -ne $svc) {
+        Write-Host "Starting Windows service $ServiceName..." -ForegroundColor Cyan
+        if ($svc.Status -ne "Running") {
+            Start-Service -Name $ServiceName
+        }
+    }
+    else {
+        $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+        if ($null -ne $task) {
+            Write-Host "Starting Scheduled Task $ServiceName..." -ForegroundColor Cyan
+            Start-ScheduledTask -TaskName $ServiceName
+        }
+    }
+
+    $url = "http://127.0.0.1:$Port/api/health"
+    $deadline = (Get-Date).AddSeconds(25)
+    Write-Host "Waiting for service at $url..." -NoNewline
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if ($r.StatusCode -eq 200) {
+                Write-Host " ready!" -ForegroundColor Green
+                return $true
+            }
+        }
+        catch {}
+        Write-Host "." -NoNewline
+        Start-Sleep -Seconds 1
+    }
+    Write-Host " still starting." -ForegroundColor Yellow
+    return $false
+}
+
+# ==============================================================================
+# MAIN WIZARD FLOW
+# ==============================================================================
+Write-Banner
+
+$IsAdmin = Test-IsAdmin
+if ($IsAdmin) {
+    Write-Host "Privileges : Administrator (full Windows Service, NIC, Firewall & Power setup enabled)" -ForegroundColor Green
+}
+else {
+    Write-Host "Privileges : Standard User (Login Scheduled Task + Shortcuts; NIC/Firewall/WinSW require Admin)" -ForegroundColor Yellow
+    $scriptPath = $MyInvocation.MyCommand.Path
+    if (-not $NonInteractive -and $scriptPath -and (Test-Path $scriptPath)) {
+        if (Read-YesNo -Prompt "Re-launch this wizard as Administrator for full production setup (recommended)?" -Default $true) {
+            $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"")
+            if ($Role) { $argList += @("-Role", $Role) }
+            if ($Version -and $Version -ne "latest") { $argList += @("-Version", $Version) }
+            if ($Package) { $argList += @("-Package", "`"$Package`"") }
+            if ($UpdateOnly) { $argList += "-UpdateOnly" }
+            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
+            exit 0
+        }
+    }
+}
+
+# Check existing installation
+$ExistingMeta = $null
+$CurrentManifest = $null
+$CurrentManifestPath = Join-Path (Join-Path $InstallRoot "current") "release-manifest.json"
+if (Test-Path $MetaFile) {
+    try { $ExistingMeta = Get-Content -Path $MetaFile -Raw | ConvertFrom-Json } catch {}
+}
+if (Test-Path $CurrentManifestPath) {
+    try { $CurrentManifest = Get-Content -Path $CurrentManifestPath -Raw | ConvertFrom-Json } catch {}
+}
+
+$Mode = "Install"
+if ($UpdateOnly) {
+    $Mode = "Update"
+    if (-not $Role -and $ExistingMeta -and $ExistingMeta.role) {
+        $Role = $ExistingMeta.role
+    }
+    if ($ExistingMeta -and $ExistingMeta.archive_root) {
+        $ArchiveRoot = $ExistingMeta.archive_root
+    }
+}
+elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
+    $curRole = if ($ExistingMeta -and $ExistingMeta.role) { $ExistingMeta.role } else { "Unknown" }
+    Write-Host "`nExisting installation detected:" -ForegroundColor Cyan
+    Write-Host "  Version : v$($CurrentManifest.version) (git $($CurrentManifest.git_commit))"
+    Write-Host "  Role    : $curRole"
+    Write-Host "  Path    : $InstallRoot"
+    Write-Host ""
+    Write-Host "What would you like to do?"
+    Write-Host "  [1] Update to latest release (keep existing settings & data)"
+    Write-Host "  [2] Reconfigure settings & update"
+    Write-Host "  [3] Rollback to previous version"
+    Write-Host "  [4] Uninstall Team 118 Pit AdvantageScope"
+    $actionChoice = Read-Default -Prompt "Choose action" -Default "1"
+    switch ($actionChoice) {
+        "1" {
+            $Mode = "Update"
+            if (-not $Role -and $curRole -in @("Pit", "Cart")) { $Role = $curRole }
+        }
+        "2" {
+            $Mode = "Reconfigure"
+            $ForceConfig = $true
+            if (-not $Role -and $curRole -in @("Pit", "Cart")) { $Role = $curRole }
+        }
+        "3" {
+            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart")) { $curRole } else { "Pit" }
+            $deployScript = Join-Path (Join-Path $InstallRoot "current") "deploy\deploy.ps1"
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript -Role $rbRole -Rollback -InstallRoot $InstallRoot -DataRoot $DataRoot
+            exit $LASTEXITCODE
+        }
+        "4" {
+            $uninstallScript = Join-Path (Join-Path $InstallRoot "current") "deploy\uninstall.ps1"
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $uninstallScript -InstallRoot $InstallRoot -DataRoot $DataRoot
+            exit $LASTEXITCODE
+        }
+        default { $Mode = "Update" }
+    }
+}
+
+# Step 1: Role Selection
+if (-not $Role) {
+    if ($NonInteractive) {
+        $Role = "Pit"
+    }
+    else {
+        Write-Host "`nStep 1: Select Machine Role" -ForegroundColor Cyan
+        Write-Host "  [1] Pit Station  - Pit computer (AdvantageScope, Cart/Shuttle sync, Google Drive upload)"
+        Write-Host "  [2] Cart Hub     - Robot Cart PC (roboRIO/Limelight/Video offload, Shuttle SSD, Kiosk)"
+        $roleChoice = Read-Default -Prompt "Select role" -Default "1"
+        $Role = if ($roleChoice -eq "2") { "Cart" } else { "Pit" }
+    }
+}
+Write-Host "`nSelected Role : $Role" -ForegroundColor Green
+
+# Step 2: Acquire Release Package (GitHub Releases or local -Package)
+$TempWorkDir = Join-Path ([IO.Path]::GetTempPath()) ("team118_setup_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $TempWorkDir -Force | Out-Null
+
+try {
+    $ResolvedPackage = ""
+    $ResolvedVersion = "local"
+
+    if ($Package) {
+        if (-not (Test-Path $Package)) { throw "Specified -Package '$Package' does not exist." }
+        $ResolvedPackage = (Resolve-Path $Package).Path
+        Write-Host "`nUsing local release package: $ResolvedPackage" -ForegroundColor Cyan
+    }
+    else {
+        Write-Host "`nStep 2: Checking GitHub Releases ($Repo)..." -ForegroundColor Cyan
+
+        # Resolve token automatically: param -> env -> DPAPI saved -> gh CLI
+        $tok = $GitHubToken
+        if (-not $tok -and $env:GITHUB_TOKEN) { $tok = $env:GITHUB_TOKEN }
+        if (-not $tok -and $env:GH_TOKEN) { $tok = $env:GH_TOKEN }
+        if (-not $tok) { $tok = Get-SavedGitHubToken }
+        if (-not $tok) { $tok = Get-GhCliToken }
+
+        $release = Resolve-GitHubRelease -RepoSlug $Repo -RequestedVersion $Version -TokenRef ([ref]$tok)
+        $ResolvedVersion = $release.tag_name
+        $pubDate = if ($release.published_at) { ([DateTime]$release.published_at).ToLocalTime().ToString("yyyy-MM-dd HH:mm") } else { "unknown" }
+        Write-Host "  Release : $($release.tag_name)  ($($release.name))" -ForegroundColor Green
+        Write-Host "  Date    : $pubDate"
+
+        if ($CurrentManifest -and ($CurrentManifest.version -eq ($ResolvedVersion -replace "^v", "")) -and $Mode -eq "Update" -and -not $NonInteractive) {
+            if (-not (Read-YesNo -Prompt "You already have v$($CurrentManifest.version) installed. Reinstall anyway?" -Default $false)) {
+                Write-Host "Already up to date!" -ForegroundColor Green
+                exit 0
+            }
+        }
+
+        $zipAsset = $release.assets | Where-Object { $_.name -like "team118-pit-advantagescope-*.zip" } | Select-Object -First 1
+        if ($null -eq $zipAsset) {
+            throw "Release '$($release.tag_name)' does not contain a team118-pit-advantagescope-*.zip asset."
+        }
+        $shaAsset = $release.assets | Where-Object { $_.name -eq ($zipAsset.name + ".sha256") } | Select-Object -First 1
+
+        $dlZip = Join-Path $TempWorkDir $zipAsset.name
+        $sizeMb = [math]::Round($zipAsset.size / 1MB, 1)
+        Write-Host "  Downloading $($zipAsset.name) ($sizeMb MB)..." -ForegroundColor Cyan
+        Invoke-GitHubAssetDownload -Asset $zipAsset -RepoSlug $Repo -DestPath $dlZip -Token $tok
+
+        if ($null -ne $shaAsset) {
+            $dlSha = $dlZip + ".sha256"
+            Invoke-GitHubAssetDownload -Asset $shaAsset -RepoSlug $Repo -DestPath $dlSha -Token $tok
+            $expected = ((Get-Content -Path $dlSha -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
+            $actual = (Get-FileHash -Path $dlZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expected -ne $actual) {
+                throw "SHA-256 checksum mismatch for $($zipAsset.name)! Expected $expected, got $actual."
+            }
+            Write-Host "  SHA-256 verified ($actual)." -ForegroundColor Green
+        }
+        $ResolvedPackage = $dlZip
+    }
+
+    # Extract deploy scripts from zip so we always run the version matching this release
+    $BootstrapDir = Join-Path $TempWorkDir "bootstrap"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($ResolvedPackage)
+    try {
+        foreach ($entry in $zipArchive.Entries) {
+            if ($entry.FullName -like "deploy/*" -and $entry.Name) {
+                $targetPath = Join-Path $BootstrapDir ($entry.FullName -replace "/", "\")
+                $targetParent = Split-Path -Parent $targetPath
+                if (-not (Test-Path $targetParent)) { New-Item -ItemType Directory -Path $targetParent -Force | Out-Null }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            }
+        }
+    }
+    finally {
+        $zipArchive.Dispose()
+    }
+
+    $DeployScript = Join-Path $BootstrapDir "deploy\deploy.ps1"
+    if (-not (Test-Path $DeployScript)) {
+        throw "Release archive is missing deploy/deploy.ps1."
+    }
+
+    # Fast path: Update-Only preserves existing config & service registration!
+    if ($Mode -eq "Update" -and (Test-Path (Join-Path $InstallRoot "current"))) {
+        Write-Host "`nStep 3: Applying atomic update for $Role..." -ForegroundColor Cyan
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot
+        if ($LASTEXITCODE -ne 0) { throw "Update failed (exit $LASTEXITCODE)." }
+
+        # Refresh shortcuts so Start Menu / Desktop point to latest scripts
+        $provScript = if ($Role -eq "Cart") {
+            Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1"
+        }
+        else {
+            Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
+        }
+        if (-not $SkipShortcuts -and (Test-Path $provScript)) {
+            if ($Role -eq "Pit") {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File $provScript -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot -SkipPower -SkipFirewall -SkipSsh -SkipServiceRegistration
+            }
+            else {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File $provScript -InstallRoot $InstallRoot -DataRoot $DataRoot -SkipWirelessDisable -SkipPower -SkipFirewall -SkipSsh -SkipKiosk -SkipServiceRegistration
+            }
+        }
+
+        $metaObj = [ordered]@{
+            role         = $Role
+            repo         = $Repo
+            version      = $ResolvedVersion
+            install_root = $InstallRoot
+            data_root    = $DataRoot
+            archive_root = $ArchiveRoot
+            installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        }
+        Set-Content -Path $MetaFile -Value ($metaObj | ConvertTo-Json -Depth 4) -Encoding UTF8
+
+        Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
+        exit 0
+    }
+
+    # Step 3: Interactive Configuration Wizard
+    Write-Host "`nStep 3: Configure $Role Station" -ForegroundColor Cyan
+    $TeamNumber = [int](Read-Default -Prompt "FRC Team Number" -Default "118")
+    $CreateDesktop = if ($SkipShortcuts) { $false } else { $true }
+    $CreateStartMenu = if ($SkipShortcuts) { $false } else { $true }
+
+    $ProvisionArgs = @{
+        TeamNumber  = $TeamNumber
+        InstallRoot = $InstallRoot
+        DataRoot    = $DataRoot
+    }
+    if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
+
+    $ServiceName = if ($Role -eq "Cart") { "Team118-CartHub" } else { "Team118-PitAgent" }
+    $ServicePort = if ($Role -eq "Cart") { 8080 } else { 8090 }
+
+    if ($Role -eq "Pit") {
+        $ArchiveRoot = Read-Default -Prompt "Local match archive folder" -Default $ArchiveRoot
+        $ProvisionArgs["ArchiveRoot"] = $ArchiveRoot
+
+        $cartUrl = Read-Default -Prompt "Static Cart Hub URL (leave blank for automatic mDNS discovery)" -Default ""
+        if ($cartUrl) { $ProvisionArgs["CartHubUrl"] = $cartUrl }
+
+        if ($IsAdmin -and -not $NonInteractive) {
+            $pitNic = Select-EthernetAdapter -PurposeLabel "Pit Ethernet LAN" -TargetIp "10.1.18.240"
+            if ($pitNic) { $ProvisionArgs["PitNicName"] = $pitNic }
+        }
+
+        $enableRclone = Read-YesNo -Prompt "Enable automatic Google Shared Drive uploads (rclone)?" -Default $true
+        $ProvisionArgs["EnableRclone"] = $enableRclone
+        if ($enableRclone) {
+            $ProvisionArgs["RcloneRemote"] = Read-Default -Prompt "rclone remote name" -Default "team118-gdrive:"
+            $ProvisionArgs["RcloneRootFolder"] = Read-Default -Prompt "Google Drive root folder" -Default "FRC_MatchData"
+        }
+
+        $foundAscope = Find-AdvantageScopeLocal
+        if ($foundAscope) {
+            Write-Host "  [OK] Detected AdvantageScope Desktop: $foundAscope" -ForegroundColor Green
+            $ProvisionArgs["AdvantageScopeExe"] = $foundAscope
+        }
+        else {
+            Write-Host "  [INFO] AdvantageScope Desktop not auto-detected (you can install it anytime)." -ForegroundColor DarkGray
+        }
+
+        if (-not $NonInteractive) {
+            Write-Host "`nOptional helper tools (rclone for Google Drive, ffmpeg for MP4 transcoding):" -ForegroundColor Cyan
+            if ($enableRclone) {
+                Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone"
+            }
+            Try-InstallWingetTool -ExeName "ffmpeg" -WingetId "Gyan.FFmpeg" -FriendlyName "FFmpeg"
+        }
+
+        if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
+            $ProvisionArgs["SkipSsh"] = $true
+        }
+    }
+    else {
+        $ProvisionArgs["EventCode"] = Read-Default -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
+        $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default "10.1.18.250"
+
+        if ($IsAdmin -and -not $NonInteractive) {
+            $robotNic = Select-EthernetAdapter -PurposeLabel "Cart Robot/Switch Ethernet" -TargetIp $ProvisionArgs["RobotIp"]
+            if ($robotNic) { $ProvisionArgs["RobotNicName"] = $robotNic }
+        }
+
+        $disableWireless = Read-YesNo -Prompt "Disable Wi-Fi & Bluetooth now for FRC radio compliance? (Say N on a dev/test laptop)" -Default $false
+        if (-not $disableWireless) { $ProvisionArgs["SkipWirelessDisable"] = $true }
+
+        $autoKiosk = Read-YesNo -Prompt "Auto-launch fullscreen Cart Kiosk browser on Windows sign-in?" -Default $true
+        if (-not $autoKiosk) { $ProvisionArgs["SkipKiosk"] = $true }
+
+        if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
+            $ProvisionArgs["SkipSsh"] = $true
+        }
+    }
+
+    if (-not $SkipShortcuts) {
+        $CreateDesktop = Read-YesNo -Prompt "`nCreate Desktop shortcuts?" -Default $true
+        $CreateStartMenu = Read-YesNo -Prompt "Create Start Menu shortcuts (Dashboard, Update, Reconfigure, Health Check, Uninstall)?" -Default $true
+    }
+    $ProvisionArgs["CreateDesktopShortcuts"] = $CreateDesktop
+    $ProvisionArgs["CreateStartMenuShortcuts"] = $CreateStartMenu
+
+    # Step 4: Stage release & build isolated venv (NoStart first so config/service exist before boot!)
+    Write-Host "`nStep 4: Installing release package into $InstallRoot..." -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot -NoStart
+    if ($LASTEXITCODE -ne 0) { throw "Release extraction/install failed (exit $LASTEXITCODE)." }
+
+    # Step 5: Provision config, networking, service, and shortcuts
+    Write-Host "`nStep 5: Provisioning $Role station & creating shortcuts..." -ForegroundColor Cyan
+    $ProvScript = if ($Role -eq "Cart") {
+        Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1"
+    }
+    else {
+        Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
+    }
+    $global:LASTEXITCODE = 0
+    & $ProvScript @ProvisionArgs
+
+    # Save installation metadata for future 1-click updates
+    $metaObj = [ordered]@{
+        role         = $Role
+        repo         = $Repo
+        version      = $ResolvedVersion
+        install_root = $InstallRoot
+        data_root    = $DataRoot
+        archive_root = $ArchiveRoot
+        installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    Set-Content -Path $MetaFile -Value ($metaObj | ConvertTo-Json -Depth 4) -Encoding UTF8
+
+    # Step 6: Start service & run health check
+    Write-Host "`nStep 6: Starting $ServiceName and running health check..." -ForegroundColor Cyan
+    Start-And-WaitService -ServiceName $ServiceName -Port $ServicePort | Out-Null
+
+    $VerifyScript = Join-Path (Join-Path $InstallRoot "current") "deploy\verify-node.ps1"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $VerifyScript -Role $Role -Port $ServicePort -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot
+    $verifyExit = $LASTEXITCODE
+
+    # Final Summary
+    $DashUrl = "http://127.0.0.1:$ServicePort"
+    $CfgFile = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
+    Write-Host ""
+    Write-Host "================================================================" -ForegroundColor Green
+    Write-Host "  Team 118 $Role Station Setup Complete!" -ForegroundColor Green
+    Write-Host "================================================================" -ForegroundColor Green
+    Write-Host "  Release     : $ResolvedVersion"
+    Write-Host "  Dashboard   : $DashUrl"
+    Write-Host "  Install Dir : $InstallRoot\current"
+    Write-Host "  Config File : $CfgFile"
+    if ($Role -eq "Pit") {
+        Write-Host "  Archive Dir : $ArchiveRoot"
+    }
+    Write-Host "  Service     : $ServiceName"
+    if ($CreateDesktop) {
+        Write-Host "  Shortcuts   : Created on Desktop & Start Menu (Team 118 Pit AdvantageScope)"
+    }
+    if ($verifyExit -ne 0) {
+        Write-Warning "One or more core health checks failed. Check logs in $DataRoot\logs."
+    }
+    Write-Host ""
+
+    if (-not $NonInteractive -and (Read-YesNo -Prompt "Open $DashUrl now?" -Default $true)) {
+        Start-Process $DashUrl
+    }
+}
+finally {
+    if (Test-Path $TempWorkDir) {
+        Remove-Item -Path $TempWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

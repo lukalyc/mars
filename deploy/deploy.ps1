@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
 Atomically deploys or rolls back a Team 118 Cart Hub or Pit Agent release on Windows 11.
+Prefers the self-contained Python 3.12 runtime bundled inside the release zip when present.
 Supports remote SSH deployment via -SshTarget <user@host>.
 Windows PowerShell 5.1 compatible.
 #>
@@ -11,12 +12,19 @@ param(
     [string]$Package = "",
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
+    [int]$Port = 0,
+    [int]$KeepReleases = 3,
     [switch]$Rollback,
+    [switch]$NoStart,
     [switch]$SkipVerify,
     [string]$SshTarget = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($Port -eq 0) {
+    $Port = if ($Role -eq "Cart") { 8080 } else { 8090 }
+}
 
 if ($SshTarget) {
     if ($Rollback) {
@@ -49,6 +57,7 @@ $PreviousFile = Join-Path $InstallRoot "previous.txt"
 
 function Stop-NodeService {
     param([string]$Name)
+    $stopped = $false
     $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if ($null -ne $svc) {
         if ($svc.Status -ne "Stopped") {
@@ -56,13 +65,17 @@ function Stop-NodeService {
             Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 2
         }
-        return
+        $stopped = $true
     }
     $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Write-Host "Stopping Scheduled Task $Name..."
         Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
+        $stopped = $true
+    }
+    if (-not $stopped) {
+        Write-Host "No existing service or scheduled task '$Name' found yet." -ForegroundColor DarkGray
     }
 }
 
@@ -72,15 +85,37 @@ function Start-NodeService {
     if ($null -ne $svc) {
         Write-Host "Starting Windows service $Name..."
         Start-Service -Name $Name
-        Start-Sleep -Seconds 2
-        return
+        return $true
     }
     $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Write-Host "Starting Scheduled Task $Name..."
         Start-ScheduledTask -TaskName $Name
-        Start-Sleep -Seconds 2
+        return $true
     }
+    Write-Warning "Service/Scheduled Task '$Name' is not registered yet. Run provisioning or the setup wizard to register it."
+    return $false
+}
+
+function Wait-ForHealth {
+    param([int]$TargetPort, [int]$TimeoutSeconds = 25)
+    $url = "http://127.0.0.1:$TargetPort/api/health"
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    Write-Host "Waiting for service health at $url..." -NoNewline
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if ($resp.StatusCode -eq 200) {
+                Write-Host " ready!" -ForegroundColor Green
+                return $true
+            }
+        }
+        catch {}
+        Write-Host "." -NoNewline
+        Start-Sleep -Seconds 1
+    }
+    Write-Host " timed out." -ForegroundColor Yellow
+    return $false
 }
 
 function Set-CurrentJunction {
@@ -101,7 +136,15 @@ function Set-CurrentJunction {
 }
 
 function Resolve-BasePython {
+    param([string]$ReleaseDir = "")
+    if ($ReleaseDir) {
+        $bundledPy = Join-Path (Join-Path $ReleaseDir "python") "python.exe"
+        if (Test-Path $bundledPy) {
+            return $bundledPy
+        }
+    }
     foreach ($candidate in @(
+        (Join-Path $InstallRoot "python\python.exe"),
         (Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"),
         "C:\ProgramData\miniconda3\envs\pit-advantagescope\python.exe"
     )) {
@@ -109,7 +152,36 @@ function Resolve-BasePython {
     }
     $cmd = Get-Command python -ErrorAction SilentlyContinue
     if ($null -ne $cmd) { return $cmd.Source }
-    throw "No base Python 3.12+ interpreter found on target machine."
+    throw "No base Python 3.12+ interpreter found (and release package did not include a bundled Python runtime)."
+}
+
+function Remove-OldReleases {
+    param(
+        [string]$ReleasesRoot,
+        [string]$KeepCurrent,
+        [string]$KeepPrevious,
+        [int]$KeepCount = 3
+    )
+    if ($KeepCount -lt 1 -or -not (Test-Path $ReleasesRoot)) { return }
+    $protected = @()
+    if ($KeepCurrent) { $protected += [IO.Path]::GetFullPath($KeepCurrent).TrimEnd('\') }
+    if ($KeepPrevious) { $protected += [IO.Path]::GetFullPath($KeepPrevious).TrimEnd('\') }
+
+    $dirs = Get-ChildItem -Path $ReleasesRoot -Directory | Sort-Object LastWriteTime -Descending
+    $kept = 0
+    foreach ($d in $dirs) {
+        $full = [IO.Path]::GetFullPath($d.FullName).TrimEnd('\')
+        if ($protected -contains $full) {
+            $kept++
+            continue
+        }
+        if ($kept -lt $KeepCount) {
+            $kept++
+            continue
+        }
+        Write-Host "Pruning old release $($d.Name)..." -ForegroundColor DarkGray
+        Remove-Item -Path $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if (-not (Test-Path $InstallRoot)) {
@@ -130,10 +202,11 @@ if ($Rollback) {
     Write-Host "Rolling back $ServiceName to $prevTarget..."
     Stop-NodeService -Name $ServiceName
     Set-CurrentJunction -TargetDir $prevTarget
-    Start-NodeService -Name $ServiceName
-    if (-not $SkipVerify) {
+    $started = Start-NodeService -Name $ServiceName
+    if ($started -and -not $SkipVerify) {
+        Wait-ForHealth -TargetPort $Port | Out-Null
         $verifyScript = Join-Path (Join-Path $CurrentLink "deploy") "verify-node.ps1"
-        & powershell -ExecutionPolicy Bypass -File $verifyScript -Role $Role -DataRoot $DataRoot
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $Port -DataRoot $DataRoot
         if ($LASTEXITCODE -ne 0) {
             throw "Verification failed after rollback!"
         }
@@ -154,7 +227,7 @@ if (Test-Path $ShaSidecar) {
     if ($expected -ne $actual) {
         throw "SHA-256 mismatch for $PkgResolved (expected $expected, got $actual)"
     }
-    Write-Host "SHA-256 verified ($actual)."
+    Write-Host "SHA-256 verified ($actual)." -ForegroundColor Green
 }
 
 $ReleasesRoot = Join-Path $InstallRoot "releases"
@@ -166,22 +239,28 @@ $BaseName = [IO.Path]::GetFileNameWithoutExtension($PkgResolved) -replace "^team
 $Stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
 $TargetReleaseDir = Join-Path $ReleasesRoot ($BaseName + "_" + $Stamp)
 Write-Host "Extracting release to $TargetReleaseDir..."
-Expand-Archive -Path $PkgResolved -DestinationPath $TargetReleaseDir -Force
+New-Item -ItemType Directory -Path $TargetReleaseDir -Force | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($PkgResolved, $TargetReleaseDir)
 
-$BasePython = Resolve-BasePython
+$BasePython = Resolve-BasePython -ReleaseDir $TargetReleaseDir
 $VenvDir = Join-Path $TargetReleaseDir "venv"
 Write-Host "Creating isolated venv using $BasePython..."
 & $BasePython -m venv $VenvDir
-if ($LASTEXITCODE -ne 0) { throw "Failed to create venv" }
+if ($LASTEXITCODE -ne 0) { throw "Failed to create venv using $BasePython" }
 
 $VenvPython = Join-Path (Join-Path $VenvDir "Scripts") "python.exe"
 $WheelDir = Join-Path $TargetReleaseDir "wheelhouse"
 $SrcDir = Join-Path $TargetReleaseDir "src"
 
-$pipArgs = @("-m", "pip", "install", "--no-input")
+$pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check")
 if (Test-Path $WheelDir) {
     Write-Host "Installing prebuilt wheels offline from wheelhouse..."
     & $VenvPython @pipArgs --no-index --find-links $WheelDir frc-match-core cart-hub pit-agent
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Offline wheelhouse install failed (Python ABI mismatch?); attempting source install..."
+        & $VenvPython @pipArgs (Join-Path $SrcDir "shared") (Join-Path $SrcDir "cart-hub-backend") (Join-Path $SrcDir "pit-agent")
+    }
 }
 else {
     & $VenvPython @pipArgs (Join-Path $SrcDir "shared") (Join-Path $SrcDir "cart-hub-backend") (Join-Path $SrcDir "pit-agent")
@@ -196,27 +275,38 @@ if (Test-Path $CurrentLink) {
     }
 }
 
-Stop-NodeService -Name $ServiceName
+if (-not $NoStart) {
+    Stop-NodeService -Name $ServiceName
+}
 if ($OldTarget) {
     Set-Content -Path $PreviousFile -Value $OldTarget -Encoding ASCII
 }
 Set-CurrentJunction -TargetDir $TargetReleaseDir
-Start-NodeService -Name $ServiceName
 
-if (-not $SkipVerify) {
+if ($NoStart) {
+    Remove-OldReleases -ReleasesRoot $ReleasesRoot -KeepCurrent $TargetReleaseDir -KeepPrevious $OldTarget -KeepCount $KeepReleases
+    Write-Host "Release staged and activated at $CurrentLink -> $TargetReleaseDir (service not started due to -NoStart)." -ForegroundColor Green
+    exit 0
+}
+
+$started = Start-NodeService -Name $ServiceName
+
+if ($started -and -not $SkipVerify) {
+    Wait-ForHealth -TargetPort $Port | Out-Null
     $verifyScript = Join-Path (Join-Path $CurrentLink "deploy") "verify-node.ps1"
     Write-Host "Running post-deploy verification..."
-    & powershell -ExecutionPolicy Bypass -File $verifyScript -Role $Role -DataRoot $DataRoot
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $Port -DataRoot $DataRoot
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Verification failed!"
+        Write-Warning "Critical verification failed!"
         if ($OldTarget -and (Test-Path $OldTarget)) {
             Write-Warning "Auto-rolling back to $OldTarget..."
             Stop-NodeService -Name $ServiceName
             Set-CurrentJunction -TargetDir $OldTarget
-            Start-NodeService -Name $ServiceName
+            Start-NodeService -Name $ServiceName | Out-Null
         }
         throw "Deployment aborted and rolled back because verify-node.ps1 failed."
     }
 }
 
+Remove-OldReleases -ReleasesRoot $ReleasesRoot -KeepCurrent $TargetReleaseDir -KeepPrevious $OldTarget -KeepCount $KeepReleases
 Write-Host "Deployment of $ServiceName succeeded ($TargetReleaseDir)." -ForegroundColor Green

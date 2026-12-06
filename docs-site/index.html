@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Team 118 Pit AdvantageScope — Production Installer & Releases</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="hero">
+      <div class="badge-row">
+        <span class="badge badge-gold">FRC TEAM 118 ROBONAUTS</span>
+        <span class="badge badge-live" id="release-badge">Loading release...</span>
+      </div>
+      <h1>Pit AdvantageScope</h1>
+      <p class="subtitle">
+        One-command Windows 11 production installer for the <strong>Pit Station</strong> and <strong>Robot Cart Hub</strong>.
+        Self-contained Python 3.12 runtime, offline wheels, WinSW service, and guided setup wizard — zero prerequisites.
+      </p>
+      <div class="hero-actions">
+        <a id="github-release-link" class="btn btn-primary" href="https://github.com/lukalyc/pit-advantagescope/releases" target="_blank" rel="noopener">
+          View GitHub Releases
+        </a>
+        <a class="btn btn-secondary" href="./install.ps1" download="install.ps1">
+          Download install.ps1
+        </a>
+      </div>
+    </header>
+
+    <section class="card install-card">
+      <div class="card-head">
+        <div>
+          <h2>Quick Install on Windows 11</h2>
+          <p class="muted">Open <strong>PowerShell as Administrator</strong> on the Pit PC or Cart PC and paste one command:</p>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="gh" role="tab" aria-selected="true">GitHub CLI (Recommended)</button>
+        <button class="tab" data-tab="pat" role="tab" aria-selected="false">Built-in PowerShell (Token)</button>
+        <button class="tab" data-tab="pages" role="tab" aria-selected="false">From This Page</button>
+      </div>
+
+      <div class="code-box" id="cmd-panel">
+        <pre><code id="install-cmd"></code></pre>
+        <button class="copy-btn" id="copy-cmd-btn" type="button">Copy</button>
+      </div>
+      <p class="hint" id="cmd-hint"></p>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h3>Latest Release</h3>
+        <dl class="meta-list">
+          <div><dt>Version</dt><dd id="meta-version">—</dd></div>
+          <div><dt>Published</dt><dd id="meta-date">—</dd></div>
+          <div><dt>Package</dt><dd id="meta-asset">—</dd></div>
+          <div><dt>SHA-256</dt><dd class="mono small" id="meta-sha">—</dd></div>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h3>What the Setup Wizard Handles</h3>
+        <ol class="steps-list">
+          <li><strong>Downloads &amp; verifies</strong> the signed SHA-256 release bundle from GitHub Releases.</li>
+          <li><strong>Installs self-contained Python 3.12</strong> + offline packages into <code>C:\Team118</code>.</li>
+          <li><strong>Configures role &amp; networking</strong> — Pit (<code>10.1.18.240</code>) or Cart (<code>10.1.18.250</code>), NIC picker, AdvantageScope, and optional <code>rclone</code>/<code>ffmpeg</code>.</li>
+          <li><strong>Registers auto-start service &amp; shortcuts</strong> — Desktop app launcher + Start Menu folder with <em>1-Click Update</em>, <em>Health Check</em>, and <em>Uninstall</em>.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card role-card">
+        <div class="role-tag">PIT STATION</div>
+        <h3>Pit Computer (<code>10.1.18.240</code>)</h3>
+        <ul>
+          <li>Dashboard at <code>http://127.0.0.1:8090</code></li>
+          <li>Auto-discovers Cart Hub &amp; ingests Shuttle SSDs</li>
+          <li>1-click open in AdvantageScope Desktop</li>
+          <li>Background Google Shared Drive sync via <code>rclone</code></li>
+        </ul>
+      </div>
+
+      <div class="card role-card">
+        <div class="role-tag">CART HUB</div>
+        <h3>Robot Cart PC (<code>10.1.18.250</code>)</h3>
+        <ul>
+          <li>Touchscreen Kiosk UI at <code>http://127.0.0.1:8080</code></li>
+          <li>Auto-pulls <code>.wpilog</code>, <code>.hoot</code>, DS logs &amp; Limelight rewind</li>
+          <li>Zero-tap field video ingest + continuous Shuttle SSD mirror</li>
+          <li>Optional FRC radio compliance hardening &amp; 3-second rollback</li>
+        </ul>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>FRC Team 118 Robonauts &middot; Pit AdvantageScope</span>
+      <span>Need to update later? Open <strong>Start Menu &rarr; Team 118 Pit AdvantageScope &rarr; Update to Latest Release</strong>.</span>
+    </footer>
+  </div>
+
+  <script>
+    const state = {
+      repo: "lukalyc/pit-advantagescope",
+      tag: "",
+      activeTab: "gh",
+    };
+
+    function getCommands() {
+      const repo = state.repo;
+      const pagesScriptUrl = new URL("./install.ps1", window.location.href).toString();
+      return {
+        gh: {
+          cmd: `$p="$env:TEMP\\team118-install.ps1"; gh api repos/${repo}/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content $p -Encoding UTF8; & $p`,
+          hint: "Requires GitHub CLI logged in once (winget install GitHub.cli && gh auth login). Reuses your login automatically for private release downloads.",
+        },
+        pat: {
+          cmd: `$t=Read-Host "GitHub Token" -AsSecureString; $env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); $p="$env:TEMP\\team118-install.ps1"; irm "https://api.github.com/repos/${repo}/contents/install.ps1" -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile $p; & $p`,
+          hint: "Zero extra tools needed. Paste a fine-grained read-only GitHub PAT (Contents: Read). The wizard can save it encrypted via Windows DPAPI for 1-click future updates.",
+        },
+        pages: {
+          cmd: `$p="$env:TEMP\\team118-install.ps1"; irm "${pagesScriptUrl}" -OutFile $p; & $p`,
+          hint: "Downloads the wizard straight from this GitHub Pages site. For private repos, the wizard will prompt once for gh auth or a read-only token when pulling the release zip.",
+        },
+      };
+    }
+
+    function renderCommand() {
+      const cmds = getCommands();
+      const current = cmds[state.activeTab] || cmds.gh;
+      document.getElementById("install-cmd").textContent = current.cmd;
+      document.getElementById("cmd-hint").textContent = current.hint;
+    }
+
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
+        btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
+        state.activeTab = btn.dataset.tab;
+        renderCommand();
+      });
+    });
+
+    document.getElementById("copy-cmd-btn").addEventListener("click", async () => {
+      const txt = document.getElementById("install-cmd").textContent;
+      const btn = document.getElementById("copy-cmd-btn");
+      try {
+        await navigator.clipboard.writeText(txt);
+        btn.textContent = "Copied!";
+        setTimeout(() => (btn.textContent = "Copy"), 1800);
+      } catch {
+        btn.textContent = "Select & Ctrl+C";
+        setTimeout(() => (btn.textContent = "Copy"), 2200);
+      }
+    });
+
+    async function loadReleaseInfo() {
+      try {
+        const res = await fetch("./release-info.json", { cache: "no-store" });
+        if (!res.ok) throw new Error("missing release-info.json");
+        const info = await res.json();
+        if (info.repo) state.repo = info.repo;
+        state.tag = info.tag || "";
+
+        const badge = document.getElementById("release-badge");
+        const link = document.getElementById("github-release-link");
+        link.href = info.html_url || `https://github.com/${state.repo}/releases`;
+
+        if (info.has_release) {
+          badge.textContent = `Latest: ${info.tag}`;
+          document.getElementById("meta-version").textContent = info.tag;
+          document.getElementById("meta-date").textContent = info.published_at
+            ? new Date(info.published_at).toLocaleString()
+            : "—";
+          document.getElementById("meta-asset").textContent = info.asset_name
+            ? `${info.asset_name}${info.asset_size_mb ? ` (${info.asset_size_mb} MB)` : ""}`
+            : "—";
+          document.getElementById("meta-sha").textContent = info.sha256 || "—";
+        } else {
+          badge.textContent = "Awaiting first tag (v1.0.0)";
+          document.getElementById("meta-version").textContent = "Not yet published";
+          document.getElementById("meta-date").textContent = "—";
+          document.getElementById("meta-asset").textContent = "Run cut-release.ps1 or push tag v1.0.0";
+          document.getElementById("meta-sha").textContent = "—";
+        }
+      } catch {
+        document.getElementById("release-badge").textContent = "GitHub Releases";
+      }
+      renderCommand();
+    }
+
+    renderCommand();
+    loadReleaseInfo();
+  </script>
+</body>
+</html>

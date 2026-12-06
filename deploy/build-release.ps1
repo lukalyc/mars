@@ -1,22 +1,103 @@
 <#
 .SYNOPSIS
-Builds a versioned, offline-capable Team 118 Windows 11 release zip + SHA-256 checksum.
+Builds a versioned, self-contained, offline-capable Team 118 Windows 11 release zip + SHA-256 checksum.
+Supports bundling a standalone Python 3.12 runtime and WinSW so target machines require zero prerequisites.
 Windows PowerShell 5.1 compatible.
 #>
 param(
+    [ValidatePattern('^[0-9A-Za-z._-]+$')]
     [string]$Version = "0.1.0",
     [string]$OutputDir = ".\releases",
     [switch]$SkipFrontendBuild,
     [switch]$SkipWheelhouse,
-    [string]$BinDir = ""
+    [switch]$DownloadTools,
+    [switch]$SkipPythonBundle,
+    [string]$BinDir = "",
+    [string]$PythonRuntimeDir = "",
+    [string]$ToolsCacheDir = ".\.build-cache"
 )
 
 $ErrorActionPreference = "Stop"
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RepoRoot = Split-Path -Parent $ScriptDir
+# Pinned self-contained Windows x64 toolchain versions
+$WinSwVersion = "v2.12.0"
+$WinSwUrl = "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe"
+$PythonStandaloneTag = "20261201"
+$PythonStandaloneVersion = "3.12.16"
+$PythonStandaloneFile = "cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+$PythonStandaloneUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+
+# Resolve all paths to absolute form up front. Relative paths in this script are
+# anchored to the repo root, never to the caller's current directory: anchoring
+# -OutputDir to the CWD lets the stage dir land inside a source directory that is
+# later robocopy'd, which makes robocopy copy its own output forever.
+$ScriptDir = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
+$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $ScriptDir)).Path
+
+foreach ($pName in @("OutputDir", "BinDir", "PythonRuntimeDir", "ToolsCacheDir")) {
+    $pVal = Get-Variable -Name $pName -ValueOnly
+    if ($pVal -and -not [System.IO.Path]::IsPathRooted($pVal)) {
+        Set-Variable -Name $pName -Value (Join-Path $RepoRoot $pVal)
+    }
+}
+
+function Test-PathInside {
+    param([string]$Child, [string]$Parent)
+    $c = [System.IO.Path]::GetFullPath($Child).TrimEnd('\') + '\'
+    $p = [System.IO.Path]::GetFullPath($Parent).TrimEnd('\') + '\'
+    return $c.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Invoke-Robocopy {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [string[]]$ExcludeDirs = @()
+    )
+    if (Test-PathInside $Destination $Source) {
+        throw "Refusing to copy '$Source' into itself at '$Destination'."
+    }
+    $rcArgs = @($Source, $Destination, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/R:2", "/W:2")
+    if ($ExcludeDirs.Count -gt 0) {
+        $rcArgs += "/XD"
+        $rcArgs += $ExcludeDirs
+    }
+    & robocopy @rcArgs | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ge 8 -or $code -lt 0) {
+        throw "robocopy failed (exit $code) copying '$Source' -> '$Destination'"
+    }
+}
+
+function Invoke-DownloadFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$DestPath
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $parent = Split-Path -Parent $DestPath
+    if (-not (Test-Path $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = $DestPath + ".part"
+    if (Test-Path $tmp) { Remove-Item -Path $tmp -Force }
+    Write-Host "Downloading $Url..."
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+    }
+    finally {
+        $ProgressPreference = $prevProgress
+    }
+    Move-Item -Path $tmp -Destination $DestPath -Force
+}
 
 function Resolve-PythonExe {
+    param([string]$PreferredExe = "")
+    if ($PreferredExe -and (Test-Path $PreferredExe)) {
+        return $PreferredExe
+    }
     $condaPython = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
     if (Test-Path $condaPython) {
         return $condaPython
@@ -28,8 +109,6 @@ function Resolve-PythonExe {
     throw "Python executable not found."
 }
 
-$PythonExe = Resolve-PythonExe
-
 if (-not $SkipFrontendBuild) {
     $cartFrontend = Join-Path (Join-Path $RepoRoot "cart-hub") "frontend"
     $pitDashboard = Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard"
@@ -39,7 +118,12 @@ if (-not $SkipFrontendBuild) {
             Push-Location $feDir
             try {
                 if (-not (Test-Path (Join-Path $feDir "node_modules"))) {
-                    npm install
+                    if (Test-Path (Join-Path $feDir "package-lock.json")) {
+                        npm ci
+                    }
+                    else {
+                        npm install
+                    }
                     if ($LASTEXITCODE -ne 0) { throw "npm install failed in $feDir" }
                 }
                 npm run build
@@ -52,17 +136,89 @@ if (-not $SkipFrontendBuild) {
     }
 }
 
-if (-not (Test-Path $OutputDir)) {
-    New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-}
-$ResolvedOut = (Resolve-Path $OutputDir).Path
+$ResolvedOut = [System.IO.Path]::GetFullPath($OutputDir)
 $StageRoot = Join-Path $ResolvedOut ("_stage_" + $Version)
+
+$CopySources = @(
+    $ScriptDir,
+    (Join-Path $RepoRoot "shared"),
+    (Join-Path (Join-Path $RepoRoot "cart-hub") "backend"),
+    (Join-Path $RepoRoot "pit-agent"),
+    (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend"),
+    (Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard")
+)
+foreach ($src in $CopySources) {
+    if (Test-PathInside $StageRoot $src) {
+        throw "Stage directory '$StageRoot' is inside source '$src'. Use -OutputDir outside the repository sources (e.g. -OutputDir .\releases)."
+    }
+}
+
+if (-not (Test-Path $ResolvedOut)) {
+    New-Item -ItemType Directory -Path $ResolvedOut -Force | Out-Null
+}
+
 if (Test-Path $StageRoot) {
     Remove-Item -Path $StageRoot -Recurse -Force
 }
 New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
 
 try {
+    # Optional: download pinned standalone Python 3.12 + WinSW into ToolsCacheDir
+    $PythonBundled = $false
+    $BundledPythonVersion = ""
+    $StagedPythonExe = ""
+
+    if ($DownloadTools) {
+        if (-not (Test-Path $ToolsCacheDir)) {
+            New-Item -ItemType Directory -Path $ToolsCacheDir -Force | Out-Null
+        }
+        $cachedBinDir = Join-Path $ToolsCacheDir "bin"
+        if (-not (Test-Path $cachedBinDir)) {
+            New-Item -ItemType Directory -Path $cachedBinDir -Force | Out-Null
+        }
+        $cachedWinSw = Join-Path $cachedBinDir "winsw.exe"
+        if (-not (Test-Path $cachedWinSw)) {
+            Invoke-DownloadFile -Url $WinSwUrl -DestPath $cachedWinSw
+        }
+        if (-not $BinDir) {
+            $BinDir = $cachedBinDir
+        }
+
+        if (-not $SkipPythonBundle -and -not $PythonRuntimeDir) {
+            $cachedPyArchive = Join-Path $ToolsCacheDir $PythonStandaloneFile
+            if (-not (Test-Path $cachedPyArchive)) {
+                Invoke-DownloadFile -Url $PythonStandaloneUrl -DestPath $cachedPyArchive
+            }
+            Write-Host "Extracting bundled standalone Python $PythonStandaloneVersion..."
+            & tar -xzf $cachedPyArchive -C $StageRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $cachedPyArchive using tar" }
+            $StagedPythonExe = Join-Path (Join-Path $StageRoot "python") "python.exe"
+            if (-not (Test-Path $StagedPythonExe)) {
+                throw "Expected bundled python.exe at '$StagedPythonExe' after extracting archive."
+            }
+            $PythonBundled = $true
+            $BundledPythonVersion = $PythonStandaloneVersion
+        }
+    }
+
+    if ($PythonRuntimeDir -and -not $SkipPythonBundle -and -not $PythonBundled) {
+        if (-not (Test-Path (Join-Path $PythonRuntimeDir "python.exe"))) {
+            throw "-PythonRuntimeDir '$PythonRuntimeDir' does not contain python.exe."
+        }
+        Write-Host "Staging standalone Python runtime from $PythonRuntimeDir..."
+        Invoke-Robocopy $PythonRuntimeDir (Join-Path $StageRoot "python") -ExcludeDirs @("__pycache__", "test", "tests")
+        $StagedPythonExe = Join-Path (Join-Path $StageRoot "python") "python.exe"
+        $PythonBundled = $true
+        $BundledPythonVersion = (& $StagedPythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
+    }
+
+    $PythonExe = Resolve-PythonExe -PreferredExe $StagedPythonExe
+    Write-Host "Using Python interpreter: $PythonExe"
+    $BuildPythonVersion = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
+    if (-not $BundledPythonVersion -and $PythonBundled) {
+        $BundledPythonVersion = $BuildPythonVersion
+    }
+
     Write-Host "Staging Python packages..."
     $SrcStage = Join-Path $StageRoot "src"
     New-Item -ItemType Directory -Path $SrcStage -Force | Out-Null
@@ -71,10 +227,10 @@ try {
     $cartBackendSrc = Join-Path (Join-Path $RepoRoot "cart-hub") "backend"
     $pitSrc = Join-Path $RepoRoot "pit-agent"
 
-    $robocopyExclude = @("__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache", "node_modules", "tests", "dashboard", "windows", "*.egg-info")
-    & robocopy $sharedSrc (Join-Path $SrcStage "shared") /E /XD __pycache__ .pytest_cache .ruff_cache tests *.egg-info | Out-Null
-    & robocopy $cartBackendSrc (Join-Path $SrcStage "cart-hub-backend") /E /XD __pycache__ .pytest_cache .ruff_cache tests *.egg-info | Out-Null
-    & robocopy $pitSrc (Join-Path $SrcStage "pit-agent") /E /XD __pycache__ .pytest_cache .ruff_cache tests dashboard windows *.egg-info | Out-Null
+    $srcExclude = @("__pycache__", ".pytest_cache", ".ruff_cache", "node_modules", "tests", "build", "dist", "*.egg-info")
+    Invoke-Robocopy $sharedSrc (Join-Path $SrcStage "shared") -ExcludeDirs $srcExclude
+    Invoke-Robocopy $cartBackendSrc (Join-Path $SrcStage "cart-hub-backend") -ExcludeDirs $srcExclude
+    Invoke-Robocopy $pitSrc (Join-Path $SrcStage "pit-agent") -ExcludeDirs ($srcExclude + @("dashboard", "windows"))
 
     Write-Host "Staging built frontend assets..."
     $FrontendStage = Join-Path $StageRoot "frontend"
@@ -94,19 +250,32 @@ try {
     Write-Host "Staging deploy scripts and WinSW configs..."
     $DeployStage = Join-Path $StageRoot "deploy"
     New-Item -ItemType Directory -Path $DeployStage -Force | Out-Null
-    Copy-Item -Path (Join-Path $ScriptDir "*") -Destination $DeployStage -Recurse -Force
+    $deployExclude = @($ResolvedOut, (Join-Path $ScriptDir "releases"))
+    Invoke-Robocopy $ScriptDir $DeployStage -ExcludeDirs $deployExclude
+    $RootInstallScript = Join-Path $RepoRoot "install.ps1"
+    if (Test-Path $RootInstallScript) {
+        Copy-Item -Path $RootInstallScript -Destination (Join-Path $DeployStage "install.ps1") -Force
+    }
 
     if (-not $SkipWheelhouse) {
-        Write-Host "Building offline wheelhouse..."
+        Write-Host "Building offline wheelhouse using Python $BuildPythonVersion..."
         $WheelDir = Join-Path $StageRoot "wheelhouse"
         New-Item -ItemType Directory -Path $WheelDir -Force | Out-Null
         & $PythonExe -m pip wheel --wheel-dir $WheelDir --find-links $WheelDir (Join-Path $SrcStage "shared") (Join-Path $SrcStage "cart-hub-backend") (Join-Path $SrcStage "pit-agent")
         if ($LASTEXITCODE -ne 0) { throw "pip wheel failed for release packages" }
+
+        # Strip pip/setuptools build artifacts inside staged sources
+        Get-ChildItem -Path $SrcStage -Recurse -Depth 2 -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq "build" -or $_.Name -like "*.egg-info" } |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     $BundledBins = @()
     $BinStage = Join-Path $StageRoot "bin"
     New-Item -ItemType Directory -Path $BinStage -Force | Out-Null
+    if ($BinDir -and -not (Test-Path $BinDir)) {
+        Write-Warning "-BinDir '$BinDir' does not exist; no tool binaries will be bundled."
+    }
     if ($BinDir -and (Test-Path $BinDir)) {
         foreach ($exeName in @("rclone.exe", "ffmpeg.exe", "adb.exe", "winsw.exe")) {
             $candidate = Join-Path $BinDir $exeName
@@ -130,11 +299,14 @@ try {
         }
     }
 
-    $ManifestObj = @{
-        version = $Version
-        built_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        git_commit = $GitSha
-        bundled_bins = $BundledBins
+    $ManifestObj = [ordered]@{
+        version             = $Version
+        built_at_utc        = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        git_commit          = $GitSha
+        python_bundled      = $PythonBundled
+        python_version      = $BuildPythonVersion
+        winsw_version       = if ($BundledBins -contains "winsw.exe") { $WinSwVersion } else { "" }
+        bundled_bins        = $BundledBins
         wheelhouse_included = (-not $SkipWheelhouse)
     }
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
@@ -146,15 +318,24 @@ try {
         Remove-Item -Path $ZipPath -Force
     }
     Write-Host "Compressing $ZipPath..."
-    Compress-Archive -Path (Join-Path $StageRoot "*") -DestinationPath $ZipPath -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $StageRoot,
+        $ZipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
 
     $HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $ShaPath = $ZipPath + ".sha256"
     Set-Content -Path $ShaPath -Value ($HashHex + "  " + $ZipName) -Encoding ASCII
 
+    $ZipSizeMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 1)
     Write-Host "Release built successfully:" -ForegroundColor Green
-    Write-Host "  Package : $ZipPath"
-    Write-Host "  SHA-256 : $HashHex"
+    Write-Host "  Package        : $ZipPath ($ZipSizeMb MB)"
+    Write-Host "  SHA-256        : $HashHex"
+    Write-Host "  Python Bundled : $PythonBundled ($BuildPythonVersion)"
+    Write-Host "  Bundled Bins   : $(if ($BundledBins.Count -gt 0) { $BundledBins -join ', ' } else { 'none' })"
 }
 finally {
     if (Test-Path $StageRoot) {

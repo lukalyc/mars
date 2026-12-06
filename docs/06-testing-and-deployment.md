@@ -75,41 +75,66 @@ python3 -m tools.mock_limelight_http --host 10.1.18.12 --port 5801 --simulate-fl
 
 ---
 
-## Stage 3 — Windows 11 Production Packaging, Provisioning & Rollback
+## Stage 3 — Official GitHub Releases & 1-Command Windows 11 Deployment
 
-All production scripts live under `deploy/` and are **Windows PowerShell 5.1 compatible**.
+All production scripts live in `install.ps1` and `deploy/` and are **Windows PowerShell 5.1 compatible**.
 
-### 3.1 Build an Offline Release Bundle (On Dev Laptop)
+### 3.1 Cut an Official Release (CI/CD + GitHub Releases)
+Official releases are built automatically on `windows-latest` by `.github/workflows/release.yml`:
+1. Runs `ruff`, `pytest`, and PowerShell 5.1 AST syntax validation.
+2. Builds both React frontends (`cart-hub/frontend` and `pit-agent/dashboard`).
+3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`) and **WinSW v2.12.0**, builds a 100% ABI-matched offline `wheelhouse/`, and packs `team118-pit-advantagescope-<version>.zip` + `.sha256`.
+4. Runs an automated **end-to-end smoke test** booting both `pit-agent` and `cart-hub` from the freshly built zip using the bundled Python runtime.
+5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, and `install.ps1`, and refreshes the GitHub Pages portal (`docs-site/`).
+
+To cut a release from your dev machine:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.0.0 -BinDir C:\path\to\tools
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.0.0
 ```
-This builds both React frontends, creates an offline `wheelhouse/`, bundles optional tools (`winsw.exe`, `rclone.exe`, `ffmpeg.exe`, `adb.exe` if in `-BinDir`), and outputs `releases\team118-pit-advantagescope-1.0.0.zip` + `.sha256`.
+Or trigger **Actions → Build & Publish Official Release → Run workflow** directly in GitHub.
 
-### 3.2 Provision Each Windows 11 Machine Once (Idempotent)
-Preview changes first with `-DryRun`, then run in an elevated PowerShell prompt:
+To build the exact same self-contained archive locally without pushing a tag:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.0.0 -DownloadTools
+```
+
+### 3.2 One-Command Interactive Setup Wizard (Pit PC or Cart PC)
+On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), open **PowerShell as Administrator** and run:
 
 ```powershell
-# On the Cart ThinkCentre (single onboard Ethernet NIC, static 10.1.18.250/24, no gateway):
-powershell -ExecutionPolicy Bypass -File .\deploy\provision-cart-win11.ps1 -RobotNicName "Ethernet" -RobotIp 10.1.18.250 -DryRun
+# Option A — GitHub CLI (after one-time `gh auth login`):
+$p="$env:TEMP\team118-install.ps1"; gh api repos/lukalyc/pit-advantagescope/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content $p -Encoding UTF8; & $p
 
-# On the Pit PC (wired Ethernet static 10.1.18.240/24, no gateway; Wi-Fi/cellular handles internet):
-powershell -ExecutionPolicy Bypass -File .\deploy\provision-pit-win11.ps1 -DryRun
+# Option B — Pure PowerShell (prompts once for a read-only GitHub PAT, optionally saves encrypted via DPAPI):
+$t=Read-Host "GitHub Token" -AsSecureString; $env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); $p="$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/lukalyc/pit-advantagescope/contents/install.ps1" -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile $p; & $p
+
+# Option C — 100% Offline USB Install:
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-pit-advantagescope-1.0.0.zip
 ```
+
+The wizard handles everything in the correct order:
+- Downloads & SHA-256 verifies the latest release from GitHub Releases.
+- Prompts for Role (**Pit** or **Cart**), Team Number, Archive path, wired Ethernet NIC from a numbered list (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart, no gateway), Google Shared Drive (`rclone`), and optional `winget` installation of `rclone` / `ffmpeg`.
+- Installs the isolated bundled Python 3.12 venv into `C:\Team118\releases\<version>` and activates `C:\Team118\current`.
+- Registers the WinSW Windows Service (or logon Scheduled Task if non-Admin) and creates Desktop & Start Menu shortcuts (**Dashboard**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).
+- Starts the service, waits for `/api/health`, and runs `deploy\verify-node.ps1` (separating critical service health from optional tool warnings).
 
 > **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub) and `10.1.18.240` (Pit PC) with **no default gateway** keeps both clear of DHCP collisions and lets the Pit PC route Google Drive traffic over Wi-Fi/cellular.
 
-### 3.3 Atomic Deploy & 3-Second Rollback
-Deploy locally or over wired SSH (`-SshTarget`):
+### 3.3 One-Click Updates, Remote SSH Deploy & 3-Second Rollback
+- **One-click update on the PC:** Open **Start Menu → Team 118 Pit AdvantageScope → Update to Latest Release** (or run `install.ps1 -UpdateOnly`). Keeps all configs, SQLite ledgers, and match archives untouched.
+- **Deploy or rollback locally / over wired SSH (`-SshTarget`):**
 
 ```powershell
-# Deploy to Cart or Pit:
+# Deploy a local zip to Cart or Pit over wired SSH:
 powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-pit-advantagescope-1.0.0.zip -SshTarget carthub@10.1.18.250
 
-# Instant rollback if verify-node.ps1 fails or an issue appears at competition:
+# Instant 3-second rollback if an issue appears at competition:
 powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollback -SshTarget carthub@10.1.18.250
-```
 
-`deploy.ps1` unpacks to `C:\Team118\releases\<version>`, installs Python packages into an isolated venv from `wheelhouse/`, swaps `C:\Team118\current` atomically, restarts the service, and runs `deploy\verify-node.ps1` (auto-rolling back on failure). Configs, SQLite ledgers, and rotating logs in `C:\ProgramData\Team118\` are never overwritten.
+# Clean uninstall (preserves C:\FRC_MatchData and C:\ProgramData\Team118 unless -PurgeData is passed):
+powershell -ExecutionPolicy Bypass -File C:\Team118\current\deploy\uninstall.ps1
+```
 
 ### 3.4 AI-Agent Diagnostics Over Wired SSH
 When diagnosing an issue on a deployed machine over wired Pit/Cart Ethernet:

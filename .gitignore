@@ -20,6 +20,7 @@ dist/
 /logs/
 /releases/
 /sandbox/
+/.build-cache/
 
 # Node / Frontend
 node_modules/

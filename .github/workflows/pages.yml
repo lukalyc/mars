@@ -1,0 +1,119 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs-site/**"
+      - "install.ps1"
+      - ".github/workflows/pages.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy Download Portal
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest release metadata (authenticated for private repos)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p _site
+          cp -r docs-site/* _site/
+          cp install.ps1 _site/install.ps1
+
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "Team118-Pages-Builder",
+          }
+
+          info = {
+              "repo": repo,
+              "has_release": False,
+              "tag": "unreleased",
+              "name": "No official release published yet",
+              "published_at": "",
+              "html_url": f"https://github.com/{repo}/releases",
+              "asset_name": "",
+              "asset_size_mb": None,
+              "sha256": "",
+              "notes": "Push a git tag like v1.0.0 or run the Release workflow to publish the first production build.",
+          }
+
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/latest",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+              info["has_release"] = True
+              info["tag"] = rel.get("tag_name", "")
+              info["name"] = rel.get("name") or info["tag"]
+              info["published_at"] = rel.get("published_at", "")
+              info["html_url"] = rel.get("html_url", info["html_url"])
+              info["notes"] = rel.get("body", "")
+
+              assets = rel.get("assets", [])
+              zip_asset = next((a for a in assets if a["name"].endswith(".zip")), None)
+              sha_asset = next((a for a in assets if a["name"].endswith(".sha256")), None)
+              if zip_asset:
+                  info["asset_name"] = zip_asset["name"]
+                  info["asset_size_mb"] = round(zip_asset["size"] / (1024 * 1024), 1)
+              if sha_asset:
+                  class StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                          new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
+                          if new_req is not None:
+                              new_req.remove_header("Authorization")
+                          return new_req
+                  opener = urllib.request.build_opener(StripAuthRedirect())
+                  sha_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/assets/{sha_asset['id']}",
+                      headers={**headers, "Accept": "application/octet-stream"},
+                  )
+                  with opener.open(sha_req, timeout=15) as sresp:
+                      info["sha256"] = sresp.read().decode("utf-8").strip().split()[0]
+          except urllib.error.HTTPError as exc:
+              print(f"No latest release found yet (HTTP {exc.code}); writing placeholder metadata.")
+
+          with open("_site/release-info.json", "w", encoding="utf-8") as fh:
+              json.dump(info, fh, indent=2)
+          print("Wrote _site/release-info.json:", info["tag"])
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
