@@ -343,11 +343,13 @@ def create_app(
         return resp.model_dump(mode="json")
 
     @app.post("/api/update/notify")
-    async def notify_update_available(offer: UpdateOfferPayload) -> dict[str, Any]:
+    async def notify_update_available(offer: UpdateOfferPayload, request: Request) -> dict[str, Any]:
         """Called by connected Pit PC to advertise whether a newer release is available."""
         ctrl.state.mark_pit_seen(sync_completed=False)
         latest = normalize_version(offer.latest_version)
         if is_newer_version(latest, ctrl.state.app_version):
+            if ctrl.state.update_state != "requested":
+                ctrl.state.update_offer_ip = request.client.host if request.client else None
             ctrl.state.update_available_version = latest
             ctrl.state.update_release_notes = offer.release_notes
             ctrl.state.update_asset_size_mb = offer.asset_size_mb
@@ -375,6 +377,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="No newer update is currently available.")
         ctrl.state.update_state = "requested"
         ctrl.state.update_requested_version = target_ver
+        # Only the Pit whose offer the operator just confirmed may deliver the package
+        ctrl.state.update_confirmed_ip = ctrl.state.update_offer_ip
         ctrl.state.update_detail = f"Requesting v{target_ver} from Pit PC…"
         ctrl.state.update_error = None
         await ctrl.state.notify(force=True)
@@ -388,6 +392,7 @@ def create_app(
 
     @app.post("/api/update/apply", status_code=202)
     async def apply_update_package(
+        request: Request,
         package: UploadFile = File(...),
         version: str = Form("unknown"),
         sha256: str = Form(""),
@@ -395,14 +400,21 @@ def create_app(
         """Receive a release zip from the Pit PC and launch atomic Cart deployment.
 
         Packages are not signed yet (see issue #2), so the Cart only installs a version that
-        someone confirmed on its own touchscreen (`/api/update/request`, loopback-only) and only
-        with a SHA-256 supplied up front. The client filename is never used on disk.
+        someone confirmed on its own touchscreen (`/api/update/request`, loopback-only), only from
+        the Pit IP whose offer was confirmed, and only with a SHA-256 supplied up front. The client
+        filename is never used on disk.
         """
         clean_ver = normalize_version(version)
         expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
         if parse_semver(clean_ver) is None or not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise HTTPException(status_code=400, detail="A valid version and SHA-256 are required.")
-        if ctrl.state.update_state != "requested" or ctrl.state.update_requested_version != clean_ver:
+        sender_ip = request.client.host if request.client else None
+        if (
+            ctrl.state.update_state != "requested"
+            or ctrl.state.update_requested_version != clean_ver
+            or sender_ip is None
+            or sender_ip != ctrl.state.update_confirmed_ip
+        ):
             if clean_ver == ctrl.state.update_available_version and ctrl.state.update_state != "requested":
                 ctrl.state.update_detail = f"v{clean_ver} ready · tap Update on the Cart to install"
                 await ctrl.state.notify(force=True)

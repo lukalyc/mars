@@ -156,3 +156,21 @@ def test_ota_runner_escapes_quotes_in_paths(tmp_path: Path, monkeypatch: pytest.
     assert "x''; Start-Process calc; ''" in runner
     assert "x'; Start-Process calc; '" not in runner.replace("''", "")
     assert len(launched) == 1
+
+
+@pytest.mark.asyncio
+async def test_cart_update_only_accepted_from_the_confirmed_pit(tmp_path: Path) -> None:
+    """Another LAN host can't deliver the package after the operator confirms the Pit's offer."""
+    app = _cart_app(tmp_path)
+    ctrl = app.state.controller
+    await ctrl.initialize()
+    offer = {"latest_version": "9.9.9"}
+    async with _client(app, peer="10.1.18.20") as pit, _client(app, peer="127.0.0.1") as kiosk:
+        assert (await pit.post("/api/update/notify", json=offer)).status_code == 200
+        assert (await kiosk.post("/api/update/request")).status_code == 200
+    assert ctrl.state.update_confirmed_ip == "10.1.18.20"
+    pkg = {"package": ("x.zip", b"PK\x05\x06" + b"\x00" * 18, "application/zip")}
+    async with _client(app, peer="10.1.18.66") as attacker:
+        resp = await attacker.post("/api/update/apply", data={"version": "9.9.9", "sha256": "a" * 64}, files=pkg)
+        assert resp.status_code == 409
+    assert ctrl.state.update_state == "requested"
