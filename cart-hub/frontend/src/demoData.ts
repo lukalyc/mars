@@ -158,6 +158,15 @@ export const DEMO_STATUS: CartLiveStatus = {
   disk_shuttle_free_gb: 418,
   disk_shuttle_total_gb: 512,
   audio_chimes: true,
+  app_version: "1.0.0",
+  install_managed: true,
+  update_state: "available",
+  update_available_version: "1.1.0",
+  update_release_notes: "One-brain Pit-to-Cart OTA updates.",
+  update_asset_size_mb: 40.5,
+  update_detail: "v1.1.0 ready via Pit PC",
+  update_error: null,
+  update_dismissed: false,
   updated_at: "2026-03-14T14:34:10.000Z",
 };
 

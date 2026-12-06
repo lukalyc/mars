@@ -17,6 +17,7 @@ from frc_match_core import (
     ShuttleMarker,
     StreamingAtomicWriter,
     TransferLedger,
+    UpdateWorkflowState,
     compute_file_sha256,
 )
 from pydantic import BaseModel
@@ -54,8 +55,19 @@ class PitLiveStatus(BaseModel):
     matches_total: int = 0
     archive_root: str = ""
 
+    app_version: str = "0.0.0"
+    latest_version: str | None = None
+    pit_update_available: bool = False
+    cart_version: str | None = None
+    cart_update_available: bool = False
+    update_state: UpdateWorkflowState = "idle"
+    update_detail: str = ""
+    update_error: str | None = None
+    update_dismissed: bool = False
+
 
 OnBundleFilesCallback = Callable[[Path, MatchManifest, list[BundleFileEntry]], Awaitable[None]]
+OnCartConnectedCallback = Callable[[str, httpx.AsyncClient], Awaitable[None]]
 
 
 class PitSyncEngine:
@@ -70,6 +82,7 @@ class PitSyncEngine:
         *,
         on_files_ingested: OnBundleFilesCallback | None = None,
         on_status_change: Callable[[], Awaitable[None]] | None = None,
+        on_cart_connected: OnCartConnectedCallback | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -77,6 +90,7 @@ class PitSyncEngine:
         self.status = status
         self._on_files_ingested = on_files_ingested
         self._on_status_change = on_status_change
+        self._on_cart_connected = on_cart_connected
         self._sync_lock = asyncio.Lock()
 
     async def _notify(self) -> None:
@@ -210,6 +224,8 @@ class PitSyncEngine:
                 self.status.cart_detail = new_detail
                 if not was_connected or pulled_count > 0 or prev_detail != new_detail:
                     await self._notify()
+                if self._on_cart_connected is not None:
+                    await self._on_cart_connected(base, client)
                 return pulled_count
             finally:
                 self.status.cart_syncing = False

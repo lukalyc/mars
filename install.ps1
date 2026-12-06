@@ -87,6 +87,20 @@ function Get-SavedGitHubToken {
     }
 }
 
+function Save-ServiceGitHubToken {
+    param([string]$PlainToken, [string]$TargetDataRoot)
+    if (-not $PlainToken -or -not (Test-IsAdmin)) { return }
+    try {
+        if (-not (Test-Path $TargetDataRoot)) {
+            New-Item -ItemType Directory -Path $TargetDataRoot -Force | Out-Null
+        }
+        $svcTokenPath = Join-Path $TargetDataRoot "github-token.txt"
+        [System.IO.File]::WriteAllText($svcTokenPath, $PlainToken.Trim(), (New-Object System.Text.UTF8Encoding($false)))
+        & icacls $svcTokenPath /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+    }
+    catch {}
+}
+
 function Save-GitHubToken {
     param([string]$PlainToken)
     if (-not $PlainToken) { return }
@@ -96,7 +110,8 @@ function Save-GitHubToken {
     $sec = ConvertTo-SecureString $PlainToken -AsPlainText -Force
     $enc = ConvertFrom-SecureString $sec
     Set-Content -Path $TokenStorePath -Value $enc -Encoding ASCII
-    Write-Host "Saved encrypted GitHub token for future 1-click updates ($TokenStorePath)." -ForegroundColor DarkGray
+    Save-ServiceGitHubToken -PlainToken $PlainToken -TargetDataRoot $DataRoot
+    Write-Host "Saved encrypted GitHub token for future 1-click and in-app updates ($TokenStorePath)." -ForegroundColor DarkGray
 }
 
 function Get-GhCliToken {

@@ -34,6 +34,7 @@ interface TopNavBarProps {
   onDsClick: () => void;
   chimesEnabled: boolean;
   onChimesToggle: () => void;
+  hasUpdate?: boolean;
   onSystemToggle: () => void;
 }
 
@@ -56,6 +57,7 @@ export function TopNavBar({
   onDsClick,
   chimesEnabled,
   onChimesToggle,
+  hasUpdate = false,
   onSystemToggle,
 }: TopNavBarProps) {
   const liveRef = useRef<HTMLButtonElement>(null);
@@ -214,6 +216,7 @@ export function TopNavBar({
         <ChimeToggleButton enabled={chimesEnabled} onClick={onChimesToggle} />
         <SystemCogButton
           active={activeTab === "system"}
+          hasUpdate={hasUpdate}
           onClick={onSystemToggle}
         />
       </div>

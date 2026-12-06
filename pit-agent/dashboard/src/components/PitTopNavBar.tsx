@@ -6,10 +6,12 @@ import {
   PitDriveSyncButton,
   PitFfmpegButton,
   PitShuttleButton,
+  PitUpdateButton,
   type PitCartVisualState,
   type PitDriveVisualState,
   type PitFfmpegVisualState,
   type PitShuttleVisualState,
+  type PitUpdateVisualState,
 } from "./PitTopBarControls";
 
 export type PitViewTab = "matches" | "pipeline";
@@ -26,10 +28,14 @@ interface PitTopNavBarProps {
   ffmpegQueuedCount: number;
   driveState: PitDriveVisualState;
   drivePendingCount: number;
+  updateState?: PitUpdateVisualState;
+  updateCount?: number;
+  updateDismissed?: boolean;
   onCartClick: () => void;
   onShuttleClick: () => void;
   onFfmpegClick: () => void;
   onDriveClick: () => void;
+  onUpdateClick?: () => void;
 }
 
 export function PitTopNavBar({
@@ -44,10 +50,14 @@ export function PitTopNavBar({
   ffmpegQueuedCount,
   driveState,
   drivePendingCount,
+  updateState = "up_to_date",
+  updateCount = 0,
+  updateDismissed = false,
   onCartClick,
   onShuttleClick,
   onFfmpegClick,
   onDriveClick,
+  onUpdateClick,
 }: PitTopNavBarProps) {
   const matchesRef = useRef<HTMLButtonElement>(null);
   const pipelineRef = useRef<HTMLButtonElement>(null);
@@ -186,6 +196,12 @@ export function PitTopNavBar({
           state={driveState}
           pendingCount={drivePendingCount}
           onClick={onDriveClick}
+        />
+        <PitUpdateButton
+          state={updateState}
+          count={updateCount}
+          dismissed={updateDismissed}
+          onClick={onUpdateClick}
         />
       </div>
     </header>

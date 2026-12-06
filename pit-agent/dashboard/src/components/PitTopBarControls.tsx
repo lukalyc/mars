@@ -1,21 +1,28 @@
 import type { ReactNode } from "react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   CloudUpload,
+  Cpu,
+  Download,
   Film,
+  Laptop,
   Minus,
   Network,
+  RefreshCw,
   Timer,
   X,
 } from "lucide-react";
 import { APPLE_SPRINGS, PressableButton, useSpringValue } from "../motion/spring";
+import type { PitUpdateSnapshot } from "../types";
 import { UsbGlyph } from "./UsbGlyph";
 
 export type PitCartVisualState = "online" | "syncing" | "waiting" | "disabled";
 export type PitShuttleVisualState = "safe_to_remove" | "syncing" | "missing" | "disabled";
 export type PitFfmpegVisualState = "ready" | "transcoding" | "missing" | "disabled";
 export type PitDriveVisualState = "synced" | "uploading" | "attention" | "disabled";
+export type PitUpdateVisualState = "up_to_date" | "available" | "busy" | "error";
 
 interface PitCartLinkButtonProps {
   state: PitCartVisualState;
@@ -343,7 +350,74 @@ export function PitDriveSyncButton({
   );
 }
 
-export type PitOverlayKind = "shuttle_safe" | "drive_uploading" | "drive_fault";
+export function PitUpdateButton({
+  state,
+  count = 0,
+  dismissed = false,
+  onClick,
+}: {
+  state: PitUpdateVisualState;
+  count?: number;
+  dismissed?: boolean;
+  onClick?: () => void;
+}) {
+  const showAvailableAccent = state === "available" && !dismissed && count > 0;
+  const frame =
+    state === "error"
+      ? "border-[1.5px] border-hig-err-border bg-hig-err-surface shadow-hig-control"
+      : state === "busy" || showAvailableAccent
+        ? "border-[1.5px] border-hig-active-border bg-hig-active-surface shadow-hig-control"
+        : "border border-hig-sep-subtle bg-hig-surface-raised shadow-hig-control hig-hover-surface";
+
+  const iconClass =
+    state === "error"
+      ? "text-hig-err"
+      : state === "busy" || showAvailableAccent
+        ? "text-hig-active"
+        : "text-hig-ink-secondary";
+
+  const label =
+    state === "busy"
+      ? "Updating software"
+      : state === "error"
+        ? "Software update error"
+        : showAvailableAccent
+          ? `Software update available (${count} device${count > 1 ? "s" : ""})`
+          : "Software updates";
+
+  return (
+    <PressableButton
+      onClick={onClick}
+      aria-label={label}
+      data-testid={`pit-update-${state}`}
+      className={`relative flex h-[52px] w-[56px] shrink-0 items-center justify-center rounded-hig-control ${frame}`}
+    >
+      {state === "busy" ? (
+        <RefreshCw className={`h-[20px] w-[20px] animate-spin ${iconClass}`} />
+      ) : (
+        <ArrowUpCircle className={`h-[21px] w-[21px] ${iconClass}`} />
+      )}
+      {showAvailableAccent && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar bg-hig-active px-0.5 font-mono text-[11px] font-bold leading-none text-hig-ink-inverse hig-tabular"
+        >
+          {count}
+        </span>
+      )}
+      {state === "error" && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar bg-hig-err px-0.5 font-mono text-[11px] font-bold leading-none text-hig-ink-primary"
+        >
+          <X className="h-[11px] w-[11px]" strokeWidth={3.2} />
+        </span>
+      )}
+    </PressableButton>
+  );
+}
+
+export type PitOverlayKind = "shuttle_safe" | "drive_uploading" | "drive_fault" | "updates";
 
 interface PitFeedbackOverlayProps {
   kind: PitOverlayKind;
@@ -352,6 +426,13 @@ interface PitFeedbackOverlayProps {
   pendingCount?: number;
   failedCount?: number;
   progressPct?: number;
+  updates?: PitUpdateSnapshot | null;
+  checkingUpdates?: boolean;
+  onCheckUpdates?: () => void;
+  onApplyPitUpdate?: () => void;
+  onApplyCartUpdate?: () => void;
+  onApplyAllUpdates?: () => void;
+  onDismissUpdates?: () => void;
   onDismiss?: () => void;
   onRetry?: () => void;
 }
@@ -363,6 +444,13 @@ export function PitFeedbackOverlay({
   pendingCount = 1,
   failedCount = 0,
   progressPct = 72,
+  updates,
+  checkingUpdates = false,
+  onCheckUpdates,
+  onApplyPitUpdate,
+  onApplyCartUpdate,
+  onApplyAllUpdates,
+  onDismissUpdates,
   onDismiss,
   onRetry,
 }: PitFeedbackOverlayProps) {
@@ -370,6 +458,151 @@ export function PitFeedbackOverlay({
     Math.min(100, Math.max(0, progressPct)),
     APPLE_SPRINGS.meter
   );
+
+  if (kind === "updates") {
+    const busy =
+      updates?.state === "downloading" ||
+      updates?.state === "transferring" ||
+      updates?.state === "installing" ||
+      updates?.state === "restarting";
+    const pitNeeds = Boolean(updates?.pit_update_available);
+    const cartNeeds = Boolean(updates?.cart_update_available);
+    const bothNeed = pitNeeds && cartNeeds && Boolean(updates?.cart_connected);
+
+    return (
+      <div
+        role="dialog"
+        aria-label="Software updates"
+        className="hig-popover-top-right flex w-full flex-col gap-3.5 rounded-hig-tile border-[1.5px] border-hig-sep-subtle bg-hig-surface p-4 shadow-hig-overlay"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              Software updates
+            </div>
+            <div className="text-[13px] text-hig-ink-secondary hig-tabular">
+              {updates?.latest_version
+                ? `Latest release v${updates.latest_version}${
+                    updates.latest_asset_size_mb ? ` · ${updates.latest_asset_size_mb} MB` : ""
+                  }`
+                : updates?.detail || "Checks GitHub Releases over Pit internet"}
+            </div>
+          </div>
+
+          <PressableButton
+            onClick={onCheckUpdates}
+            disabled={checkingUpdates || busy}
+            className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
+            <span>Check</span>
+          </PressableButton>
+        </div>
+
+        {/* Pit Station Row */}
+        <div className="flex items-center justify-between gap-3 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-3.5 py-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <Laptop className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
+            <div className="min-w-0">
+              <div className="text-[14px] font-semibold text-hig-ink-primary">Pit Station</div>
+              <div className="font-mono text-[12px] text-hig-ink-tertiary hig-tabular">
+                v{updates?.pit_version ?? "0.0.0"}
+                {pitNeeds && updates?.latest_version ? ` → v${updates.latest_version}` : " · Up to date"}
+              </div>
+            </div>
+          </div>
+          {pitNeeds ? (
+            <PressableButton
+              onClick={onApplyPitUpdate}
+              disabled={busy}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-active px-3.5 text-[13px] font-bold text-hig-ink-inverse"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Update Pit</span>
+            </PressableButton>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-2.5 py-1 font-mono text-[11px] font-bold text-hig-ok-text">
+              <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
+              Current
+            </span>
+          )}
+        </div>
+
+        {/* Cart Hub Row */}
+        <div className="flex items-center justify-between gap-3 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-3.5 py-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <Cpu className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
+            <div className="min-w-0">
+              <div className="text-[14px] font-semibold text-hig-ink-primary">Cart Hub</div>
+              <div className="font-mono text-[12px] text-hig-ink-tertiary hig-tabular">
+                {!updates?.cart_connected
+                  ? "Connect Cart Ethernet to update"
+                  : `v${updates.cart_version ?? "0.0.0"}${
+                      cartNeeds && updates.latest_version
+                        ? ` → v${updates.latest_version}`
+                        : " · Up to date"
+                    }`}
+              </div>
+            </div>
+          </div>
+          {updates?.cart_connected && cartNeeds ? (
+            <PressableButton
+              onClick={onApplyCartUpdate}
+              disabled={busy}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-3.5 text-[13px] font-bold text-hig-ink-inverse"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Update Cart</span>
+            </PressableButton>
+          ) : updates?.cart_connected ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-2.5 py-1 font-mono text-[11px] font-bold text-hig-ok-text">
+              <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
+              Current
+            </span>
+          ) : (
+            <span className="rounded-full bg-hig-control px-2.5 py-1 font-mono text-[11px] font-semibold text-hig-ink-tertiary">
+              Offline
+            </span>
+          )}
+        </div>
+
+        {(updates?.detail || updates?.error) && (
+          <p
+            className={`text-[12px] ${
+              updates?.error ? "text-hig-err-text" : "text-hig-ink-secondary"
+            }`}
+          >
+            {updates.error || updates.detail}
+          </p>
+        )}
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          {bothNeed ? (
+            <PressableButton
+              onClick={onApplyAllUpdates}
+              disabled={busy}
+              className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
+            >
+              <Download className="h-4 w-4" />
+              <span>Update Cart &amp; Pit</span>
+            </PressableButton>
+          ) : (
+            <span className="text-[12px] text-hig-ink-tertiary">
+              {updates?.cart_connected
+                ? "Cart updates over Pit Ethernet"
+                : "Pit updates directly via GitHub Releases"}
+            </span>
+          )}
+          <PressableButton
+            onClick={pitNeeds || cartNeeds ? onDismissUpdates : onDismiss}
+            className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
+          >
+            {pitNeeds || cartNeeds ? "Later" : "Close"}
+          </PressableButton>
+        </div>
+      </div>
+    );
+  }
 
   if (kind === "shuttle_safe") {
     return (

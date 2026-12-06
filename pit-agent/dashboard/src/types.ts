@@ -1,3 +1,15 @@
+export type UpdateWorkflowState =
+  | "idle"
+  | "checking"
+  | "available"
+  | "requested"
+  | "downloading"
+  | "transferring"
+  | "installing"
+  | "restarting"
+  | "up_to_date"
+  | "error";
+
 export interface PitLiveStatus {
   team_number: number;
   cart_connected: boolean;
@@ -19,6 +31,40 @@ export interface PitLiveStatus {
   upload_last_error: string | null;
   matches_total: number;
   archive_root: string;
+  app_version?: string;
+  latest_version?: string | null;
+  pit_update_available?: boolean;
+  cart_version?: string | null;
+  cart_update_available?: boolean;
+  update_state?: UpdateWorkflowState;
+  update_detail?: string;
+  update_error?: string | null;
+  update_dismissed?: boolean;
+}
+
+export interface PitUpdateSnapshot {
+  pit_version: string;
+  pit_install_managed: boolean;
+  latest_version: string | null;
+  latest_tag: string | null;
+  latest_published_at: string | null;
+  latest_release_notes: string;
+  latest_asset_name: string | null;
+  latest_asset_size_mb: number | null;
+  latest_sha256: string | null;
+  pit_update_available: boolean;
+  cart_connected: boolean;
+  cart_url: string | null;
+  cart_version: string | null;
+  cart_install_managed: boolean;
+  cart_update_available: boolean;
+  cart_update_state: UpdateWorkflowState;
+  state: UpdateWorkflowState;
+  detail: string;
+  error: string | null;
+  last_checked_at: string | null;
+  dismissed_version: string | null;
+  has_github_token: boolean;
 }
 
 export interface BundleFileEntry {

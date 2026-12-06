@@ -66,10 +66,16 @@ class CartConfig(BaseModel):
     data_dir: str = "./data/cart_hub"
     log_dir: str | None = None
     frontend_dist_dir: str | None = None
+    install_root: str = r"C:\Team118"
 
     @property
     def archive_dir(self) -> Path:
         return Path(self.data_dir) / "archive"
+
+    @property
+    def data_root_dir(self) -> Path:
+        p = Path(self.data_dir)
+        return p.parent if p.name == "cart_hub" else p
 
     @property
     def ledger_db_path(self) -> Path:

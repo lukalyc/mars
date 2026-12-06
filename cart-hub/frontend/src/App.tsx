@@ -319,6 +319,30 @@ export function App() {
     setTab("live");
   };
 
+  const handleRequestUpdate = async () => {
+    if (isDemo) {
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              update_state: "requested",
+              update_detail: `Requesting v${prev.update_available_version} from Pit PC…`,
+            }
+          : prev
+      );
+      return;
+    }
+    await fetch("/api/update/request", { method: "POST" });
+  };
+
+  const handleDismissUpdate = async () => {
+    if (isDemo) {
+      setStatus((prev) => (prev ? { ...prev, update_dismissed: true } : prev));
+      return;
+    }
+    await fetch("/api/update/dismiss", { method: "POST" });
+  };
+
   const pendingPitCount =
     status?.unsynced_pit_bundles ??
     bundles.filter((b) => b.sync_state.pit_pc !== "complete").length;
@@ -371,6 +395,11 @@ export function App() {
           const curr = Boolean(config?.audio_chimes ?? status?.audio_chimes ?? true);
           handleToggleSetting("audio_chimes", !curr);
         }}
+        hasUpdate={Boolean(
+          status?.pit_connected &&
+            status?.update_available_version &&
+            !status?.update_dismissed
+        )}
         onSystemToggle={() =>
           handleSelectTab(tab === "system" ? "live" : "system")
         }
@@ -448,6 +477,8 @@ export function App() {
             onBackToLive={() => handleSelectTab("live")}
             onToggleSetting={handleToggleSetting}
             onSaveIdentity={saveTeamEventConfig}
+            onRequestUpdate={handleRequestUpdate}
+            onDismissUpdate={handleDismissUpdate}
             checking={checkingDiag}
           />
         )}

@@ -35,10 +35,22 @@ class PitConfig(BaseModel):
     extra_shuttle_watch_dirs: list[str] = Field(default_factory=list)
     log_dir: str | None = None
     dashboard_dist_dir: str | None = None
+    install_root: str = r"C:\Team118"
+
+    update_check_enabled: bool = True
+    update_repo: str = "lukalyc/pit-advantagescope"
+    update_pages_url: str = "https://lukalyc.github.io/pit-advantagescope/release-info.json"
+    update_check_interval_seconds: float = 1800.0
+    github_token_file: str | None = None
 
     @property
     def archive_path(self) -> Path:
         return Path(self.archive_root)
+
+    @property
+    def data_root_dir(self) -> Path:
+        p = Path(self.data_dir)
+        return p.parent if p.name == "pit_agent" else p
 
     @property
     def ledger_db_path(self) -> Path:

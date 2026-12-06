@@ -1,10 +1,35 @@
-import type { MatchManifest, PitLiveStatus } from "./types";
+import type { MatchManifest, PitLiveStatus, PitUpdateSnapshot } from "./types";
 
 const MB = 1024 * 1024;
 
 function makeLocalTimeIso(hour: number, minute: number): string {
   return new Date(2026, 2, 14, hour, minute, 0).toISOString();
 }
+
+export const DEMO_PIT_UPDATES: PitUpdateSnapshot = {
+  pit_version: "1.0.0",
+  pit_install_managed: true,
+  latest_version: "1.1.0",
+  latest_tag: "v1.1.0",
+  latest_published_at: "2026-03-14T13:00:00Z",
+  latest_release_notes: "One-brain Pit-to-Cart OTA updates and dashboard polish.",
+  latest_asset_name: "team118-pit-advantagescope-1.1.0.zip",
+  latest_asset_size_mb: 40.5,
+  latest_sha256: "demo",
+  pit_update_available: true,
+  cart_connected: true,
+  cart_url: "http://10.1.18.250:8080",
+  cart_version: "1.0.0",
+  cart_install_managed: true,
+  cart_update_available: true,
+  cart_update_state: "available",
+  state: "available",
+  detail: "v1.1.0 available for Pit & Cart",
+  error: null,
+  last_checked_at: "2026-03-14T14:30:00Z",
+  dismissed_version: null,
+  has_github_token: true,
+};
 
 export const DEMO_PIT_STATUS: PitLiveStatus = {
   team_number: 118,
@@ -27,6 +52,15 @@ export const DEMO_PIT_STATUS: PitLiveStatus = {
   upload_last_error: null,
   matches_total: 14,
   archive_root: "C:\\FRC_MatchData",
+  app_version: "1.0.0",
+  latest_version: "1.1.0",
+  pit_update_available: true,
+  cart_version: "1.0.0",
+  cart_update_available: true,
+  update_state: "available",
+  update_detail: "v1.1.0 available",
+  update_error: null,
+  update_dismissed: false,
 };
 
 export const DEMO_PIT_MATCHES: MatchManifest[] = [

@@ -10,13 +10,23 @@ import platform
 import shutil
 import socket
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,10 +34,15 @@ from frc_match_core import (
     BundleFileEntry,
     BundleStore,
     LimelightConfig,
+    NodeVersionResponse,
     StreamingAtomicWriter,
     TransferLedger,
+    UpdateOfferPayload,
     cleanup_part_files,
     configure_logging,
+    is_newer_version,
+    launch_detached_deploy,
+    normalize_version,
     parse_manual_match_label,
     tail_log_file,
 )
@@ -123,6 +138,9 @@ class ConfigUpdateRequest(BaseModel):
     audio_chimes: bool | None = None
 
 
+DeployExecutor = Callable[..., Path]
+
+
 class CartHubController:
     """Bundles state, store, ledger, workers, and mDNS lifecycle."""
 
@@ -133,9 +151,11 @@ class CartHubController:
         config_path: Path | None = None,
         robot_adapter: RobotLogAdapter | None = None,
         media_adapters: list[MediaIngestAdapter] | None = None,
+        deploy_executor: DeployExecutor | None = None,
     ) -> None:
         self.config = config
         self.config_path = config_path
+        self.deploy_executor = deploy_executor
         self.store = BundleStore(config.archive_dir)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.state = CartRuntimeState(config, self.store, self.ledger, config_path=config_path)
@@ -250,7 +270,157 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "team_number": ctrl.config.team_number}
+        return {
+            "status": "ok",
+            "team_number": ctrl.config.team_number,
+            "version": ctrl.state.app_version,
+        }
+
+    @app.get("/api/version")
+    async def get_version(role: str | None = None) -> dict[str, Any]:
+        if role == "pit":
+            ctrl.state.mark_pit_seen(sync_completed=False)
+        live = await ctrl.state.build_live_status()
+        resp = NodeVersionResponse(
+            role="Cart",
+            version=ctrl.state.app_version,
+            install_managed=ctrl.state.install_managed or ctrl.deploy_executor is not None,
+            update_state=live.update_state,
+            update_available_version=live.update_available_version,
+            update_requested_version=(
+                ctrl.state.update_requested_version if live.update_state == "requested" else None
+            ),
+            update_detail=live.update_detail,
+            update_error=live.update_error,
+        )
+        return resp.model_dump(mode="json")
+
+    @app.post("/api/update/notify")
+    async def notify_update_available(offer: UpdateOfferPayload) -> dict[str, Any]:
+        """Called by connected Pit PC to advertise whether a newer release is available."""
+        ctrl.state.mark_pit_seen(sync_completed=False)
+        latest = normalize_version(offer.latest_version)
+        if is_newer_version(latest, ctrl.state.app_version):
+            ctrl.state.update_available_version = latest
+            ctrl.state.update_release_notes = offer.release_notes
+            ctrl.state.update_asset_size_mb = offer.asset_size_mb
+            if ctrl.state.update_state in ("idle", "up_to_date", "error"):
+                ctrl.state.update_state = "available"
+                ctrl.state.update_detail = f"v{latest} ready via Pit PC"
+                ctrl.state.update_error = None
+        else:
+            if ctrl.state.update_state in ("available", "requested"):
+                ctrl.state.update_state = "idle"
+                ctrl.state.update_available_version = None
+                ctrl.state.update_requested_version = None
+                ctrl.state.update_detail = ""
+        await ctrl.state.notify(force=True)
+        return await get_version()
+
+    @app.post("/api/update/request")
+    async def request_update_from_pit() -> dict[str, Any]:
+        """Triggered from the Cart touchscreen to ask the connected Pit PC to push the update."""
+        live = await ctrl.state.build_live_status()
+        if not live.pit_connected:
+            raise HTTPException(status_code=409, detail="Connect Cart to Pit Ethernet to update.")
+        target_ver = ctrl.state.update_available_version
+        if not target_ver or not is_newer_version(target_ver, ctrl.state.app_version):
+            raise HTTPException(status_code=400, detail="No newer update is currently available.")
+        ctrl.state.update_state = "requested"
+        ctrl.state.update_requested_version = target_ver
+        ctrl.state.update_detail = f"Requesting v{target_ver} from Pit PC…"
+        ctrl.state.update_error = None
+        await ctrl.state.notify(force=True)
+        return {"status": "requested", "version": target_ver}
+
+    @app.post("/api/update/dismiss")
+    async def dismiss_update() -> dict[str, Any]:
+        ctrl.state.update_dismissed_version = ctrl.state.update_available_version
+        await ctrl.state.notify(force=True)
+        return {"status": "dismissed", "version": ctrl.state.update_dismissed_version}
+
+    @app.post("/api/update/apply", status_code=202)
+    async def apply_update_package(
+        package: UploadFile = File(...),
+        version: str = Form("unknown"),
+        sha256: str = Form(""),
+    ) -> dict[str, Any]:
+        """Receive a verified release zip from the Pit PC and launch atomic Cart deployment."""
+        ctrl.state.mark_pit_seen(sync_completed=False)
+        clean_ver = normalize_version(version)
+        ctrl.state.update_state = "transferring"
+        ctrl.state.update_detail = f"Receiving v{clean_ver} from Pit PC…"
+        ctrl.state.update_error = None
+        await ctrl.state.notify(force=True)
+
+        updates_dir = ctrl.config.data_root_dir / "updates" / "incoming"
+        updates_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(package.filename or f"team118-pit-advantagescope-{clean_ver}.zip").name
+        dest_zip = updates_dir / safe_name
+
+        try:
+            with StreamingAtomicWriter(dest_zip) as writer:
+                while True:
+                    chunk = await package.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+            actual_sha = writer.sha256.lower()
+        except Exception as exc:
+            ctrl.state.update_state = "error"
+            ctrl.state.update_error = f"Failed receiving package: {exc}"
+            ctrl.state.update_detail = ctrl.state.update_error
+            await ctrl.state.notify(force=True)
+            raise HTTPException(status_code=500, detail=ctrl.state.update_error) from exc
+
+        expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
+        if expected and actual_sha != expected:
+            dest_zip.unlink(missing_ok=True)
+            ctrl.state.update_state = "error"
+            ctrl.state.update_error = f"SHA-256 mismatch (expected {expected[:12]}, got {actual_sha[:12]})"
+            ctrl.state.update_detail = ctrl.state.update_error
+            await ctrl.state.notify(force=True)
+            raise HTTPException(status_code=400, detail=ctrl.state.update_error)
+
+        if ctrl.deploy_executor is None and not ctrl.state.install_managed:
+            ctrl.state.update_state = "error"
+            ctrl.state.update_error = (
+                "Cart Hub is not running from a managed C:\\Team118 install. Run install.ps1 first."
+            )
+            ctrl.state.update_detail = ctrl.state.update_error
+            await ctrl.state.notify(force=True)
+            raise HTTPException(status_code=409, detail=ctrl.state.update_error)
+
+        ctrl.state.update_state = "installing"
+        ctrl.state.update_detail = f"Installing v{clean_ver} & restarting Cart Hub…"
+        await ctrl.state.notify(force=True)
+
+        executor = ctrl.deploy_executor or launch_detached_deploy
+        try:
+            log_path = executor(
+                role="Cart",
+                package_path=dest_zip,
+                expected_sha256=actual_sha,
+                install_root=Path(ctrl.config.install_root),
+                data_root=ctrl.config.data_root_dir,
+            )
+        except Exception as exc:
+            ctrl.state.update_state = "error"
+            ctrl.state.update_error = str(exc)
+            ctrl.state.update_detail = f"Install failed: {exc}"
+            await ctrl.state.notify(force=True)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        ctrl.state.update_state = "restarting"
+        ctrl.state.update_requested_version = None
+        ctrl.state.update_detail = f"Applying v{clean_ver} — Cart Hub will restart shortly…"
+        await ctrl.state.notify(force=True)
+        return {
+            "status": "installing",
+            "version": clean_ver,
+            "sha256": actual_sha,
+            "log_file": str(log_path),
+        }
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:

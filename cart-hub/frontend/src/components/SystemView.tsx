@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowUpCircle,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -25,6 +26,8 @@ interface SystemViewProps {
   onBackToLive: () => void;
   onToggleSetting: (field: keyof CartConfig, val: boolean) => void;
   onSaveIdentity: (teamNumber: number, defaultEventCode: string, roborioHost: string) => void;
+  onRequestUpdate?: () => void;
+  onDismissUpdate?: () => void;
   checking?: boolean;
 }
 
@@ -184,6 +187,8 @@ export function SystemView({
   onBackToLive,
   onToggleSetting,
   onSaveIdentity,
+  onRequestUpdate,
+  onDismissUpdate,
   checking = false,
 }: SystemViewProps) {
   const cartIp = config?.cart_robot_ip ?? "10.1.18.250";
@@ -450,6 +455,101 @@ export function SystemView({
               </span>
               <ChevronRight className="h-5 w-5 text-hig-ink-tertiary" />
             </a>
+          </section>
+
+          {/* Software & OTA Updates Card (Connected-Only via Pit PC) */}
+          <section
+            aria-label="Cart software updates"
+            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+          >
+            <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
+              <div className="flex items-center gap-2">
+                <ArrowUpCircle
+                  className={`h-5 w-5 ${
+                    status?.update_available_version ? "text-hig-active" : "text-hig-ink-secondary"
+                  }`}
+                />
+                <h2 className="text-[17px] font-semibold text-hig-ink-primary">
+                  Software updates
+                </h2>
+              </div>
+              <span className="font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
+                v{status?.app_version ?? "0.0.0"}
+              </span>
+            </div>
+
+            {(() => {
+              const uState = status?.update_state ?? "idle";
+              const uBusy =
+                uState === "requested" ||
+                uState === "transferring" ||
+                uState === "installing" ||
+                uState === "restarting";
+              const availVer = status?.update_available_version;
+
+              if (uBusy) {
+                return (
+                  <div className="flex items-center gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5">
+                    <RefreshCw className="h-5 w-5 shrink-0 animate-spin text-hig-active" />
+                    <div className="min-w-0">
+                      <div className="text-[15px] font-bold text-hig-ink-primary">
+                        Updating Cart Hub…
+                      </div>
+                      <div className="truncate text-[13px] text-hig-active-text">
+                        {status?.update_detail || "Receiving verified package from Pit PC"}
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (status?.pit_connected && availVer) {
+                return (
+                  <div className="flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3">
+                      <div className="min-w-0">
+                        <div className="text-[15px] font-bold text-hig-ink-primary">
+                          v{availVer} ready via Pit PC
+                        </div>
+                        <div className="truncate text-[13px] text-hig-active-text">
+                          {status.update_asset_size_mb
+                            ? `${status.update_asset_size_mb} MB · Verified over Pit Ethernet`
+                            : "Verified over Pit Ethernet"}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <PressableButton
+                        onClick={onRequestUpdate}
+                        data-testid="cart-request-update"
+                        className="flex h-[52px] flex-1 items-center justify-center gap-2 rounded-hig-tile bg-hig-brand px-5 text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+                      >
+                        <Download className="h-5 w-5" />
+                        <span>Update Cart Now</span>
+                      </PressableButton>
+                      {!status.update_dismissed && onDismissUpdate && (
+                        <PressableButton
+                          onClick={onDismissUpdate}
+                          className="flex h-[52px] shrink-0 items-center justify-center rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                        >
+                          Later
+                        </PressableButton>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3 text-[13px] text-hig-ink-tertiary">
+                  {status?.update_error
+                    ? status.update_error
+                    : status?.pit_connected
+                      ? "Cart Hub is up to date with Pit Station."
+                      : "Connect Cart to Pit Ethernet to check for updates."}
+                </div>
+              );
+            })()}
           </section>
         </div>
 

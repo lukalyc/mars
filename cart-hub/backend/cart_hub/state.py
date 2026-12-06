@@ -15,6 +15,9 @@ from frc_match_core import (
     MatchManifest,
     ParsedWpilog,
     TransferLedger,
+    UpdateWorkflowState,
+    get_installed_version,
+    is_managed_install,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.parser import MatchType
@@ -133,6 +136,15 @@ class CartLiveStatus(BaseModel):
     disk_shuttle_total_gb: float | None = None
 
     audio_chimes: bool = True
+    app_version: str = "0.0.0"
+    install_managed: bool = False
+    update_state: UpdateWorkflowState = "idle"
+    update_available_version: str | None = None
+    update_release_notes: str = ""
+    update_asset_size_mb: float | None = None
+    update_detail: str = ""
+    update_error: str | None = None
+    update_dismissed: bool = False
     updated_at: datetime = Field(default_factory=utc_now)
 
 
@@ -194,6 +206,17 @@ class CartRuntimeState:
         self.ds_logs_ingested: int = 0
         self.debrief_devices: dict[str, DebriefDeviceState] = {}
         self.debrief_last_seen_mono: dict[str, float] = {}
+
+        self.app_version: str = get_installed_version(config.install_root)
+        self.install_managed: bool = is_managed_install(config.install_root)
+        self.update_state: UpdateWorkflowState = "idle"
+        self.update_available_version: str | None = None
+        self.update_requested_version: str | None = None
+        self.update_release_notes: str = ""
+        self.update_asset_size_mb: float | None = None
+        self.update_detail: str = ""
+        self.update_error: str | None = None
+        self.update_dismissed_version: str | None = None
 
         self._broadcast_cb: BroadcastFn | None = None
         self._last_broadcast_mono = 0.0
@@ -524,6 +547,20 @@ class CartRuntimeState:
                 ready_labels.append(dev.label)
             debrief_list.append(dev)
 
+        # Connected-only Cart updates: hide stale "available/requested" offers once Pit disconnects
+        effective_update_state: UpdateWorkflowState = self.update_state
+        effective_available_version = self.update_available_version
+        effective_update_detail = self.update_detail
+        if not pit_connected and effective_update_state in ("available", "requested"):
+            effective_update_state = "idle"
+            effective_available_version = None
+            effective_update_detail = ""
+
+        update_dismissed = bool(
+            effective_available_version
+            and self.update_dismissed_version == effective_available_version
+        )
+
         return CartLiveStatus(
             team_number=self.config.team_number,
             event_code=self.session.event_code or self.config.default_event_code,
@@ -553,5 +590,14 @@ class CartRuntimeState:
             disk_shuttle_free_gb=shuttle_free,
             disk_shuttle_total_gb=shuttle_total,
             audio_chimes=self.config.audio_chimes,
+            app_version=self.app_version,
+            install_managed=self.install_managed,
+            update_state=effective_update_state,
+            update_available_version=effective_available_version,
+            update_release_notes=self.update_release_notes if effective_available_version else "",
+            update_asset_size_mb=self.update_asset_size_mb if effective_available_version else None,
+            update_detail=effective_update_detail,
+            update_error=self.update_error,
+            update_dismissed=update_dismissed,
             updated_at=utc_now(),
         )

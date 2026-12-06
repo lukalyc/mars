@@ -9,11 +9,12 @@ import {
   type PitFfmpegVisualState,
   type PitOverlayKind,
   type PitShuttleVisualState,
+  type PitUpdateVisualState,
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
-import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS } from "./demoData";
+import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
 import { APPLE_SPRINGS, useReducedMotion, useSpringValue } from "./motion/spring";
-import type { MatchManifest, PitLiveStatus } from "./types";
+import type { MatchManifest, PitLiveStatus, PitUpdateSnapshot } from "./types";
 
 function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
   if (!status) return "waiting";
@@ -50,6 +51,32 @@ function mapDriveState(status: PitLiveStatus | null): PitDriveVisualState {
   return "synced";
 }
 
+function mapUpdateState(
+  status: PitLiveStatus | null,
+  updates: PitUpdateSnapshot | null
+): { state: PitUpdateVisualState; count: number; dismissed: boolean } {
+  const st = updates?.state ?? status?.update_state ?? "idle";
+  const pitNeeds = Boolean(updates?.pit_update_available ?? status?.pit_update_available);
+  const cartNeeds = Boolean(updates?.cart_update_available ?? status?.cart_update_available);
+  const count = (pitNeeds ? 1 : 0) + (cartNeeds ? 1 : 0);
+  const dismissed = Boolean(
+    status?.update_dismissed ||
+      (updates?.latest_version && updates.dismissed_version === updates.latest_version)
+  );
+  if (st === "error") return { state: "error", count, dismissed };
+  if (
+    st === "checking" ||
+    st === "downloading" ||
+    st === "transferring" ||
+    st === "installing" ||
+    st === "restarting"
+  ) {
+    return { state: "busy", count, dismissed };
+  }
+  if (count > 0) return { state: "available", count, dismissed };
+  return { state: "up_to_date", count: 0, dismissed: false };
+}
+
 export function App() {
   const params = new URLSearchParams(window.location.search);
   const isDemo = params.get("demo") === "1";
@@ -79,6 +106,10 @@ export function App() {
   const [manualCartUrl, setManualCartUrl] = useState<string>("");
   const [syncingCart, setSyncingCart] = useState(false);
   const [scanningShuttle, setScanningShuttle] = useState(false);
+  const [updates, setUpdates] = useState<PitUpdateSnapshot | null>(
+    isDemo ? DEMO_PIT_UPDATES : null
+  );
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
 
@@ -102,6 +133,16 @@ export function App() {
           prev && list.some((m) => m.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
         );
       }
+    } catch {
+      // ignore transient network errors
+    }
+  };
+
+  const refreshUpdates = async () => {
+    if (isDemo) return;
+    try {
+      const resp = await fetch("/api/updates");
+      if (resp.ok) setUpdates(await resp.json());
     } catch {
       // ignore transient network errors
     }
@@ -138,7 +179,11 @@ export function App() {
 
     connectWs();
     refreshMatches();
-    const timer = window.setInterval(refreshMatches, 4000);
+    refreshUpdates();
+    const timer = window.setInterval(() => {
+      refreshMatches();
+      refreshUpdates();
+    }, 4000);
     return () => {
       active = false;
       ws?.close();
@@ -247,10 +292,105 @@ export function App() {
     }
   };
 
+  const checkUpdatesNow = async () => {
+    setCheckingUpdates(true);
+    try {
+      if (isDemo) {
+        showToast("Checked GitHub Releases · v1.1.0 available");
+        return;
+      }
+      const resp = await fetch("/api/updates/check", { method: "POST" });
+      if (resp.ok) {
+        const snap: PitUpdateSnapshot = await resp.json();
+        setUpdates(snap);
+        showToast(snap.detail || "Checked for updates");
+      }
+    } catch {
+      showToast("Could not reach GitHub Releases");
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const applyPitUpdate = async () => {
+    if (isDemo) {
+      showToast("Installing Pit update v1.1.0 & restarting…");
+      setActiveOverlay(null);
+      return;
+    }
+    try {
+      const resp = await fetch("/api/updates/apply-pit", { method: "POST" });
+      if (resp.ok) {
+        showToast("Pit Station is updating & restarting…");
+        await refreshUpdates();
+      } else {
+        const err = await resp.json().catch(() => ({ detail: "Update failed" }));
+        showToast(err.detail || "Pit update failed");
+      }
+    } catch {
+      showToast("Could not start Pit update");
+    }
+  };
+
+  const applyCartUpdate = async () => {
+    if (isDemo) {
+      showToast("Pushing v1.1.0 to Cart Hub over Ethernet…");
+      setActiveOverlay(null);
+      return;
+    }
+    try {
+      const resp = await fetch("/api/updates/apply-cart", { method: "POST" });
+      if (resp.ok) {
+        showToast("Pushed update to Cart Hub — Cart is restarting…");
+        await refreshUpdates();
+      } else {
+        const err = await resp.json().catch(() => ({ detail: "Cart update failed" }));
+        showToast(err.detail || "Cart update failed");
+      }
+    } catch {
+      showToast("Could not push update to Cart Hub");
+    }
+  };
+
+  const applyAllUpdates = async () => {
+    if (isDemo) {
+      showToast("Updating Cart Hub first, then Pit Station…");
+      setActiveOverlay(null);
+      return;
+    }
+    try {
+      const resp = await fetch("/api/updates/apply-all", { method: "POST" });
+      if (resp.ok) {
+        showToast("Updating Cart Hub & Pit Station…");
+        await refreshUpdates();
+      } else {
+        const err = await resp.json().catch(() => ({ detail: "Update failed" }));
+        showToast(err.detail || "Update failed");
+      }
+    } catch {
+      showToast("Could not start combined update");
+    }
+  };
+
+  const dismissUpdates = async () => {
+    setActiveOverlay(null);
+    if (isDemo) {
+      setUpdates((prev) => (prev ? { ...prev, dismissed_version: prev.latest_version } : prev));
+      return;
+    }
+    try {
+      const resp = await fetch("/api/updates/dismiss", { method: "POST" });
+      if (resp.ok) setUpdates(await resp.json());
+    } catch {
+      // ignore
+    }
+  };
+
   const cartState = mapCartState(status);
   const shuttleState = mapShuttleState(status);
   const ffmpegState = mapFfmpegState(status, tab, isDemo);
   const driveState = mapDriveState(status);
+  const updateUi = mapUpdateState(status, updates);
   const totalCount = Math.max(status?.matches_total ?? 0, matches.length);
 
   const slideOffsetPx = reducedMotion ? 0 : (tabIndex - springTabIndex) * 28;
@@ -272,6 +412,9 @@ export function App() {
         ffmpegQueuedCount={status?.ffmpeg_pending_count ?? 1}
         driveState={driveState}
         drivePendingCount={status?.upload_pending_count ?? 1}
+        updateState={updateUi.state}
+        updateCount={updateUi.count}
+        updateDismissed={updateUi.dismissed}
         onCartClick={() => {
           setActiveOverlay(null);
           setTab("pipeline");
@@ -289,6 +432,10 @@ export function App() {
           const target: PitOverlayKind =
             driveState === "attention" ? "drive_fault" : "drive_uploading";
           setActiveOverlay((curr) => (curr === target ? null : target));
+        }}
+        onUpdateClick={() => {
+          refreshUpdates();
+          setActiveOverlay((curr) => (curr === "updates" ? null : "updates"));
         }}
       />
 
@@ -308,6 +455,13 @@ export function App() {
               pendingCount={status?.upload_pending_count ?? 1}
               failedCount={status?.upload_failed_count ?? 0}
               progressPct={72}
+              updates={updates}
+              checkingUpdates={checkingUpdates}
+              onCheckUpdates={checkUpdatesNow}
+              onApplyPitUpdate={applyPitUpdate}
+              onApplyCartUpdate={applyCartUpdate}
+              onApplyAllUpdates={applyAllUpdates}
+              onDismissUpdates={dismissUpdates}
               onDismiss={() => setActiveOverlay(null)}
               onRetry={retryUploads}
             />
@@ -354,14 +508,20 @@ export function App() {
         ) : (
           <PipelineView
             status={status}
+            updates={updates}
             manualCartUrl={manualCartUrl}
             onManualCartUrlChange={setManualCartUrl}
             onSyncCart={triggerCartSync}
             onScanShuttle={triggerShuttleScan}
             onRetryUploads={retryUploads}
+            onCheckUpdates={checkUpdatesNow}
+            onApplyPitUpdate={applyPitUpdate}
+            onApplyCartUpdate={applyCartUpdate}
+            onApplyAllUpdates={applyAllUpdates}
             onBackToMatches={() => setTab("matches")}
             syncingCart={syncingCart}
             scanningShuttle={scanningShuttle}
+            checkingUpdates={checkingUpdates}
           />
         )}
       </main>

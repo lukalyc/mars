@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+from collections.abc import Awaitable, Callable
 
 import httpx
 from zeroconf import ServiceStateChange, Zeroconf
@@ -20,9 +21,16 @@ SERVICE_TYPE = "_frc-carthub._tcp.local."
 class CartDiscoveryWatcher:
     """Listens for Cart Hub mDNS announcements (or static fallback URL) and triggers HTTP sync."""
 
-    def __init__(self, config: PitConfig, sync_engine: PitSyncEngine) -> None:
+    def __init__(
+        self,
+        config: PitConfig,
+        sync_engine: PitSyncEngine,
+        *,
+        on_cart_disconnected: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self.config = config
         self.sync_engine = sync_engine
+        self._on_cart_disconnected = on_cart_disconnected
         self._stop_event = asyncio.Event()
         self._discovered_urls: set[str] = set()
         self._aiozc: AsyncZeroconf | None = None
@@ -92,6 +100,8 @@ class CartDiscoveryWatcher:
         if not any_reachable and self.sync_engine.status.cart_connected:
             self.sync_engine.status.cart_connected = False
             self.sync_engine.status.cart_detail = "Waiting for Cart Ethernet"
+            if self._on_cart_disconnected is not None:
+                await self._on_cart_disconnected()
             await self.sync_engine._notify()
         return total_pulled
 

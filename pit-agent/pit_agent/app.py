@@ -39,6 +39,7 @@ from .launcher import (
 from .postprocess import PostProcessWorker
 from .shuttle_watcher import ShuttleDriveWatcher
 from .sync_engine import PitLiveStatus, PitSyncEngine
+from .updater import DeployExecutor, PackageDownloader, PitUpdateManager, ReleaseFetcher
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,9 @@ class PitAgentController:
         config: PitConfig,
         *,
         upload_executor: UploadExecutor | None = None,
+        release_fetcher: ReleaseFetcher | None = None,
+        package_downloader: PackageDownloader | None = None,
+        deploy_executor: DeployExecutor | None = None,
     ) -> None:
         self.config = config
         self.store = BundleStore(config.archive_path)
@@ -89,6 +93,14 @@ class PitAgentController:
         )
         self.ws_hub = WebSocketHub()
 
+        self.updater = PitUpdateManager(
+            config,
+            self.status,
+            on_status_change=self.broadcast_status,
+            release_fetcher=release_fetcher,
+            package_downloader=package_downloader,
+            deploy_executor=deploy_executor,
+        )
         self.cloud_uploader = CloudUploadWorker(
             config,
             self.store,
@@ -111,11 +123,19 @@ class PitAgentController:
             self.status,
             on_files_ingested=self._handle_files_ingested,
             on_status_change=self.broadcast_status,
+            on_cart_connected=self._handle_cart_connected,
         )
-        self.cart_discovery = CartDiscoveryWatcher(config, self.sync_engine)
+        self.cart_discovery = CartDiscoveryWatcher(
+            config,
+            self.sync_engine,
+            on_cart_disconnected=self.updater.mark_cart_disconnected,
+        )
         self.shuttle_watcher = ShuttleDriveWatcher(config, self.sync_engine)
         self._tasks: list[asyncio.Task[Any]] = []
         self._initialized = False
+
+    async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
+        await self.updater.sync_with_cart(cart_url, http_client=client)
 
     async def broadcast_status(self) -> None:
         self.status.matches_total = len(self.store.list_bundles())
@@ -148,6 +168,7 @@ class PitAgentController:
                 asyncio.create_task(self.shuttle_watcher.run(), name="shuttle_watcher"),
                 asyncio.create_task(self.postprocess.run(), name="postprocess"),
                 asyncio.create_task(self.cloud_uploader.run(), name="cloud_uploader"),
+                asyncio.create_task(self.updater.run(), name="updater"),
             ]
 
     async def stop_background_workers(self) -> None:
@@ -155,6 +176,7 @@ class PitAgentController:
         self.shuttle_watcher.stop()
         self.postprocess.stop()
         self.cloud_uploader.stop()
+        self.updater.stop()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -205,7 +227,46 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "team_number": ctrl.config.team_number}
+        return {
+            "status": "ok",
+            "team_number": ctrl.config.team_number,
+            "version": ctrl.updater.pit_version,
+        }
+
+    @app.get("/api/updates")
+    async def get_updates() -> dict[str, Any]:
+        return ctrl.updater.build_snapshot().model_dump(mode="json")
+
+    @app.post("/api/updates/check")
+    async def check_updates_now() -> dict[str, Any]:
+        snap = await ctrl.updater.check_for_updates()
+        return snap.model_dump(mode="json")
+
+    @app.post("/api/updates/dismiss")
+    async def dismiss_updates() -> dict[str, Any]:
+        snap = await ctrl.updater.dismiss_current_update()
+        return snap.model_dump(mode="json")
+
+    @app.post("/api/updates/apply-pit", status_code=202)
+    async def apply_pit_update() -> dict[str, Any]:
+        try:
+            return await ctrl.updater.apply_pit_update()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/updates/apply-cart", status_code=202)
+    async def apply_cart_update() -> dict[str, Any]:
+        try:
+            return await ctrl.updater.push_update_to_cart()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/updates/apply-all", status_code=202)
+    async def apply_all_updates() -> dict[str, Any]:
+        try:
+            return await ctrl.updater.apply_both_updates()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:

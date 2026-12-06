@@ -1,30 +1,40 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowUpCircle,
   Check,
   ChevronRight,
   CircleAlert,
   CircleCheck,
   CloudUpload,
+  Cpu,
+  Download,
   Film,
   HardDrive,
+  Laptop,
   Lock,
   Network,
   RefreshCw,
 } from "lucide-react";
 import { APPLE_SPRINGS, PressableButton, useSpringValue } from "../motion/spring";
-import type { PitLiveStatus } from "../types";
+import type { PitLiveStatus, PitUpdateSnapshot } from "../types";
 
 interface PipelineViewProps {
   status: PitLiveStatus | null;
+  updates: PitUpdateSnapshot | null;
   manualCartUrl: string;
   onManualCartUrlChange: (url: string) => void;
   onSyncCart: () => void;
   onScanShuttle: () => void;
   onRetryUploads: () => void;
+  onCheckUpdates: () => void;
+  onApplyPitUpdate: () => void;
+  onApplyCartUpdate: () => void;
+  onApplyAllUpdates: () => void;
   onBackToMatches: () => void;
   syncingCart?: boolean;
   scanningShuttle?: boolean;
+  checkingUpdates?: boolean;
 }
 
 function SpringBar({ pct, colorClass }: { pct: number; colorClass: string }) {
@@ -44,14 +54,20 @@ function SpringBar({ pct, colorClass }: { pct: number; colorClass: string }) {
 
 export function PipelineView({
   status,
+  updates,
   manualCartUrl,
   onManualCartUrlChange,
   onSyncCart,
   onScanShuttle,
   onRetryUploads,
+  onCheckUpdates,
+  onApplyPitUpdate,
+  onApplyCartUpdate,
+  onApplyAllUpdates,
   onBackToMatches,
   syncingCart = false,
   scanningShuttle = false,
+  checkingUpdates = false,
 }: PipelineViewProps) {
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
@@ -418,6 +434,137 @@ export function PipelineView({
           </section>
         </div>
       </div>
+
+      {/* Software & OTA Updates Card (Pit + Connected Cart) */}
+      <section
+        aria-label="Software and OTA updates"
+        className="flex shrink-0 flex-col gap-4 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <ArrowUpCircle
+              className={`h-[22px] w-[22px] ${
+                updates?.pit_update_available || updates?.cart_update_available
+                  ? "text-hig-active"
+                  : "text-hig-ok"
+              }`}
+            />
+            <div>
+              <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
+                Software &amp; Cart updates
+              </h2>
+              <p className="text-[13px] text-hig-ink-secondary hig-tabular">
+                {updates?.latest_version
+                  ? `Latest GitHub Release: v${updates.latest_version}${
+                      updates.latest_asset_size_mb ? ` (${updates.latest_asset_size_mb} MB)` : ""
+                    }`
+                  : "Pit checks GitHub Releases over internet and pushes verified updates to Cart over Ethernet"}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {updates?.pit_update_available &&
+              updates?.cart_update_available &&
+              updates?.cart_connected && (
+                <PressableButton
+                  onClick={onApplyAllUpdates}
+                  className="flex h-11 items-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Update Cart &amp; Pit</span>
+                </PressableButton>
+              )}
+            <PressableButton
+              onClick={onCheckUpdates}
+              disabled={checkingUpdates}
+              className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+            >
+              <RefreshCw className={`h-4 w-4 ${checkingUpdates ? "animate-spin" : ""}`} />
+              <span>{checkingUpdates ? "Checking…" : "Check for updates"}</span>
+            </PressableButton>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {/* Pit Station tile */}
+          <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <Laptop className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
+              <div className="min-w-0">
+                <div className="text-[15px] font-semibold text-hig-ink-primary">Pit Station</div>
+                <div className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                  Installed v{updates?.pit_version ?? status?.app_version ?? "0.0.0"}
+                  {updates?.pit_update_available && updates.latest_version
+                    ? ` → v${updates.latest_version}`
+                    : ""}
+                </div>
+              </div>
+            </div>
+            {updates?.pit_update_available ? (
+              <PressableButton
+                onClick={onApplyPitUpdate}
+                className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-active px-4 text-[13px] font-bold text-hig-ink-inverse"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Update Pit</span>
+              </PressableButton>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
+                <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
+                Up to date
+              </span>
+            )}
+          </div>
+
+          {/* Cart Hub tile */}
+          <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <Cpu className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
+              <div className="min-w-0">
+                <div className="text-[15px] font-semibold text-hig-ink-primary">Cart Hub</div>
+                <div className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                  {!updates?.cart_connected
+                    ? "Connect Cart Ethernet to check & update"
+                    : `Installed v${updates.cart_version ?? "0.0.0"}${
+                        updates.cart_update_available && updates.latest_version
+                          ? ` → v${updates.latest_version}`
+                          : ""
+                      }`}
+                </div>
+              </div>
+            </div>
+            {updates?.cart_connected && updates.cart_update_available ? (
+              <PressableButton
+                onClick={onApplyCartUpdate}
+                className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Update Cart</span>
+              </PressableButton>
+            ) : updates?.cart_connected ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
+                <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
+                Up to date
+              </span>
+            ) : (
+              <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-tertiary">
+                Offline
+              </span>
+            )}
+          </div>
+        </div>
+
+        {(updates?.detail || updates?.error) && (
+          <p
+            className={`font-mono text-[12px] ${
+              updates.error ? "text-hig-err-text" : "text-hig-ink-secondary"
+            }`}
+          >
+            {updates.error || updates.detail}
+          </p>
+        )}
+      </section>
     </div>
   );
 }

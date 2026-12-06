@@ -59,6 +59,18 @@ export interface DebriefDeviceState {
   last_seen_at: string;
 }
 
+export type UpdateWorkflowState =
+  | "idle"
+  | "checking"
+  | "available"
+  | "requested"
+  | "downloading"
+  | "transferring"
+  | "installing"
+  | "restarting"
+  | "up_to_date"
+  | "error";
+
 export interface CartLiveStatus {
   team_number: number;
   event_code: string;
@@ -88,6 +100,15 @@ export interface CartLiveStatus {
   disk_shuttle_free_gb: number | null;
   disk_shuttle_total_gb: number | null;
   audio_chimes: boolean;
+  app_version?: string;
+  install_managed?: boolean;
+  update_state?: UpdateWorkflowState;
+  update_available_version?: string | null;
+  update_release_notes?: string;
+  update_asset_size_mb?: number | null;
+  update_detail?: string;
+  update_error?: string | null;
+  update_dismissed?: boolean;
   updated_at: string;
 }
 

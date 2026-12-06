@@ -294,23 +294,30 @@ export function ChimeToggleButton({ enabled, onClick }: ChimeToggleButtonProps) 
 
 interface SystemCogButtonProps {
   active: boolean;
+  hasUpdate?: boolean;
   onClick?: () => void;
 }
 
-export function SystemCogButton({ active, onClick }: SystemCogButtonProps) {
+export function SystemCogButton({ active, hasUpdate = false, onClick }: SystemCogButtonProps) {
   return (
     <PressableButton
-      aria-label="System and settings"
+      aria-label={hasUpdate ? "System and settings — software update available" : "System and settings"}
       aria-pressed={active}
       onClick={onClick}
       data-testid={`system-cog-${active ? "active" : "default"}`}
-      className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border-[1.5px] shadow-hig-control ${
+      className={`relative flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border-[1.5px] shadow-hig-control ${
         active
           ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
           : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
       }`}
     >
       <Settings className="h-[22px] w-[22px]" />
+      {hasUpdate && !active && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[6px] right-[6px] h-3 w-3 rounded-full border-2 border-hig-topbar bg-hig-active"
+        />
+      )}
     </PressableButton>
   );
 }
