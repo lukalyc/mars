@@ -47,7 +47,8 @@ from frc_match_core import (
     tail_log_file,
 )
 from frc_match_core.models import utc_now
-from pydantic import BaseModel
+from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment, validate_event_code
+from pydantic import BaseModel, field_validator
 
 from .config import CartConfig, load_cart_config, save_cart_config
 from .mdns import CartMdnsAdvertiser
@@ -94,9 +95,20 @@ class WebSocketHub:
                     self._clients.discard(ws)
 
 
+def _check_event_code(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return validate_event_code(value.strip().upper())
+    except UnsafePathError as exc:
+        raise ValueError("Event code must be 1-24 letters or digits (e.g. TXHOU)") from exc
+
+
 class SetMatchRequest(BaseModel):
     match_label: str
     event_code: str | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
 
 
 class DownloadPathsRequest(BaseModel):
@@ -138,6 +150,18 @@ class ConfigUpdateRequest(BaseModel):
     auto_pull_media: bool | None = None
     audio_chimes: bool | None = None
     ffmpeg_enabled: bool | None = None
+
+    _event_code_ok = field_validator("default_event_code")(_check_event_code)
+
+    @field_validator("limelights")
+    @classmethod
+    def _limelight_names_ok(cls, value: list[LimelightConfig] | None) -> list[LimelightConfig] | None:
+        for ll in value or []:
+            try:
+                safe_path_segment(ll.name)
+            except UnsafePathError as exc:
+                raise ValueError(f"Invalid Limelight name: {ll.name!r}") from exc
+        return value
 
 
 DeployExecutor = Callable[..., Path]
@@ -270,6 +294,11 @@ def create_app(
 
     app = FastAPI(title="Team 118 Cart Hub API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
+
+    @app.exception_handler(UnsafePathError)
+    async def _unsafe_path(_: Request, exc: UnsafePathError) -> JSONResponse:
+        logger.warning("Rejected unsafe path: %s", exc)
+        return JSONResponse({"detail": "Invalid name or path"}, status_code=400)
 
     app.add_middleware(
         CORSMiddleware,
@@ -574,11 +603,13 @@ def create_app(
         if found is None:
             raise HTTPException(status_code=404, detail="Source bundle not found")
         src_manifest = found[1]
-        event_code = (
-            body.event_code
-            or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
-            or ctrl.config.default_event_code
-        ).upper()
+        event_code = validate_event_code(
+            (
+                body.event_code
+                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
+                or ctrl.config.default_event_code
+            ).upper()
+        )
         display = f"{mtype}{mnum}"
         _, merged = ctrl.store.merge_bundle(
             bundle_id,
@@ -653,10 +684,10 @@ def create_app(
         """Ingest a Driver Station log (.dslog / .dsevents / applicable DS file) into the active bundle."""
         client_ip = request.client.host if request.client else "driver-station"
         ctrl.state.mark_ds_seen(client_ip)
-        safe_name = Path(file.filename or "driverstation.dslog").name
+        safe_name = safe_path_segment(Path((file.filename or "driverstation.dslog").replace("\\", "/")).name)
         bdir, manifest = await ctrl.state.get_or_create_active_bundle()
         rel_path = f"driverstation/{safe_name}"
-        dest = bdir / rel_path
+        dest = safe_join(bdir, rel_path)
 
         with StreamingAtomicWriter(dest) as writer:
             while True:

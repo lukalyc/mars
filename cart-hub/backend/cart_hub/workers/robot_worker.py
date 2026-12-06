@@ -20,6 +20,7 @@ from frc_match_core import (
     parse_wpilog_filename,
 )
 from frc_match_core.models import utc_now
+from frc_match_core.storage import safe_join, safe_path_segment
 
 from ..config import CartConfig
 from ..state import CartRuntimeState
@@ -441,8 +442,8 @@ class RobotLogWorker:
             # CTRE .hoot logs (and any non-standard robot logs) attach to the active match bundle
             bdir, manifest = await self.state.get_or_create_active_bundle()
 
-        rel_path = f"robot/{remote_file.filename}"
-        dest = bdir / rel_path
+        rel_path = f"robot/{safe_path_segment(remote_file.filename)}"
+        dest = safe_join(bdir, rel_path)
 
         rio.status = "transferring"
         rio.current_file = remote_file.filename

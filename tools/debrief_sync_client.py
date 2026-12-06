@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 import httpx
 from frc_match_core import BundleStore, MatchManifest, StreamingAtomicWriter, compute_file_sha256
+from frc_match_core.storage import UnsafePathError, safe_join
 
 logger = logging.getLogger(__name__)
 
@@ -117,18 +118,25 @@ class DebriefSyncClient:
             done_files = 0
 
             for rmanifest, entries in target_entries:
-                bdir, _ = self.store.ensure_bundle(
-                    event_code=rmanifest.event_code,
-                    season_year=rmanifest.season_year,
-                    match_type=rmanifest.match_type,
-                    match_number=rmanifest.match_number,
-                    display_name=rmanifest.display_name,
-                    event_dir=rmanifest.event_dir,
-                    match_dir=rmanifest.match_dir,
-                    bundle_id=rmanifest.bundle_id,
-                )
+                # Names come from the Cart over the network: never write outside the local archive
+                try:
+                    bdir, _ = self.store.ensure_bundle(
+                        event_code=rmanifest.event_code,
+                        season_year=rmanifest.season_year,
+                        match_type=rmanifest.match_type,
+                        match_number=rmanifest.match_number,
+                        display_name=rmanifest.display_name,
+                        event_dir=rmanifest.event_dir,
+                        match_dir=rmanifest.match_dir,
+                        bundle_id=rmanifest.bundle_id,
+                    )
+                except UnsafePathError:
+                    continue
                 for entry in entries:
-                    dest = bdir / entry.relative_path
+                    try:
+                        dest = safe_join(bdir, entry.relative_path)
+                    except UnsafePathError:
+                        continue
                     if (
                         dest.is_file()
                         and dest.stat().st_size == entry.size_bytes
