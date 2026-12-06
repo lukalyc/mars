@@ -17,6 +17,10 @@ class CartConfig(BaseModel):
     cart_robot_ip: str = "10.1.18.250"
     http_host: str = "0.0.0.0"
     http_port: int = 8080
+    # Extra DNS names accepted in the Host header (IPs, single-label and *.local names always are)
+    allowed_hosts: list[str] = Field(default_factory=list)
+    # Extra client IPs allowed to use touchscreen-only actions (the on-cart kiosk is always allowed)
+    control_allowed_ips: list[str] = Field(default_factory=list)
 
     roborio_host: str = "10.1.18.2"
     roborio_port: int = 22

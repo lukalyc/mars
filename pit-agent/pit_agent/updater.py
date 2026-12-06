@@ -513,6 +513,14 @@ class PitUpdateManager:
                         data={"version": rel.version, "sha256": sha256},
                         files={"package": (zip_path.name, payload_bytes, "application/zip")},
                     )
+                    if resp.status_code == 409:
+                        # Cart only installs updates confirmed on its own touchscreen (issue #2).
+                        # Once someone taps Update there, sync_with_cart pushes automatically.
+                        self.cart_update_state = "available"
+                        self.state = "available" if self.pit_update_available else "up_to_date"
+                        self.detail = f"Tap Update on the Cart touchscreen to install v{rel.version}"
+                        await self._notify()
+                        return {"status": "awaiting_cart_confirmation", "version": rel.version}
                     if resp.status_code not in (200, 202):
                         detail_msg = resp.text
                         try:

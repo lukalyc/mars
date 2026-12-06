@@ -178,14 +178,24 @@ def launch_detached_deploy(
             with zf.open(member) as src, open(target, "wb") as dst:
                 dst.write(src.read())
 
+    if role not in ("Cart", "Pit"):
+        raise ValueError(f"Unknown role: {role!r}")
+
+    def ps_quote(value: object) -> str:
+        """Single-quoted PowerShell literal: a ' inside a path must not end the string."""
+        return "'" + str(value).replace("'", "''") + "'"
+
     runner_ps1 = staging_dir / f"run-ota-{role.lower()}.ps1"
     runner_body = (
         "$ErrorActionPreference = 'Continue'\n"
         "Start-Sleep -Seconds 2\n"
-        f"$logFile = '{str(log_file)}'\n"
-        f"'[' + (Get-Date).ToString('s') + '] Starting OTA deploy for {role} from {pkg}' | Out-File -FilePath $logFile -Append -Encoding ascii\n"
-        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{str(extracted_deploy)}' "
-        f"-Role {role} -Package '{str(pkg)}' -InstallRoot '{str(install_root)}' -DataRoot '{str(data_root)}' *>> $logFile\n"
+        f"$logFile = {ps_quote(log_file)}\n"
+        f"$pkgPath = {ps_quote(pkg)}\n"
+        f"('[' + (Get-Date).ToString('s') + '] Starting OTA deploy for {role} from ' + $pkgPath)"
+        " | Out-File -FilePath $logFile -Append -Encoding ascii\n"
+        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {ps_quote(extracted_deploy)} "
+        f"-Role {role} -Package $pkgPath -InstallRoot {ps_quote(install_root)} "
+        f"-DataRoot {ps_quote(data_root)} *>> $logFile\n"
         "$code = $LASTEXITCODE\n"
         "'[' + (Get-Date).ToString('s') + '] OTA deploy exited with code ' + $code | Out-File -FilePath $logFile -Append -Encoding ascii\n"
     )

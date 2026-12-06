@@ -14,7 +14,6 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
@@ -26,6 +25,7 @@ from frc_match_core import (
     configure_logging,
     tail_log_file,
 )
+from frc_match_core.http_security import RequestGuardMiddleware
 from pydantic import BaseModel
 
 from .cart_discovery import CartDiscoveryWatcher
@@ -218,12 +218,9 @@ def create_app(
 
     app = FastAPI(title="Team 118 Pit Agent Dashboard API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # The dashboard is same-origin, so no CORS. Block other web pages (cross-site POSTs/WebSockets)
+    # and DNS rebinding from driving updates, syncs or AdvantageScope launches (issue #2).
+    app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:

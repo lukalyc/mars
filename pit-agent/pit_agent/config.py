@@ -15,6 +15,8 @@ class PitConfig(BaseModel):
     archive_root: str = "./data/pit_archive"
     data_dir: str = "./data/pit_agent"
     dashboard_host: str = "127.0.0.1"
+    # Extra DNS names accepted in the Host header (IPs, localhost and single-label names always are)
+    allowed_hosts: list[str] = Field(default_factory=list)
     dashboard_port: int = 8090
 
     cart_hub_url: str | None = None
