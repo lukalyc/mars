@@ -41,6 +41,7 @@ class PostProcessWorker:
         self._on_status_change = on_status_change
         self._queue: asyncio.Queue[tuple[Path, str, BundleFileEntry]] = asyncio.Queue()
         self._stop_event = asyncio.Event()
+        self.status.ffmpeg_enabled = self.config.ffmpeg_enabled
         self.status.ffmpeg_available = self.is_ffmpeg_available()
 
     def is_ffmpeg_available(self) -> bool:
@@ -93,6 +94,8 @@ class PostProcessWorker:
             "veryfast",
             "-crf",
             "23",
+            "-pix_fmt",
+            "yuv420p",
             "-movflags",
             "+faststart",
             "-f",

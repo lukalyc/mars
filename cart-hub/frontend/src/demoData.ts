@@ -186,6 +186,7 @@ export const DEMO_CONFIG: CartConfig = {
   auto_pull_limelights: true,
   auto_pull_media: true,
   audio_chimes: true,
+  ffmpeg_enabled: true,
 };
 
 export const DEMO_DIAG: DiagnosticsSnapshot = {
@@ -195,6 +196,8 @@ export const DEMO_DIAG: DiagnosticsSnapshot = {
   adb_installed: true,
   adb_devices: ["Lenovo_Tab_M11"],
   ifuse_installed: false,
+  ffmpeg_installed: true,
+  ffmpeg_path: "C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe",
   shuttle_mount: "E:\\FRC_SHUTTLE",
 };
 

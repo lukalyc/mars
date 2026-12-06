@@ -296,8 +296,9 @@ export function LiveView({
     (d) => d.ready_to_unplug || d.status === "ready"
   ).length;
   const syncingDebriefCount = debriefDevices.filter((d) => d.status === "syncing").length;
-  const debriefSummary =
-    debriefDevices.length === 0
+  const debriefSummary = status?.ffmpeg_active_file
+    ? `Converting ${status.ffmpeg_active_file} → .mp4`
+    : debriefDevices.length === 0
       ? "No tablets docked"
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
 

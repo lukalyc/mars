@@ -670,12 +670,9 @@ try {
             Write-Host "  [INFO] AdvantageScope Desktop not auto-detected (you can install it anytime)." -ForegroundColor DarkGray
         }
 
-        if (-not $NonInteractive) {
-            Write-Host "`nOptional helper tools (rclone for Google Drive, ffmpeg for MP4 transcoding):" -ForegroundColor Cyan
-            if ($enableRclone) {
-                Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone"
-            }
-            Try-InstallWingetTool -ExeName "ffmpeg" -WingetId "Gyan.FFmpeg" -FriendlyName "FFmpeg"
+        if (-not $NonInteractive -and $enableRclone) {
+            Write-Host "`nOptional helper tool (rclone for Google Shared Drive uploads):" -ForegroundColor Cyan
+            Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone"
         }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
@@ -696,6 +693,11 @@ try {
 
         $autoKiosk = Read-YesNo -Prompt "Auto-launch fullscreen Cart Kiosk browser on Windows sign-in?" -Default $true
         if (-not $autoKiosk) { $ProvisionArgs["SkipKiosk"] = $true }
+
+        if (-not $NonInteractive) {
+            Write-Host "`nOptional helper tool (FFmpeg for Limelight .avi -> .mp4 debrief tablet conversion):" -ForegroundColor Cyan
+            Try-InstallWingetTool -ExeName "ffmpeg" -WingetId "Gyan.FFmpeg" -FriendlyName "FFmpeg"
+        }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
             $ProvisionArgs["SkipSsh"] = $true

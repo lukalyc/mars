@@ -21,6 +21,7 @@ export interface PitLiveStatus {
   shuttle_syncing: boolean;
   shuttle_safe_to_remove: boolean;
   shuttle_detail: string;
+  ffmpeg_enabled?: boolean;
   ffmpeg_available: boolean;
   ffmpeg_active_file: string | null;
   ffmpeg_pending_count: number;

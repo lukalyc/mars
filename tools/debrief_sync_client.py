@@ -81,6 +81,8 @@ class DebriefSyncClient:
         try:
             resp = await client.get(f"{self.cart_url}/api/bundles", params={"role": "debrief"})
             resp.raise_for_status()
+            pending_hdr = resp.headers.get("x-cart-transcode-pending-bundles", "")
+            pending_transcode = {b.strip() for b in pending_hdr.split(",") if b.strip()}
             manifests = [MatchManifest.model_validate(item) for item in resp.json()]
             if not manifests:
                 await self._send_heartbeat(client, status="idle", detail="Docked · Waiting for match")
@@ -88,10 +90,33 @@ class DebriefSyncClient:
 
             targets = manifests[: self.max_recent_bundles]
             latest = targets[0]
-            total_files = sum(len(m.files) for m in targets)
+
+            # Build per-bundle filtered file lists: prefer Cart-converted .mp4 over raw MJPEG .avi
+            # so debrief tablets receive directly playable Limelight video without duplicate .avi bloat.
+            target_entries: list[tuple[MatchManifest, list]] = []
+            for rmanifest in targets:
+                mp4_rels = {
+                    f.relative_path.replace("\\", "/")
+                    for f in rmanifest.files
+                    if f.category == "limelight_video" and f.original_filename.lower().endswith(".mp4")
+                }
+                is_converting = rmanifest.bundle_id in pending_transcode
+                selected = []
+                for entry in rmanifest.files:
+                    if (
+                        entry.category == "limelight_video"
+                        and entry.original_filename.lower().endswith(".avi")
+                    ):
+                        expected_mp4 = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
+                        if expected_mp4 in mp4_rels or is_converting:
+                            continue
+                    selected.append(entry)
+                target_entries.append((rmanifest, selected))
+
+            total_files = sum(len(entries) for _, entries in target_entries)
             done_files = 0
 
-            for rmanifest in targets:
+            for rmanifest, entries in target_entries:
                 bdir, _ = self.store.ensure_bundle(
                     event_code=rmanifest.event_code,
                     season_year=rmanifest.season_year,
@@ -102,7 +127,7 @@ class DebriefSyncClient:
                     match_dir=rmanifest.match_dir,
                     bundle_id=rmanifest.bundle_id,
                 )
-                for entry in rmanifest.files:
+                for entry in entries:
                     dest = bdir / entry.relative_path
                     if (
                         dest.is_file()
@@ -136,7 +161,20 @@ class DebriefSyncClient:
                     pulled += 1
                     done_files += 1
 
-            sig = f"{latest.bundle_id}:{len(latest.files)}:{','.join(f.sha256[:8] for f in latest.files)}"
+            latest_entries = target_entries[0][1]
+            if latest.bundle_id in pending_transcode:
+                pct = min(95.0, (done_files / max(1, total_files + 1)) * 100.0)
+                await self._send_heartbeat(
+                    client,
+                    status="syncing",
+                    bundle=latest,
+                    progress_pct=pct,
+                    files_synced=done_files,
+                    detail=f"Waiting for {latest.display_name} Limelight → MP4 conversion…",
+                )
+                return pulled
+
+            sig = f"{latest.bundle_id}:{len(latest_entries)}:{','.join(f.sha256[:8] for f in latest_entries)}"
             if pulled > 0 or sig != self._last_acked_signature:
                 await client.post(
                     f"{self.cart_url}/api/debrief/ack",
@@ -144,7 +182,7 @@ class DebriefSyncClient:
                         "device_id": self.device_id,
                         "label": self.label,
                         "bundle_id": latest.bundle_id,
-                        "files_synced": len(latest.files),
+                        "files_synced": len(latest_entries),
                     },
                 )
                 self._last_acked_signature = sig
@@ -152,7 +190,7 @@ class DebriefSyncClient:
                     "Debrief tablet '%s' ready for %s (%d files)",
                     self.label,
                     latest.bundle_id,
-                    len(latest.files),
+                    len(latest_entries),
                 )
             else:
                 await self._send_heartbeat(
@@ -160,7 +198,7 @@ class DebriefSyncClient:
                     status="ready",
                     bundle=latest,
                     progress_pct=100.0,
-                    files_synced=len(latest.files),
+                    files_synced=len(latest_entries),
                     detail=f"{latest.display_name} synced · Ready to grab",
                 )
             return pulled

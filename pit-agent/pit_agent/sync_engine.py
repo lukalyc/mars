@@ -42,6 +42,7 @@ class PitLiveStatus(BaseModel):
     shuttle_safe_to_remove: bool = False
     shuttle_detail: str = "Insert FRC_SHUTTLE SSD if cart is rushed"
 
+    ffmpeg_enabled: bool = False
     ffmpeg_available: bool = False
     ffmpeg_active_file: str | None = None
     ffmpeg_pending_count: int = 0

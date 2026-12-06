@@ -1,7 +1,7 @@
 <service>
   <id>Team118-PitAgent</id>
   <name>Team 118 Pit Agent</name>
-  <description>Team 118 Windows 11 Pit sync daemon, FFmpeg transcoder, and Google Shared Drive uploader.</description>
+  <description>Team 118 Windows 11 Pit sync daemon and Google Shared Drive uploader.</description>
   <executable>C:\Team118\current\venv\Scripts\python.exe</executable>
   <arguments>-m pit_agent.app --config C:\ProgramData\Team118\pit-config.yaml</arguments>
   <workingdirectory>C:\Team118\current</workingdirectory>

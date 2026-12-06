@@ -37,6 +37,7 @@ function mapFfmpegState(
   isDemo: boolean
 ): PitFfmpegVisualState {
   if (!status) return "disabled";
+  if (status.ffmpeg_enabled === false) return "disabled";
   if (!status.ffmpeg_available) return "missing";
   if (isDemo && tab === "matches") return "ready";
   if (status.ffmpeg_active_file || status.ffmpeg_pending_count > 0) return "transcoding";

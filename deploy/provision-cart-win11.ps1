@@ -168,6 +168,8 @@ enable_mdns: true
 enable_adb_adapter: true
 enable_ifuse_adapter: false
 enable_mass_storage_adapter: true
+ffmpeg_enabled: true
+ffmpeg_executable: ffmpeg
 data_dir: $CartDataDir
 log_dir: $LogsDir
 frontend_dist_dir: $FrontendDist
@@ -302,6 +304,18 @@ if (-not $SkipKiosk) {
         $kioskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$KioskLauncher`""
         $kioskTrigger = New-ScheduledTaskTrigger -AtLogOn
         Register-ScheduledTask -TaskName "Team118-CartKiosk" -Action $kioskAction -Trigger $kioskTrigger -Force | Out-Null
+    }
+}
+
+Write-Host "`nChecking Cart external tools:"
+foreach ($tool in @("ffmpeg", "adb")) {
+    $found = Get-Command $tool -ErrorAction SilentlyContinue
+    if ($null -ne $found) {
+        Write-Host "  [OK] $tool -> $($found.Source)" -ForegroundColor Green
+    }
+    else {
+        $hint = if ($tool -eq "ffmpeg") { "winget install Gyan.FFmpeg (needed for Limelight .mp4 conversion)" } else { "optional (only needed for Android media tablet USB offload)" }
+        Write-Warning "  [MISSING] $tool not found on PATH. $hint"
     }
 }
 

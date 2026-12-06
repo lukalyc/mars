@@ -167,7 +167,7 @@ rclone_executable: rclone
 rclone_remote: "$RcloneRemote"
 rclone_root_folder: $RcloneRootFolder
 rclone_max_backoff_seconds: 120.0
-ffmpeg_enabled: true
+ffmpeg_enabled: false
 ffmpeg_executable: ffmpeg
 advantagescope_exe: $ascopeYamlVal
 scan_system_drives: true
@@ -246,14 +246,13 @@ if (-not $SkipSsh -and $IsAdmin) {
 }
 
 Write-Host "`nChecking Pit external tools:"
-foreach ($tool in @("rclone", "ffmpeg")) {
+foreach ($tool in @("rclone")) {
     $found = Get-Command $tool -ErrorAction SilentlyContinue
     if ($null -ne $found) {
         Write-Host "  [OK] $tool -> $($found.Source)" -ForegroundColor Green
     }
     else {
-        $hint = if ($tool -eq "rclone") { "winget install Rclone.Rclone" } else { "winget install Gyan.FFmpeg" }
-        Write-Warning "  [MISSING] $tool not found on PATH. Install with: $hint"
+        Write-Warning "  [MISSING] $tool not found on PATH. Install with: winget install Rclone.Rclone"
     }
 }
 
