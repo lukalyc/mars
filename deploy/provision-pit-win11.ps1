@@ -19,6 +19,8 @@ param(
     [string]$RcloneRootFolder = "FRC_MatchData",
     [string]$AdvantageScopeExe = "",
     [string]$AuthorizedSshKeyPath = "",
+    [string]$PairingToken = "",
+    [string[]]$AllowedCartHosts = @(),
     [bool]$CreateDesktopShortcuts = $true,
     [bool]$CreateStartMenuShortcuts = $true,
     [switch]$ForceConfig,
@@ -153,6 +155,12 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $cartHubYamlVal = if ($CartHubUrl) { "`"$CartHubUrl`"" } else { "null" }
     $ascopeYamlVal = if ($AdvantageScopeExe) { "`"$($AdvantageScopeExe -replace '\\', '\\')`"" } else { "null" }
     $rcloneEnabledStr = if ($EnableRclone) { "true" } else { "false" }
+    $pairingYamlVal = if ($PairingToken) { "`"$PairingToken`"" } else { '""' }
+    $allowedCartsYaml = if ($AllowedCartHosts.Count -gt 0) {
+        "`n" + (($AllowedCartHosts | ForEach-Object { "  - $_" }) -join "`n")
+    } else {
+        " []"
+    }
     $defaultYaml = @"
 team_number: $TeamNumber
 archive_root: $ArchiveRoot
@@ -160,6 +168,8 @@ data_dir: $PitDataDir
 dashboard_host: 127.0.0.1
 dashboard_port: $DashboardPort
 cart_hub_url: $cartHubYamlVal
+allowed_cart_hosts:$allowedCartsYaml
+pairing_token: $pairingYamlVal
 enable_mdns: true
 poll_interval_seconds: 2.0
 rclone_enabled: $rcloneEnabledStr
@@ -239,8 +249,20 @@ if (-not $SkipSsh -and $IsAdmin) {
         if ($AuthorizedSshKeyPath -and (Test-Path $AuthorizedSshKeyPath)) {
             $adminKeys = "C:\ProgramData\ssh\administrators_authorized_keys"
             $pubKey = (Get-Content -Path $AuthorizedSshKeyPath -Raw).Trim()
-            Add-Content -Path $adminKeys -Value $pubKey
+            $existingKeys = if (Test-Path $adminKeys) { Get-Content -Path $adminKeys -Raw } else { "" }
+            if ($pubKey -and -not $existingKeys.Contains($pubKey)) {
+                Add-Content -Path $adminKeys -Value $pubKey
+            }
             & icacls $adminKeys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+
+            # Key installed: turn off password logins so SSH can't be brute-forced (Win32-OpenSSH compatible)
+            $sshdConfig = "C:\ProgramData\ssh\sshd_config"
+            if (Test-Path $sshdConfig) {
+                $lines = Get-Content -Path $sshdConfig | Where-Object { $_ -notmatch '^\s*#?\s*(PasswordAuthentication|PubkeyAuthentication|KbdInteractiveAuthentication)\b' }
+                $lines = @("PasswordAuthentication no", "PubkeyAuthentication yes") + $lines
+                [System.IO.File]::WriteAllLines($sshdConfig, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+                Restart-Service -Name sshd -ErrorAction SilentlyContinue
+            }
         }
     }
 }

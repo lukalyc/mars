@@ -61,6 +61,7 @@ jobs:
               "asset_name": "",
               "asset_size_mb": None,
               "sha256": "",
+              "signature": "",
               "notes": "Push a git tag like v1.0.0 or run the Release workflow to publish the first production build.",
           }
 
@@ -81,23 +82,31 @@ jobs:
               assets = rel.get("assets", [])
               zip_asset = next((a for a in assets if a["name"].endswith(".zip")), None)
               sha_asset = next((a for a in assets if a["name"].endswith(".sha256")), None)
+              sig_asset = next((a for a in assets if a["name"].endswith(".sig")), None)
               if zip_asset:
                   info["asset_name"] = zip_asset["name"]
                   info["asset_size_mb"] = round(zip_asset["size"] / (1024 * 1024), 1)
+              class StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                      new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
+                      if new_req is not None:
+                          new_req.remove_header("Authorization")
+                      return new_req
+              opener = urllib.request.build_opener(StripAuthRedirect())
               if sha_asset:
-                  class StripAuthRedirect(urllib.request.HTTPRedirectHandler):
-                      def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                          new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
-                          if new_req is not None:
-                              new_req.remove_header("Authorization")
-                          return new_req
-                  opener = urllib.request.build_opener(StripAuthRedirect())
                   sha_req = urllib.request.Request(
                       f"https://api.github.com/repos/{repo}/releases/assets/{sha_asset['id']}",
                       headers={**headers, "Accept": "application/octet-stream"},
                   )
                   with opener.open(sha_req, timeout=15) as sresp:
                       info["sha256"] = sresp.read().decode("utf-8").strip().split()[0]
+              if sig_asset:
+                  sig_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/assets/{sig_asset['id']}",
+                      headers={**headers, "Accept": "application/octet-stream"},
+                  )
+                  with opener.open(sig_req, timeout=15) as sigresp:
+                      info["signature"] = sigresp.read().decode("utf-8").strip().split()[0]
           except urllib.error.HTTPError as exc:
               print(f"No latest release found yet (HTTP {exc.code}); writing placeholder metadata.")
 

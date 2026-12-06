@@ -224,6 +224,9 @@ class CartRuntimeState:
         self.update_state: UpdateWorkflowState = "idle"
         self.update_available_version: str | None = None
         self.update_requested_version: str | None = None
+        # IP of the Pit that offered the current update / that the touchscreen confirmation is bound to
+        self.update_offer_ip: str | None = None
+        self.update_confirmed_ip: str | None = None
         self.update_release_notes: str = ""
         self.update_asset_size_mb: float | None = None
         self.update_detail: str = ""

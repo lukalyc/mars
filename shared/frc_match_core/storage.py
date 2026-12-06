@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,70 @@ from typing import Any
 from .models import BundleFileEntry, MatchManifest, SyncState, utc_now
 
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
+
+# FRC event codes are short alphanumerics (e.g. TXHOU, TXHOU1); the store also uses UNMATCHED.
+_EVENT_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,24}$")
+_FORBIDDEN_SEGMENT_CHARS = set('/\\:*?"<>|\x00')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+class UnsafePathError(ValueError):
+    """Raised when an untrusted name would resolve outside its intended directory."""
+
+
+def validate_event_code(code: str) -> str:
+    """Return ``code`` if it is a plain alphanumeric FRC event code, else raise ``UnsafePathError``."""
+    if not isinstance(code, str) or not _EVENT_CODE_RE.match(code):
+        raise UnsafePathError(f"Invalid event code: {code!r}")
+    return code
+
+
+def safe_path_segment(name: str) -> str:
+    """Validate a single untrusted path component (no separators, drive letters, dot-segments,
+    trailing spaces/dots, or Windows reserved device names)."""
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name != name.rstrip(" .")
+        or name in (".", "..")
+        or any(ch in _FORBIDDEN_SEGMENT_CHARS for ch in name)
+        or any(ord(ch) < 32 for ch in name)
+    ):
+        raise UnsafePathError(f"Unsafe path component: {name!r}")
+    stem = name.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise UnsafePathError(f"Reserved Windows device name not allowed: {name!r}")
+    return name
+
+
+def safe_join(base: Path, relative: str) -> Path:
+    """Join an untrusted ``/``- or ``\\``-separated relative path under ``base``.
+
+    Every component is validated with :func:`safe_path_segment` and the resolved result
+    must stay inside ``base``; otherwise ``UnsafePathError`` is raised.
+    """
+    normalized = str(relative).replace("\\", "/")
+    if normalized.startswith("/"):
+        raise UnsafePathError(f"Absolute path not allowed: {relative!r}")
+    parts = [p for p in normalized.split("/") if p != ""]
+    if not parts:
+        raise UnsafePathError(f"Empty relative path: {relative!r}")
+    for part in parts:
+        safe_path_segment(part)
+    target = base.joinpath(*parts)
+    base_resolved = base.resolve()
+    if not target.resolve().is_relative_to(base_resolved):
+        raise UnsafePathError(f"Path escapes {base}: {relative!r}")
+    return target
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -168,7 +233,14 @@ class BundleStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def bundle_path(self, event_dir: str, match_dir: str) -> Path:
-        return self.root / event_dir / match_dir
+        """Return ``<root>/<event_dir>/<match_dir>``, rejecting names that escape the archive."""
+        safe_path_segment(event_dir)
+        safe_path_segment(match_dir)
+        return safe_join(self.root, f"{event_dir}/{match_dir}")
+
+    def file_path(self, bundle_dir: Path, relative_path: str) -> Path:
+        """Resolve a manifest ``relative_path`` inside ``bundle_dir`` (raises ``UnsafePathError``)."""
+        return safe_join(bundle_dir, relative_path)
 
     def load_manifest(self, bundle_dir: Path) -> MatchManifest | None:
         manifest_path = bundle_dir / "manifest.json"
@@ -226,6 +298,7 @@ class BundleStore:
         bundle_id: str | None = None,
     ) -> tuple[Path, MatchManifest]:
         """Load an existing bundle or initialize a new bundle directory + manifest.json."""
+        validate_event_code(event_code)
         resolved_event_dir = event_dir or (f"{season_year}_{event_code}" if event_code != "UNMATCHED" else "UNMATCHED")
         if match_dir:
             resolved_match_dir = match_dir
@@ -269,6 +342,7 @@ class BundleStore:
             raise FileNotFoundError(f"Missing manifest.json in {bundle_dir}")
 
         normalized = entry.model_copy(update={"relative_path": entry.relative_path.replace("\\", "/")})
+        safe_join(bundle_dir, normalized.relative_path)
         updated = False
         changed = False
         for idx, existing in enumerate(manifest.files):
@@ -339,11 +413,14 @@ class BundleStore:
             return target_dir, target_manifest
 
         for entry in src_manifest.files:
-            src_file = src_dir / entry.relative_path
+            try:
+                src_file = safe_join(src_dir, entry.relative_path)
+                dest_rel = entry.relative_path.replace("\\", "/")
+                dest_file = safe_join(target_dir, dest_rel)
+            except UnsafePathError:
+                continue
             if not src_file.is_file():
                 continue
-            dest_rel = entry.relative_path.replace("\\", "/")
-            dest_file = target_dir / dest_rel
             dest_file.parent.mkdir(parents=True, exist_ok=True)
             if dest_file.exists():
                 stem = dest_file.stem

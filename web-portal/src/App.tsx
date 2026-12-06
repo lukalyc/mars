@@ -131,14 +131,14 @@ export function App() {
       : "";
     setSelectedLogPath(logRel);
     if (logRel && iframeRef.current?.contentWindow) {
-      iframeRef.current.contentWindow.postMessage({ type: "open-log", file: logRel }, "*");
+      iframeRef.current.contentWindow.postMessage({ type: "open-log", file: logRel }, window.location.origin);
     }
   };
 
   const handleSelectLogFile = (logPath: string) => {
     setSelectedLogPath(logPath);
     if (iframeRef.current?.contentWindow) {
-      iframeRef.current.contentWindow.postMessage({ type: "open-log", file: logPath }, "*");
+      iframeRef.current.contentWindow.postMessage({ type: "open-log", file: logPath }, window.location.origin);
     }
   };
 

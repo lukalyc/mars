@@ -17,6 +17,14 @@ class CartConfig(BaseModel):
     cart_robot_ip: str = "10.1.18.250"
     http_host: str = "0.0.0.0"
     http_port: int = 8080
+    # Extra DNS names accepted in the Host header (IPs, single-label and *.local names always are)
+    allowed_hosts: list[str] = Field(default_factory=list)
+    # Extra client IPs allowed to use touchscreen-only actions (the on-cart kiosk is always allowed)
+    control_allowed_ips: list[str] = Field(default_factory=list)
+    # Optional shared secret pairing this Cart Hub with its trusted Pit Station
+    pairing_token: str = ""
+    # Optional Ed25519 public key override (base64 raw 32 bytes) for isolated tests
+    release_signing_public_key: str | None = None
 
     roborio_host: str = "10.1.18.2"
     roborio_port: int = 22
@@ -86,6 +94,9 @@ class CartConfig(BaseModel):
     def to_public_dict(self) -> dict[str, Any]:
         payload = self.model_dump()
         payload.pop("roborio_password", None)
+        payload.pop("pairing_token", None)
+        payload.pop("control_allowed_ips", None)
+        payload.pop("release_signing_public_key", None)
         return payload
 
 

@@ -36,6 +36,7 @@ assert.ok(
 );
 assert.ok(patched.includes('new URLSearchParams(window.location.search).get("log")'), "Should inject ?log= auto-loader");
 assert.ok(patched.includes('event.data.type === "open-log"'), "Should inject postMessage handler");
+assert.ok(patched.includes("event.origin !== window.location.origin"), "postMessage handler must check origin");
 
 // Verify idempotency
 const patchedTwice = patchLiteMainTs(patched);

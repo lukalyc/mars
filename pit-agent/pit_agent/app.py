@@ -14,7 +14,6 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
@@ -26,6 +25,8 @@ from frc_match_core import (
     configure_logging,
     tail_log_file,
 )
+from frc_match_core.http_security import RequestGuardMiddleware
+from frc_match_core.storage import UnsafePathError, safe_join
 from pydantic import BaseModel
 
 from .cart_discovery import CartDiscoveryWatcher
@@ -218,12 +219,9 @@ def create_app(
 
     app = FastAPI(title="Team 118 Pit Agent Dashboard API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # The dashboard is same-origin, so no CORS. Block other web pages (cross-site POSTs/WebSockets)
+    # and DNS rebinding from driving updates, syncs or AdvantageScope launches (issue #2).
+    app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -298,7 +296,10 @@ def create_app(
         if not url:
             pulled = await ctrl.cart_discovery.poll_once()
             return {"pulled": pulled}
-        pulled = await ctrl.sync_engine.sync_from_cart_http(url)
+        try:
+            pulled = await ctrl.sync_engine.sync_from_cart_http(url)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {"pulled": pulled}
 
     @app.post("/api/sync/shuttle")
@@ -330,7 +331,10 @@ def create_app(
             logs = [f for f in manifest.files if f.category == "hoot_log"]
         if not logs:
             raise HTTPException(status_code=404, detail="No .wpilog or .hoot file in this bundle")
-        target_log = bdir / logs[-1].relative_path
+        try:
+            target_log = safe_join(bdir, logs[-1].relative_path)
+        except UnsafePathError as exc:
+            raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
         launched = open_wpilog_in_advantagescope(target_log, ctrl.config.advantagescope_exe)
         if not launched:
             raise HTTPException(status_code=500, detail="AdvantageScope executable not found")
@@ -358,7 +362,7 @@ def create_app(
             "service": "pit-agent",
             "platform": platform.platform(),
             "hostname": socket.gethostname(),
-            "config": ctrl.config.model_dump(),
+            "config": ctrl.config.to_public_dict(),
             "live_status": ctrl.status.model_dump(mode="json"),
             "diagnostics": diag,
             "disk_archive_free_gb": round(usage.free / (1024**3), 1),

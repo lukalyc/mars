@@ -15,6 +15,7 @@ from frc_match_core import (
     compute_file_sha256,
 )
 from frc_match_core.models import utc_now
+from frc_match_core.storage import UnsafePathError, safe_join
 
 from .config import PitConfig
 from .sync_engine import PitLiveStatus
@@ -68,12 +69,14 @@ class PostProcessWorker:
         if ffmpeg_bin is None:
             return None
 
-        src = bundle_dir / entry.relative_path
+        dest_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
+        try:
+            src = safe_join(bundle_dir, entry.relative_path)
+            dest = safe_join(bundle_dir, dest_rel)
+        except UnsafePathError:
+            return None
         if not src.is_file():
             return None
-
-        dest_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
-        dest = bundle_dir / dest_rel
         part_dest = dest.parent / f".{dest.name}.part"
         dest.parent.mkdir(parents=True, exist_ok=True)
         if part_dest.exists():
