@@ -1,0 +1,193 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Activity, FolderArchive } from "lucide-react";
+import { APPLE_SPRINGS, PressableButton, useSpringValue } from "../motion/spring";
+import {
+  PitCartLinkButton,
+  PitDriveSyncButton,
+  PitFfmpegButton,
+  PitShuttleButton,
+  type PitCartVisualState,
+  type PitDriveVisualState,
+  type PitFfmpegVisualState,
+  type PitShuttleVisualState,
+} from "./PitTopBarControls";
+
+export type PitViewTab = "matches" | "pipeline";
+
+interface PitTopNavBarProps {
+  activeTab: PitViewTab;
+  onSelectTab: (tab: PitViewTab) => void;
+  teamNumber: number;
+  eventCode: string;
+  matchCount: number;
+  cartState: PitCartVisualState;
+  shuttleState: PitShuttleVisualState;
+  ffmpegState: PitFfmpegVisualState;
+  ffmpegQueuedCount: number;
+  driveState: PitDriveVisualState;
+  drivePendingCount: number;
+  onCartClick: () => void;
+  onShuttleClick: () => void;
+  onFfmpegClick: () => void;
+  onDriveClick: () => void;
+}
+
+export function PitTopNavBar({
+  activeTab,
+  onSelectTab,
+  teamNumber,
+  eventCode,
+  matchCount,
+  cartState,
+  shuttleState,
+  ffmpegState,
+  ffmpegQueuedCount,
+  driveState,
+  drivePendingCount,
+  onCartClick,
+  onShuttleClick,
+  onFfmpegClick,
+  onDriveClick,
+}: PitTopNavBarProps) {
+  const matchesRef = useRef<HTMLButtonElement>(null);
+  const pipelineRef = useRef<HTMLButtonElement>(null);
+  const [pillRect, setPillRect] = useState<{ left: number; width: number } | null>(null);
+  const prevTabRef = useRef<PitViewTab>(activeTab);
+  const shouldAnimate = prevTabRef.current !== activeTab && pillRect !== null;
+
+  const measureActivePill = useCallback(() => {
+    const activeEl =
+      activeTab === "matches" ? matchesRef.current : pipelineRef.current;
+    if (activeEl) {
+      setPillRect({ left: activeEl.offsetLeft, width: activeEl.offsetWidth });
+    }
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    measureActivePill();
+  }, [measureActivePill, matchCount]);
+
+  useEffect(() => {
+    prevTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    if (fonts?.ready) fonts.ready.then(measureActivePill);
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(measureActivePill)
+        : null;
+    if (ro && matchesRef.current) ro.observe(matchesRef.current);
+    if (ro && pipelineRef.current) ro.observe(pipelineRef.current);
+    return () => ro?.disconnect();
+  }, [measureActivePill]);
+
+  const springLeft = useSpringValue(
+    pillRect?.left ?? 4,
+    APPLE_SPRINGS.segment,
+    !shouldAnimate
+  );
+  const springWidth = useSpringValue(
+    pillRect?.width ?? 150,
+    APPLE_SPRINGS.segment,
+    !shouldAnimate
+  );
+
+  return (
+    <header className="relative z-30 flex h-[80px] w-full shrink-0 items-center justify-between border-b border-hig-sep-hairline bg-hig-topbar px-6">
+      <div className="flex items-center gap-4">
+        <div
+          className="flex h-[52px] w-[68px] shrink-0 items-center justify-center rounded-hig-control bg-hig-brand shadow-hig-control"
+          aria-label={`Team ${teamNumber}`}
+        >
+          <span className="text-[20px] font-extrabold tracking-[-0.02em] text-hig-ink-inverse hig-tabular">
+            {teamNumber}
+          </span>
+        </div>
+
+        <span className="font-mono text-[15px] font-bold tracking-[0.025em] text-hig-ink-secondary hig-tabular">
+          PIT · {eventCode}
+        </span>
+
+        <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
+
+        <nav
+          aria-label="Pit Station Views"
+          role="tablist"
+          className="relative flex h-[56px] items-center gap-1 rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1"
+        >
+          {pillRect && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1 bottom-1 left-0 rounded-hig-control bg-hig-brand shadow-hig-control"
+              style={{
+                transform: `translate3d(${springLeft.toFixed(1)}px, 0, 0)`,
+                width: `${springWidth.toFixed(1)}px`,
+              }}
+            />
+          )}
+
+          <PressableButton
+            ref={matchesRef}
+            role="tab"
+            aria-selected={activeTab === "matches"}
+            data-testid="pit-nav-matches"
+            pressedScale={0.975}
+            onClick={() => onSelectTab("matches")}
+            className={`relative z-10 flex h-12 items-center gap-2.5 rounded-hig-control pl-5 pr-[18px] text-[16px] font-semibold ${
+              activeTab === "matches"
+                ? "text-hig-ink-inverse"
+                : "text-hig-ink-secondary"
+            }`}
+          >
+            <FolderArchive className="h-5 w-5 shrink-0" />
+            <span>Matches</span>
+            <span
+              className={`inline-flex min-w-[32px] items-center justify-center rounded-full px-2 py-[3px] font-mono text-[13px] font-bold leading-none hig-tabular ${
+                activeTab === "matches"
+                  ? "bg-[#0A0B0E1F] text-hig-ink-inverse"
+                  : "bg-hig-control text-hig-ink-primary"
+              }`}
+            >
+              {matchCount}
+            </span>
+          </PressableButton>
+
+          <PressableButton
+            ref={pipelineRef}
+            role="tab"
+            aria-selected={activeTab === "pipeline"}
+            data-testid="pit-nav-pipeline"
+            pressedScale={0.975}
+            onClick={() => onSelectTab("pipeline")}
+            className={`relative z-10 flex h-12 items-center gap-2 rounded-hig-control px-[22px] text-[16px] font-semibold ${
+              activeTab === "pipeline"
+                ? "text-hig-ink-inverse"
+                : "text-hig-ink-secondary"
+            }`}
+          >
+            <Activity className="h-5 w-5 shrink-0" />
+            <span>Pipeline</span>
+          </PressableButton>
+        </nav>
+      </div>
+
+      <div className="flex items-center gap-3">
+        <PitCartLinkButton state={cartState} onClick={onCartClick} />
+        <PitShuttleButton state={shuttleState} onClick={onShuttleClick} />
+        <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
+        <PitFfmpegButton
+          state={ffmpegState}
+          queuedCount={ffmpegQueuedCount}
+          onClick={onFfmpegClick}
+        />
+        <PitDriveSyncButton
+          state={driveState}
+          pendingCount={drivePendingCount}
+          onClick={onDriveClick}
+        />
+      </div>
+    </header>
+  );
+}

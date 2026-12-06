@@ -1,1 +1,217 @@
 @import "tailwindcss";
+
+:root {
+  /* Extracted directly from design/cart-screen.pen ($hig-* tokens) */
+  --hig-bg-canvas: #0a0b0e;
+  --hig-bg-topbar: #111318;
+  --hig-bg-surface: #16181f;
+  --hig-bg-surface-raised: #1f222b;
+  --hig-bg-control: #282c37;
+  --hig-bg-inset: #0e1015;
+  --hig-bg-scrim: rgba(10, 11, 14, 0.78);
+
+  --hig-sep-hairline: #ffffff14;
+  --hig-sep-subtle: #ffffff1f;
+  --hig-sep-strong: #ffffff38;
+
+  --hig-ink-primary: #f5f6f8;
+  --hig-ink-secondary: #a6adba;
+  --hig-ink-tertiary: #788090;
+  --hig-ink-disabled: #586070;
+  --hig-ink-inverse: #0a0b0e;
+
+  --hig-brand: #f5f6f8;
+  --hig-brand-surface: #ffffff1a;
+
+  --hig-active: #38bdf8;
+  --hig-active-surface: #0d243a;
+  --hig-active-surface-hi: #123250;
+  --hig-active-border: #38bdf870;
+  --hig-active-text: #93dcfd;
+
+  --hig-ok: #30d158;
+  --hig-ok-deep: #24b348;
+  --hig-ok-surface: #0e2918;
+  --hig-ok-border: #30d15870;
+  --hig-ok-text: #7ce89a;
+  --hig-ok-ink: #051a0b;
+
+  --hig-warn: #ff9f0a;
+  --hig-warn-surface: #2e1e08;
+  --hig-warn-border: #ff9f0a75;
+  --hig-warn-text: #ffd17a;
+
+  --hig-err: #ff453a;
+  --hig-err-surface: #301114;
+  --hig-err-border: #ff453a75;
+  --hig-err-text: #ff9e98;
+
+  --hig-font-ui: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --hig-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --hig-r-card: 24px;
+  --hig-r-well: 16px;
+  --hig-r-tile: 12px;
+  --hig-r-control: 12px;
+  --hig-r-badge: 10px;
+  --hig-r-sm: 8px;
+  --hig-r-pill: 999px;
+
+  --hig-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.22), 0 12px 28px rgba(0, 0, 0, 0.25);
+  --hig-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.22), 0 4px 10px rgba(0, 0, 0, 0.16);
+  --hig-shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.45), 0 24px 56px rgba(0, 0, 0, 0.45);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@theme inline {
+  --color-hig-canvas: var(--hig-bg-canvas);
+  --color-hig-topbar: var(--hig-bg-topbar);
+  --color-hig-surface: var(--hig-bg-surface);
+  --color-hig-surface-raised: var(--hig-bg-surface-raised);
+  --color-hig-control: var(--hig-bg-control);
+  --color-hig-inset: var(--hig-bg-inset);
+  --color-hig-scrim: var(--hig-bg-scrim);
+
+  --color-hig-sep-hairline: var(--hig-sep-hairline);
+  --color-hig-sep-subtle: var(--hig-sep-subtle);
+  --color-hig-sep-strong: var(--hig-sep-strong);
+
+  --color-hig-ink-primary: var(--hig-ink-primary);
+  --color-hig-ink-secondary: var(--hig-ink-secondary);
+  --color-hig-ink-tertiary: var(--hig-ink-tertiary);
+  --color-hig-ink-disabled: var(--hig-ink-disabled);
+  --color-hig-ink-inverse: var(--hig-ink-inverse);
+
+  --color-hig-brand: var(--hig-brand);
+  --color-hig-brand-surface: var(--hig-brand-surface);
+
+  --color-hig-active: var(--hig-active);
+  --color-hig-active-surface: var(--hig-active-surface);
+  --color-hig-active-surface-hi: var(--hig-active-surface-hi);
+  --color-hig-active-border: var(--hig-active-border);
+  --color-hig-active-text: var(--hig-active-text);
+
+  --color-hig-ok: var(--hig-ok);
+  --color-hig-ok-deep: var(--hig-ok-deep);
+  --color-hig-ok-surface: var(--hig-ok-surface);
+  --color-hig-ok-border: var(--hig-ok-border);
+  --color-hig-ok-text: var(--hig-ok-text);
+  --color-hig-ok-ink: var(--hig-ok-ink);
+
+  --color-hig-warn: var(--hig-warn);
+  --color-hig-warn-surface: var(--hig-warn-surface);
+  --color-hig-warn-border: var(--hig-warn-border);
+  --color-hig-warn-text: var(--hig-warn-text);
+
+  --color-hig-err: var(--hig-err);
+  --color-hig-err-surface: var(--hig-err-surface);
+  --color-hig-err-border: var(--hig-err-border);
+  --color-hig-err-text: var(--hig-err-text);
+
+  --font-sans: var(--hig-font-ui);
+  --font-mono: var(--hig-font-mono);
+
+  --radius-hig-card: var(--hig-r-card);
+  --radius-hig-well: var(--hig-r-well);
+  --radius-hig-tile: var(--hig-r-tile);
+  --radius-hig-control: var(--hig-r-control);
+  --radius-hig-badge: var(--hig-r-badge);
+  --radius-hig-sm: var(--hig-r-sm);
+  --radius-hig-pill: var(--hig-r-pill);
+
+  --shadow-hig-card: var(--hig-shadow-card);
+  --shadow-hig-control: var(--hig-shadow-control);
+  --shadow-hig-overlay: var(--hig-shadow-overlay);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--hig-font-ui);
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    background-color: var(--hig-bg-canvas);
+    color: var(--hig-ink-primary);
+  }
+}
+
+.hig-verdict-ok {
+  background: linear-gradient(180deg, var(--hig-ok) 0%, var(--hig-ok-deep) 100%);
+  color: var(--hig-ok-ink);
+  box-shadow: var(--hig-shadow-control);
+}
+
+.hig-verdict-active {
+  background: linear-gradient(180deg, var(--hig-active-surface-hi) 0%, var(--hig-active-surface) 100%);
+  border: 1px solid var(--hig-active-border);
+}
+
+.hig-verdict-warn {
+  background: linear-gradient(180deg, rgba(255, 159, 10, 0.24) 0%, var(--hig-warn-surface) 100%);
+  border: 1px solid var(--hig-warn-border);
+}
+
+.hig-verdict-err {
+  background: linear-gradient(180deg, rgba(255, 69, 58, 0.24) 0%, var(--hig-err-surface) 100%);
+  border: 1px solid var(--hig-err-border);
+}
+
+.hig-tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.hig-pressable {
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 140ms var(--ease-out);
+  will-change: transform;
+}
+
+.hig-pressable:focus-visible {
+  outline: 2px solid var(--hig-active);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hig-hover-surface:hover:not(:disabled) {
+    background-color: var(--hig-bg-control);
+    border-color: var(--hig-sep-strong);
+  }
+
+  .hig-hover-row:hover {
+    background-color: rgba(255, 255, 255, 0.04);
+  }
+}
+
+.hig-popover-top-right {
+  transform-origin: top right;
+  transition: transform 200ms var(--ease-out), opacity 160ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.94) translateY(-6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hig-pressable,
+  .hig-popover-top-right {
+    transition-duration: 120ms !important;
+    transition-property: opacity !important;
+    transform: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --hig-sep-hairline: #ffffff38;
+    --hig-sep-subtle: #ffffff52;
+    --hig-sep-strong: #ffffff80;
+    --hig-ink-tertiary: #a6adba;
+  }
+}
