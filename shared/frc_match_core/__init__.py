@@ -35,6 +35,7 @@ from .storage import (
     validate_event_code,
 )
 from .updater import (
+    RELEASE_SIGNING_PUBLIC_KEY_B64,
     NodeVersionResponse,
     UpdateOfferPayload,
     UpdateWorkflowState,
@@ -45,10 +46,15 @@ from .updater import (
     normalize_version,
     parse_semver,
     read_local_github_token,
+    release_signing_message,
+    require_valid_release_signature,
+    sign_release_digest,
+    verify_release_signature,
 )
 from .volumes import eject_volume, list_candidate_volume_roots
 
 __all__ = [
+    "RELEASE_SIGNING_PUBLIC_KEY_B64",
     "BundleFileEntry",
     "BundleStore",
     "DEFAULT_TEAM_NUMBER",
@@ -89,9 +95,13 @@ __all__ = [
     "parse_video_match_label",
     "parse_wpilog_filename",
     "read_local_github_token",
+    "release_signing_message",
+    "require_valid_release_signature",
     "safe_join",
     "safe_path_segment",
     "save_yaml_dict",
+    "sign_release_digest",
     "tail_log_file",
     "validate_event_code",
+    "verify_release_signature",
 ]

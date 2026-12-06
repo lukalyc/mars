@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from frc_match_core.config import DEFAULT_TEAM_NUMBER, load_yaml_dict, save_yaml_dict
 from pydantic import BaseModel, Field
@@ -20,6 +21,12 @@ class PitConfig(BaseModel):
     dashboard_port: int = 8090
 
     cart_hub_url: str | None = None
+    # Optional Cart host/IP allowlist (e.g. ["10.1.18.250"]). When set, rogue mDNS carts are ignored.
+    allowed_cart_hosts: list[str] = Field(default_factory=list)
+    # Optional shared secret pairing this Pit Station with its Cart Hub (verified on /api/health).
+    pairing_token: str = ""
+    # Optional Ed25519 public key override (base64 raw 32 bytes) for isolated tests.
+    release_signing_public_key: str | None = None
     enable_mdns: bool = True
     poll_interval_seconds: float = 2.0
 
@@ -59,6 +66,12 @@ class PitConfig(BaseModel):
     @property
     def ledger_db_path(self) -> Path:
         return Path(self.data_dir) / "pit_state.db"
+
+    def to_public_dict(self) -> dict[str, Any]:
+        payload = self.model_dump()
+        payload.pop("pairing_token", None)
+        payload.pop("release_signing_public_key", None)
+        return payload
 
 
 def load_pit_config(path: Path | None = None) -> PitConfig:

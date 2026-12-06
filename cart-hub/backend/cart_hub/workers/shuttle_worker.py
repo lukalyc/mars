@@ -14,6 +14,7 @@ from frc_match_core import (
     eject_volume,
     list_candidate_volume_roots,
 )
+from frc_match_core.storage import UnsafePathError, safe_join
 
 from ..state import CartRuntimeState
 
@@ -81,8 +82,12 @@ class ShuttleMirrorWorker:
                     already = await self.state.ledger.is_synced(
                         manifest.bundle_id, entry.relative_path, "shuttle_ssd", entry.sha256
                     )
-                    src_file = src_dir / entry.relative_path
-                    dest_file = dest_dir / entry.relative_path
+                    try:
+                        src_file = safe_join(src_dir, entry.relative_path)
+                        dest_file = safe_join(dest_dir, entry.relative_path)
+                    except UnsafePathError as exc:
+                        logger.warning("Skipping unsafe shuttle path in %s: %s", manifest.bundle_id, exc)
+                        continue
                     if already and dest_file.is_file() and dest_file.stat().st_size == entry.size_bytes:
                         continue
                     if not src_file.is_file():

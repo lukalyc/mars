@@ -70,6 +70,9 @@ class CartDiscoveryWatcher:
             if ip.startswith("127.") or ip.startswith("169.254."):
                 continue
             url = f"http://{ip}:{info.port}"
+            if not self.sync_engine.is_cart_url_allowed(url):
+                logger.info("Ignoring untrusted mDNS Cart Hub announcement at %s", url)
+                continue
             if url not in candidate_urls:
                 candidate_urls.append(url)
                 self._discovered_urls.add(url)

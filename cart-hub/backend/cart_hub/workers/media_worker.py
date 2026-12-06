@@ -464,7 +464,8 @@ class MediaIngestWorker:
         self._was_connected = False
 
     def _build_target_filename(self, event_code: str, match_label: str, original_name: str) -> str:
-        ext = Path(original_name).suffix.lower() or ".mp4"
+        raw_ext = Path(original_name).suffix.lower()
+        ext = raw_ext if raw_ext in VIDEO_EXTENSIONS else ".mp4"
         stamp = utc_now().strftime("%Y%m%d_%H%M%S")
         clean_match = match_label if match_label not in ("READY", "PENDING") else "UNMATCHED"
         return f"field_{event_code}_{clean_match}_{stamp}{ext}"
