@@ -14,6 +14,8 @@ Non-browser clients (Pit PC sync, DS pusher, debrief tablets) send no ``Origin``
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import json
 from collections.abc import Iterable
@@ -25,6 +27,27 @@ if TYPE_CHECKING:  # starlette ships with the FastAPI apps; frc_match_core itsel
 
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+PAIRING_TOKEN_HEADER = "X-Team118-Pair-Token"
+_PAIRING_PROOF_CONTEXT = b"team118-cart-identity-v1"
+
+
+def compute_cart_identity_proof(pairing_token: str) -> str:
+    """Derive a non-secret Cart identity proof from a shared Pit/Cart pairing token."""
+    cleaned = (pairing_token or "").strip()
+    if not cleaned:
+        return ""
+    return hmac.new(cleaned.encode("utf-8"), _PAIRING_PROOF_CONTEXT, hashlib.sha256).hexdigest()
+
+
+def verify_pairing_token(provided: str | None, expected: str) -> bool:
+    """Constant-time check for a Pit/Cart pairing token (passes when pairing is not configured)."""
+    cleaned_expected = (expected or "").strip()
+    if not cleaned_expected:
+        return True
+    cleaned_provided = (provided or "").strip()
+    if not cleaned_provided:
+        return False
+    return hmac.compare_digest(cleaned_provided, cleaned_expected)
 
 
 def split_host(hostport: str) -> str:
@@ -49,7 +72,12 @@ def is_loopback_host(host: str) -> bool:
     if host in LOOPBACK_NAMES:
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        addr = ipaddress.ip_address(host)
+        if addr.is_loopback:
+            return True
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped.is_loopback
+        return False
     except ValueError:
         return False
 
@@ -79,7 +107,19 @@ def is_loopback_client(client_host: str | None, extra_ips: Iterable[str] = ()) -
     """True if the TCP peer is this machine (the kiosk) or an explicitly allowed control IP."""
     if not client_host:
         return False
-    return is_loopback_host(client_host.lower()) or client_host in set(extra_ips)
+    normalized_client = client_host.strip().lower()
+    if is_loopback_host(normalized_client):
+        return True
+    allowed = {ip.strip().lower() for ip in extra_ips if ip.strip()}
+    if normalized_client in allowed:
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized_client)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped) in allowed
+    except ValueError:
+        pass
+    return False
 
 
 class RequestGuardMiddleware:

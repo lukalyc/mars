@@ -17,6 +17,16 @@ _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
 # FRC event codes are short alphanumerics (e.g. TXHOU, TXHOU1); the store also uses UNMATCHED.
 _EVENT_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,24}$")
 _FORBIDDEN_SEGMENT_CHARS = set('/\\:*?"<>|\x00')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 class UnsafePathError(ValueError):
@@ -31,15 +41,20 @@ def validate_event_code(code: str) -> str:
 
 
 def safe_path_segment(name: str) -> str:
-    """Validate a single untrusted path component (no separators, drive letters or dot-segments)."""
+    """Validate a single untrusted path component (no separators, drive letters, dot-segments,
+    trailing spaces/dots, or Windows reserved device names)."""
     if (
         not isinstance(name, str)
         or not name.strip()
+        or name != name.rstrip(" .")
         or name in (".", "..")
         or any(ch in _FORBIDDEN_SEGMENT_CHARS for ch in name)
         or any(ord(ch) < 32 for ch in name)
     ):
         raise UnsafePathError(f"Unsafe path component: {name!r}")
+    stem = name.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise UnsafePathError(f"Reserved Windows device name not allowed: {name!r}")
     return name
 
 

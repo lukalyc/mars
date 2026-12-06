@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from frc_match_core import (
@@ -21,6 +23,12 @@ from frc_match_core import (
     launch_detached_deploy,
     normalize_version,
     read_local_github_token,
+    require_valid_release_signature,
+)
+from frc_match_core.http_security import (
+    PAIRING_TOKEN_HEADER,
+    compute_cart_identity_proof,
+    split_host,
 )
 from frc_match_core.models import utc_now
 from pydantic import BaseModel
@@ -43,6 +51,7 @@ class ReleaseMetadata(BaseModel):
     asset_download_url: str = ""
     asset_size_mb: float | None = None
     sha256: str = ""
+    signature: str = ""
 
 
 class PitUpdateSnapshot(BaseModel):
@@ -216,9 +225,16 @@ class PitUpdateManager:
                                 (a for a in assets if str(a.get("name", "")).endswith(".sha256")),
                                 None,
                             )
+                            sig_asset = next(
+                                (a for a in assets if str(a.get("name", "")).endswith(".sig")),
+                                None,
+                            )
                             sha_val = ""
                             if sha_asset and sha_asset.get("id"):
-                                sha_val = await self._fetch_sha_asset(client, int(sha_asset["id"]), token)
+                                sha_val = await self._fetch_text_asset(client, int(sha_asset["id"]), token, first_token=True)
+                            sig_val = ""
+                            if sig_asset and sig_asset.get("id"):
+                                sig_val = await self._fetch_text_asset(client, int(sig_asset["id"]), token, first_token=True)
                             return ReleaseMetadata(
                                 version=normalize_version(tag),
                                 tag=tag,
@@ -236,7 +252,8 @@ class PitUpdateManager:
                                     if zip_asset and zip_asset.get("size")
                                     else None
                                 ),
-                                sha256=sha_val,
+                                sha256=sha_val.lower(),
+                                signature=sig_val,
                             )
                 except Exception as exc:
                     logger.debug("GitHub Releases API check failed, trying Pages fallback: %s", exc)
@@ -259,13 +276,16 @@ class PitUpdateManager:
                                 release_notes=str(info.get("notes") or ""),
                                 asset_name=str(info.get("asset_name") or ""),
                                 asset_size_mb=info.get("asset_size_mb"),
-                                sha256=str(info.get("sha256") or ""),
+                                sha256=str(info.get("sha256") or "").lower(),
+                                signature=str(info.get("signature") or "").strip(),
                             )
                 except Exception as exc:
                     logger.debug("GitHub Pages release-info check failed: %s", exc)
         return None
 
-    async def _fetch_sha_asset(self, client: httpx.AsyncClient, asset_id: int, token: str) -> str:
+    async def _fetch_text_asset(
+        self, client: httpx.AsyncClient, asset_id: int, token: str, *, first_token: bool = False
+    ) -> str:
         url = f"https://api.github.com/repos/{self.config.update_repo}/releases/assets/{asset_id}"
         resp = await client.get(
             url,
@@ -276,13 +296,16 @@ class PitUpdateManager:
             },
             follow_redirects=False,
         )
+        text = ""
         if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
             dl = await client.get(resp.headers["location"], follow_redirects=True)
-            if dl.status_code == 200 and dl.text.strip():
-                return dl.text.strip().split()[0].lower()
-        elif resp.status_code == 200 and resp.text.strip():
-            return resp.text.strip().split()[0].lower()
-        return ""
+            if dl.status_code == 200:
+                text = dl.text.strip()
+        elif resp.status_code == 200:
+            text = resp.text.strip()
+        if not text:
+            return ""
+        return text.split()[0] if first_token else text
 
     async def check_for_updates(self) -> PitUpdateSnapshot:
         """Query GitHub for the latest official release and refresh Pit/Cart availability."""
@@ -365,7 +388,18 @@ class PitUpdateManager:
                         None,
                     )
                     if sha_asset and sha_asset.get("id"):
-                        expected_sha = await self._fetch_sha_asset(client, int(sha_asset["id"]), token)
+                        expected_sha = (
+                            await self._fetch_text_asset(client, int(sha_asset["id"]), token, first_token=True)
+                        ).lower()
+                if not rel.signature:
+                    sig_asset = next(
+                        (a for a in assets if str(a.get("name", "")).endswith(".sig")),
+                        None,
+                    )
+                    if sig_asset and sig_asset.get("id"):
+                        rel.signature = await self._fetch_text_asset(
+                            client, int(sig_asset["id"]), token, first_token=True
+                        )
 
             if asset_id is not None and token:
                 # Private repo download: get pre-signed S3 redirect without forwarding Authorization
@@ -398,7 +432,7 @@ class PitUpdateManager:
             else:
                 raise RuntimeError(
                     "GitHub token is required to download releases from this private repository. "
-                    "Re-run install.ps1 or run 'gh auth login' on the Pit PC."
+                    "Re-run install.ps1 or place a read-only token in C:\\ProgramData\\Team118\\github-token.txt."
                 )
 
             async with client.stream("GET", final_url, follow_redirects=True) as stream:
@@ -414,6 +448,29 @@ class PitUpdateManager:
                 )
             return dest_zip, actual_sha
 
+    def _cart_auth_headers(self) -> dict[str, str]:
+        token = self.config.pairing_token.strip()
+        return {PAIRING_TOKEN_HEADER: token} if token else {}
+
+    async def _verify_cart_trust(self, base_url: str, client: httpx.AsyncClient) -> None:
+        base = base_url.rstrip("/")
+        allowed = {split_host(h) for h in self.config.allowed_cart_hosts if h.strip()}
+        if allowed:
+            if self.config.cart_hub_url:
+                allowed.add(split_host(urlsplit(self.config.cart_hub_url).netloc))
+            host = split_host(urlsplit(base).netloc)
+            if not host or host not in allowed:
+                raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
+        token = self.config.pairing_token.strip()
+        if not token:
+            return
+        expected_proof = compute_cart_identity_proof(token)
+        resp = await client.get(f"{base}/api/health", headers=self._cart_auth_headers())
+        resp.raise_for_status()
+        actual_proof = str(resp.json().get("pairing_proof") or "")
+        if not actual_proof or not hmac.compare_digest(actual_proof, expected_proof):
+            raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+
     async def sync_with_cart(
         self,
         cart_url: str,
@@ -425,7 +482,9 @@ class PitUpdateManager:
         own_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0))
         try:
-            resp = await client.get(f"{base}/api/version", params={"role": "pit"})
+            await self._verify_cart_trust(base, client)
+            auth_headers = self._cart_auth_headers()
+            resp = await client.get(f"{base}/api/version", params={"role": "pit"}, headers=auth_headers)
             if resp.status_code != 200:
                 return
             info = NodeVersionResponse.model_validate(resp.json())
@@ -449,6 +508,7 @@ class PitUpdateManager:
                     nresp = await client.post(
                         f"{base}/api/update/notify",
                         json=offer.model_dump(mode="json"),
+                        headers=auth_headers,
                     )
                     if nresp.status_code == 200:
                         self._last_notified_cart_key = notify_key
@@ -498,6 +558,12 @@ class PitUpdateManager:
             try:
                 downloader = self._package_downloader or self._default_download_package
                 zip_path, sha256 = await downloader(rel)
+                require_valid_release_signature(
+                    rel.version,
+                    sha256,
+                    rel.signature,
+                    public_key_b64=self.config.release_signing_public_key,
+                )
 
                 self.state = "transferring"
                 self.cart_update_state = "transferring"
@@ -507,11 +573,13 @@ class PitUpdateManager:
                 own_client = http_client is None
                 client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=180.0))
                 try:
+                    await self._verify_cart_trust(target_url, client)
                     payload_bytes = zip_path.read_bytes()
                     resp = await client.post(
                         f"{target_url}/api/update/apply",
-                        data={"version": rel.version, "sha256": sha256},
+                        data={"version": rel.version, "sha256": sha256, "signature": rel.signature},
                         files={"package": (zip_path.name, payload_bytes, "application/zip")},
+                        headers=self._cart_auth_headers(),
                     )
                     if resp.status_code == 409:
                         # Cart only installs updates confirmed on its own touchscreen (issue #2).
@@ -567,6 +635,12 @@ class PitUpdateManager:
             try:
                 downloader = self._package_downloader or self._default_download_package
                 zip_path, sha256 = await downloader(rel)
+                require_valid_release_signature(
+                    rel.version,
+                    sha256,
+                    rel.signature,
+                    public_key_b64=self.config.release_signing_public_key,
+                )
 
                 self.state = "installing"
                 self.detail = f"Installing v{rel.version} & restarting Pit Station…"

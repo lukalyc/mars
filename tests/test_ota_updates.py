@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import zipfile
 from pathlib import Path
@@ -12,14 +13,29 @@ import pytest
 from cart_hub.app import CartHubController
 from cart_hub.app import create_app as create_cart_app
 from cart_hub.config import CartConfig
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from frc_match_core import (
     compute_file_sha256,
     get_installed_version,
     is_newer_version,
+    sign_release_digest,
+    verify_release_signature,
 )
 from pit_agent.app import PitAgentController
 from pit_agent.config import PitConfig
 from pit_agent.updater import ReleaseMetadata
+
+
+def _make_test_keypair() -> tuple[str, str]:
+    priv = Ed25519PrivateKey.generate()
+    priv_b64 = base64.b64encode(
+        priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    ).decode("ascii")
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii")
+    return priv_b64, pub_b64
 
 
 def _make_fake_release_zip(dest: Path, version: str) -> tuple[Path, str]:
@@ -65,6 +81,9 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
     fake_zip, fake_sha = _make_fake_release_zip(
         tmp_path / "downloads" / "team118-pit-advantagescope-1.1.0.zip", "1.1.0"
     )
+    priv_b64, pub_b64 = _make_test_keypair()
+    fake_sig = sign_release_digest("1.1.0", fake_sha, priv_b64)
+    assert verify_release_signature("1.1.0", fake_sha, fake_sig, public_key_b64=pub_b64)
 
     cart_deploys: list[dict[str, Any]] = []
     pit_deploys: list[dict[str, Any]] = []
@@ -86,6 +105,7 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
             asset_name=fake_zip.name,
             asset_size_mb=40.5,
             sha256=fake_sha,
+            signature=fake_sig,
         )
 
     async def fake_download(_rel: ReleaseMetadata) -> tuple[Path, str]:
@@ -100,6 +120,7 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
         enable_adb_adapter=False,
         enable_ifuse_adapter=False,
         enable_mass_storage_adapter=False,
+        release_signing_public_key=pub_b64,
     )
     cart_ctrl = CartHubController(cart_cfg, deploy_executor=fake_cart_deploy)
     await cart_ctrl.initialize()
@@ -114,6 +135,7 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
         rclone_enabled=False,
         scan_system_drives=False,
         update_check_enabled=True,
+        release_signing_public_key=pub_b64,
     )
     pit_ctrl = PitAgentController(
         pit_cfg,
@@ -175,6 +197,8 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
     fake_zip, fake_sha = _make_fake_release_zip(
         tmp_path / "downloads" / "team118-pit-advantagescope-1.1.0.zip", "1.1.0"
     )
+    priv_b64, pub_b64 = _make_test_keypair()
+    fake_sig = sign_release_digest("1.1.0", fake_sha, priv_b64)
     cart_deploys: list[dict[str, Any]] = []
 
     def fake_cart_deploy(**kwargs: Any) -> Path:
@@ -187,6 +211,7 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
             tag="v1.1.0",
             asset_name=fake_zip.name,
             sha256=fake_sha,
+            signature=fake_sig,
         )
 
     async def fake_download(_rel: ReleaseMetadata) -> tuple[Path, str]:
@@ -201,6 +226,7 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
         enable_adb_adapter=False,
         enable_ifuse_adapter=False,
         enable_mass_storage_adapter=False,
+        release_signing_public_key=pub_b64,
     )
     cart_ctrl = CartHubController(cart_cfg, deploy_executor=fake_cart_deploy)
     await cart_ctrl.initialize()
@@ -214,6 +240,7 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
         ffmpeg_enabled=False,
         rclone_enabled=False,
         scan_system_drives=False,
+        release_signing_public_key=pub_b64,
     )
     pit_ctrl = PitAgentController(
         pit_cfg,
@@ -227,9 +254,22 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
     async with httpx.AsyncClient(transport=transport, base_url="http://cart-hub") as api:
         package = {"package": (fake_zip.name, fake_zip.read_bytes(), "application/zip")}
 
-        # Unconfirmed install is refused even with the right SHA-256 (issue #2 C1)
-        unconfirmed = await api.post("/api/update/apply", data={"version": "1.1.0", "sha256": fake_sha}, files=package)
+        # Unconfirmed install is refused even with valid SHA-256 + Ed25519 signature (issue #2 C1)
+        unconfirmed = await api.post(
+            "/api/update/apply",
+            data={"version": "1.1.0", "sha256": fake_sha, "signature": fake_sig},
+            files=package,
+        )
         assert unconfirmed.status_code == 409
+        # Missing or forged Ed25519 signature is refused with 400
+        no_sig = await api.post("/api/update/apply", data={"version": "1.1.0", "sha256": fake_sha}, files=package)
+        assert no_sig.status_code == 400
+        bad_sig = await api.post(
+            "/api/update/apply",
+            data={"version": "1.1.0", "sha256": fake_sha, "signature": base64.b64encode(b"\x00" * 64).decode()},
+            files=package,
+        )
+        assert bad_sig.status_code == 400
         # A missing SHA-256 is refused outright
         no_sha = await api.post("/api/update/apply", data={"version": "1.1.0"}, files=package)
         assert no_sha.status_code == 400
@@ -239,8 +279,13 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
         await pit_ctrl.sync_engine.sync_from_cart_http("http://cart-hub", http_client=api)
         assert (await api.post("/api/update/request")).status_code == 200
 
-        # Bad SHA-256 must be rejected with 400 and never invoke deploy_executor
-        bad_resp = await api.post("/api/update/apply", data={"version": "1.1.0", "sha256": "0" * 64}, files=package)
+        # Bad SHA-256 (even if signed for the wrong hash) must be rejected with 400
+        bad_sha_sig = sign_release_digest("1.1.0", "0" * 64, priv_b64)
+        bad_resp = await api.post(
+            "/api/update/apply",
+            data={"version": "1.1.0", "sha256": "0" * 64, "signature": bad_sha_sig},
+            files=package,
+        )
         assert bad_resp.status_code == 400
         assert len(cart_deploys) == 0
 

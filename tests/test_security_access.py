@@ -11,7 +11,13 @@ import pytest
 from cart_hub.app import create_app as create_cart_app
 from cart_hub.config import CartConfig
 from frc_match_core import updater as updater_mod
-from frc_match_core.http_security import host_header_allowed, origin_allowed
+from frc_match_core.http_security import (
+    PAIRING_TOKEN_HEADER,
+    host_header_allowed,
+    is_loopback_host,
+    origin_allowed,
+)
+from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.config import PitConfig
 
@@ -44,10 +50,19 @@ async def test_cart_control_actions_are_touchscreen_only(tmp_path: Path) -> None
             ("PUT", "/api/config", {"roborio_host": "10.1.18.66"}),
             ("POST", "/api/shuttle/eject", None),
             ("POST", "/api/update/request", None),
+            ("GET", "/api/config", None),
+            ("GET", "/api/diagnostics", None),
             ("GET", "/api/diagnostics/bundle", None),
+            ("GET", "/api/robot/logs", None),
+            ("GET", "/api/media/clips", None),
         ]:
             resp = await remote.request(method, path, json=body)
             assert resp.status_code == 403, (path, resp.status_code)
+        media_up = await remote.post(
+            "/api/media/upload",
+            files={"file": ("clip.mp4", b"fake", "video/mp4")},
+        )
+        assert media_up.status_code == 403
         # Driver Station page and Pit sync stay available over the network
         assert (await remote.get("/api/bundles", params={"role": "ds"})).status_code == 200
         assert (await remote.get("/api/version", params={"role": "pit"})).status_code == 200
@@ -90,7 +105,7 @@ async def test_cart_never_installs_unconfirmed_or_unhashed_packages(tmp_path: Pa
     pkg = {"package": ("../../evil'; calc;'.zip", b"PK\x05\x06" + b"\x00" * 18, "application/zip")}
     async with _client(app, peer="10.1.18.66") as attacker:
         resp = await attacker.post("/api/update/apply", data={"version": "9.9.9", "sha256": "a" * 64}, files=pkg)
-        assert resp.status_code == 409
+        assert resp.status_code == 400  # rejected for missing Ed25519 signature
         resp = await attacker.post("/api/update/apply", data={"version": "../../x", "sha256": "a" * 64}, files=pkg)
         assert resp.status_code == 400
     assert not (ctrl.config.data_root_dir / "updates").exists()
@@ -136,6 +151,10 @@ def test_host_and_origin_rules() -> None:
     assert origin_allowed("http://10.1.18.250:8080", "10.1.18.250:8080")
     assert not origin_allowed("null", "10.1.18.250:8080")
     assert not origin_allowed("http://10.1.18.250:8081", "10.1.18.250:8080")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("::1")
+    assert is_loopback_host("::ffff:127.0.0.1")
+    assert not is_loopback_host("::ffff:10.1.18.50")
 
 
 def test_ota_runner_escapes_quotes_in_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,8 +179,31 @@ def test_ota_runner_escapes_quotes_in_paths(tmp_path: Path, monkeypatch: pytest.
 
 @pytest.mark.asyncio
 async def test_cart_update_only_accepted_from_the_confirmed_pit(tmp_path: Path) -> None:
-    """Another LAN host can't deliver the package after the operator confirms the Pit's offer."""
-    app = _cart_app(tmp_path)
+    """Another LAN host can't cancel confirmation or deliver the package after the operator confirms."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.generate()
+    priv_b64 = base64.b64encode(
+        priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    ).decode("ascii")
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii")
+
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        enable_mdns=False,
+        scan_system_drives=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        enable_mass_storage_adapter=False,
+        release_signing_public_key=pub_b64,
+    )
+    app = create_cart_app(cfg, start_workers=False)
     ctrl = app.state.controller
     await ctrl.initialize()
     offer = {"latest_version": "9.9.9"}
@@ -169,8 +211,98 @@ async def test_cart_update_only_accepted_from_the_confirmed_pit(tmp_path: Path) 
         assert (await pit.post("/api/update/notify", json=offer)).status_code == 200
         assert (await kiosk.post("/api/update/request")).status_code == 200
     assert ctrl.state.update_confirmed_ip == "10.1.18.20"
-    pkg = {"package": ("x.zip", b"PK\x05\x06" + b"\x00" * 18, "application/zip")}
+    pkg_bytes = b"PK\x05\x06" + b"\x00" * 18
+    pkg = {"package": ("x.zip", pkg_bytes, "application/zip")}
+    sig = updater_mod.sign_release_digest("9.9.9", "a" * 64, priv_b64)
     async with _client(app, peer="10.1.18.66") as attacker:
-        resp = await attacker.post("/api/update/apply", data={"version": "9.9.9", "sha256": "a" * 64}, files=pkg)
+        # Attacker cannot cancel the confirmed request via /api/update/notify with an old version
+        cancel = await attacker.post("/api/update/notify", json={"latest_version": "0.0.1"})
+        assert cancel.status_code == 409
+        # Even with a valid signature, a non-confirmed IP is rejected with 409
+        resp = await attacker.post(
+            "/api/update/apply",
+            data={"version": "9.9.9", "sha256": "a" * 64, "signature": sig},
+            files=pkg,
+        )
         assert resp.status_code == 409
     assert ctrl.state.update_state == "requested"
+
+
+@pytest.mark.asyncio
+async def test_pit_cart_pairing_token_and_allowed_hosts(tmp_path: Path) -> None:
+    """When pairing_token and allowed_cart_hosts are configured, Pit rejects rogue Carts and Cart rejects unpaired Pits."""
+    cart_cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        enable_mdns=False,
+        scan_system_drives=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        enable_mass_storage_adapter=False,
+        pairing_token="team118-super-secret-pair",
+    )
+    cart_app = create_cart_app(cart_cfg, start_workers=False)
+    await cart_app.state.controller.initialize()
+
+    # Unpaired Pit cannot access pit-role endpoints on Cart
+    async with _client(cart_app, peer="10.1.18.240") as unpaired:
+        assert (await unpaired.get("/api/bundles", params={"role": "pit"})).status_code == 403
+        assert (await unpaired.post("/api/update/notify", json={"latest_version": "9.9.9"})).status_code == 403
+    # Paired Pit with matching token succeeds
+    async with _client(cart_app, peer="10.1.18.240") as paired:
+        ok = await paired.get(
+            "/api/bundles",
+            params={"role": "pit"},
+            headers={PAIRING_TOKEN_HEADER: "team118-super-secret-pair"},
+        )
+        assert ok.status_code == 200
+
+    # Pit with allowed_cart_hosts refuses rogue hosts and Pit with wrong pairing_token refuses mismatched Cart
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+        allowed_cart_hosts=["10.1.18.250"],
+        pairing_token="wrong-secret",
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+    assert not pit_ctrl.sync_engine.is_cart_url_allowed("http://10.1.18.66:8080")
+    assert pit_ctrl.sync_engine.is_cart_url_allowed("http://10.1.18.250:8080")
+
+    async with _client(cart_app, peer="10.1.18.240", base_url="http://10.1.18.250:8080") as api:
+        with pytest.raises(PermissionError, match="pairing verification"):
+            await pit_ctrl.sync_engine.sync_from_cart_http("http://10.1.18.250:8080", http_client=api)
+
+    # Matching pairing token succeeds cleanly
+    pit_ctrl.config.pairing_token = "team118-super-secret-pair"
+    async with _client(cart_app, peer="10.1.18.240", base_url="http://10.1.18.250:8080") as api:
+        pulled = await pit_ctrl.sync_engine.sync_from_cart_http("http://10.1.18.250:8080", http_client=api)
+        assert pulled == 0
+
+
+def test_read_local_github_token_does_not_call_gh_cli_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Background services must not fall back to `gh auth token` unless explicitly opted in (issue #2 Low #6)."""
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(updater_mod.platform, "system", lambda: "Linux")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        calls.append(cmd)
+
+        class _R:
+            returncode = 0
+            stdout = "gho_should_not_be_used\n"
+
+        return _R()
+
+    monkeypatch.setattr(updater_mod.subprocess, "run", fake_run)
+    assert updater_mod.read_local_github_token(tmp_path / "missing.txt") == ""
+    assert calls == []
+    assert updater_mod.read_local_github_token(tmp_path / "missing.txt", allow_gh_cli=True) == "gho_should_not_be_used"
+    assert calls == [["gh", "auth", "token"]]

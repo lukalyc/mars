@@ -33,7 +33,10 @@ def test_safe_join_allows_nested_bundle_files(tmp_path: Path) -> None:
     assert safe_join(tmp_path, "robot\\FRC_2026.wpilog") == tmp_path / "robot" / "FRC_2026.wpilog"
 
 
-@pytest.mark.parametrize("name", ["..", ".", "a/b", "a\\b", "clip.mp4:stream", "x\x00y", "  "])
+@pytest.mark.parametrize(
+    "name",
+    ["..", ".", ".. ", "foo.", "foo ", "CON", "nul.txt", "COM1", "LPT9.mp4", "a/b", "a\\b", "clip.mp4:stream", "x\x00y", "  "],
+)
 def test_safe_path_segment_rejects_unsafe_names(name: str) -> None:
     with pytest.raises(UnsafePathError):
         safe_path_segment(name)
