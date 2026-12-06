@@ -145,7 +145,7 @@ export function ArchiveView({
           <PressableButton
             onClick={onRefresh}
             data-testid="archive-refresh-btn"
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
           >
             <RefreshCw
               className={`h-[18px] w-[18px] text-hig-ink-secondary ${
@@ -158,7 +158,7 @@ export function ArchiveView({
           <PressableButton
             onClick={onStartNewSession}
             data-testid="archive-new-session-btn"
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-brand pl-[18px] pr-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control hig-btn-secondary pl-[18px] pr-[22px] text-[15px]"
           >
             <CirclePlus className="h-[18px] w-[18px]" />
             <span>Start new session</span>
@@ -171,7 +171,7 @@ export function ArchiveView({
         {/* Left: Match List Card */}
         <section
           aria-label="Recorded matches"
-          className="flex min-h-[480px] w-[61.4%] min-w-[540px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+          className="flex min-h-[480px] w-[61.4%] min-w-[540px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           <div
             role="listbox"
@@ -179,7 +179,7 @@ export function ArchiveView({
             className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
           >
             {bundles.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center rounded-hig-tile border border-dashed border-hig-sep-subtle bg-hig-inset p-8 text-[15px] text-hig-ink-tertiary">
+              <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-[15px] text-hig-ink-tertiary">
                 No match bundles recorded yet.
               </div>
             ) : (
@@ -200,7 +200,7 @@ export function ArchiveView({
                     onClick={() => onSelectBundle(b)}
                     className={`flex h-[88px] w-full shrink-0 items-center justify-between rounded-hig-tile pr-5 text-left ${
                       isSel
-                        ? "border-[1.5px] border-hig-sep-strong bg-hig-surface-raised pl-3 shadow-hig-control"
+                        ? "border border-hig-sep-strong bg-hig-surface-raised pl-3"
                         : `pl-7 hig-hover-row ${
                             idx < bundles.length - 1
                               ? "border-b border-hig-sep-hairline rounded-b-none"
@@ -217,7 +217,7 @@ export function ArchiveView({
                       )}
 
                       <span
-                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-extrabold hig-tabular ${
+                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-bold hig-tabular ${
                           isSel
                             ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
                             : isPitPending
@@ -281,7 +281,7 @@ export function ArchiveView({
         {/* Right: Selected Match Manifest Card */}
         <section
           aria-label="Selected match manifest"
-          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
         >
           {selected ? (
             <>
@@ -289,10 +289,10 @@ export function ArchiveView({
                 {/* Header */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex flex-col gap-1">
-                    <span className="text-[13px] font-medium text-hig-ink-tertiary">
+                    <span className="hig-eyebrow">
                       Selected match
                     </span>
-                    <h2 className="text-[26px] font-extrabold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
+                    <h2 className="text-[26px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
                       {selected.display_name} · {selected.event_code}
                     </h2>
                   </div>
@@ -364,7 +364,7 @@ export function ArchiveView({
               <PressableButton
                 onClick={() => onOpenBundleDetail(selected)}
                 data-testid="open-match-files-btn"
-                className="mt-4 flex h-[54px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control bg-hig-brand text-[16px] font-bold text-hig-ink-inverse shadow-hig-control"
+                className="mt-4 flex h-[54px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control hig-btn-primary text-[16px]"
               >
                 <FolderOpen className="h-5 w-5" />
                 <span>Open {selected.display_name} files</span>

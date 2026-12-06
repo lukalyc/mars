@@ -79,7 +79,7 @@ export function PipelineView({
         <div className="flex items-center gap-3">
           <PressableButton
             onClick={onScanShuttle}
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-surface-raised pl-[18px] pr-5 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
           >
             <HardDrive className="h-[18px] w-[18px] text-hig-ink-secondary" />
             <span>{scanningShuttle ? "Scanning…" : "Scan shuttle"}</span>
@@ -87,7 +87,7 @@ export function PipelineView({
 
           <PressableButton
             onClick={onBackToMatches}
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control bg-hig-brand pl-[18px] pr-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+            className="flex h-[52px] items-center gap-2.5 rounded-hig-control hig-btn-secondary pl-[18px] pr-[22px] text-[15px]"
           >
             <ArrowLeft className="h-[18px] w-[18px]" />
             <span>Back to Matches</span>
@@ -102,7 +102,7 @@ export function PipelineView({
           {/* Cart Ethernet Uplink Card */}
           <section
             aria-label="Cart Ethernet uplink"
-            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
           >
             <div
               className={`flex flex-col gap-2.5 rounded-hig-tile border px-6 py-5 ${
@@ -151,11 +151,11 @@ export function PipelineView({
                 onChange={(e) => onManualCartUrlChange(e.target.value)}
                 placeholder="Optional Cart URL override (default 10.1.18.250:8080)"
                 aria-label="Optional Cart URL override"
-                className="h-[52px] min-w-0 flex-1 rounded-hig-tile border border-hig-sep-subtle bg-hig-inset px-4 font-mono text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none focus:border-hig-active"
+                className="h-[52px] min-w-0 flex-1 rounded-hig-control border border-hig-sep-subtle bg-ink px-4 font-mono text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none focus:border-hig-active"
               />
               <PressableButton
                 onClick={onSyncCart}
-                className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-tile bg-hig-brand px-[22px] text-[15px] font-bold text-hig-ink-inverse shadow-hig-control"
+                className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control hig-btn-secondary px-[22px] text-[15px]"
               >
                 <RefreshCw
                   className={`h-[18px] w-[18px] ${syncingCart ? "animate-spin" : ""}`}
@@ -168,7 +168,7 @@ export function PipelineView({
           {/* USB Shuttle SSD Handoff Card */}
           <section
             aria-label="USB Shuttle SSD handoff"
-            className="flex min-h-[280px] flex-1 flex-col justify-between gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+            className="flex min-h-[280px] flex-1 flex-col justify-between gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
           >
             <div
               className={`flex flex-1 flex-col justify-between gap-4 rounded-hig-tile p-6 ${
@@ -176,7 +176,7 @@ export function PipelineView({
                   ? "hig-verdict-ok"
                   : shuttleSyncing
                     ? "hig-verdict-active"
-                    : "border border-dashed border-hig-sep-subtle bg-hig-inset"
+                    : " bg-hig-inset"
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -188,14 +188,17 @@ export function PipelineView({
                   USB Shuttle SSD
                 </span>
                 <span
-                  className={`rounded-full px-2.5 py-1 font-mono text-[13px] font-bold hig-tabular ${
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[13px] font-bold hig-tabular ${
                     shuttleSafe
-                      ? "bg-[#051A0B24] text-hig-ok-ink"
+                      ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
                       : shuttleSyncing
                         ? "bg-hig-active text-hig-ink-inverse"
-                        : "bg-hig-control text-hig-ink-tertiary"
+                        : "bg-hig-control text-hig-ink-secondary"
                   }`}
                 >
+                  {(shuttleSafe || shuttleSyncing) && (
+                    <span className="hig-lamp" data-state={shuttleSafe ? "safe" : "hold"} aria-hidden />
+                  )}
                   {status?.shuttle_mount
                     ? `${status.shuttle_mount} · ${status.matches_total} matches`
                     : "Not inserted"}
@@ -211,7 +214,7 @@ export function PipelineView({
                   <HardDrive className="h-8 w-8 shrink-0 text-hig-ink-disabled" />
                 )}
                 <h2
-                  className={`text-[30px] font-extrabold leading-tight tracking-[-0.02em] ${
+                  className={`text-[30px] font-bold leading-tight tracking-[-0.02em] ${
                     shuttleSafe ? "text-hig-ok-ink" : "text-hig-ink-primary"
                   }`}
                 >
@@ -239,7 +242,7 @@ export function PipelineView({
 
             <PressableButton
               onClick={onScanShuttle}
-              className="flex h-[52px] w-full shrink-0 items-center justify-between rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-5 shadow-hig-control hig-hover-surface"
+              className="flex h-[52px] w-full shrink-0 items-center justify-between rounded-hig-tile bg-hig-surface-raised px-5 hig-hover-surface"
             >
               <span className="flex items-center gap-2.5 text-[16px] font-semibold text-hig-ink-primary">
                 <HardDrive className="h-5 w-5 text-hig-ink-secondary" />
@@ -255,7 +258,7 @@ export function PipelineView({
           {/* Limelight -> MP4 Transcode Card */}
           <section
             aria-label="Limelight to MP4 transcoder"
-            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
+            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
           >
             <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
               <div className="flex items-center gap-2.5">
@@ -283,7 +286,7 @@ export function PipelineView({
             <div
               className={`flex flex-col gap-3 rounded-hig-tile px-6 py-5 ${
                 ffmpegActive
-                  ? "hig-verdict-active border-[1.5px] border-hig-active-border"
+                  ? "hig-verdict-active border border-hig-active-border"
                   : "border border-hig-sep-hairline bg-hig-inset"
               }`}
             >
@@ -321,7 +324,7 @@ export function PipelineView({
           {/* Google Shared Drive Sync Card */}
           <section
             aria-label="Google Shared Drive sync"
-            className="flex min-h-[280px] flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+            className="flex min-h-[280px] flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
           >
             <div className="flex flex-col gap-4">
               <div className="flex items-center justify-between gap-2">
@@ -380,7 +383,7 @@ export function PipelineView({
                   pct={driveUploading ? 72 : driveFault ? 100 : 100}
                   colorClass={
                     driveFault
-                      ? "bg-hig-err"
+                      ? "bg-hig-alert"
                       : driveUploading
                         ? "bg-hig-active"
                         : "bg-hig-ok"
@@ -410,7 +413,7 @@ export function PipelineView({
 
             <PressableButton
               onClick={onRetryUploads}
-              className="flex h-[52px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+              className="flex h-[52px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
             >
               <RefreshCw className="h-[18px] w-[18px] text-hig-ink-secondary" />
               <span>Retry pending uploads</span>
