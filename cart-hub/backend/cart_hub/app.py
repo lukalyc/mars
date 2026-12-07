@@ -50,6 +50,7 @@ from frc_match_core import (
     verify_release_signature,
 )
 from frc_match_core.http_security import (
+    PAIRING_CHALLENGE_HEADER,
     PAIRING_NONCE_HEADER,
     PAIRING_RESPONSE_HEADER,
     PAIRING_SIGNATURE_HEADER,
@@ -345,6 +346,7 @@ def create_app(
             request.scope["path"],
             request.scope.get("query_string", b"").decode("latin-1"),
             digest.hexdigest(),
+            request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
         ):
             raise HTTPException(status_code=403, detail="Pit pairing signature required")
 
@@ -598,10 +600,14 @@ def create_app(
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
         response = JSONResponse(content=payload, headers=headers)
         if client_role == "pit" and ctrl.config.pairing_token.strip():
-            # MAC the manifests so a device relaying Pit<->Cart traffic can't alter them
-            nonce = request.headers.get(PAIRING_NONCE_HEADER, "")
+            # MAC the manifests (and pending-transcode header) against the Pit's own challenge, so a
+            # device relaying Pit<->Cart traffic can't alter them or replay an older list
             response.headers[PAIRING_RESPONSE_HEADER] = compute_cart_response_mac(
-                ctrl.config.pairing_token, nonce, bytes(response.body)
+                ctrl.config.pairing_token,
+                request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
+                response.status_code,
+                bytes(response.body),
+                headers.get("X-Cart-Transcode-Pending-Bundles", ""),
             )
         return response
 

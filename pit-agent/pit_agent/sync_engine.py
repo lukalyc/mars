@@ -24,6 +24,7 @@ from frc_match_core import (
     compute_file_sha256,
 )
 from frc_match_core.http_security import (
+    PAIRING_CHALLENGE_HEADER,
     PAIRING_NONCE_HEADER,
     PAIRING_RESPONSE_HEADER,
     PAIRING_SIGNATURE_HEADER,
@@ -68,8 +69,8 @@ async def send_signed_cart_request(
 ) -> httpx.Response:
     """Send one Pit request to the Cart, signed over a fresh Cart nonce (method, path, query, body).
 
-    With ``verify_response`` the Cart's MAC over the response body is checked too, so a device
-    relaying traffic can't alter what the Pit receives.
+    With ``verify_response`` the Cart's MAC over the response is checked against a challenge the Pit
+    generated for this request, so a device relaying traffic can't alter or replay what the Pit receives.
     """
     request = client.build_request(method, url, **kwargs)
     token = (pairing_token or "").strip()
@@ -79,6 +80,7 @@ async def send_signed_cart_request(
     nonce_resp.raise_for_status()
     nonce = str(nonce_resp.json().get("nonce") or "")
     body = request.read()
+    challenge = new_pairing_challenge()
     signature = compute_pit_request_signature(
         token,
         nonce,
@@ -86,14 +88,24 @@ async def send_signed_cart_request(
         request.url.path,
         request.url.query.decode("latin-1"),
         hashlib.sha256(body).hexdigest(),
+        challenge,
     )
     if not signature:
         raise PermissionError("Cart Hub returned an invalid pairing nonce.")
     request.headers[PAIRING_NONCE_HEADER] = nonce
     request.headers[PAIRING_SIGNATURE_HEADER] = signature
+    request.headers[PAIRING_CHALLENGE_HEADER] = challenge
     response = await client.send(request)
     if verify_response and response.status_code < 400:
-        if not verify_cart_response(token, nonce, response.content, response.headers.get(PAIRING_RESPONSE_HEADER)):
+        ok = verify_cart_response(
+            token,
+            challenge,
+            response.status_code,
+            response.content,
+            response.headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+            response.headers.get(PAIRING_RESPONSE_HEADER),
+        )
+        if not ok:
             raise PermissionError(f"Cart Hub at {base_url} sent a response that failed pairing verification.")
     return response
 

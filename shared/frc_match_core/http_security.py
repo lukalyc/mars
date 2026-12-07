@@ -40,10 +40,13 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 #    The Cart checks the signature and burns the nonce, so a captured request can't be replayed,
 #    pointed at another endpoint, or have its body swapped. Nonces are stateless (MAC'd by a
 #    per-process Cart secret with an expiry), so asking for many of them can't push out live ones.
-# 3. Cart responses: the bundle list a paired Pit syncs from carries HMAC(token, nonce, SHA-256(body)),
-#    so a device relaying traffic between Pit and Cart can't alter the manifests (files are then
-#    checked against the manifest hashes).
+# 3. Cart responses: the Pit also sends its own fresh challenge (covered by its signature), and the
+#    bundle list it syncs from carries HMAC(token, challenge, status, SHA-256(body), headers). A device
+#    relaying traffic between Pit and Cart can't alter the manifests or replay an older list (the
+#    Cart-issued nonce isn't used here, since a relay chooses which nonce the Pit sees). Files are
+#    then checked against the manifest hashes.
 PAIRING_NONCE_HEADER = "X-Team118-Pair-Nonce"
+PAIRING_CHALLENGE_HEADER = "X-Team118-Pair-Challenge"
 PAIRING_SIGNATURE_HEADER = "X-Team118-Pair-Signature"
 PAIRING_RESPONSE_HEADER = "X-Team118-Pair-Response"
 _CART_PROOF_CONTEXT = "team118-cart-proof-v2"
@@ -86,27 +89,36 @@ def compute_pit_request_signature(
     path: str,
     query: str = "",
     body_sha256: str = EMPTY_BODY_SHA256,
+    challenge: str = "",
 ) -> str:
-    """The Pit's signature over one request: Cart nonce, method, decoded path, raw query and body hash."""
+    """The Pit's signature over one request: Cart nonce, method, decoded path, raw query, body hash
+    and the Pit's own response challenge."""
     token = (pairing_token or "").strip()
     if not token or not is_valid_pairing_challenge(nonce):
         return ""
-    message = f"{_PIT_REQUEST_CONTEXT}\n{nonce}\n{method.upper()}\n{path}\n{query}\n{body_sha256}"
+    message = (
+        f"{_PIT_REQUEST_CONTEXT}\n{nonce}\n{method.upper()}\n{path}\n{query}\n{body_sha256}\n{challenge}"
+    )
     return _hmac_hex(token, message)
 
 
-def compute_cart_response_mac(pairing_token: str, nonce: str, body: bytes) -> str:
-    """The Cart's MAC over a response to a signed Pit request (bound to that request's nonce)."""
+def compute_cart_response_mac(
+    pairing_token: str, challenge: str, status_code: int, body: bytes, headers: str = ""
+) -> str:
+    """The Cart's MAC over a response, bound to the Pit's own challenge, the status, body and headers."""
     token = (pairing_token or "").strip()
-    if not token or not is_valid_pairing_challenge(nonce):
+    if not token or not is_valid_pairing_challenge(challenge):
         return ""
-    return _hmac_hex(token, f"{_CART_RESPONSE_CONTEXT}\n{nonce}\n{hashlib.sha256(body).hexdigest()}")
+    body_sha256 = hashlib.sha256(body).hexdigest()
+    return _hmac_hex(token, f"{_CART_RESPONSE_CONTEXT}\n{challenge}\n{status_code}\n{body_sha256}\n{headers}")
 
 
-def verify_cart_response(pairing_token: str, nonce: str, body: bytes, mac: str | None) -> bool:
+def verify_cart_response(
+    pairing_token: str, challenge: str, status_code: int, body: bytes, headers: str, mac: str | None
+) -> bool:
     if not (pairing_token or "").strip():
         return True
-    return _digest_equal(mac, compute_cart_response_mac(pairing_token, nonce, body))
+    return _digest_equal(mac, compute_cart_response_mac(pairing_token, challenge, status_code, body, headers))
 
 
 class PairingNonceStore:
@@ -160,13 +172,16 @@ class PairingNonceStore:
         path: str,
         query: str = "",
         body_sha256: str = EMPTY_BODY_SHA256,
+        challenge: str = "",
     ) -> bool:
         """True when pairing is off, or the signature is valid for a live, unspent nonce (now spent)."""
         if not (pairing_token or "").strip():
             return True
         if not nonce or not signature:
             return False
-        expected = compute_pit_request_signature(pairing_token, nonce, method, path, query, body_sha256)
+        expected = compute_pit_request_signature(
+            pairing_token, nonce, method, path, query, body_sha256, challenge
+        )
         if not _digest_equal(signature, expected):
             return False
         expires = self._expiry(nonce)

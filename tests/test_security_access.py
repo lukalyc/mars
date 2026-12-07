@@ -439,6 +439,39 @@ async def test_pit_rejects_a_tampered_bundle_list(tmp_path: Path) -> None:
             )
 
 
+@pytest.mark.asyncio
+async def test_pit_rejects_a_replayed_bundle_list(tmp_path: Path) -> None:
+    """A relay that recorded a genuine signed bundle list (and its nonce) can't serve it again later."""
+    app = _paired_cart_app(tmp_path)
+    await app.state.controller.initialize()
+    inner = httpx.ASGITransport(app=app, client=("10.1.18.240", 50000))
+    recorded: dict[str, tuple[int, httpx.Headers, bytes]] = {}
+
+    class ReplayingRelay(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path in recorded:
+                status, headers, body = recorded[path]
+                return httpx.Response(status, headers=headers, content=body)
+            resp = await inner.handle_async_request(request)
+            body = await resp.aread()
+            if path in ("/api/pairing/nonce", "/api/bundles"):
+                recorded[path] = (resp.status_code, resp.headers, body)
+            return httpx.Response(resp.status_code, headers=resp.headers, content=body)
+
+    base = "http://10.1.18.250:8080"
+    async with httpx.AsyncClient(transport=ReplayingRelay(), base_url=base) as relayed:
+        first = await send_signed_cart_request(
+            relayed, base, PAIR_TOKEN, "GET", f"{base}/api/bundles", params={"role": "pit"}, verify_response=True
+        )
+        assert first.status_code == 200
+        # Second sync: the relay hands back the old nonce and the old signed list
+        with pytest.raises(PermissionError, match="failed pairing verification"):
+            await send_signed_cart_request(
+                relayed, base, PAIR_TOKEN, "GET", f"{base}/api/bundles", params={"role": "pit"}, verify_response=True
+            )
+
+
 def test_pairing_nonces_are_stateless_single_use_and_expire() -> None:
     now = [1000.0]
     store = PairingNonceStore(ttl_seconds=60, clock=lambda: now[0])
