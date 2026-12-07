@@ -1,139 +1,140 @@
-# Team 118 MARS — Match Archive & Robot Sync
+# Team 118 MARS
 
-An end-to-end, competition-hardened FRC Team 118 (Robonauts) workflow for getting **WPILib `.wpilog` telemetry logs**, **CTRE `.hoot` logs**, **Driver Station logs**, **Limelight rewind footage**, and **field-side match video** off the robot, driver station, and cameras as fast as possible — using the **Robot Cart** as an intelligent transit data hub and debrief distribution station — and delivering everything to the **Pit Computers (AdvantageScope + Post-Match Debrief App)**, **Google Shared Drive** (our central database), and a **web/mobile AdvantageScope Lite portal** on the team's domain.
+**MARS (Match Archive & Robot Sync)** automates wired post-match log, video, and telemetry capture from FRC robots, Driver Stations, and field cameras to pit workstations, debrief tablets, and a web [AdvantageScope Lite](https://github.com/Mechanical-Advantage/AdvantageScope) portal.
 
----
+[![CI](https://github.com/lukalyc/mars/actions/workflows/ci.yml/badge.svg)](https://github.com/lukalyc/mars/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Python%203.12-0a0a0a)
 
-## Quick Install on Any Windows 11 Pit or Cart PC
+**Status:** Actively maintained (`v1.1.0`). **License:** No open-source license file is currently included in this repository (all rights reserved unless a license is added).
 
-Every official GitHub Release ships a **self-contained Windows 11 bundle** (built React UIs + offline Python wheelhouse + standalone **Python 3.12** + **WinSW** service wrapper), cryptographically signed with **Ed25519**. Target PCs need **no Python, no Conda, no Node.js, no Git, and no GitHub tokens** — just internet access to pull the public release.
+## Why MARS?
 
-Open **PowerShell as Administrator** on the Pit PC or Cart PC and run:
+Manual USB thumb-drive workflows stall robot turnaround and scatter logs across devices. MARS takes a deliberate engineering approach instead:
+
+- **FRC-compliant wired networking:** Cart and Pit share a flat wired `10.1.18.0/24` LAN (`10.1.18.250` Cart Hub, `10.1.18.240` Pit PC, no default gateway) with Wi-Fi and Bluetooth disabled on the cart.
+- **Crash-safe atomic transfers:** Every file streams into a `.part` staging file with single-pass SHA-256 verification and a SQLite transfer ledger so mid-transfer cable disconnects never corrupt bundles or duplicate downloads.
+- **Cart-side video transcoding:** `CartTranscodeWorker` converts Limelight MJPEG `.avi` clips to browser-playable H.264 (`yuv420p`) `.mp4` right on the Cart Hub; Pit Agent keeps FFmpeg disabled by default as an opt-in fallback.
+- **Offline-first pit sync & priority cloud upload:** Pit workstations open local `.wpilog`, `.hoot`, DS logs, and video in Desktop AdvantageScope completely offline, while `rclone` uploads to Google Shared Drive in 3 priority tiers (`.wpilog` and metadata first, video second) whenever internet is available.
+- **Self-contained Windows 11 releases:** Official release zips bundle standalone Python 3.12, an offline wheelhouse, prebuilt React UIs, and WinSW services, verified with SHA-256 checksums and Ed25519 signatures.
+
+## Quick Install (Windows 11)
+
+Target Pit and Cart PCs need **no Python, Conda, Node.js, or Git**—only PowerShell and internet access to pull the latest release (or a USB copy of the release zip).
+
+Open **PowerShell as Administrator** and run:
 
 ```powershell
 $p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
 ```
 
-### What the Setup Wizard Does Automatically
-1. **Downloads & verifies** the latest official GitHub Release zip, SHA-256 checksum, and Ed25519 release signature.
-2. **Walks you through configuration** — choose **Pit Station** or **Cart Hub**, pick your wired Ethernet adapter from a numbered list (`10.1.18.240` / `10.1.18.250`), configure Google Shared Drive, auto-detect AdvantageScope Desktop, and optionally install `rclone` / `ffmpeg` via `winget`.
-3. **Installs & starts the background service** in `C:\Team118\current` using its own bundled Python 3.12 venv (with instant 3-second rollback to `previous.txt`).
-4. **Creates Desktop & Start Menu shortcuts** (`Team 118 MARS`):
-   - **Desktop:** Pit Dashboard / Cart Hub app shortcut + Match Archive folder
-   - **Start Menu:** Dashboard, Match Archive, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, and **Uninstall**
-
-> **Updating later:** Just open **Start Menu → Team 118 MARS → Update to Latest Release** (preserves all configs and match data), or click **Update** directly in the Pit Dashboard.
->
-> **Offline USB install:** Pass `-Package .\team118-mars-<version>.zip` to `install.ps1`.
-
----
-
-## Publishing an Official GitHub Release
-
-CI (`.github/workflows/ci.yml`) runs Ruff, Pytest, frontend builds, and PowerShell 5.1 syntax checks on every push/PR. Official releases are built, Ed25519-signed, smoke-tested, and published automatically by `.github/workflows/release.yml` whenever a `v*` tag is pushed (or manually from the GitHub Actions UI):
+For a 100% offline USB install using a downloaded release zip:
 
 ```powershell
-# Runs local checks, bumps package versions, tags v1.1.0, and pushes to trigger GitHub Releases:
-powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.1.0.zip
 ```
 
----
+The interactive wizard verifies the SHA-256 checksum and Ed25519 signature, prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
 
-## Core Design Principles
+## Try Locally (Zero-Hardware Sandbox)
 
-1. **Zero-CLI Ease of Use** — Flight crew, media leads, and pit crew should never hunt for scripts or open a terminal. Plugging in a cable triggers the workflow automatically, with unmistakable touch-friendly visual status.
-2. **Fastest Possible Release of Bottleneck Hardware** — Multiple assets cannot wait around after a match:
-   - **The Robot** must finish log (`.wpilog`, `.hoot`) and Limelight rewind offload during the walk back to the pit so pit crew can power it down and start mechanical/electrical turnaround immediately.
-   - **The Field-Side Media Tablet** (likely a GoPro streaming through a video capture card to an Android or Windows tablet) must finish video offload rapidly, ideally with match-number labeling from a custom Android app so the Cart PC knows the exact match immediately.
-   - **Cart Debrief Devices (2–3 iPads / Tablets)** are housed on the cart, automatically receive the matched field video and key log data (e.g., battery voltage) from the Cart PC, and light up a touchscreen notification when ready to be unplugged for the flight crew's post-match debrief.
-3. **Cart as Data Mediator** — The Robot Cart carries a **Lenovo ThinkCentre M80q Tiny** computing hub (Intel Core i5-10500T, 16 GB RAM, 512 GB SSD, Windows 11 Pro), wired Gigabit switch, and touchscreen (cart power/battery is handled separately; when docked in the pit, pit power and Ethernet are plugged into the cart). Once the cart offloads all data to the Pit PC, the cart's ferrying job is complete.
-4. **Resilient Under Competition Chaos** — Supports offline transit, sudden unplugs (atomic transfers + checksum verification), back-to-back matches (via a **Detachable Shuttle SSD** fallback when the cart can't linger in the pit), and hardware-agnostic video capture sources.
-5. **Pit Dual-Monitor Async Workflow & Central Google Drive Database** — The pit uses 1–2 linked computers driving two asynchronous monitors: one for **AdvantageScope** (`.wpilog`, `.hoot`, DS logs, video) and one for a **mentor-developed Post-Match Debrief & Battery Analytics App** (replacing the team's 22-attribute Google Sheet and attaching log-derived metrics like battery internal resistance). A minimal sync service uploads all local pit data to **Google Drive** whenever internet access is available.
-6. **FRC Rule Compliant** — Strictly **wired Ethernet and USB** on the cart for robot/device transfers (zero rogue Wi-Fi access points or hotspots).
+Run all four backend services locally (mock roboRIO SFTP, mock Limelight HTTP, Cart Hub, and Pit Agent) without physical robot hardware:
 
----
-
-## System Overview
-
-```mermaid
-flowchart LR
-    subgraph Field["Field & Transit (Robot Cart)"]
-        R["Robot (roboRIO + Limelights)<br/>.wpilog, .hoot, Limelight Rewind"] -->|Ethernet Tether| SW["Cart Gigabit Switch"]
-        DS["Driver Station Laptop<br/>DS Logs (.dslog/.dsevents)"] -->|Ethernet| SW
-        SW -->|"Single Onboard GbE<br/>10.1.18.250"| HUB["Cart Computing Hub + Touchscreen"]
-        CAM["Field Camera Rig<br/>(GoPro + Capture Card -> Android/Win Tablet)"] -->|"USB-C / SD"| HUB
-        HUB -->|"Auto-Push Video + Logs"| DEBRIEF["2-3 Cart Debrief iPads / Tablets<br/>(Flight Crew Post-Match Debrief)"]
-        HUB <-->|"Continuous Mirror"| SSD["Detachable Shuttle SSD (exFAT)"]
-    end
-
-    subgraph Pit["Team Pit (Pit Power + Flat 10.1.18.0/24 Ethernet)"]
-        SW -.->|"Pit Ethernet Uplink"| PIT["Pit Computer(s) — Local Archive<br/>10.1.18.240 (No Gateway)"]
-        SSD -.->|"USB Sneakernet (Fallback)"| PIT
-        PIT --> AS["Monitor 1: AdvantageScope<br/>(.wpilog, .hoot, Video)"]
-        PIT --> DEBRIEF_APP["Monitor 2: Flight Crew Debrief App<br/>(22-Attr Log + Battery DB)"]
-        PIT -->|"Minimal Sync UI (When Online)"| GD["Google Shared Drive<br/>(Central Database)"]
-    end
-
-    subgraph Cloud["Cloud & Stands"]
-        GD --> WEB["AdvantageScope Lite Web Portal<br/>(Team Domain + Raw File Downloads)"]
-        GD --> STANDS["Students / Mentors in Stands<br/>(Phone, Tablet, Laptop)"]
-    end
-```
-
----
-
-## Documentation Index
-
-| Document | Contents |
-| :--- | :--- |
-| [01 — Workflow Overview](docs/01-workflow-overview.md) | Clean operational breakdown of every stage from match buzzer to stands viewing, team roles, timing targets, edge cases, and failure handling. |
-| [02 — Architecture & Networking](docs/02-architecture-and-networking.md) | Single-NIC flat `10.1.18.0/24` cart/pit LAN, static IP map & VH-109 rules, ruggedized data bulkheads, real WPILib/CTRE/DS log naming, canonical match bundle structure, and atomic sync protocol. |
-| [03 — Tech Stack](docs/03-tech-stack.md) | Complete technology stack for the Cart, ingestion (`.wpilog`, `.hoot`, DS logs, Limelight, field video + custom Android labeling app), debrief devices, Shuttle SSD, Windows 11 Pit Agent + Drive sync, the mentor Post-Match Debrief & Battery App, and the Web AdvantageScope Lite portal. |
-| [04 — Cart UX & Touchscreen Design](docs/04-cart-ux-and-touchscreen.md) | Responsive touchscreen kiosk layout, wireframes, state machine, auto-pull log detection logic, anonymous video-to-match pairing, and safe-eject flows. |
-| [05 — Implementation Roadmap](docs/05-implementation-roadmap.md) | Locked-in Team 118 configuration, proposed monorepo directory layout, 5-phase build plan, and competition testing strategy. |
-| [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Zero-hardware local sandbox, competition chaos tests, mock-hardware pit rehearsal, and atomic Windows 11 deployment/rollback toolkit. |
-| [07 — Cart Hardware, BOM & Debrief Devices](docs/07-cart-hardware-and-bom.md) | Confirmed Lenovo ThinkCentre M80q Tiny Cart PC specs, port map, required additional cart hardware (8-port switch, touchscreen, powered USB/PD hub, bulkheads, cables), and Lenovo-preferred flight crew debrief device recommendations. |
-| [Web Portal Setup Guide](web-portal/SETUP.md) | Self-contained setup and deployment guide for Google Shared Drive Service Account, AdvantageScope Lite build, Cloudflare Pages, and Wix DNS `CNAME`. |
-
----
-
-## Local Development & Quickstart (Conda)
-
-### 1. Create the Conda Environment & Install Packages
 ```powershell
 conda env create -f environment.yml
 conda activate mars
 pip install -e ./shared
 pip install --no-deps -e ./cart-hub/backend
 pip install --no-deps -e ./pit-agent
-```
 
-### 2. Run Automated Tests
-```powershell
-pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
-ruff check shared cart-hub/backend pit-agent tools tests
-```
-
-### 3. Run Locally with the 1-Command Sandbox
-```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\run_sandbox.ps1
-# In another terminal, drop a simulated match:
+```
+
+In a second terminal, simulate a completed match arriving on the mock robot and camera rig:
+
+```powershell
 python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight
 ```
 
-*(Manual alternative: launch `tools.mock_roborio_sftp`, `tools.mock_limelight_http`, `cart_hub.app`, `pit_agent.app`, and `web-portal` individually.)*
+Open the local web interfaces to watch the ingest, transcode, and Pit sync pipeline run end to end:
 
-### 4. Local Self-Contained Release Build (Manual / Offline)
-```powershell
-# Builds the same self-contained zip (bundled Python 3.12 + WinSW + wheels + frontends) locally:
-powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.0.0 -DownloadTools
-# Test/install locally from the offline zip via the Setup Wizard:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\releases\team118-mars-1.0.0.zip
+- **Cart Touchscreen UI:** `http://127.0.0.1:8080`
+- **Driver Station View:** `http://127.0.0.1:8080/ds`
+- **Pit Agent Dashboard:** `http://127.0.0.1:8090`
+
+> [!NOTE]
+> `run_sandbox.ps1` runs the prebuilt frontend assets if present, or serves API endpoints while you run Vite dev servers (`npm run dev`) in `cart-hub/frontend` (`:5173`) and `pit-agent/dashboard` (`:5174`).
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Cart["Field & Transit (Robot Cart — 10.1.18.0/24 Wired Only)"]
+        R["Robot (roboRIO + Limelights)<br/>.wpilog, .hoot, Limelight Rewind"] -->|Ethernet Tether| SW["Cart Gigabit Switch"]
+        DS["Driver Station Laptop<br/>.dslog / .dsevents"] -->|Ethernet| SW
+        SW -->|"Onboard GbE (10.1.18.250)"| HUB["Cart Computing Hub + Touchscreen<br/>Ingest + H.264 Transcode"]
+        CAM["Field Camera Media"] -->|"USB-C / SD / HTTP"| HUB
+        HUB -->|"Ethernet / USB"| DEBRIEF["Docked Debrief Tablets"]
+        HUB <-->|"Background Mirror"| SSD["Detachable Shuttle SSD (exFAT)"]
+    end
+
+    subgraph Pit["Team Pit (Local Wired LAN + Client Wi-Fi/Cellular Uplink)"]
+        SW -.->|"Pit Ethernet Uplink"| PIT["Pit Station (10.1.18.240)<br/>Local Match Archive + Pit Agent"]
+        SSD -.->|"USB Sneakernet (Fallback)"| PIT
+        PIT --> AS["Desktop AdvantageScope<br/>(.wpilog, .hoot, Video)"]
+        PIT -->|"rclone Priority Queue"| GD["Google Shared Drive"]
+    end
+
+    subgraph Cloud["Cloud & Stands"]
+        GD --> WEB["AdvantageScope Lite Portal<br/>(Cloudflare Pages + Functions)"]
+        WEB --> STANDS["Phones, Tablets & Laptops"]
+    end
 ```
-See [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) for full details.
 
----
+### Repository Layout
 
-## Status
+| Directory | Purpose |
+| :--- | :--- |
+| `cart-hub/` | FastAPI Cart backend (`backend/`), React touchscreen kiosk UI (`frontend/`), and optional Linux systemd/udev provisioning (`system/`). |
+| `pit-agent/` | Windows 11 Pit sync service (`pit_agent/`), React status dashboard (`dashboard/`), and `rclone` Shared Drive setup notes (`windows/`). |
+| `shared/` | Shared `frc_match_core` models, WPILib/sidecar parsers, atomic streaming writers, SQLite ledger, OTA Ed25519 updater, and HTTP request guards. |
+| `web-portal/` | Mobile-friendly AdvantageScope Lite wrapper and Cloudflare Pages Functions streaming authenticated `.wpilog` and `.mp4` files from Google Shared Drive. |
+| `deploy/` | Self-contained release builder (`build-release.ps1`), Windows 11 provisioning, SSH deploy/rollback (`deploy.ps1`), diagnostics collector, and WinSW XML configs. |
+| `tools/` | Zero-hardware local sandbox (`run_sandbox.ps1`, `sandbox_ctl.py`), mock roboRIO/Limelight servers, DS log pusher, debrief sync client, and release helper (`cut-release.ps1`). |
+| `mock-test/` | Hardware-in-the-loop bench testing scripts and runbook against a real roboRIO and Pit PC. |
 
-- **Implemented & Verified:** Core shared library (`shared/`), hardware simulators (`tools/`), Cart Hub backend + responsive touchscreen UI + Ubuntu provisioning (`cart-hub/`), Windows 11 Pit Sync Agent + dashboard + Task Scheduler installer (`pit-agent/`), Cloudflare Pages + Wix Web AdvantageScope wrapper + `SETUP.md` (`web-portal/`), and end-to-end integration tests (`tests/`).
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [01 — Workflow Overview](docs/01-workflow-overview.md) | Stage-by-stage match data lifecycle, timing targets, and failure-handling behavior. |
+| [02 — Architecture & Networking](docs/02-architecture-and-networking.md) | Single-NIC `10.1.18.0/24` topology, bulkhead ports, canonical bundle schema, and atomic sync protocol. |
+| [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Shuttle SSD, and the AdvantageScope Lite portal. |
+| [04 — Cart UX & Touchscreen](docs/04-cart-ux-and-touchscreen.md) | High-Contrast Starfield UI states, Active Match Session state machine, and Driver Station browser view. |
+| [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Automated tests, local sandbox, bench rehearsal, official GitHub Releases, and SSH deploy/rollback. |
+| [07 — Cart Hardware Requirements & Cabling](docs/07-cart-hardware-and-bom.md) | Hardware specifications, port allocation, debrief device criteria, and physical cable-flow diagrams. |
+| [Web Portal Setup Guide](web-portal/SETUP.md) | Building AdvantageScope Lite, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |
+| [Mock Test Runbook](mock-test/README.md) | Running an offline hardware-in-the-loop bench test with a real roboRIO and Pit PC. |
+
+## Development, Testing & Releases
+
+Run the full CI verification suite locally:
+
+```powershell
+ruff check shared cart-hub/backend pit-agent tools tests
+pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+```
+
+Build the React frontends (`Node 20+`):
+
+```powershell
+cd cart-hub/frontend; npm ci; npm run build
+cd ../../pit-agent/dashboard; npm ci; npm run build
+```
+
+Cut and tag an official GitHub Release (runs checks, bumps versions, tags `vX.Y.Z`, and optionally pushes to trigger `.github/workflows/release.yml`), or build a release zip locally:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.1.0 -DownloadTools
+```
