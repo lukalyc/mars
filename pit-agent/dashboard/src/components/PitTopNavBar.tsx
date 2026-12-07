@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Activity, FolderArchive } from "lucide-react";
-import { APPLE_SPRINGS, PressableButton, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
 import {
   PitCartLinkButton,
   PitDriveSyncButton,
@@ -95,12 +95,12 @@ export function PitTopNavBar({
 
   const springLeft = useSpringValue(
     pillRect?.left ?? 4,
-    APPLE_SPRINGS.segment,
+    SPRING_PRESETS.segment,
     !shouldAnimate
   );
   const springWidth = useSpringValue(
     pillRect?.width ?? 150,
-    APPLE_SPRINGS.segment,
+    SPRING_PRESETS.segment,
     !shouldAnimate
   );
 

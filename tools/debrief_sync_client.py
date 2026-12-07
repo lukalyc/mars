@@ -1,4 +1,4 @@
-"""Flight Crew Debrief Tablet Sync Client (runs on cart-docked Lenovo Windows 11 tablets).
+"""Flight Crew Debrief Tablet Sync Client (runs on cart-docked Windows 11 debrief tablets).
 
 Polls Cart Hub over Gigabit Ethernet (`http://10.1.18.250:8080/api/bundles?role=debrief`),
 downloads the latest match bundle(s) (`.wpilog`, `.hoot`, `.dslog`, field video, Limelight clips)

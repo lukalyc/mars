@@ -7,7 +7,7 @@
  * Expects Tailwind v4 and the star SVGs at ./assets/. Every text/background pair meets WCAG AA.
  */
 :root {
-  /* ---- Spec tokens (§1) ---- */
+  /* ---- Core palette & typography tokens ---- */
   --ink: #0a0a0a;
   --raised: #262626;
   --border: #333333;
@@ -40,7 +40,7 @@
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* ---- Semantic --hig-* layer consumed by components, mapped onto the spec ---- */
+  /* ---- Semantic --hig-* tokens consumed by components ---- */
   --hig-bg-canvas: var(--ink);
   --hig-bg-topbar: var(--glass-head);
   --hig-bg-surface: var(--glass);
@@ -93,7 +93,7 @@
   --hig-font-ui: var(--font-ui);
   --hig-font-mono: var(--font-code);
 
-  /* Shape (§6): cards 16, tiles 12, controls 10, pills 999 */
+  /* Border radii: cards 16, tiles 12, controls 10, pills 999 */
   --hig-r-card: 16px;
   --hig-r-well: 14px;
   --hig-r-tile: 12px;
@@ -128,7 +128,7 @@
 }
 
 @theme inline {
-  /* Spec tokens as utilities: bg-gold, text-red-text, bg-raised … */
+  /* Theme tokens as utilities: bg-gold, text-red-text, bg-raised … */
   --color-ink: var(--ink);
   --color-raised: var(--raised);
   --color-gold: var(--gold);
@@ -246,7 +246,7 @@
   }
 }
 
-/* ---- Starfield (§3) — apply once, to the page root ---- */
+/* ---- Starfield — apply once, to the page root ---- */
 .stars {
   position: relative;
   isolation: isolate;
@@ -321,7 +321,7 @@
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath fill='%23fff' d='M9 0Q10.4 7.6 18 9Q10.4 10.4 9 18Q7.6 10.4 0 9Q7.6 7.6 9 0Z'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
-/* ---- Glass surfaces (§4) ---- */
+/* ---- Glass surfaces ---- */
 .hig-glass {
   background-color: var(--glass);
   -webkit-backdrop-filter: blur(2.5px);
@@ -347,7 +347,7 @@
   background: url("./assets/team-118-mark.svg") center / contain no-repeat;
 }
 
-/* ---- Eyebrow labels (§6) ---- */
+/* ---- Eyebrow labels ---- */
 .hig-eyebrow {
   font-family: var(--font-ui);
   font-size: 12px;
@@ -381,7 +381,7 @@
   font-feature-settings: "tnum" 1;
 }
 
-/* ---- Buttons (§5) ---- */
+/* ---- Buttons ---- */
 .hig-btn-primary {
   background-color: var(--gold);
   color: var(--ink);

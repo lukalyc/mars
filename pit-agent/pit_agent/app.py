@@ -220,7 +220,7 @@ def create_app(
     app = FastAPI(title="Team 118 MARS Pit Agent API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
     # The dashboard is same-origin, so no CORS. Block other web pages (cross-site POSTs/WebSockets)
-    # and DNS rebinding from driving updates, syncs or AdvantageScope launches (issue #2).
+    # and DNS rebinding from driving updates, syncs or AdvantageScope launches.
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     @app.get("/api/health")

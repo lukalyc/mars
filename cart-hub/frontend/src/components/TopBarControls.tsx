@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import { PressableButton } from "./PressableButton";
 import { UsbGlyph } from "./UsbGlyph";
 
@@ -35,7 +35,7 @@ export function UsbShuttleButton({
 }: UsbShuttleButtonProps) {
   const animatedPct = useSpringValue(
     Math.min(100, Math.max(4, progressPct)),
-    APPLE_SPRINGS.meter
+    SPRING_PRESETS.meter
   );
 
   const styles: Record<
@@ -334,7 +334,7 @@ interface UsbFeedbackOverlayProps {
 }
 
 /**
- * Origin-aware contextual USB feedback popover matching Cart — Abstracted Icon States — Apple HIG.
+ * Origin-aware contextual USB feedback popover.
  * Anchored top-right beneath the USB shuttle control with zero permanent clutter.
  */
 export function UsbFeedbackOverlay({
@@ -349,7 +349,7 @@ export function UsbFeedbackOverlay({
 }: UsbFeedbackOverlayProps) {
   const animatedPct = useSpringValue(
     Math.min(100, Math.max(0, progressPct)),
-    APPLE_SPRINGS.meter
+    SPRING_PRESETS.meter
   );
 
   if (state === "ejected") {

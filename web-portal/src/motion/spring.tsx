@@ -15,7 +15,7 @@ export interface SpringConfig {
   precision?: number;
 }
 
-export const APPLE_SPRINGS = {
+export const SPRING_PRESETS = {
   press: { dampingRatio: 0.88, response: 0.22, precision: 0.001 } satisfies SpringConfig,
   segment: { dampingRatio: 1.0, response: 0.28, precision: 0.05 } satisfies SpringConfig,
 } as const;
@@ -38,7 +38,7 @@ export function useReducedMotion(): boolean {
   return reduced;
 }
 
-export function useSpringValue(target: number, config: SpringConfig = APPLE_SPRINGS.segment): number {
+export function useSpringValue(target: number, config: SpringConfig = SPRING_PRESETS.segment): number {
   const reducedMotion = useReducedMotion();
   const [value, setValue] = useState(target);
   const posRef = useRef(target);
@@ -137,7 +137,7 @@ export const PressableButton = forwardRef<HTMLButtonElement, PressableButtonProp
     const rectRef = useRef<DOMRect | null>(null);
     const scale = useSpringValue(
       pressed && !disabled && !reducedMotion ? pressedScale : 1,
-      APPLE_SPRINGS.press
+      SPRING_PRESETS.press
     );
 
     const handleDown = useCallback(

@@ -1,6 +1,6 @@
 team_number: 118
 default_event_code: TXHOU
-cart_robot_ip: 10.1.18.50
+cart_robot_ip: 10.1.18.250
 http_host: 0.0.0.0
 http_port: 8080
 

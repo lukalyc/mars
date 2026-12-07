@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Idempotently provisions a Windows 11 ThinkCentre (or laptop) as the Team 118 Cart Hub appliance.
+Idempotently provisions a Windows 11 mini-PC (or laptop) as the Team 118 Cart Hub appliance.
 Windows PowerShell 5.1 compatible.
 #>
 param(

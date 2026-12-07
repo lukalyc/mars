@@ -264,10 +264,10 @@ async def test_ds_log_pusher_and_debrief_tablet_sync_end_to_end(tmp_path: Path) 
         assert status_json["ds_logs_ingested"] == 2
         assert status_json["debrief_any_ready"] is False
 
-        # 2. Sync latest match bundle to a docked Lenovo debrief tablet via DebriefSyncClient
+        # 2. Sync latest match bundle to a docked debrief tablet via DebriefSyncClient
         tablet_dest = tmp_path / "debrief_tablet_data"
         debrief_client = DebriefSyncClient(
-            device_id="lenovo-debrief-1",
+            device_id="debrief-tablet-1",
             label="Debrief 1",
             cart_url="http://cart-hub",
             archive_root=tablet_dest,
@@ -301,7 +301,7 @@ async def test_ds_log_pusher_and_debrief_tablet_sync_end_to_end(tmp_path: Path) 
         assert await debrief_client.sync_once(http_client=api) == 0
 
         # Simulate tablet being unplugged (heartbeat silent > 12s)
-        ctrl.state.debrief_last_seen_mono["lenovo-debrief-1"] = time.monotonic() - 20.0
+        ctrl.state.debrief_last_seen_mono["debrief-tablet-1"] = time.monotonic() - 20.0
         status_unplugged = (await api.get("/api/status")).json()
         assert status_unplugged["debrief_any_ready"] is False
         assert status_unplugged["debrief_devices"][0]["connected"] is False

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Collects a single structured diagnostics snapshot from Cart Hub or Pit Station (locally or over SSH)
-for rapid troubleshooting by maintainers or AI agents.
+for rapid troubleshooting.
 Windows PowerShell 5.1 compatible.
 #>
 param(

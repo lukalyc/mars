@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 :root {
-  /* Extracted directly from design/cart-screen.pen ($hig-* tokens) */
+  /* Theme design tokens */
   --hig-bg-canvas: #0a0b0e;
   --hig-bg-topbar: #111318;
   --hig-bg-surface: #16181f;

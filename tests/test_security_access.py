@@ -1,4 +1,4 @@
-"""Regression tests for Cart Hub / Pit Agent access control (issue #2: C1, H2, H4)."""
+"""Regression tests for Cart Hub / Pit Agent access control."""
 
 from __future__ import annotations
 
@@ -285,7 +285,7 @@ async def test_pit_cart_pairing_token_and_allowed_hosts(tmp_path: Path) -> None:
 
 
 def test_read_local_github_token_does_not_call_gh_cli_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Background services must not fall back to `gh auth token` unless explicitly opted in (issue #2 Low #6)."""
+    """Background services must not fall back to `gh auth token` unless explicitly opted in."""
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr(updater_mod.platform, "system", lambda: "Linux")

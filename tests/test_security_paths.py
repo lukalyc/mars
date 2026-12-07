@@ -1,4 +1,4 @@
-"""Regression tests for path traversal fixes (issue #2: C2, H1, H3).
+"""Regression tests for path traversal defenses.
 
 Untrusted names (event codes, Limelight recording names, Cart manifests synced over the network)
 must never resolve outside the bundle archive.
