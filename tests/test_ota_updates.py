@@ -79,7 +79,7 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
     _seed_installed_version(cart_install, "1.0.0")
 
     fake_zip, fake_sha = _make_fake_release_zip(
-        tmp_path / "downloads" / "team118-pit-advantagescope-1.1.0.zip", "1.1.0"
+        tmp_path / "downloads" / "team118-mars-1.1.0.zip", "1.1.0"
     )
     priv_b64, pub_b64 = _make_test_keypair()
     fake_sig = sign_release_digest("1.1.0", fake_sha, priv_b64)
@@ -195,7 +195,7 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
     _seed_installed_version(cart_install, "1.0.0")  # Cart still on 1.0.0
 
     fake_zip, fake_sha = _make_fake_release_zip(
-        tmp_path / "downloads" / "team118-pit-advantagescope-1.1.0.zip", "1.1.0"
+        tmp_path / "downloads" / "team118-mars-1.1.0.zip", "1.1.0"
     )
     priv_b64, pub_b64 = _make_test_keypair()
     fake_sig = sign_release_digest("1.1.0", fake_sha, priv_b64)
@@ -308,3 +308,103 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
         assert disconnected_status["pit_connected"] is False
         assert disconnected_status["update_state"] == "idle"
         assert disconnected_status["update_available_version"] is None
+
+
+@pytest.mark.asyncio
+async def test_public_github_release_fetch_and_download_without_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Public repo OTA fetches release metadata, .sha256, .sig, and .zip with zero GitHub token."""
+    import pit_agent.updater as pit_updater_mod
+
+    pit_install = tmp_path / "pit_install"
+    _seed_installed_version(pit_install, "1.0.0")
+    src_zip, zip_sha = _make_fake_release_zip(tmp_path / "src" / "team118-mars-1.2.0.zip", "1.2.0")
+    zip_bytes = src_zip.read_bytes()
+    priv_b64, pub_b64 = _make_test_keypair()
+    sig_b64 = sign_release_digest("1.2.0", zip_sha, priv_b64)
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+
+    seen_auth_headers: list[str | None] = []
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("authorization"))
+        url = str(request.url)
+        seen_urls.append(url)
+        if url == "https://api.github.com/repos/lukalyc/mars/releases/latest":
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v1.2.0",
+                    "published_at": "2026-12-06T00:00:00Z",
+                    "body": "Public MARS release",
+                    "assets": [
+                        {
+                            "id": 101,
+                            "name": "team118-mars-1.2.0.zip",
+                            "size": len(zip_bytes),
+                            "browser_download_url": "https://github.com/lukalyc/mars/releases/download/v1.2.0/team118-mars-1.2.0.zip",
+                        },
+                        {
+                            "id": 102,
+                            "name": "team118-mars-1.2.0.zip.sha256",
+                            "browser_download_url": "https://github.com/lukalyc/mars/releases/download/v1.2.0/team118-mars-1.2.0.zip.sha256",
+                        },
+                        {
+                            "id": 103,
+                            "name": "team118-mars-1.2.0.zip.sig",
+                            "browser_download_url": "https://github.com/lukalyc/mars/releases/download/v1.2.0/team118-mars-1.2.0.zip.sig",
+                        },
+                    ],
+                },
+            )
+        if url.endswith(".sha256"):
+            return httpx.Response(200, text=f"{zip_sha}  team118-mars-1.2.0.zip\n")
+        if url.endswith(".sig"):
+            return httpx.Response(200, text=f"{sig_b64}\n")
+        if url.endswith(".zip"):
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404)
+
+    mock_transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def _patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = mock_transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(pit_updater_mod.httpx, "AsyncClient", _patched_client)
+
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data" / "pit_agent"),
+        install_root=str(pit_install),
+        github_token_file=str(tmp_path / "nonexistent-token"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+        release_signing_public_key=pub_b64,
+    )
+    assert pit_cfg.update_repo == "lukalyc/mars"
+
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+
+    snap = await pit_ctrl.updater.check_for_updates()
+    assert snap.latest_version == "1.2.0"
+    assert snap.pit_update_available is True
+    assert snap.has_github_token is False
+    assert pit_ctrl.updater.latest is not None
+    assert pit_ctrl.updater.latest.sha256 == zip_sha
+    assert pit_ctrl.updater.latest.signature == sig_b64
+
+    downloaded_path, downloaded_sha = await pit_ctrl.updater._default_download_package(pit_ctrl.updater.latest)
+    assert downloaded_path.is_file()
+    assert downloaded_sha == zip_sha
+    assert verify_release_signature("1.2.0", downloaded_sha, pit_ctrl.updater.latest.signature, public_key_b64=pub_b64)
+    assert all(h is None for h in seen_auth_headers)
+    assert any("repos/lukalyc/mars/releases/latest" in u for u in seen_urls)
