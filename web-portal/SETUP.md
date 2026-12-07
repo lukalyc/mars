@@ -1,6 +1,6 @@
 # Team 118 MARS Web Portal — Setup & Deployment Guide
 
-This guide describes how to build the **Team 118 MARS (Match Archive & Robot Sync) Match Portal**, connect it read-only to Team 118's **Google Shared Drive**, deploy it to **Cloudflare Pages**, and attach it to a subdomain of the team's **Wix** website.
+This guide describes how to build the **Team 118 MARS (Match Archive & Robot Sync) Match Portal**, connect it read-only to your team's **Google Shared Drive**, deploy it to **Cloudflare Pages**, and attach it to a subdomain of your **Wix** website.
 
 ---
 
@@ -12,7 +12,7 @@ Ensure the following tools and accounts are available before starting:
 - **Git** (`git --version`)
 - **Cloudflare account** (Free tier is sufficient for Cloudflare Pages and Pages Functions)
 - **Google Cloud project** (with permission to create a Service Account and enable the Google Drive API)
-- **Team 118 Google Shared Drive** access (Manager or Content Manager permission to add a read-only Viewer)
+- **Team Google Shared Drive** access (Manager or Content Manager permission to add a read-only Viewer)
 - **Wix Domain Admin** access (to add one DNS `CNAME` record and a navigation link on the Wix site)
 
 ---
@@ -21,7 +21,7 @@ Ensure the following tools and accounts are available before starting:
 
 The Cloudflare Pages backend reads `.wpilog` files, `manifest.json` metadata, and match videos directly from Google Shared Drive using a read-only Service Account.
 
-1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project (for example, `team118-match-portal`).
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project (for example, `team-match-portal`).
 2. Navigate to **APIs & Services → Library**, search for **Google Drive API**, and click **Enable**.
 3. Navigate to **IAM & Admin → Service Accounts** and click **Create Service Account**:
    - Name: `advantagescope-portal-reader`
@@ -29,7 +29,7 @@ The Cloudflare Pages backend reads `.wpilog` files, `manifest.json` metadata, an
 4. Open the created Service Account, select the **Keys** tab, click **Add Key → Create new key → JSON**, and download the JSON key file.
    - Note the `client_email` field (used for `GOOGLE_SERVICE_ACCOUNT_EMAIL`).
    - Note the `private_key` field (used for `GOOGLE_PRIVATE_KEY`).
-5. Open **Google Drive** in your browser and navigate to Team 118's **Google Shared Drive**:
+5. Open **Google Drive** in your browser and navigate to your team's **Google Shared Drive**:
    - Click **Manage members** and add the Service Account `client_email` with role **Viewer** (read-only).
    - Copy the Shared Drive ID from the browser URL (`https://drive.google.com/drive/folders/<GOOGLE_SHARED_DRIVE_ID>`).
 6. Ensure the top-level match archive folder inside the Shared Drive matches `GOOGLE_ROOT_FOLDER_NAME` (default: `FRC_MatchData`).
@@ -74,23 +74,25 @@ npx wrangler login
 ```
 
 ### 4.2 Create the Cloudflare Pages Project
+*(The default project `name` in `web-portal/wrangler.toml` is `team118-mars`; replace `<your-pages-project>` below with your chosen Cloudflare Pages project name.)*
+
 ```bash
-npx wrangler pages project create team118-mars --production-branch=main
+npx wrangler pages project create <your-pages-project> --production-branch=main
 ```
 
 ### 4.3 Configure Environment Secrets
 Set the Google Shared Drive secrets in Cloudflare Pages (replace placeholder values with values from your Service Account JSON key):
 
 ```bash
-npx wrangler pages secret put GOOGLE_SERVICE_ACCOUNT_EMAIL --project-name=team118-mars
-npx wrangler pages secret put GOOGLE_PRIVATE_KEY --project-name=team118-mars
-npx wrangler pages secret put GOOGLE_SHARED_DRIVE_ID --project-name=team118-mars
+npx wrangler pages secret put GOOGLE_SERVICE_ACCOUNT_EMAIL --project-name=<your-pages-project>
+npx wrangler pages secret put GOOGLE_PRIVATE_KEY --project-name=<your-pages-project>
+npx wrangler pages secret put GOOGLE_SHARED_DRIVE_ID --project-name=<your-pages-project>
 ```
 
 **Required:** set the team access code. The portal fails closed: without `PORTAL_ACCESS_CODE` every API call returns `401` and no match data is served. Use a long random code (16+ characters), not a team number or a word.
 
 ```bash
-npx wrangler pages secret put PORTAL_ACCESS_CODE --project-name=team118-mars
+npx wrangler pages secret put PORTAL_ACCESS_CODE --project-name=<your-pages-project>
 ```
 
 Signing in sets an `HttpOnly` session cookie derived from the code (the code itself is never stored in the browser). Changing `PORTAL_ACCESS_CODE` signs everyone out. The code is no longer accepted in the URL (`?code=`).
@@ -105,24 +107,24 @@ Signing in sets an `HttpOnly` session cookie derived from the code (the code its
 
 ### 4.4 Deploy Production Assets and Functions
 ```bash
-npx wrangler pages deploy dist --project-name=team118-mars
+npx wrangler pages deploy dist --project-name=<your-pages-project>
 ```
 
-Wrangler outputs the live deployment URL (for example, `https://team118-mars.pages.dev`).
+Wrangler outputs the live deployment URL (for example, `https://<your-pages-project>.pages.dev`).
 
 ---
 
-## 5. Connect to the Wix Domain (`logs.<team-domain>`)
+## 5. Connect to the Wix Domain (`logs.<your-team-domain>`)
 
 Because Wix hosts its primary site pages on Wix infrastructure, the cleanest integration attaches this Cloudflare Pages application to a dedicated subdomain using a DNS `CNAME` record.
 
-1. In the **Cloudflare Dashboard**, open **Workers & Pages → `team118-mars` → Custom domains**.
-2. Click **Set up a custom domain** and enter your desired subdomain (for example, `logs.robonauts118.org`).
-3. Cloudflare displays the target CNAME value (`team118-mars.pages.dev`).
+1. In the **Cloudflare Dashboard**, open **Workers & Pages → `<your-pages-project>` → Custom domains**.
+2. Click **Set up a custom domain** and enter your desired subdomain (for example, `logs.<your-team-domain>`).
+3. Cloudflare displays the target CNAME value (`<your-pages-project>.pages.dev`).
 4. Log in to **Wix → Domains → Manage DNS Records** for your team domain:
    - Add a **CNAME** record:
      - **Host Name:** `logs`
-     - **Value / Points To:** `team118-mars.pages.dev`
+     - **Value / Points To:** `<your-pages-project>.pages.dev`
      - **TTL:** Default (1 Hour)
 5. Wait for DNS propagation and automatic SSL certificate issuance in Cloudflare (typically 2–10 minutes).
 6. In the **Wix Editor**, add a navigation menu item or button (for example, **Match Logs**) linking to `https://logs.<your-team-domain>`.
