@@ -1,6 +1,6 @@
-# 06 — Testing, Mock-Hardware Rehearsal & Windows 11 Deployment
+# 06 — Testing, Hardware Rehearsal & Windows 11 Deployment
 
-This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal with mentors**, to **failure-tolerant production deployment on the Lenovo ThinkCentre M80q Tiny (Windows 11 Pro) Cart PC and Pit PC**.
+This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal**, to **failure-tolerant production deployment on Windows 11 Cart Hub and Pit Station machines**.
 
 ---
 
@@ -19,10 +19,10 @@ conda run -n mars ruff check shared cart-hub/backend pit-agent tools tests
 - **Multi-match state reset:** Ensures `robot_safe_to_power_off` and `media_safe_to_unplug` reset cleanly upon disconnect so Match 2 never flashes green from Match 1.
 - **Late-arriving field video:** Verifies `BundleStore.record_file()` resets `pit_pc` / `shuttle_ssd` sync state back to `pending` so Pit Agent pulls late media incrementally without duplicating logs.
 - **Newest-first FMS pull + age cutoff:** Ensures recent matches pull immediately while stale regional logs older than `fms_log_max_age_days` are skipped automatically.
-- **Android ADB staging + Windows drive scanning:** Regression tests `AndroidAdbAdapter.pull_clip()`, Windows drive-letter Shuttle/media isolation, dual-NIC mDNS filtering, and `/api/diagnostics/bundle`.
+- **Android ADB staging + Windows drive scanning:** Regression tests `AndroidAdbAdapter.pull_clip()`, Windows drive-letter Shuttle/media isolation, single-NIC mDNS filtering, and `/api/diagnostics/bundle`.
 
 ### 1.2 Interactive 4-Service Local Sandbox
-Use `tools/run_sandbox.ps1` to launch all four services locally against real `.wpilog` files (copied from `../match-logs` if present, or synthetic payloads):
+Use `tools/run_sandbox.ps1` to launch all four services locally against sample `.wpilog` files (synthetic payloads generated automatically, or copied from `-RealLogsDir` if provided):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\run_sandbox.ps1
@@ -41,14 +41,14 @@ Open:
 
 ---
 
-## Stage 2 — Mock-Hardware Lab & Pit Rehearsal (Mentor Walkthrough Ready)
+## Stage 2 — Mock-Hardware Lab & Pit Rehearsal
 
-Because the **Windows 11 Pit PC**, **physical pit**, and **Google Shared Drive** already exist, you can validate the full physical workflow before the cart ThinkCentre and cameras arrive:
+You can validate the full physical workflow on a bench using a Pit PC, a Windows 11 laptop for the Cart Hub, and a mock robot host:
 
-| Production Hardware | Mock Stand-In Today | What It Verifies |
+| Production Hardware | Mock Stand-In | What It Verifies |
 | :--- | :--- | :--- |
-| **Windows 11 Pit PC** | **Real Pit PC** in the pit | Real `pit-agent`, `ffmpeg`, `rclone` → Google Shared Drive (`FRC_MatchData_TEST`), Desktop AdvantageScope launch. |
-| **ThinkCentre Cart PC (Win 11)** | **Windows 11 Laptop** | Single-NIC static `10.1.18.250/24` (no gateway), Windows drive-letter Shuttle/SD detection, ADB offload, Edge `--kiosk`. |
+| **Windows 11 Pit PC** | **Pit PC** | Real `pit-agent`, `rclone` → Google Shared Drive (`FRC_MatchData_TEST`), Desktop AdvantageScope launch. |
+| **Cart Computing Hub (Win 11)** | **Windows 11 Laptop** | Single-NIC static `10.1.18.250/24` (no gateway), Windows drive-letter Shuttle/SD detection, ADB offload, Edge `--kiosk`. |
 | **Robot (roboRIO + Limelights)** | **Raspberry Pi** with IP aliases `10.1.18.2`, `.11`, `.12` | Runs `mock_roborio_sftp.py` + `mock_limelight_http.py`. Optionally throttle `eth0` to 100 Mbps (`tc qdisc ... rate 100mbit`) to match real roboRIO SFTP throughput (~8–10 MB/s). |
 | **Field Video Rig** | Spare **Android phone** (pre-authorized ADB) or **SD card** | Zero-tap ADB offload (even with screen locked/off) and SD card auto-ingest. |
 | **Shuttle SSD** | Spare **USB 3.0 flash drive / SSD** formatted exFAT with `.frc-shuttle.json` | Cart mirror, Windows safe eject, physical handoff to Pit PC, zero-duplicate ingest. |
@@ -66,8 +66,8 @@ python3 -m tools.mock_limelight_http --host 10.1.18.11 --port 5801 --simulate-fl
 python3 -m tools.mock_limelight_http --host 10.1.18.12 --port 5801 --simulate-flush-seconds 5 --seed &
 ```
 
-### 10-Minute Mentor Walkthrough
-1. **Hallway Offload:** Plug the Mock Robot (Pi) into the Mock Cart switch. Watch the kiosk transition **Blue → Amber (Limelight flushing) → Green + Chime (`Safe to power off robot`)**.
+### 10-Minute Bench Walkthrough
+1. **Hallway Offload:** Plug the Mock Robot (Pi) into the Mock Cart switch. Watch the kiosk transition **Active transfer (Gold top cap) → Limelight flushing → Solid Gold `SAFE TO POWER OFF` + Green lamp + Chime**.
 2. **Zero-Tap Media:** Plug in the Android phone or SD card with zero taps; confirm **Green (`Safe to unplug media`)**.
 3. **Normal Pit Dock:** Plug the Cart Switch `PIT UPLINK` cable into the Pit Switch; watch the real Pit PC (`10.1.18.240`) auto-discover the Cart Hub (`10.1.18.250`), pull the match, open in AdvantageScope, and sync to Google Shared Drive when online.
 4. **Shuttle Fast Turnaround:** Drop a second match, tap **Eject Shuttle SSD**, walk the USB drive to the Pit PC, and confirm automatic deduplicated ingest.
@@ -133,7 +133,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollbac
 powershell -ExecutionPolicy Bypass -File C:\Team118\current\deploy\uninstall.ps1
 ```
 
-### 3.4 AI-Agent Diagnostics Over Wired SSH
+### 3.4 Remote Diagnostics Over Wired SSH
 When diagnosing an issue on a deployed machine over wired Pit/Cart Ethernet:
 
 ```powershell

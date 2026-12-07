@@ -1,8 +1,6 @@
 # 02 — System Architecture, Networking & Storage Design
 
-Networking is the single biggest source of hidden bugs in FRC pit/cart systems. This document defines a clean, competition-safe network topology, ruggedized data bulkhead ports, and the canonical file bundle schema calibrated to real robot logs.
-
-*(Note: Cart battery & power architecture are already solved and intentionally excluded from this spec.)*
+Networking is the single biggest source of hidden bugs in FRC pit/cart systems. This document defines a clean, competition-safe network topology, ruggedized data bulkhead ports, and the canonical file bundle schema calibrated to robot logs.
 
 ---
 
@@ -10,7 +8,7 @@ Networking is the single biggest source of hidden bugs in FRC pit/cart systems. 
 
 > [!WARNING]
 > **FIRST Robotics Competition Rule — NO Wireless Access Points:**
-> Teams are strictly prohibited from operating Wi-Fi routers, access points, or wireless hotspots on the cart or in the pit during competitions. Every device-to-device link in the Cart and Pit layers **MUST be wired Ethernet or USB**. (All built-in Wi-Fi and Bluetooth radios on the Cart Hub mini-PC should be hardware/kernel disabled via `rfkill` / BIOS at competitions.)
+> Teams are strictly prohibited from operating Wi-Fi routers, access points, or wireless hotspots on the cart or in the pit during competitions. Every device-to-device link in the Cart and Pit layers **MUST be wired Ethernet or USB**. Disable all built-in Wi-Fi and Bluetooth adapters on the Cart Hub PC in BIOS/OS (`deploy/provision-cart-win11.ps1` disables them in Windows, and `carthub-rfkill.service` enforces `rfkill` on Linux).
 
 ---
 
@@ -27,7 +25,7 @@ flowchart TB
         R["Team 118 Robot (VH-109 AUX Port)<br/>roboRIO: 10.1.18.2<br/>Limelights: 10.1.18.11+"]
         DS["Driver Station Laptop<br/>10.1.18.5 (or DHCP)"]
         SW["8-Port Gigabit Unmanaged Switch"]
-        HUB["Cart Computing Hub<br/>Lenovo ThinkCentre M80q Tiny (Win 11 Pro)<br/>Onboard GbE: 10.1.18.250/24 (No Gateway)"]
+        HUB["Cart Computing Hub<br/>Windows 11 Pro Mini-PC (or Ubuntu Linux)<br/>Onboard GbE: 10.1.18.250/24 (No Gateway)"]
         R --- SW
         DS --- SW
         SW --- HUB
@@ -40,7 +38,7 @@ flowchart TB
     subgraph PitLAN["Pit Local Wired Switch (10.1.18.0/24 — No Router/DHCP)"]
         PSW["Pit Unmanaged Gigabit Switch"]
         PITPC1["Pit PC #1 (AdvantageScope + Sync)<br/>Wired: 10.1.18.240/24 (No Gateway)"]
-        PITPC2["Pit PC #2 (Optional — Debrief App)<br/>Wired: 10.1.18.241/24 (No Gateway)"]
+        PITPC2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241/24 (No Gateway)"]
         WAN["Venue Wi-Fi / Cellular<br/>(Client Uplink Only)"]
         PSW --- PITPC1
         PSW --- PITPC2
@@ -52,11 +50,11 @@ flowchart TB
 
 ### Cart Debrief Device Dock
 The cart houses **2–3 debrief devices** plugged into the cart over wired connections (no Wi-Fi):
-- **If Windows 11 x86-64 detachable tablets (recommended):** Each tablet connects via a single USB-C cable through a USB-C Gigabit Ethernet + PD adapter into the Cart's **8-port Gigabit switch** (`10.1.18.245`–`.247`, static, no gateway) and pulls matched bundles from `http://10.1.18.250:8080`.
-- **If USB 3.2 Android tablets:** Each tablet connects to the Cart Hub's powered USB 3.2 hub for pre-authorized ADB push. *(Viewer app remains an open question if choosing Android.)*
+- **If Windows 11 x86-64 tablets (recommended):** Each tablet connects via a single USB-C cable through a USB-C Gigabit Ethernet + PD adapter into the Cart's **8-port Gigabit switch** (`10.1.18.245`–`.247`, static, no gateway) and runs `tools/debrief_sync_client.py` to pull matched bundles from `http://10.1.18.250:8080` and report completion to `/api/debrief/ack`.
+- **If USB 3.2 Android tablets:** Each tablet connects to the Cart Hub's powered USB 3.2 hub for pre-authorized ADB sync.
 
 ### Pit Internet & Pit Computers
-- The pit has **1–2 linked Windows computers** (two monitors used asynchronously: AdvantageScope + Mentor Debrief App) connected to a purely local unmanaged Pit Gigabit Switch.
+- The pit has **1–2 linked Windows computers** connected to a purely local unmanaged Pit Gigabit Switch.
 - The pit gets internet via **venue Wi-Fi or cellular** directly on the Pit PC, used only as a client uplink for Google Drive sync (the pit never runs its own access point/hotspot). If there is no internet, nothing uploads — this is intended — and sync resumes automatically when connectivity returns.
 - Cart docking = **pit power** (charges/powers the cart) + **one Pit Ethernet cable** linking the Cart Switch to the Pit Switch. After handoff, the cart is out of the data path.
 
@@ -70,15 +68,15 @@ All wired cart/pit infrastructure lives in `.240`–`.250` (outside `.1`–`.19`
 | **roboRIO** | On-robot | `10.1.18.2/24` | `.wpilog` and `.hoot` SFTP source |
 | **Driver Station Laptop** | Wired Ethernet | `10.1.18.5/24` (or DHCP) | Robot control + DS log upload to Cart Hub |
 | **Limelights / Coprocessors** | On-robot | `10.1.18.6`–`.19/24` | Limelight Rewind HTTP source (`:5801`) |
-| **Cart Computing Hub (M80q)** | Onboard Gigabit RJ45 (single NIC) | Static `10.1.18.250/24` (**no gateway**) | Pulls robot/DS/media data; serves bundles to Pit PC & debrief devices |
+| **Cart Computing Hub** | Onboard Gigabit RJ45 (single NIC) | Static `10.1.18.250/24` (**no gateway**) | Pulls robot/DS/media data; transcodes `.avi`; serves bundles to Pit PC & debrief devices |
 | **Pit PC #1** | Wired Gigabit RJ45 | Static `10.1.18.240/24` (**no gateway**) | Pulls bundles from Cart Hub (`10.1.18.250`); internet routes out Wi-Fi/cellular |
-| **Pit PC #2 (if used)** | Wired Gigabit RJ45 | Static `10.1.18.241/24` (**no gateway**) | Linked pit station (Monitor 2 / Debrief App) |
+| **Pit PC #2 (if used)** | Wired Gigabit RJ45 | Static `10.1.18.241/24` (**no gateway**) | Secondary pit station on the local wired LAN |
 | **Debrief Tablets (if Ethernet)** | USB-C GbE + PD dock | Static `10.1.18.245`–`.247/24` (**no gateway**) | Pulls matched bundle from Cart Hub for flight crew debrief |
-| **Cart Wi-Fi / BT** | Built-in Intel radio | **Leave antenna off; disable in BIOS & OS** | Guaranteed FRC competition radio compliance |
+| **Cart Wi-Fi / BT** | Built-in wireless adapter | **Remove antenna; disable in BIOS & OS** | Guaranteed FRC competition radio compliance |
 
 ### Three Operational Rules for Single-NIC Simplicity
 Because the Cart Switch and Pit Switch share one Layer-2 broadcast domain when docked, follow these three simple rules:
-1. **Keep the Pit Switch purely local (no router / no venue Ethernet on the Pit Switch):** Internet connects to the Pit PC via Wi-Fi/cellular (or a separate NIC on the Pit PC if wired venue internet is ever used). Never bridge a powered-on VH-109 robot radio onto the Robonauts lab UniFi switch (`10.1.18.4`).
+1. **Keep the Pit Switch purely local (no router / no venue or lab uplink on the Pit Switch):** Internet connects to the Pit PC via Wi-Fi/cellular (or a separate NIC on the Pit PC if wired venue internet is ever used). Never bridge a powered-on VH-109 robot radio onto any lab or venue switch carrying DHCP or external traffic.
 2. **Never plug two `10.1.18.2` robots onto the combined switch at the same time:** Unplug the competition robot from the cart before plugging the cart into the Pit Switch if a practice robot or `10.1.18.2` test bench is also connected to that Pit Switch.
 3. **Never assign a default gateway on the wired `10.1.18.240+` NICs:** Leaving the default gateway blank on the Pit PC wired NIC guarantees Windows always routes Google Drive traffic over Wi-Fi/cellular and ignores any DHCP broadcasts.
 
@@ -138,7 +136,7 @@ Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Go
 │       ├── limelight/
 │       │   ├── limelight-front/
 │       │   │   ├── recording_0042.avi          # Raw Limelight rewind capture
-│       │   │   ├── recording_0042.mp4          # (Added by Pit PC post-processor for web/mobile)
+│       │   │   ├── recording_0042.mp4          # Transcoded H.264 clip (Cart Hub FFmpeg)
 │       │   │   └── recording_0042_manifest.jsonl
 │       │   └── limelight-back/
 │       │       └── recording_0042.avi

@@ -6,15 +6,14 @@ The Cart Touchscreen is the primary human interface for the entire system. In th
 
 ## 1. Core UX Principles
 
-1. **Glanceable from 4 Feet Away:** Status is communicated by massive color-coded cards and bold action banners, not tiny text logs.
-   - **Slate Grey:** Idle / Not Connected
-   - **Electric Blue:** Connected & Actively Transferring (animated progress bar + MB/s + ETA)
-   - **Amber / Yellow:** Attention Needed (e.g., *"Limelight Flushing..."*, *"Choose Match Label"*, *"Shuttle Syncing — Do Not Pull"*)
-   - **Bright Emerald Green:** Complete & Verified — **SAFE TO UNPLUG / POWER OFF**
-   - **Crimson Red:** Transfer Failed (with 1-tap **Retry** button)
-2. **Auto-First, Manual-Override Always Available:** The happy path requires **0 taps** — plug in the Robot, plug in the Media Tablet (zero taps on the tablet too!), wait for green, unplug. Every card also has a clear secondary button (`Browse Logs`, `Pick Clip`) for edge cases.
+1. **Glanceable from 4 Feet Away (High-Contrast Starfield Theme):** Status is communicated by dark frosted-glass cards over a starfield backdrop, solid gold (`#D4A017`) primary/safe banners, and green/red status lamps rather than noisy color fills:
+   - **Neutral Glass (`--glass` / `--raised`):** Idle / Not Connected
+   - **Gold Top Cap + Crisp White Progress Bar:** Connected & Actively Transferring (MB/s + ETA) or Limelight Flushing
+   - **Solid Gold Banner + Steady Green Status Lamp:** Complete & Verified — **SAFE TO UNPLUG / POWER OFF**
+   - **Red Text / Solid Red Cap (`--red`):** Transfer Failed (with 1-tap **Retry** button) or Active Match badge
+2. **Auto-First, Manual-Override Always Available:** The happy path requires **0 taps** — plug in the Robot, plug in the Media Tablet (zero taps on the tablet too!), wait for **`SAFE TO POWER OFF`**, unplug. Every card also has a clear secondary button (`Browse Logs`, `Pick Clip`) for edge cases.
 3. **Glove-Friendly, Screen-Size-Agnostic Ergonomics:**
-   - Responsive flex/grid layout scaling cleanly across any **7" to 12" landscape capacitive touchscreen** (`1024×600` up to `1920×1080`, since final screen hardware is TBD).
+   - Responsive flex/grid layout scaling cleanly across **7" to 12" landscape capacitive touchscreens** (`1024×600` up to `1920×1080`).
    - Minimum touch target size: **60×60 px** (primary buttons **72px tall**).
    - High-contrast **Dark Mode** by default (easy to read under bright arena lights without blinding glare).
    - Zero hover states, zero tiny scrollbars, zero text typing required during normal operation (numeric keypad modal if manually entering a match number).
@@ -56,7 +55,7 @@ The Cart Touchscreen is the primary human interface for the entire system. In th
 ```
 
 ### When Robot Offload Finishes
-Card 1 flips to **Bright Emerald Green**:
+Card 1 highlights with the solid gold **SAFE TO POWER OFF** verdict banner and steady green status lamp:
 ```text
 +----------------------------+
 |  1. ROBOT & LIMELIGHTS     |
@@ -77,26 +76,25 @@ Card 1 flips to **Bright Emerald Green**:
 
 ---
 
-## 2b. Debrief Devices Card (2–3 iPads / Tablets)
+## 2b. Debrief Devices Card (2–3 Tablets)
 
-Once the match bundle (field video + robot logs + DS logs, as available) is on the Cart, the Hub automatically pushes it to every docked debrief device. The touchscreen shows per-device status and then one clear banner:
+Once the match bundle (field video + robot logs + DS logs, as available) is on the Cart, docked debrief tablets pull it automatically (e.g., Windows 11 tablets running `tools/debrief_sync_client.py` and Desktop AdvantageScope). The touchscreen shows per-device status and a ready banner:
 
 ```text
 +--------------------------------------------------+
 |  4. FLIGHT CREW DEBRIEF DEVICES                  |
 |--------------------------------------------------|
-|  ✓ iPad A   Q42 video + logs      READY          |
-|  ✓ iPad B   Q42 video + logs      READY          |
-|  ● iPad C   [██████░░░░] 61%      PUSHING...     |
+|  ✓ Debrief 1  Q42 video + logs    READY          |
+|  ✓ Debrief 2  Q42 video + logs    READY          |
+|  ● Debrief 3  [██████░░░░] 61%    SYNCING...     |
 |                                                  |
 |  +--------------------------------------------+  |
-|  |  ✓ DEBRIEF DEVICES READY — GRAB iPad A/B   |  |
+|  |  ✓ DEBRIEF DEVICES READY — GRAB DEBRIEF 1  |  |
 |  +--------------------------------------------+  |
 +--------------------------------------------------+
 ```
 
-- Either all devices receive everything (any device can be grabbed), or the screen names exactly which device to take.
-- The viewer app on the devices is still an **open question**.
+- Either all devices receive everything (any device can be grabbed), or the screen names which device has completed verification (`/api/debrief/ack`).
 
 ---
 
@@ -116,7 +114,7 @@ When the Team 118 roboRIO connects on `10.1.18.2`:
    - If *no* new FMS Match Log exists (e.g., practice field or pit test), shows a big 1-tap button on Card 1: **`Download Latest Test Log (09:16 · 67.9 MB)`** — OR if "Auto-Pull Non-FMS Logs" mode is toggled on, pulls the single newest log > 500 KB automatically.
 
 ### B. Grouping Anonymous Videos & Limelight Clips with the Right Match
-Neither an unlabeled Media Tablet clip (`VID_20260329_093012.mp4`) nor Limelight (`recording_0042.avi`) automatically knows it belongs to **`Q42`**. **Preferred path:** the planned custom Android app labels the clip with its match number, so the Cart files it directly. For unlabeled files we use an **Active Match Session** state machine:
+Neither an unlabeled Media Tablet clip (`VID_20260329_093012.mp4`) nor Limelight (`recording_0042.avi`) automatically knows it belongs to **`Q42`**. **Preferred path:** tagged filenames or a `<clip>.match.json` sidecar file label the match directly so the Cart files it immediately. For unlabeled files we use an **Active Match Session** state machine:
 
 ```mermaid
 stateDiagram-v2
@@ -172,8 +170,8 @@ Tapping `[ Details ]` lets you:
 
 ### Screen 4: Shuttle Safe-Eject Overlay
 When tapping **`⏏ EJECT SHUTTLE SSD`**:
-1. **Syncing State (Amber, 1–3s):** *"Finishing final write to Shuttle SSD... DO NOT PULL YET."*
-2. **Safe State (Bright Cyan/Green):** Full-card banner **`✓ SAFE TO PULL SHUTTLE SSD — Carry to Pit PC`** (dismisses automatically when USB disconnect is detected!).
+1. **Syncing State (Gold Top Cap, 1–3s):** *"Finishing final write to Shuttle SSD... DO NOT PULL YET."*
+2. **Safe State (Solid Gold Banner + Green Lamp):** Full-card banner **`✓ SAFE TO PULL SHUTTLE SSD — Carry to Pit PC`** (dismisses automatically when USB disconnect is detected!).
 
 ### Screen 5: Settings & Diagnostics (Gear Icon — Hold 2s or Tap Pin)
 Protected against accidental bumps while pushing the cart:
@@ -184,9 +182,9 @@ Protected against accidental bumps while pushing the cart:
 
 ---
 
-## 5. Driver Station Interaction (Zero Extra Software Needed)
+## 5. Driver Station Interaction
 
-Because the Cart Hub serves its web app on the Cart LAN (`http://10.1.18.250:8080`), the Driver Station laptop does **not** need custom software installed to view status:
-- When the DS is plugged into the cart, its **Driver Station logs** (`.dslog`, `.dsevents`, and other applicable logs) are transferred to the Cart and added to the match bundle.
+Because the Cart Hub serves its web app on the Cart LAN (`http://10.1.18.250:8080`), the Driver Station laptop can view live status and pull cached logs from any browser with zero UI install, while `tools/ds_log_pusher.py` automatically uploads new `.dslog` / `.dsevents` files:
+- When the DS is plugged into the cart, `tools/ds_log_pusher.py` watches `C:\Users\Public\Documents\FRC\Log Files\` and pushes new **Driver Station logs** (`.dslog`, `.dsevents`) to `POST /api/ds/upload`.
 - Bookmark `http://10.1.18.250:8080/ds` on the Driver Station browser.
 - Whenever the DS is plugged into the cart, the Drive Team can view the live transfer status and click **`Download Q42 Log to DS`** (pulling directly from the Cart's NVMe cache over Gigabit Ethernet without hitting the roboRIO a second time!).

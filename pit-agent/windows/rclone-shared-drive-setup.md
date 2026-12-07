@@ -15,12 +15,12 @@ rclone config
 ```
 Follow the prompts:
 1. `n` (New remote)
-2. Name: **`team118-gdrive`** (must match `rclone_remote: "team118-gdrive:"` in `pit-agent/config.yaml`)
+2. Name: **`team118-gdrive`** (must match `rclone_remote: "team118-gdrive:"` in `pit-agent/config.example.yaml` / `C:\ProgramData\Team118\pit-agent.yaml`)
 3. Storage type: **`drive`** (Google Drive)
 4. `client_id` / `client_secret`: press **Enter** to leave blank (or enter your team's Google OAuth app credentials for higher quota)
 5. Scope: **`1`** (Full access to all files) or **`drive.file`** if restricted
 6. Edit advanced config: **`n`**
-7. Use web browser to authenticate: **`y`** -> sign in with the Team 118 pit Google account
+7. Use web browser to authenticate: **`y`** -> sign in with the pit Google account
 8. **Configure this as a Shared Drive (Team Drive)?** -> **`y`**
 9. Select your Team 118 Shared Drive from the numbered list!
 10. Confirm **`y`**, then **`q`** to quit config.
