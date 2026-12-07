@@ -18,7 +18,11 @@ import hashlib
 import hmac
 import ipaddress
 import json
-from collections.abc import Iterable
+import re
+import secrets
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -27,27 +31,94 @@ if TYPE_CHECKING:  # starlette ships with the FastAPI apps; frc_match_core itsel
 
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-PAIRING_TOKEN_HEADER = "X-Team118-Pair-Token"
-_PAIRING_PROOF_CONTEXT = b"team118-cart-identity-v1"
+# ---- Pit/Cart pairing (challenge-response; the shared token never crosses the network) ----
+#
+# 1. Cart identity: the Pit sends a fresh random challenge to ``GET /api/health?challenge=…`` and the
+#    Cart answers with HMAC(token, challenge). A rogue Cart can't answer, and an old answer can't be
+#    replayed against a new challenge.
+# 2. Pit requests: for each protected call the Pit fetches a single-use nonce from the Cart
+#    (``GET /api/pairing/nonce``) and signs HMAC(token, nonce + method + path). The Cart checks the
+#    signature and burns the nonce, so a captured request can't be replayed or pointed at another
+#    endpoint.
+PAIRING_NONCE_HEADER = "X-Team118-Pair-Nonce"
+PAIRING_SIGNATURE_HEADER = "X-Team118-Pair-Signature"
+_CART_PROOF_CONTEXT = "team118-cart-proof-v2"
+_PIT_REQUEST_CONTEXT = "team118-pit-request-v2"
+_HEX_VALUE_RE = re.compile(r"^[0-9a-f]{32,128}$")
 
 
-def compute_cart_identity_proof(pairing_token: str) -> str:
-    """Derive a non-secret Cart identity proof from a shared Pit/Cart pairing token."""
-    cleaned = (pairing_token or "").strip()
-    if not cleaned:
+def _hmac_hex(token: str, message: str) -> str:
+    return hmac.new(token.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def new_pairing_challenge() -> str:
+    """A fresh random challenge (or nonce): 128 bits, hex."""
+    return secrets.token_hex(16)
+
+
+def is_valid_pairing_challenge(value: str | None) -> bool:
+    return bool(value) and bool(_HEX_VALUE_RE.match(value or ""))
+
+
+def compute_cart_challenge_proof(pairing_token: str, challenge: str) -> str:
+    """The Cart's answer to a Pit challenge; empty when pairing is off or the challenge is malformed."""
+    token = (pairing_token or "").strip()
+    if not token or not is_valid_pairing_challenge(challenge):
         return ""
-    return hmac.new(cleaned.encode("utf-8"), _PAIRING_PROOF_CONTEXT, hashlib.sha256).hexdigest()
+    return _hmac_hex(token, f"{_CART_PROOF_CONTEXT}\n{challenge}")
 
 
-def verify_pairing_token(provided: str | None, expected: str) -> bool:
-    """Constant-time check for a Pit/Cart pairing token (passes when pairing is not configured)."""
-    cleaned_expected = (expected or "").strip()
-    if not cleaned_expected:
-        return True
-    cleaned_provided = (provided or "").strip()
-    if not cleaned_provided:
-        return False
-    return hmac.compare_digest(cleaned_provided, cleaned_expected)
+def compute_pit_request_signature(pairing_token: str, nonce: str, method: str, path: str) -> str:
+    """The Pit's signature over one request, bound to a Cart-issued nonce, the method and the path."""
+    token = (pairing_token or "").strip()
+    if not token or not is_valid_pairing_challenge(nonce):
+        return ""
+    return _hmac_hex(token, f"{_PIT_REQUEST_CONTEXT}\n{nonce}\n{method.upper()}\n{path}")
+
+
+class PairingNonceStore:
+    """Single-use nonces the Cart hands out for Pit request signatures (bounded, short-lived)."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = 120.0,
+        max_size: int = 256,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl = ttl_seconds
+        self._max_size = max_size
+        self._clock = clock
+        self._nonces: OrderedDict[str, float] = OrderedDict()
+
+    def _prune(self) -> None:
+        now = self._clock()
+        while self._nonces:
+            nonce, expires = next(iter(self._nonces.items()))
+            if expires > now and len(self._nonces) <= self._max_size:
+                break
+            self._nonces.pop(nonce)
+
+    def issue(self) -> str:
+        nonce = new_pairing_challenge()
+        self._nonces[nonce] = self._clock() + self._ttl
+        self._prune()
+        return nonce
+
+    def verify_request(
+        self, pairing_token: str, nonce: str | None, signature: str | None, method: str, path: str
+    ) -> bool:
+        """True when pairing is off, or the signature is valid for a live nonce (which is then burned)."""
+        if not (pairing_token or "").strip():
+            return True
+        if not nonce or not signature:
+            return False
+        expected = compute_pit_request_signature(pairing_token, nonce, method, path)
+        provided = signature.strip().lower()
+        if not expected or not provided.isascii() or not hmac.compare_digest(provided, expected):
+            return False
+        self._prune()
+        expires = self._nonces.pop(nonce, None)
+        return expires is not None and expires > self._clock()
 
 
 def split_host(hostport: str) -> str:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from frc_match_core import (
@@ -21,8 +22,11 @@ from frc_match_core import (
     compute_file_sha256,
 )
 from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
-    compute_cart_identity_proof,
+    PAIRING_NONCE_HEADER,
+    PAIRING_SIGNATURE_HEADER,
+    compute_cart_challenge_proof,
+    compute_pit_request_signature,
+    new_pairing_challenge,
     split_host,
 )
 from frc_match_core.storage import UnsafePathError, safe_join
@@ -31,6 +35,37 @@ from pydantic import BaseModel
 from .config import PitConfig
 
 logger = logging.getLogger(__name__)
+
+
+async def verify_cart_pairing(client: httpx.AsyncClient, base_url: str, pairing_token: str) -> None:
+    """Challenge the Cart to prove it holds the pairing token, without sending the token."""
+    token = (pairing_token or "").strip()
+    if not token:
+        return
+    base = base_url.rstrip("/")
+    challenge = new_pairing_challenge()
+    resp = await client.get(f"{base}/api/health", params={"challenge": challenge})
+    resp.raise_for_status()
+    actual = str(resp.json().get("pairing_proof") or "").strip().lower()
+    expected = compute_cart_challenge_proof(token, challenge)
+    if not actual or not actual.isascii() or not hmac.compare_digest(actual, expected):
+        raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+
+
+async def signed_cart_headers(
+    client: httpx.AsyncClient, base_url: str, pairing_token: str, method: str, url: str
+) -> dict[str, str]:
+    """Headers authenticating one Pit request: a signature over a fresh single-use Cart nonce."""
+    token = (pairing_token or "").strip()
+    if not token:
+        return {}
+    resp = await client.get(f"{base_url.rstrip('/')}/api/pairing/nonce")
+    resp.raise_for_status()
+    nonce = str(resp.json().get("nonce") or "")
+    signature = compute_pit_request_signature(token, nonce, method, unquote(urlsplit(url).path))
+    if not signature:
+        raise PermissionError("Cart Hub returned an invalid pairing nonce.")
+    return {PAIRING_NONCE_HEADER: nonce, PAIRING_SIGNATURE_HEADER: signature}
 
 
 class PitLiveStatus(BaseModel):
@@ -110,9 +145,10 @@ class PitSyncEngine:
             return False
         return compute_file_sha256(local_path) == entry.sha256
 
-    def cart_auth_headers(self) -> dict[str, str]:
-        token = self.config.pairing_token.strip()
-        return {PAIRING_TOKEN_HEADER: token} if token else {}
+    async def cart_auth_headers(
+        self, client: httpx.AsyncClient, base_url: str, method: str, url: str
+    ) -> dict[str, str]:
+        return await signed_cart_headers(client, base_url, self.config.pairing_token, method, url)
 
     def is_cart_url_allowed(self, base_url: str) -> bool:
         """Return True iff ``base_url`` is permitted by ``allowed_cart_hosts`` (when configured)."""
@@ -129,18 +165,7 @@ class PitSyncEngine:
         base = base_url.rstrip("/")
         if not self.is_cart_url_allowed(base):
             raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
-        token = self.config.pairing_token.strip()
-        if not token:
-            return
-        expected_proof = compute_cart_identity_proof(token)
-        resp = await client.get(f"{base}/api/health", headers=self.cart_auth_headers())
-        resp.raise_for_status()
-        payload = resp.json()
-        actual_proof = str(payload.get("pairing_proof") or "")
-        import hmac
-
-        if not actual_proof or not hmac.compare_digest(actual_proof, expected_proof):
-            raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+        await verify_cart_pairing(client, base, self.config.pairing_token)
 
     async def sync_from_cart_http(
         self,
@@ -156,9 +181,11 @@ class PitSyncEngine:
             pulled_count = 0
             try:
                 await self.verify_cart_trust(base, client)
-                auth_headers = self.cart_auth_headers()
+                bundles_url = f"{base}/api/bundles"
                 resp = await client.get(
-                    f"{base}/api/bundles", params={"role": "pit"}, headers=auth_headers
+                    bundles_url,
+                    params={"role": "pit"},
+                    headers=await self.cart_auth_headers(client, base, "GET", bundles_url),
                 )
                 resp.raise_for_status()
                 remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
@@ -229,7 +256,7 @@ class PitSyncEngine:
                             dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
                         ) as writer:
                             async with client.stream(
-                                "GET", file_url, params={"role": "pit"}, headers=auth_headers
+                                "GET", file_url, params={"role": "pit"}
                             ) as stream_resp:
                                 stream_resp.raise_for_status()
                                 async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
@@ -263,9 +290,9 @@ class PitSyncEngine:
                     # Only acknowledge Pit sync back to Cart Hub when Cart still thinks Pit is pending
                     if newly_added or rmanifest.sync_state.pit_pc != "complete":
                         try:
+                            ack_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync"
                             await client.post(
-                                f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync",
-                                headers=auth_headers,
+                                ack_url, headers=await self.cart_auth_headers(client, base, "POST", ack_url)
                             )
                         except Exception:
                             pass

@@ -50,11 +50,12 @@ from frc_match_core import (
     verify_release_signature,
 )
 from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
+    PAIRING_NONCE_HEADER,
+    PAIRING_SIGNATURE_HEADER,
+    PairingNonceStore,
     RequestGuardMiddleware,
-    compute_cart_identity_proof,
+    compute_cart_challenge_proof,
     is_loopback_client,
-    verify_pairing_token,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment, validate_event_code
@@ -320,23 +321,40 @@ def create_app(
         if not is_loopback_client(client, ctrl.config.control_allowed_ips):
             raise HTTPException(status_code=403, detail="Only available on the Cart touchscreen")
 
+    pairing_nonces = PairingNonceStore()
+
     def require_paired_pit(request: Request) -> None:
-        """When pairing_token is configured, require a matching X-Team118-Pair-Token from the Pit PC."""
-        if not verify_pairing_token(request.headers.get(PAIRING_TOKEN_HEADER), ctrl.config.pairing_token):
-            raise HTTPException(status_code=403, detail="Pit pairing token required")
+        """When pairing_token is configured, require a Pit signature over a single-use Cart nonce."""
+        if not pairing_nonces.verify_request(
+            ctrl.config.pairing_token,
+            request.headers.get(PAIRING_NONCE_HEADER),
+            request.headers.get(PAIRING_SIGNATURE_HEADER),
+            request.method,
+            request.scope["path"],
+        ):
+            raise HTTPException(status_code=403, detail="Pit pairing signature required")
 
     kiosk_only = [Depends(require_kiosk)]
     paired_pit_only = [Depends(require_paired_pit)]
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
-        return {
+    async def health(challenge: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "status": "ok",
             "team_number": ctrl.config.team_number,
             "version": ctrl.state.app_version,
             "pairing_required": bool(ctrl.config.pairing_token.strip()),
-            "pairing_proof": compute_cart_identity_proof(ctrl.config.pairing_token),
         }
+        # Answer a Pit challenge so it can tell this Cart from a rogue one without sending the token
+        proof = compute_cart_challenge_proof(ctrl.config.pairing_token, challenge or "")
+        if proof:
+            payload["pairing_proof"] = proof
+        return payload
+
+    @app.get("/api/pairing/nonce")
+    async def pairing_nonce() -> dict[str, str]:
+        """Single-use nonce the Pit signs for its next protected request."""
+        return {"nonce": pairing_nonces.issue()}
 
     @app.get("/api/version")
     async def get_version(role: str | None = None) -> dict[str, Any]:

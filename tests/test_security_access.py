@@ -12,7 +12,8 @@ from cart_hub.app import create_app as create_cart_app
 from cart_hub.config import CartConfig
 from frc_match_core import updater as updater_mod
 from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
+    PairingNonceStore,
+    compute_pit_request_signature,
     host_header_allowed,
     is_loopback_host,
     origin_allowed,
@@ -20,6 +21,9 @@ from frc_match_core.http_security import (
 from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.config import PitConfig
+from pit_agent.sync_engine import signed_cart_headers
+
+PAIR_TOKEN = "team118-super-secret-pair"
 
 
 def _cart_app(tmp_path: Path):
@@ -239,7 +243,7 @@ async def test_pit_cart_pairing_token_and_allowed_hosts(tmp_path: Path) -> None:
         enable_adb_adapter=False,
         enable_ifuse_adapter=False,
         enable_mass_storage_adapter=False,
-        pairing_token="team118-super-secret-pair",
+        pairing_token=PAIR_TOKEN,
     )
     cart_app = create_cart_app(cart_cfg, start_workers=False)
     await cart_app.state.controller.initialize()
@@ -248,13 +252,14 @@ async def test_pit_cart_pairing_token_and_allowed_hosts(tmp_path: Path) -> None:
     async with _client(cart_app, peer="10.1.18.240") as unpaired:
         assert (await unpaired.get("/api/bundles", params={"role": "pit"})).status_code == 403
         assert (await unpaired.post("/api/update/notify", json={"latest_version": "9.9.9"})).status_code == 403
-    # Paired Pit with matching token succeeds
+        # The raw token is no longer a credential (the old X-Team118-Pair-Token header)
+        raw = await unpaired.get("/api/bundles", params={"role": "pit"}, headers={"X-Team118-Pair-Token": PAIR_TOKEN})
+        assert raw.status_code == 403
+    # Paired Pit signs each request over a fresh Cart nonce
     async with _client(cart_app, peer="10.1.18.240") as paired:
-        ok = await paired.get(
-            "/api/bundles",
-            params={"role": "pit"},
-            headers={PAIRING_TOKEN_HEADER: "team118-super-secret-pair"},
-        )
+        base = "http://10.1.18.250:8080"
+        headers = await signed_cart_headers(paired, base, PAIR_TOKEN, "GET", f"{base}/api/bundles")
+        ok = await paired.get("/api/bundles", params={"role": "pit"}, headers=headers)
         assert ok.status_code == 200
 
     # Pit with allowed_cart_hosts refuses rogue hosts and Pit with wrong pairing_token refuses mismatched Cart
@@ -278,10 +283,124 @@ async def test_pit_cart_pairing_token_and_allowed_hosts(tmp_path: Path) -> None:
             await pit_ctrl.sync_engine.sync_from_cart_http("http://10.1.18.250:8080", http_client=api)
 
     # Matching pairing token succeeds cleanly
-    pit_ctrl.config.pairing_token = "team118-super-secret-pair"
+    pit_ctrl.config.pairing_token = PAIR_TOKEN
     async with _client(cart_app, peer="10.1.18.240", base_url="http://10.1.18.250:8080") as api:
         pulled = await pit_ctrl.sync_engine.sync_from_cart_http("http://10.1.18.250:8080", http_client=api)
         assert pulled == 0
+
+
+def _paired_cart_app(tmp_path: Path):
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        enable_mdns=False,
+        scan_system_drives=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        enable_mass_storage_adapter=False,
+        pairing_token=PAIR_TOKEN,
+    )
+    return create_cart_app(cfg, start_workers=False)
+
+
+@pytest.mark.asyncio
+async def test_pit_never_sends_the_pairing_token_to_a_rogue_cart(tmp_path: Path) -> None:
+    """A device announcing itself as a Cart must not learn the token, and can't pass the challenge."""
+    seen: list[str] = []
+
+    def rogue(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url) + repr(dict(request.headers)) + request.content.decode("latin-1"))
+        if request.url.path == "/api/health":
+            # Replays a proof it captured earlier: useless against a fresh challenge
+            return httpx.Response(200, json={"status": "ok", "pairing_proof": "ab" * 32})
+        if request.url.path == "/api/pairing/nonce":
+            return httpx.Response(200, json={"nonce": "cd" * 16})
+        return httpx.Response(200, json=[])
+
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+        pairing_token=PAIR_TOKEN,
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(rogue)) as client:
+        with pytest.raises(PermissionError, match="pairing verification"):
+            await pit_ctrl.sync_engine.sync_from_cart_http("http://10.1.18.66:8080", http_client=client)
+        assert seen, "Pit should have probed the rogue Cart"
+        before = len(seen)
+        # The updater logs and stops after the failed challenge: no version query, no offer
+        await pit_ctrl.updater.sync_with_cart("http://10.1.18.66:8080", http_client=client)
+        assert len(seen) == before + 1 and "/api/health" in seen[-1]
+    assert all(PAIR_TOKEN not in s for s in seen)
+
+
+@pytest.mark.asyncio
+async def test_cart_pairing_proof_is_challenge_bound(tmp_path: Path) -> None:
+    app = _paired_cart_app(tmp_path)
+    await app.state.controller.initialize()
+    async with _client(app, peer="10.1.18.240") as api:
+        bare = (await api.get("/api/health")).json()
+        assert bare["pairing_required"] is True and "pairing_proof" not in bare
+        p1 = (await api.get("/api/health", params={"challenge": "11" * 16})).json()["pairing_proof"]
+        p2 = (await api.get("/api/health", params={"challenge": "22" * 16})).json()["pairing_proof"]
+        assert p1 and p2 and p1 != p2
+        assert "pairing_proof" not in (await api.get("/api/health", params={"challenge": "not-hex"})).json()
+
+
+@pytest.mark.asyncio
+async def test_cart_rejects_replayed_or_redirected_pit_signatures(tmp_path: Path) -> None:
+    app = _paired_cart_app(tmp_path)
+    await app.state.controller.initialize()
+    base = "http://10.1.18.250:8080"
+    async with _client(app, peer="10.1.18.240") as api:
+        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "GET", f"{base}/api/bundles")
+        assert (await api.get("/api/bundles", params={"role": "pit"}, headers=headers)).status_code == 200
+        # Same nonce + signature again: burned
+        assert (await api.get("/api/bundles", params={"role": "pit"}, headers=headers)).status_code == 403
+        # A signature for one endpoint can't be used on another
+        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "GET", f"{base}/api/bundles")
+        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=headers)
+        assert resp.status_code == 403
+        # Wrong token
+        headers = await signed_cart_headers(api, base, "wrong-secret", "POST", f"{base}/api/update/notify")
+        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=headers)
+        assert resp.status_code == 403
+        # A nonce the Cart never issued
+        forged = {
+            "X-Team118-Pair-Nonce": "ef" * 16,
+            "X-Team118-Pair-Signature": compute_pit_request_signature(
+                PAIR_TOKEN, "ef" * 16, "POST", "/api/update/notify"
+            ),
+        }
+        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=forged)
+        assert resp.status_code == 403
+        # Percent-encoded paths sign the same way on both ends (passes auth, then 404 for the unknown bundle)
+        ack_url = f"{base}/api/bundles/Q%201/ack-pit-sync"
+        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "POST", ack_url)
+        assert (await api.post("/api/bundles/Q%201/ack-pit-sync", headers=headers)).status_code == 404
+        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "POST", f"{base}/api/update/notify")
+        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=headers)
+        assert resp.status_code == 200
+
+
+def test_pairing_nonces_expire_and_stay_bounded() -> None:
+    now = [1000.0]
+    store = PairingNonceStore(ttl_seconds=60, max_size=3, clock=lambda: now[0])
+    sign = lambda n: compute_pit_request_signature(PAIR_TOKEN, n, "POST", "/x")  # noqa: E731
+    old = store.issue()
+    now[0] += 61
+    assert not store.verify_request(PAIR_TOKEN, old, sign(old), "POST", "/x")
+    nonces = [store.issue() for _ in range(5)]
+    assert not store.verify_request(PAIR_TOKEN, nonces[0], sign(nonces[0]), "POST", "/x")  # evicted
+    assert store.verify_request(PAIR_TOKEN, nonces[-1], sign(nonces[-1]), "POST", "/x")
+    assert not store.verify_request(PAIR_TOKEN, nonces[-2], "zz" * 32, "POST", "/x")
+    assert not store.verify_request(PAIR_TOKEN, nonces[-2], "é" * 64, "POST", "/x")
+    assert store.verify_request("", None, None, "POST", "/x")  # pairing off
 
 
 def test_read_local_github_token_does_not_call_gh_cli_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

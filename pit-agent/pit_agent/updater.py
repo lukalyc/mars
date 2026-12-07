@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -25,16 +24,12 @@ from frc_match_core import (
     read_local_github_token,
     require_valid_release_signature,
 )
-from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
-    compute_cart_identity_proof,
-    split_host,
-)
+from frc_match_core.http_security import split_host
 from frc_match_core.models import utc_now
 from pydantic import BaseModel
 
 from .config import PitConfig
-from .sync_engine import PitLiveStatus
+from .sync_engine import PitLiveStatus, signed_cart_headers, verify_cart_pairing
 
 logger = logging.getLogger(__name__)
 
@@ -433,9 +428,10 @@ class PitUpdateManager:
                 )
             return dest_zip, actual_sha
 
-    def _cart_auth_headers(self) -> dict[str, str]:
-        token = self.config.pairing_token.strip()
-        return {PAIRING_TOKEN_HEADER: token} if token else {}
+    async def _cart_auth_headers(
+        self, client: httpx.AsyncClient, base_url: str, method: str, url: str
+    ) -> dict[str, str]:
+        return await signed_cart_headers(client, base_url, self.config.pairing_token, method, url)
 
     async def _verify_cart_trust(self, base_url: str, client: httpx.AsyncClient) -> None:
         base = base_url.rstrip("/")
@@ -446,15 +442,7 @@ class PitUpdateManager:
             host = split_host(urlsplit(base).netloc)
             if not host or host not in allowed:
                 raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
-        token = self.config.pairing_token.strip()
-        if not token:
-            return
-        expected_proof = compute_cart_identity_proof(token)
-        resp = await client.get(f"{base}/api/health", headers=self._cart_auth_headers())
-        resp.raise_for_status()
-        actual_proof = str(resp.json().get("pairing_proof") or "")
-        if not actual_proof or not hmac.compare_digest(actual_proof, expected_proof):
-            raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+        await verify_cart_pairing(client, base, self.config.pairing_token)
 
     async def sync_with_cart(
         self,
@@ -468,8 +456,7 @@ class PitUpdateManager:
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0))
         try:
             await self._verify_cart_trust(base, client)
-            auth_headers = self._cart_auth_headers()
-            resp = await client.get(f"{base}/api/version", params={"role": "pit"}, headers=auth_headers)
+            resp = await client.get(f"{base}/api/version", params={"role": "pit"})
             if resp.status_code != 200:
                 return
             info = NodeVersionResponse.model_validate(resp.json())
@@ -490,10 +477,11 @@ class PitUpdateManager:
                         asset_size_mb=self.latest.asset_size_mb,
                         pit_version=self.pit_version,
                     )
+                    notify_url = f"{base}/api/update/notify"
                     nresp = await client.post(
-                        f"{base}/api/update/notify",
+                        notify_url,
                         json=offer.model_dump(mode="json"),
-                        headers=auth_headers,
+                        headers=await self._cart_auth_headers(client, base, "POST", notify_url),
                     )
                     if nresp.status_code == 200:
                         self._last_notified_cart_key = notify_key
@@ -560,11 +548,12 @@ class PitUpdateManager:
                 try:
                     await self._verify_cart_trust(target_url, client)
                     payload_bytes = zip_path.read_bytes()
+                    apply_url = f"{target_url}/api/update/apply"
                     resp = await client.post(
-                        f"{target_url}/api/update/apply",
+                        apply_url,
                         data={"version": rel.version, "sha256": sha256, "signature": rel.signature},
                         files={"package": (zip_path.name, payload_bytes, "application/zip")},
-                        headers=self._cart_auth_headers(),
+                        headers=await self._cart_auth_headers(client, target_url, "POST", apply_url),
                     )
                     if resp.status_code == 409:
                         # Cart only installs updates confirmed on its own touchscreen (issue #2).
