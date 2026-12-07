@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cart-hub"
-version = "1.0.0"
+version = "1.1.0"
 description = "Team 118 Robot Cart computing hub daemon, workers, and touchscreen API"
 requires-python = ">=3.12"
 dependencies = [
