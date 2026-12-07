@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
 Zero-impact mock-test installer and runner for the existing Windows 11 Pit PC.
-Copy this script, pit-mock-config.yaml, and team118-pit-advantagescope-0.1.0-mocktest.zip
+Copy this script, pit-mock-config.yaml, and team118-mars-0.1.0-mocktest.zip
 to a folder on the Pit PC, then run:
   powershell -ExecutionPolicy Bypass -File .\setup-and-run-pit-pc.ps1
 
@@ -46,15 +46,21 @@ public static class ConsoleHelper {
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 if (-not $PackageZip) {
-    $foundZip = Get-ChildItem -Path $ScriptDir -Filter "team118-pit-advantagescope-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $foundZip = Get-ChildItem -Path $ScriptDir -Filter "team118-mars-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $foundZip) {
+        $foundZip = Get-ChildItem -Path $ScriptDir -Filter "team118-pit-advantagescope-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    }
     if (-not $foundZip) {
         $parentReleases = Join-Path (Split-Path -Parent $ScriptDir) "releases"
         if (Test-Path $parentReleases) {
-            $foundZip = Get-ChildItem -Path $parentReleases -Filter "team118-pit-advantagescope-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $foundZip = Get-ChildItem -Path $parentReleases -Filter "team118-mars-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $foundZip) {
+                $foundZip = Get-ChildItem -Path $parentReleases -Filter "team118-pit-advantagescope-*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            }
         }
     }
     if (-not $foundZip) {
-        throw "Could not find team118-pit-advantagescope-*.zip next to this script. Pass -PackageZip <path>."
+        throw "Could not find team118-mars-*.zip next to this script. Pass -PackageZip <path>."
     }
     $PackageZip = $foundZip.FullName
 }

@@ -43,9 +43,12 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $RepoRoot
 
 $ConfigPath = Join-Path $RepoRoot "mock-test\cart-mock-config.yaml"
-$PythonExe = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+$PythonExe = Join-Path $env:USERPROFILE ".conda\envs\mars\python.exe"
 if (-not (Test-Path $PythonExe)) {
-    throw "Conda env python not found at $PythonExe. Run 'conda activate pit-advantagescope' first."
+    $PythonExe = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+}
+if (-not (Test-Path $PythonExe)) {
+    throw "Conda env python not found. Run 'conda env create -f environment.yml' (env 'mars') first."
 }
 
 if ($ConfigureNic) {

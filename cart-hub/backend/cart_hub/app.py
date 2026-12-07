@@ -302,7 +302,7 @@ def create_app(
             if start_workers:
                 await ctrl.stop_background_workers()
 
-    app = FastAPI(title="Team 118 Cart Hub API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Team 118 MARS Cart Hub API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
 
     @app.exception_handler(UnsafePathError)
@@ -465,7 +465,7 @@ def create_app(
 
         updates_dir = ctrl.config.data_root_dir / "updates" / "incoming"
         updates_dir.mkdir(parents=True, exist_ok=True)
-        dest_zip = updates_dir / f"team118-pit-advantagescope-{clean_ver}.zip"
+        dest_zip = updates_dir / f"team118-mars-{clean_ver}.zip"
 
         try:
             with StreamingAtomicWriter(dest_zip) as writer:

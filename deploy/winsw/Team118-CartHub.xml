@@ -1,7 +1,7 @@
 <service>
   <id>Team118-CartHub</id>
-  <name>Team 118 Cart Hub</name>
-  <description>Team 118 Robot Cart telemetry, Limelight FFmpeg transcoder, media, and Shuttle SSD ingestion daemon.</description>
+  <name>Team 118 MARS — Cart Hub</name>
+  <description>Team 118 MARS (Match Archive &amp; Robot Sync) Cart telemetry, Limelight FFmpeg transcoder, media, and Shuttle SSD ingestion daemon.</description>
   <executable>C:\Team118\current\venv\Scripts\python.exe</executable>
   <arguments>-m cart_hub.app --config C:\ProgramData\Team118\cart-config.yaml</arguments>
   <workingdirectory>C:\Team118\current</workingdirectory>

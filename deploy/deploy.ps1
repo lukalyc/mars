@@ -145,6 +145,8 @@ function Resolve-BasePython {
     }
     foreach ($candidate in @(
         (Join-Path $InstallRoot "python\python.exe"),
+        (Join-Path $env:USERPROFILE ".conda\envs\mars\python.exe"),
+        "C:\ProgramData\miniconda3\envs\mars\python.exe",
         (Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"),
         "C:\ProgramData\miniconda3\envs\pit-advantagescope\python.exe"
     )) {
@@ -235,7 +237,7 @@ if (-not (Test-Path $ReleasesRoot)) {
     New-Item -ItemType Directory -Path $ReleasesRoot -Force | Out-Null
 }
 
-$BaseName = [IO.Path]::GetFileNameWithoutExtension($PkgResolved) -replace "^team118-pit-advantagescope-", ""
+$BaseName = [IO.Path]::GetFileNameWithoutExtension($PkgResolved) -replace "^team118-(?:mars|pit-advantagescope)-", ""
 $Stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
 $TargetReleaseDir = Join-Path $ReleasesRoot ($BaseName + "_" + $Stamp)
 Write-Host "Extracting release to $TargetReleaseDir..."

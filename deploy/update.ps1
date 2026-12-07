@@ -7,7 +7,7 @@ Windows PowerShell 5.1 compatible.
 param(
     [ValidateSet("", "Pit", "Cart")]
     [string]$Role = "",
-    [string]$Repo = "lukalyc/pit-advantagescope",
+    [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",

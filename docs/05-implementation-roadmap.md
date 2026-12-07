@@ -24,7 +24,7 @@ This roadmap breaks the Team 118 workflow into **5 independent, testable phases*
 ## 2. Proposed Monorepo Structure
 
 ```text
-pit-advantagescope/
+mars/
 ├── README.md
 ├── docs/                           # Architecture, workflow, UX & roadmap documentation
 ├── shared/                         # Shared Python schemas (manifest.json, WPILib log parser, hashing)

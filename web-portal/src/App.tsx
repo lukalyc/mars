@@ -204,7 +204,7 @@ export function App() {
                 Team 118 Robonauts
               </div>
               <h1 className="text-[20px] font-bold tracking-[-0.02em] text-hig-ink-primary">
-                Match Telemetry Portal
+                MARS Match Portal
               </h1>
             </div>
           </div>
@@ -251,7 +251,7 @@ export function App() {
 
           <div>
             <h1 className="text-[18px] font-bold tracking-[-0.02em] text-hig-ink-primary">
-              AdvantageScope Match Portal
+              MARS Match Portal
             </h1>
             {selectedMatch && (
               <p className="font-mono text-[13px] text-hig-ink-secondary hig-tabular">

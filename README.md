@@ -1,4 +1,4 @@
-# Team 118 Pit AdvantageScope — Competition Match Telemetry & Media Workflow
+# Team 118 MARS — Match Archive & Robot Sync
 
 An end-to-end, competition-hardened FRC Team 118 (Robonauts) workflow for getting **WPILib `.wpilog` telemetry logs**, **CTRE `.hoot` logs**, **Driver Station logs**, **Limelight rewind footage**, and **field-side match video** off the robot, driver station, and cameras as fast as possible — using the **Robot Cart** as an intelligent transit data hub and debrief distribution station — and delivering everything to the **Pit Computers (AdvantageScope + Post-Match Debrief App)**, **Google Shared Drive** (our central database), and a **web/mobile AdvantageScope Lite portal** on the team's domain.
 
@@ -6,46 +6,36 @@ An end-to-end, competition-hardened FRC Team 118 (Robonauts) workflow for gettin
 
 ## Quick Install on Any Windows 11 Pit or Cart PC
 
-Every official GitHub Release ships a **self-contained Windows 11 bundle** (built React UIs + offline Python wheelhouse + standalone **Python 3.12** + **WinSW** service wrapper). Target PCs need **no Python, no Conda, no Node.js, and no Git** — just internet access to pull the release.
+Every official GitHub Release ships a **self-contained Windows 11 bundle** (built React UIs + offline Python wheelhouse + standalone **Python 3.12** + **WinSW** service wrapper), cryptographically signed with **Ed25519**. Target PCs need **no Python, no Conda, no Node.js, no Git, and no GitHub tokens** — just internet access to pull the public release.
 
-Open **PowerShell as Administrator** on the Pit PC or Cart PC and run one of the commands below to launch the interactive **Setup Wizard**:
+Open **PowerShell as Administrator** on the Pit PC or Cart PC and run:
 
-### Option 1 — Using GitHub CLI (`gh`, recommended for private repo)
-*(One-time login: `winget install GitHub.cli`, then `gh auth login`)*
 ```powershell
-$p="$env:TEMP\team118-install.ps1"; gh api repos/lukalyc/pit-advantagescope/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content $p -Encoding UTF8; & $p
-```
-
-### Option 2 — Pure Built-in PowerShell (zero tools installed)
-*(Uses a read-only fine-grained GitHub Personal Access Token with `Contents: Read` on this repo; the wizard can save it encrypted with Windows DPAPI so future 1-click updates never ask again)*
-```powershell
-$t=Read-Host "GitHub Token" -AsSecureString; $env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); $p="$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/lukalyc/pit-advantagescope/contents/install.ps1" -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile $p; & $p
+$p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
 ```
 
 ### What the Setup Wizard Does Automatically
-1. **Downloads & verifies** the latest official GitHub Release zip + SHA-256 checksum.
+1. **Downloads & verifies** the latest official GitHub Release zip, SHA-256 checksum, and Ed25519 release signature.
 2. **Walks you through configuration** — choose **Pit Station** or **Cart Hub**, pick your wired Ethernet adapter from a numbered list (`10.1.18.240` / `10.1.18.250`), configure Google Shared Drive, auto-detect AdvantageScope Desktop, and optionally install `rclone` / `ffmpeg` via `winget`.
 3. **Installs & starts the background service** in `C:\Team118\current` using its own bundled Python 3.12 venv (with instant 3-second rollback to `previous.txt`).
-4. **Creates Desktop & Start Menu shortcuts** (`Team 118 Pit AdvantageScope`):
+4. **Creates Desktop & Start Menu shortcuts** (`Team 118 MARS`):
    - **Desktop:** Pit Dashboard / Cart Hub app shortcut + Match Archive folder
    - **Start Menu:** Dashboard, Match Archive, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, and **Uninstall**
 
-> **Updating later:** Just open **Start Menu → Team 118 Pit AdvantageScope → Update to Latest Release** (preserves all configs and match data).
+> **Updating later:** Just open **Start Menu → Team 118 MARS → Update to Latest Release** (preserves all configs and match data), or click **Update** directly in the Pit Dashboard.
 >
-> **Offline USB install:** Pass `-Package .\team118-pit-advantagescope-<version>.zip` to `install.ps1`.
+> **Offline USB install:** Pass `-Package .\team118-mars-<version>.zip` to `install.ps1`.
 
 ---
 
 ## Publishing an Official GitHub Release
 
-CI (`.github/workflows/ci.yml`) runs Ruff, Pytest, frontend builds, and PowerShell 5.1 syntax checks on every push/PR. Official releases are built, smoke-tested, and published automatically by `.github/workflows/release.yml` whenever a `v*` tag is pushed (or manually from the GitHub Actions UI):
+CI (`.github/workflows/ci.yml`) runs Ruff, Pytest, frontend builds, and PowerShell 5.1 syntax checks on every push/PR. Official releases are built, Ed25519-signed, smoke-tested, and published automatically by `.github/workflows/release.yml` whenever a `v*` tag is pushed (or manually from the GitHub Actions UI):
 
 ```powershell
-# Runs local checks, bumps package versions, tags v1.0.0, and pushes to trigger GitHub Releases:
-powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.0.0
+# Runs local checks, bumps package versions, tags v1.1.0, and pushes to trigger GitHub Releases:
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.1.0
 ```
-
-> **GitHub Pages Download Portal:** `.github/workflows/pages.yml` builds a download & quick-install page from `docs-site/` on every release. To enable it in GitHub: **Settings → Pages → Build and deployment → Source: GitHub Actions** *(note: GitHub Pages on a private repo requires GitHub Pro/Team/Enterprise; GitHub Releases and the CLI/PowerShell installers above work on all plans including Free)*.
 
 ---
 
@@ -112,7 +102,7 @@ flowchart LR
 ### 1. Create the Conda Environment & Install Packages
 ```powershell
 conda env create -f environment.yml
-conda activate pit-advantagescope
+conda activate mars
 pip install -e ./shared
 pip install --no-deps -e ./cart-hub/backend
 pip install --no-deps -e ./pit-agent
@@ -138,7 +128,7 @@ python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight
 # Builds the same self-contained zip (bundled Python 3.12 + WinSW + wheels + frontends) locally:
 powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.0.0 -DownloadTools
 # Test/install locally from the offline zip via the Setup Wizard:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\releases\team118-pit-advantagescope-1.0.0.zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\releases\team118-mars-1.0.0.zip
 ```
 See [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) for full details.
 

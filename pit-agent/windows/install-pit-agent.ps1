@@ -9,15 +9,15 @@ $PitAgentRoot = Split-Path -Parent $ScriptDir
 $RepoRoot = Split-Path -Parent $PitAgentRoot
 $ConfigPath = Join-Path $PitAgentRoot "config.yaml"
 
-Write-Host "[1/5] Checking Conda environment 'pit-advantagescope'..."
-conda run -n pit-advantagescope python --version
+Write-Host "[1/5] Checking Conda environment 'mars'..."
+conda run -n mars python --version
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "Conda environment 'pit-advantagescope' not found. Run: conda env create -f environment.yml"
+    Write-Error "Conda environment 'mars' not found. Run: conda env create -f environment.yml"
 }
 
 Write-Host "[2/5] Installing shared and pit-agent editable packages..."
-conda run -n pit-advantagescope pip install -e (Join-Path $RepoRoot "shared")
-conda run -n pit-advantagescope pip install --no-deps -e $PitAgentRoot
+conda run -n mars pip install -e (Join-Path $RepoRoot "shared")
+conda run -n mars pip install --no-deps -e $PitAgentRoot
 
 if (-not (Test-Path $ConfigPath)) {
     Copy-Item (Join-Path $PitAgentRoot "config.example.yaml") $ConfigPath
@@ -33,7 +33,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host "[4/5] Registering Windows Task Scheduler login job..."
-$PythonExe = conda run -n pit-advantagescope python -c "import sys; print(sys.executable)"
+$PythonExe = conda run -n mars python -c "import sys; print(sys.executable)"
 $PythonWExe = $PythonExe -replace "python\.exe$", "pythonw.exe"
 if (-not (Test-Path $PythonWExe)) { $PythonWExe = $PythonExe }
 
