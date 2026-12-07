@@ -199,110 +199,98 @@ class PitUpdateManager:
     async def _default_fetch_release(self) -> ReleaseMetadata | None:
         token = read_local_github_token(self.config.github_token_file)
         timeout = httpx.Timeout(8.0, read=15.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            # 1) Try GitHub Releases API directly when a token is available (always freshest)
-            if token:
-                try:
-                    api_url = f"https://api.github.com/repos/{self.config.update_repo}/releases/latest"
-                    resp = await client.get(
-                        api_url,
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "Accept": "application/vnd.github+json",
-                            "User-Agent": "Team118-PitAgent-Updater",
-                        },
-                    )
-                    if resp.status_code == 200:
-                        rel = resp.json()
-                        tag = str(rel.get("tag_name") or "").strip()
-                        if tag:
-                            assets = rel.get("assets") or []
-                            zip_asset = next(
-                                (a for a in assets if str(a.get("name", "")).endswith(".zip")),
-                                None,
-                            )
-                            sha_asset = next(
-                                (a for a in assets if str(a.get("name", "")).endswith(".sha256")),
-                                None,
-                            )
-                            sig_asset = next(
-                                (a for a in assets if str(a.get("name", "")).endswith(".sig")),
-                                None,
-                            )
-                            sha_val = ""
-                            if sha_asset and sha_asset.get("id"):
-                                sha_val = await self._fetch_text_asset(client, int(sha_asset["id"]), token, first_token=True)
-                            sig_val = ""
-                            if sig_asset and sig_asset.get("id"):
-                                sig_val = await self._fetch_text_asset(client, int(sig_asset["id"]), token, first_token=True)
-                            return ReleaseMetadata(
-                                version=normalize_version(tag),
-                                tag=tag,
-                                published_at=str(rel.get("published_at") or ""),
-                                release_notes=str(rel.get("body") or ""),
-                                asset_name=str(zip_asset["name"]) if zip_asset else "",
-                                asset_id=int(zip_asset["id"]) if zip_asset else None,
-                                asset_download_url=(
-                                    str(zip_asset.get("browser_download_url") or "")
-                                    if zip_asset
-                                    else ""
-                                ),
-                                asset_size_mb=(
-                                    round(int(zip_asset["size"]) / (1024 * 1024), 1)
-                                    if zip_asset and zip_asset.get("size")
-                                    else None
-                                ),
-                                sha256=sha_val.lower(),
-                                signature=sig_val,
-                            )
-                except Exception as exc:
-                    logger.debug("GitHub Releases API check failed, trying Pages fallback: %s", exc)
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Team118-MARS-PitAgent-Updater",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
 
-            # 2) Fallback: GitHub Pages release-info.json (no token required)
-            if self.config.update_pages_url:
-                try:
-                    resp = await client.get(
-                        self.config.update_pages_url,
-                        headers={"User-Agent": "Team118-PitAgent-Updater"},
-                    )
-                    if resp.status_code == 200:
-                        info = resp.json()
-                        if info.get("has_release") and info.get("tag"):
-                            tag = str(info["tag"])
-                            return ReleaseMetadata(
-                                version=normalize_version(tag),
-                                tag=tag,
-                                published_at=str(info.get("published_at") or ""),
-                                release_notes=str(info.get("notes") or ""),
-                                asset_name=str(info.get("asset_name") or ""),
-                                asset_size_mb=info.get("asset_size_mb"),
-                                sha256=str(info.get("sha256") or "").lower(),
-                                signature=str(info.get("signature") or "").strip(),
-                            )
-                except Exception as exc:
-                    logger.debug("GitHub Pages release-info check failed: %s", exc)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            try:
+                api_url = f"https://api.github.com/repos/{self.config.update_repo}/releases/latest"
+                resp = await client.get(api_url, headers=headers)
+                if resp.status_code == 200:
+                    rel = resp.json()
+                    tag = str(rel.get("tag_name") or "").strip()
+                    if tag:
+                        assets = rel.get("assets") or []
+                        zip_asset = next(
+                            (a for a in assets if str(a.get("name", "")).endswith(".zip")),
+                            None,
+                        )
+                        sha_asset = next(
+                            (a for a in assets if str(a.get("name", "")).endswith(".sha256")),
+                            None,
+                        )
+                        sig_asset = next(
+                            (a for a in assets if str(a.get("name", "")).endswith(".sig")),
+                            None,
+                        )
+                        sha_val = ""
+                        if sha_asset:
+                            sha_val = await self._fetch_text_asset(client, sha_asset, token, first_token=True)
+                        sig_val = ""
+                        if sig_asset:
+                            sig_val = await self._fetch_text_asset(client, sig_asset, token, first_token=True)
+                        return ReleaseMetadata(
+                            version=normalize_version(tag),
+                            tag=tag,
+                            published_at=str(rel.get("published_at") or ""),
+                            release_notes=str(rel.get("body") or ""),
+                            asset_name=str(zip_asset["name"]) if zip_asset else "",
+                            asset_id=int(zip_asset["id"]) if zip_asset else None,
+                            asset_download_url=(
+                                str(zip_asset.get("browser_download_url") or "")
+                                if zip_asset
+                                else ""
+                            ),
+                            asset_size_mb=(
+                                round(int(zip_asset["size"]) / (1024 * 1024), 1)
+                                if zip_asset and zip_asset.get("size")
+                                else None
+                            ),
+                            sha256=sha_val.lower(),
+                            signature=sig_val,
+                        )
+            except Exception as exc:
+                logger.debug("GitHub Releases API check failed: %s", exc)
         return None
 
     async def _fetch_text_asset(
-        self, client: httpx.AsyncClient, asset_id: int, token: str, *, first_token: bool = False
+        self,
+        client: httpx.AsyncClient,
+        asset: dict[str, Any],
+        token: str,
+        *,
+        first_token: bool = False,
     ) -> str:
-        url = f"https://api.github.com/repos/{self.config.update_repo}/releases/assets/{asset_id}"
-        resp = await client.get(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/octet-stream",
-                "User-Agent": "Team118-PitAgent-Updater",
-            },
-            follow_redirects=False,
-        )
         text = ""
-        if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
-            dl = await client.get(resp.headers["location"], follow_redirects=True)
+        if token and asset.get("id"):
+            url = f"https://api.github.com/repos/{self.config.update_repo}/releases/assets/{int(asset['id'])}"
+            resp = await client.get(
+                url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/octet-stream",
+                    "User-Agent": "Team118-MARS-PitAgent-Updater",
+                },
+                follow_redirects=False,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
+                dl = await client.get(resp.headers["location"], follow_redirects=True)
+                if dl.status_code == 200:
+                    text = dl.text.strip()
+            elif resp.status_code == 200:
+                text = resp.text.strip()
+        elif asset.get("browser_download_url"):
+            dl = await client.get(
+                str(asset["browser_download_url"]),
+                headers={"User-Agent": "Team118-MARS-PitAgent-Updater"},
+                follow_redirects=True,
+            )
             if dl.status_code == 200:
                 text = dl.text.strip()
-        elif resp.status_code == 200:
-            text = resp.text.strip()
         if not text:
             return ""
         return text.split()[0] if first_token else text
@@ -344,7 +332,7 @@ class PitUpdateManager:
 
     async def _default_download_package(self, rel: ReleaseMetadata) -> tuple[Path, str]:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        fname = rel.asset_name or f"team118-pit-advantagescope-{rel.version}.zip"
+        fname = rel.asset_name or f"team118-mars-{rel.version}.zip"
         dest_zip = self.cache_dir / fname
 
         # Reuse verified local cache if already downloaded
@@ -361,17 +349,15 @@ class PitUpdateManager:
             download_url = rel.asset_download_url
             expected_sha = rel.sha256
 
-            # If metadata came from Pages (no asset_id yet), look up asset_id via GitHub API
-            if asset_id is None and token:
+            if not download_url and asset_id is None:
                 api_url = f"https://api.github.com/repos/{self.config.update_repo}/releases/tags/{rel.tag}"
-                r = await client.get(
-                    api_url,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Accept": "application/vnd.github+json",
-                        "User-Agent": "Team118-PitAgent-Updater",
-                    },
-                )
+                req_headers = {
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "Team118-MARS-PitAgent-Updater",
+                }
+                if token:
+                    req_headers["Authorization"] = f"Bearer {token}"
+                r = await client.get(api_url, headers=req_headers)
                 r.raise_for_status()
                 data = r.json()
                 assets = data.get("assets") or []
@@ -387,22 +373,22 @@ class PitUpdateManager:
                         (a for a in assets if str(a.get("name", "")).endswith(".sha256")),
                         None,
                     )
-                    if sha_asset and sha_asset.get("id"):
+                    if sha_asset:
                         expected_sha = (
-                            await self._fetch_text_asset(client, int(sha_asset["id"]), token, first_token=True)
+                            await self._fetch_text_asset(client, sha_asset, token, first_token=True)
                         ).lower()
                 if not rel.signature:
                     sig_asset = next(
                         (a for a in assets if str(a.get("name", "")).endswith(".sig")),
                         None,
                     )
-                    if sig_asset and sig_asset.get("id"):
+                    if sig_asset:
                         rel.signature = await self._fetch_text_asset(
-                            client, int(sig_asset["id"]), token, first_token=True
+                            client, sig_asset, token, first_token=True
                         )
 
             if asset_id is not None and token:
-                # Private repo download: get pre-signed S3 redirect without forwarding Authorization
+                # Authenticated download (for private forks): get pre-signed redirect without forwarding Authorization
                 api_asset_url = (
                     f"https://api.github.com/repos/{self.config.update_repo}/releases/assets/{asset_id}"
                 )
@@ -411,7 +397,7 @@ class PitUpdateManager:
                     headers={
                         "Authorization": f"Bearer {token}",
                         "Accept": "application/octet-stream",
-                        "User-Agent": "Team118-PitAgent-Updater",
+                        "User-Agent": "Team118-MARS-PitAgent-Updater",
                     },
                     follow_redirects=False,
                 )
@@ -431,8 +417,7 @@ class PitUpdateManager:
                 final_url = download_url
             else:
                 raise RuntimeError(
-                    "GitHub token is required to download releases from this private repository. "
-                    "Re-run install.ps1 or place a read-only token in C:\\ProgramData\\Team118\\github-token.txt."
+                    f"No downloadable release archive found for {self.config.update_repo} {rel.tag}."
                 )
 
             async with client.stream("GET", final_url, follow_redirects=True) as stream:

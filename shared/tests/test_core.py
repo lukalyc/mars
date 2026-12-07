@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,8 @@ from frc_match_core import (
     parse_wpilog_filename,
 )
 
-REAL_LOG_DIR = Path(r"C:\Users\lryam\Documents\robonauts\software\match-logs")
+_REAL_LOG_DIR_ENV = os.environ.get("MARS_REAL_LOG_DIR", "").strip()
+REAL_LOG_DIR = Path(_REAL_LOG_DIR_ENV) if _REAL_LOG_DIR_ENV else None
 
 REAL_COMPETITION_FILENAMES = [
     ("FRC_20260308_154742_TXCLE_Q2.wpilog", True, "TXCLE", "Q", 2),
@@ -64,8 +66,8 @@ def test_parse_real_wpilib_filenames(
 
 
 def test_parse_real_log_directory_readonly() -> None:
-    if not REAL_LOG_DIR.is_dir():
-        pytest.skip("Real competition match-logs directory not present on this machine")
+    if REAL_LOG_DIR is None or not REAL_LOG_DIR.is_dir():
+        pytest.skip("Set MARS_REAL_LOG_DIR to run against a local competition match-logs directory")
 
     wpilogs = sorted(p.name for p in REAL_LOG_DIR.glob("*.wpilog"))
     assert len(wpilogs) >= 18
