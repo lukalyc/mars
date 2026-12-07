@@ -3,7 +3,7 @@
 Safely uploads bounded test logs to the real roboRIO (/home/lvuser/logs or /U/logs),
 runs real CartHubController + PitAgentController end-to-end scenarios, verifies throughput
 and SHA-256 integrity, and cleans up every planted file on the roboRIO and USB drive in a
-finally block (never touching real robot logs or D:\\match-logs / D:\\transfer).
+finally block (never touching real robot logs or unrelated folders on the drive).
 
 Usage:
     conda run -n mars python -m tools.run_hw_tests --roborio 10.1.18.2 --usb-drive D
@@ -95,7 +95,11 @@ def _write_mock_mp4(dest: Path, size_mb: int, age_minutes: int = 0) -> str:
     return h.hexdigest()
 
 
-async def run_suite(roborio_host: str, usb_drive: str | None) -> int:
+async def run_suite(
+    roborio_host: str,
+    usb_drive: str | None,
+    sample_wpilog: Path | None = None,
+) -> int:
     results: list[tuple[str, bool, str]] = []
     planted_rio_paths: list[str] = []
     planted_usb_files: list[Path] = []
@@ -154,12 +158,17 @@ async def run_suite(roborio_host: str, usb_drive: str | None) -> int:
         while not server.started:
             await asyncio.sleep(0.05)
 
-        # ── Test 1: Initial scan skips stale July logs & doesn't re-pull live log ──
+        # ── Test 1: Initial scan skips stale off-window logs & doesn't re-pull live log ──
         t_scan = time.monotonic()
         pulled_init = await cart_ctrl.robot_worker.sync_once()
         scan_sec = time.monotonic() - t_scan
         bundles_init = cart_ctrl.store.list_bundles()
-        stale_pulled = [b.bundle_id for b in bundles_init if "202607" in b.bundle_id]
+        cutoff_ts = time.time() - (cart_cfg.fms_log_max_age_days * 86400)
+        stale_pulled = [
+            b.bundle_id
+            for b in bundles_init
+            if b.created_at and b.created_at.timestamp() < cutoff_ts - 86400
+        ]
         # Force an immediate rescan to confirm active live log is NOT re-pulled in same session
         cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
         pulled_repeat = await cart_ctrl.robot_worker.sync_once()
@@ -169,9 +178,11 @@ async def run_suite(roborio_host: str, usb_drive: str | None) -> int:
             f"initial_pull={pulled_init}, repeat_pull={pulled_repeat}, stale={len(stale_pulled)}, elapsed={scan_sec:.2f}s",
         )
 
-        # ── Test 2: Real 23.7 MB Team 118 Competition Match Log over real 100Mbps SFTP ──
-        real_log = Path("D:/match-logs/FRC_20260309_000716_TXCLE_Q48.wpilog")
-        if real_log.is_file():
+        # ── Test 2: Sample Competition Match Log over real 100Mbps SFTP (optional) ──
+        real_log = sample_wpilog or (
+            Path(os.environ["MARS_SAMPLE_WPILOG"]) if os.environ.get("MARS_SAMPLE_WPILOG") else None
+        )
+        if real_log is not None and real_log.is_file():
             # Rename with today's UTC date in mtime so it passes age cutoff, keep authentic FMS event/match!
             remote_q48 = f"{rio_log_dir}/FRC_20260309_000716_TXCLE_Q48.wpilog"
             expected_sha = _sha256_file(real_log)
@@ -381,7 +392,7 @@ async def run_suite(roborio_host: str, usb_drive: str | None) -> int:
                     print(f"[CLEANUP] Removed {len(planted_rio_paths)} planted test file(s) from roboRIO.", flush=True)
             except Exception as exc:
                 print(f"[WARN] Could not clean up roboRIO files: {exc}", flush=True)
-        # Clean up planted USB test videos (never touching D:\match-logs or D:\transfer!)
+        # Clean up planted USB test videos (never touching unrelated drive folders)
         for f in planted_usb_files:
             try:
                 f.unlink(missing_ok=True)
@@ -401,8 +412,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Automated real-hardware test harness for Team 118 Cart/Pit")
     parser.add_argument("--roborio", default="10.1.18.2")
     parser.add_argument("--usb-drive", default="D")
+    parser.add_argument("--sample-wpilog", type=Path, default=None)
     args = parser.parse_args()
-    raise SystemExit(asyncio.run(run_suite(args.roborio, args.usb_drive or None)))
+    raise SystemExit(asyncio.run(run_suite(args.roborio, args.usb_drive or None, args.sample_wpilog)))
 
 
 if __name__ == "__main__":

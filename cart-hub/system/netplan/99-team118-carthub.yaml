@@ -1,4 +1,4 @@
-# Team 118 Cart Hub Dual-NIC Netplan Configuration
+# Team 118 Cart Hub Netplan Configuration (Single-NIC 10.1.18.250/24 or Dual-NIC variant)
 # Copy to /etc/netplan/99-team118-carthub.yaml and replace interface names (`eth-robot`, `eth-pit`)
 # to match `ip link` (or bind by MAC address).
 network:
@@ -11,7 +11,7 @@ network:
       dhcp4: false
       dhcp6: false
       addresses:
-        - 10.1.18.50/24
+        - 10.1.18.250/24
       # No default gateway on eth-robot so pit internet is never hijacked
       optional: true
     eth-pit:

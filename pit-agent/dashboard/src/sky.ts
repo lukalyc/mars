@@ -9,7 +9,7 @@
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 
-// ---- Deterministic starfield data (matches Team 118 spec) ----
+// ---- Deterministic starfield data ----
 
 interface Star {
   x: number;

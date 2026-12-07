@@ -16,7 +16,7 @@ import {
   Network,
   RefreshCw,
 } from "lucide-react";
-import { APPLE_SPRINGS, PressableButton, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
 import type { PitLiveStatus, PitUpdateSnapshot } from "../types";
 
 interface PipelineViewProps {
@@ -40,7 +40,7 @@ interface PipelineViewProps {
 function SpringBar({ pct, colorClass }: { pct: number; colorClass: string }) {
   const animated = useSpringValue(
     Math.min(100, Math.max(0, pct)),
-    APPLE_SPRINGS.meter
+    SPRING_PRESETS.meter
   );
   return (
     <div className="h-2.5 w-full overflow-hidden rounded-full bg-hig-inset">

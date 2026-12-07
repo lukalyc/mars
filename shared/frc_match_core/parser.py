@@ -165,7 +165,7 @@ def parse_video_match_label(
 ) -> ParsedMatchHint | None:
     """Extract an explicit match label from a `<clip>.match.json` sidecar or tagged filename.
 
-    Supports the planned custom Android match-labeling app sidecar format:
+    Supports JSON match-metadata sidecar files alongside uploaded clips:
         {"event_code": "TXMAN", "match_type": "Q", "match_number": 42, "season_year": 2026}
     as well as tagged video filenames such as `TXMAN_Q42_VID_20260329_143012.mp4` or `Q42_clip.mp4`.
     """

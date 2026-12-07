@@ -169,7 +169,7 @@ async def test_pit_discovers_release_notifies_cart_and_pushes_update(tmp_path: P
         assert cart_status["update_state"] == "available"
         assert cart_status["update_available_version"] == "1.1.0"
 
-        # 3. "Update Both" from Pit: the Cart refuses unconfirmed installs (issue #2), Pit updates itself
+        # 3. "Update Both" from Pit: the Cart refuses unconfirmed installs, Pit updates itself
         res = await pit_ctrl.updater.apply_both_updates(cart_url="http://cart-hub", http_client=api)
         assert res["cart"]["status"] == "awaiting_cart_confirmation"
         assert len(cart_deploys) == 0
@@ -254,7 +254,7 @@ async def test_cart_touchscreen_request_triggers_pit_push_and_rejects_bad_sha(
     async with httpx.AsyncClient(transport=transport, base_url="http://cart-hub") as api:
         package = {"package": (fake_zip.name, fake_zip.read_bytes(), "application/zip")}
 
-        # Unconfirmed install is refused even with valid SHA-256 + Ed25519 signature (issue #2 C1)
+        # Unconfirmed install is refused even with valid SHA-256 + Ed25519 signature
         unconfirmed = await api.post(
             "/api/update/apply",
             data={"version": "1.1.0", "sha256": fake_sha, "signature": fake_sig},

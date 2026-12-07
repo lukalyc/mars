@@ -65,7 +65,7 @@ export function IconStatesPreview() {
       <div className="flex items-end justify-between gap-4">
         <div className="flex flex-col gap-1">
           <span className="font-mono text-[12px] font-bold tracking-[0.1em] text-hig-brand">
-            APPLE HIG · STATE &amp; ERGONOMICS SPEC
+            CART UI · STATE &amp; ERGONOMICS REFERENCE
           </span>
           <h1 className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary">
             USB shuttle &amp; top-bar control states
@@ -95,7 +95,7 @@ export function IconStatesPreview() {
       <section className="flex flex-col gap-3 rounded-hig-card border border-hig-sep-hairline hig-glass p-3">
         <div className="flex items-center justify-between px-2 pt-1.5 pb-0.5">
           <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-hig-ink-primary">
-            USB shuttle icon states (domain vector · replaces 420px column)
+            USB shuttle icon states
           </h2>
           <span className="font-mono text-[13px] font-semibold text-hig-ink-tertiary hig-tabular">
             72 × 52 pt touch target

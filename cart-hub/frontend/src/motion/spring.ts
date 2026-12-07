@@ -2,15 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 
 export interface SpringConfig {
-  /** Apple WWDC damping ratio: 1.0 = critically damped (no overshoot), ~0.8 = tactile bounce */
+  /** Damping ratio: 1.0 = critically damped (no overshoot), ~0.8 = tactile bounce */
   dampingRatio?: number;
-  /** Apple WWDC response time in seconds (lower = snappier) */
+  /** Response time in seconds (lower = snappier) */
   response?: number;
   /** Snap precision threshold */
   precision?: number;
 }
 
-export const APPLE_SPRINGS = {
+export const SPRING_PRESETS = {
   /** Instant tactile press & release on physical touchscreen */
   press: { dampingRatio: 0.88, response: 0.22, precision: 0.001 } satisfies SpringConfig,
   /** Critically damped segmented control / tab switch (no distraction) */
@@ -48,7 +48,7 @@ export function useReducedMotion(): boolean {
  */
 export function useSpringValue(
   target: number,
-  config: SpringConfig = APPLE_SPRINGS.segment,
+  config: SpringConfig = SPRING_PRESETS.segment,
   immediate = false
 ): number {
   const reducedMotion = useReducedMotion();
@@ -128,7 +128,7 @@ export function useSpringValue(
 }
 
 export interface SpringPressOptions {
-  /** Press scale target (Apple / Emil default: 0.96 - 0.98) */
+  /** Tactile press scale target (default: 0.965) */
   pressedScale?: number;
   disabled?: boolean;
   /** Cancel hysteresis margin around element bounds in px */
@@ -150,7 +150,7 @@ export function useSpringPress(options: SpringPressOptions = {}) {
 
   const scale = useSpringValue(
     pressed && !disabled && !reducedMotion ? pressedScale : 1,
-    APPLE_SPRINGS.press
+    SPRING_PRESETS.press
   );
 
   const onPointerDown = useCallback(

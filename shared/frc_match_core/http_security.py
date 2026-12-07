@@ -1,4 +1,4 @@
-"""Request guards shared by Cart Hub and Pit Agent (issue #2: H2, H4).
+"""Request guards shared by Cart Hub and Pit Agent.
 
 Neither service has user accounts, so these guards stop the two ways a web page can reach them:
 

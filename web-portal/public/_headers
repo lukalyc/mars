@@ -1,4 +1,4 @@
-# Cloudflare Pages security headers for the portal UI and AdvantageScope Lite (issue #2).
+# Cloudflare Pages security headers for the portal UI and AdvantageScope Lite.
 # API responses from /functions set their own headers.
 /*
   X-Content-Type-Options: nosniff

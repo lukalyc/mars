@@ -59,7 +59,7 @@ class DeviceTransferState(BaseModel):
 
 
 class DebriefDeviceState(BaseModel):
-    """Live sync state for a cart-docked flight crew debrief tablet (e.g., Lenovo X12 / Duet)."""
+    """Live sync state for a cart-docked flight crew debrief tablet (e.g., Windows 11 x86-64 tablet)."""
 
     device_id: str
     label: str

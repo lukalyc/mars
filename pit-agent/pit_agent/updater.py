@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 class ReleaseMetadata(BaseModel):
-    """Latest release metadata discovered from GitHub Pages or GitHub Releases API."""
+    """Latest release metadata discovered from the GitHub Releases API."""
 
     version: str
     tag: str
@@ -567,7 +567,7 @@ class PitUpdateManager:
                         headers=self._cart_auth_headers(),
                     )
                     if resp.status_code == 409:
-                        # Cart only installs updates confirmed on its own touchscreen (issue #2).
+                        # Cart only installs updates confirmed on its own touchscreen.
                         # Once someone taps Update there, sync_with_cart pushes automatically.
                         self.cart_update_state = "available"
                         self.state = "available" if self.pit_update_available else "up_to_date"

@@ -13,7 +13,7 @@ import {
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
 import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
-import { APPLE_SPRINGS, useReducedMotion, useSpringValue } from "./motion/spring";
+import { SPRING_PRESETS, useReducedMotion, useSpringValue } from "./motion/spring";
 import type { MatchManifest, PitLiveStatus, PitUpdateSnapshot } from "./types";
 
 function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
@@ -116,7 +116,7 @@ export function App() {
 
   const reducedMotion = useReducedMotion();
   const tabIndex = tab === "matches" ? 0 : 1;
-  const springTabIndex = useSpringValue(tabIndex, APPLE_SPRINGS.view);
+  const springTabIndex = useSpringValue(tabIndex, SPRING_PRESETS.view);
 
   const showToast = (msg: string) => {
     setToast(msg);
