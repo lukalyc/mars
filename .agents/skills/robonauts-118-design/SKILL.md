@@ -14,7 +14,7 @@ Built for touch screens read from across a pit, so everything is large, bold and
 | Path | What it is |
 |---|---|
 | `reference/theme.css` | Full working theme for Tailwind v4: tokens, `--hig-*` semantic layer, glass, buttons, caps, lamps, starfield, dropdown, reduced-motion/transparency. Start from this. |
-| `assets/stars-far.svg`, `assets/stars-near.svg` | Static reference star tiles (far 1720×1180, near 1560×1060). Do **not** embed CSS `@keyframes` or `<feGaussianBlur>` inside SVGs used as CSS backgrounds (triggers 5-core CPU re-rasterization in Firefox). |
+| `assets/stars-far.svg`, `assets/stars-near.svg` | Static reference/preview star tiles (far 1720×1180, near 1560×1060). Apps don't need them: `sky.ts` generates the same layout from a seed. Never put CSS `@keyframes` or `<feGaussianBlur>` in them, and never use them as animated CSS backgrounds: Firefox re-rasterizes those on the CPU every frame (~5 cores busy). |
 | `assets/team-118-mark.svg` | "118" in Nasalization, pre-outlined to paths, white fill. |
 | `scripts/gen_stars_parallax.py` | Regenerates the two static star tiles: `python gen_stars_parallax.py <out-dir>...` |
 | `scripts/sky.ts` | Canvas starfield (parallax drift, per-star twinkle, mouse easing) + random sky events: call `startSkyEvents()` once from `main.tsx`. |
@@ -22,13 +22,18 @@ Built for touch screens read from across a pit, so everything is large, bold and
 
 ## Apply it
 
-1. Copy `reference/theme.css` into the app's main CSS (e.g. `src/index.css`) and the three SVGs into `src/assets/`.
+1. Copy `reference/theme.css` into the app's main CSS (e.g. `src/index.css`), `scripts/sky.ts` into `src/sky.ts`,
+   and `assets/team-118-mark.svg` into `src/assets/` (the star SVGs aren't needed).
    If the app already uses semantic tokens, remap them onto the spec tokens instead of rewriting components.
 2. Load fonts: `Inter:400;500;600;700`, `JetBrains Mono:500;600;700`, `Space Grotesk:600;700`
    (Google Fonts link, or self-host for offline kiosks).
 3. Put `stars` on the page root and `bg-ink` on `<body>`.
-4. Call `startSkyEvents()` once from `main.tsx` (mounts the `<canvas class="sky-canvas">` starfield, mouse parallax, satellites, and shooting stars).
-5. Restyle components with the rules below, then screenshot every view and check them against the checklist.
+4. Call `startSkyEvents()` once from `main.tsx`, before `createRoot(...)`. It mounts the `<canvas class="sky-canvas">`
+   starfield, mouse parallax, satellites and shooting stars, and waits (MutationObserver) for React to render `.stars`.
+   Don't add your own `pointermove` handler or `--star-px`/`--star-py` CSS variables; parallax lives in `sky.ts`.
+5. Serve `index.html` with `Cache-Control: no-cache` (hashed JS/CSS can cache normally) so kiosks pick up a new
+   build after an update instead of loading a stale bundle.
+6. Restyle components with the rules below, then screenshot every view and check them against the checklist.
 
 ## Tokens
 
@@ -85,7 +90,9 @@ Fonts: Space Grotesk 700 for headings, Inter for UI, JetBrains Mono for every nu
 - Each star has a 1 in 20 chance of gold (`#D4A017`) and 1 in 40 of FIRST blue-banner blue (`#0066B3`, drawn
   slightly larger so it reads); the rest are white.
 - Drifts upward: far ~2.1px/s (568s per tile), near ~4.5px/s (233s per tile). Every star twinkles on its own timer; four-point stars also glint (scale) and have subtle softness baked into the sprite.
-- Idle loop paces at ~20 FPS (ramping to 60 FPS only while mouse parallax is settling) and pauses completely when `document.hidden` or `prefers-reduced-motion: reduce` is active.
+- Idle loop paces at ~20 FPS (ramping to 60 FPS only while mouse parallax is settling) and pauses completely when `document.hidden`. Under `prefers-reduced-motion: reduce` it draws one still frame and stops; it re-renders only on resize or when the setting changes.
+- Star positions come from a seeded PRNG (mulberry32), so the sky looks the same on every load and on every screen. The canvas backing store follows `devicePixelRatio` capped at 2, and sprites are rebuilt only when the size or DPR changes.
+- Keep it to that one canvas: no star `background-image`s, no CSS animations per star, no `filter: blur()` on the sky.
 - Mouse parallax moves layers **with** the mouse inside `sky.ts` (zero `:root` CSS var mutations): far ±14px × ±10px, near ±36px × ±26px, smoothly eased. Mouse only (touch kiosks are unaffected); everything stops under `prefers-reduced-motion`.
 - Sky events (`scripts/sky.ts`): a satellite (steady 3px dot) crosses the whole screen at 170–260px/s every 9–22s;
   a shooting star (thin 1.5px streak, 80–160px, bright head) follows a gentle arc for 160–340px over 1–1.5s, then burns out in a
@@ -113,5 +120,10 @@ That needs `fonttools` (`pip install --target <dir> fonttools`) and the user's l
 - [ ] No blue, no gradients, no drop shadows, no gray text darker than `#8A8A8A`.
 - [ ] Numbers and IDs use JetBrains Mono; headings use Space Grotesk.
 - [ ] Starfield drifts, twinkles and follows the mouse, and all of it stops under reduced motion.
+- [ ] Starfield is the single `sky.ts` canvas: no star SVG backgrounds, and no `@keyframes` or `feGaussianBlur` in any star SVG.
+      CPU stays low when idle in Firefox, and the loop stops while the tab is hidden.
+- [ ] In this repo, `sky.ts` and `index.css` stay identical across the Pit dashboard, the Cart frontend and this skill
+      (the skill's `theme.css` differs only in its header comment); `pytest tests/test_starfield_perf.py` passes.
+- [ ] `index.html` is served with `Cache-Control: no-cache`.
 - [ ] No Nasalization font file in the build output.
 - [ ] Build passes; screenshot each view (headless Edge/Chrome at 1440×900) and compare.

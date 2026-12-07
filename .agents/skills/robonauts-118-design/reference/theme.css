@@ -4,7 +4,8 @@
  * Robonauts 118 "High-Contrast Starfield" theme (reference copy from the robonauts-118-design skill).
  * Black / white / gray carry the interface; gold is a solid accent; red is the only coloured accent
  * (end caps on the active-match control, the match label, errors); green appears only in status lamps.
- * Expects Tailwind v4 and the star SVGs at ./assets/. Every text/background pair meets WCAG AA.
+ * Expects Tailwind v4 and team-118-mark.svg at ./assets/; the starfield is drawn by sky.ts on a canvas.
+ * Every text/background pair meets WCAG AA.
  */
 :root {
   /* ---- Spec tokens (§1) ---- */
