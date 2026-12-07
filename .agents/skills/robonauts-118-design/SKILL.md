@@ -99,10 +99,15 @@ Fonts: Space Grotesk 700 for headings, Inter for UI, JetBrains Mono for every nu
   four-point twinkle, every 3.5–9s.
   Spawned into `.stars` behind the UI, skipped when the tab is hidden or reduced motion is on.
 
-```ts
+```tsx
 // main.tsx — mounts canvas starfield, mouse parallax, satellites, and shooting stars
+import { createRoot } from "react-dom/client";
 import { startSkyEvents } from "./sky";
-startSkyEvents();
+import App from "./App";
+import "./index.css";
+
+startSkyEvents(); // before createRoot, so the canvas mounts as soon as .stars renders
+createRoot(document.getElementById("root")!).render(<App />);
 ```
 
 ## Branding: Nasalization
