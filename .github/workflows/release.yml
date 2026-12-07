@@ -123,13 +123,18 @@ jobs:
           $shaPath = "$zipPath.sha256"
           $sigPath = "$zipPath.sig"
           $shaVal = (Get-Content -Path $shaPath -Raw).Trim().Split()[0].ToLowerInvariant()
-          $py = (Resolve-Path ".\.build-cache\python\python.exe" -ErrorAction SilentlyContinue)
-          $pyExe = if ($py) { $py.Path } else { "python" }
-          & $pyExe -m pip install -q cryptography
+          $basePy = (Resolve-Path ".\.build-cache\python\python.exe" -ErrorAction SilentlyContinue)
+          $basePyExe = if ($basePy) { $basePy.Path } else { "python" }
+          $signVenv = Join-Path $env:RUNNER_TEMP "sign-venv"
+          & $basePyExe -m venv $signVenv
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create signing venv." }
+          $signPy = Join-Path $signVenv "Scripts\python.exe"
+          & $signPy -m pip install -q ./shared
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install frc-match-core into signing venv." }
           $env:TEAM118_SIGN_VER = $ver
           $env:TEAM118_SIGN_SHA = $shaVal
           $env:TEAM118_SIGN_OUT = $sigPath
-          & $pyExe -c "import os, sys; sys.path.insert(0, 'shared'); from frc_match_core.updater import sign_release_digest, require_valid_release_signature; ver = os.environ['TEAM118_SIGN_VER']; sha = os.environ['TEAM118_SIGN_SHA']; sig = sign_release_digest(ver, sha, os.environ['RELEASE_SIGNING_PRIVATE_KEY']); require_valid_release_signature(ver, sha, sig); open(os.environ['TEAM118_SIGN_OUT'], 'w', encoding='ascii').write(sig + '\n'); print('Signed & verified release v' + ver)"
+          & $signPy -c "import os; from frc_match_core.updater import sign_release_digest, require_valid_release_signature; ver = os.environ['TEAM118_SIGN_VER']; sha = os.environ['TEAM118_SIGN_SHA']; sig = sign_release_digest(ver, sha, os.environ['RELEASE_SIGNING_PRIVATE_KEY']); require_valid_release_signature(ver, sha, sig); open(os.environ['TEAM118_SIGN_OUT'], 'w', encoding='ascii').write(sig + '\n'); print('Signed & verified release v' + ver)"
           if ($LASTEXITCODE -ne 0) { throw "Release Ed25519 signing failed." }
 
       - name: End-to-End Smoke Test on Built Release Package
