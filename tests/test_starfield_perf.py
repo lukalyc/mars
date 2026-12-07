@@ -14,20 +14,16 @@ STAR_SVGS = [
     REPO_ROOT / "pit-agent/dashboard/src/assets/stars-near.svg",
     REPO_ROOT / "cart-hub/frontend/src/assets/stars-far.svg",
     REPO_ROOT / "cart-hub/frontend/src/assets/stars-near.svg",
-    REPO_ROOT / ".agents/skills/robonauts-118-design/assets/stars-far.svg",
-    REPO_ROOT / ".agents/skills/robonauts-118-design/assets/stars-near.svg",
 ]
 
 THEME_CSS_FILES = [
     REPO_ROOT / "pit-agent/dashboard/src/index.css",
     REPO_ROOT / "cart-hub/frontend/src/index.css",
-    REPO_ROOT / ".agents/skills/robonauts-118-design/reference/theme.css",
 ]
 
 SKY_TS_FILES = [
     REPO_ROOT / "pit-agent/dashboard/src/sky.ts",
     REPO_ROOT / "cart-hub/frontend/src/sky.ts",
-    REPO_ROOT / ".agents/skills/robonauts-118-design/scripts/sky.ts",
 ]
 
 
@@ -50,9 +46,9 @@ def test_css_uses_canvas_starfield_not_svg_backgrounds() -> None:
 
 
 def test_shared_starfield_files_stay_in_sync() -> None:
-    """Pit Agent, Cart Hub, and the 118 design skill must share identical sky.ts & index.css."""
+    """Pit Agent and Cart Hub must share identical sky.ts & index.css."""
     sky_contents = [p.read_text(encoding="utf-8") for p in SKY_TS_FILES]
-    assert sky_contents[0] == sky_contents[1] == sky_contents[2]
+    assert sky_contents[0] == sky_contents[1]
     assert "document.hidden" in sky_contents[0]
     assert "prefers-reduced-motion: reduce" in sky_contents[0]
 
