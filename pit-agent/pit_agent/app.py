@@ -217,7 +217,7 @@ def create_app(
             if start_workers:
                 await ctrl.stop_background_workers()
 
-    app = FastAPI(title="Team 118 Pit Agent Dashboard API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Team 118 MARS Pit Agent API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
     # The dashboard is same-origin, so no CORS. Block other web pages (cross-site POSTs/WebSockets)
     # and DNS rebinding from driving updates, syncs or AdvantageScope launches (issue #2).

@@ -1,6 +1,6 @@
-# Team 118 AdvantageScope Web Portal — Setup & Deployment Guide
+# Team 118 MARS Web Portal — Setup & Deployment Guide
 
-This guide describes how to build the **Team 118 AdvantageScope Match Portal**, connect it read-only to Team 118's **Google Shared Drive**, deploy it to **Cloudflare Pages**, and attach it to a subdomain of the team's **Wix** website.
+This guide describes how to build the **Team 118 MARS (Match Archive & Robot Sync) Match Portal**, connect it read-only to Team 118's **Google Shared Drive**, deploy it to **Cloudflare Pages**, and attach it to a subdomain of the team's **Wix** website.
 
 ---
 
@@ -75,22 +75,22 @@ npx wrangler login
 
 ### 4.2 Create the Cloudflare Pages Project
 ```bash
-npx wrangler pages project create team118-pit-advantagescope --production-branch=main
+npx wrangler pages project create team118-mars --production-branch=main
 ```
 
 ### 4.3 Configure Environment Secrets
 Set the Google Shared Drive secrets in Cloudflare Pages (replace placeholder values with values from your Service Account JSON key):
 
 ```bash
-npx wrangler pages secret put GOOGLE_SERVICE_ACCOUNT_EMAIL --project-name=team118-pit-advantagescope
-npx wrangler pages secret put GOOGLE_PRIVATE_KEY --project-name=team118-pit-advantagescope
-npx wrangler pages secret put GOOGLE_SHARED_DRIVE_ID --project-name=team118-pit-advantagescope
+npx wrangler pages secret put GOOGLE_SERVICE_ACCOUNT_EMAIL --project-name=team118-mars
+npx wrangler pages secret put GOOGLE_PRIVATE_KEY --project-name=team118-mars
+npx wrangler pages secret put GOOGLE_SHARED_DRIVE_ID --project-name=team118-mars
 ```
 
 **Required:** set the team access code. The portal fails closed: without `PORTAL_ACCESS_CODE` every API call returns `401` and no match data is served. Use a long random code (16+ characters), not a team number or a word.
 
 ```bash
-npx wrangler pages secret put PORTAL_ACCESS_CODE --project-name=team118-pit-advantagescope
+npx wrangler pages secret put PORTAL_ACCESS_CODE --project-name=team118-mars
 ```
 
 Signing in sets an `HttpOnly` session cookie derived from the code (the code itself is never stored in the browser). Changing `PORTAL_ACCESS_CODE` signs everyone out. The code is no longer accepted in the URL (`?code=`).
@@ -105,10 +105,10 @@ Signing in sets an `HttpOnly` session cookie derived from the code (the code its
 
 ### 4.4 Deploy Production Assets and Functions
 ```bash
-npx wrangler pages deploy dist --project-name=team118-pit-advantagescope
+npx wrangler pages deploy dist --project-name=team118-mars
 ```
 
-Wrangler outputs the live deployment URL (for example, `https://team118-pit-advantagescope.pages.dev`).
+Wrangler outputs the live deployment URL (for example, `https://team118-mars.pages.dev`).
 
 ---
 
@@ -116,13 +116,13 @@ Wrangler outputs the live deployment URL (for example, `https://team118-pit-adva
 
 Because Wix hosts its primary site pages on Wix infrastructure, the cleanest integration attaches this Cloudflare Pages application to a dedicated subdomain using a DNS `CNAME` record.
 
-1. In the **Cloudflare Dashboard**, open **Workers & Pages → `team118-pit-advantagescope` → Custom domains**.
+1. In the **Cloudflare Dashboard**, open **Workers & Pages → `team118-mars` → Custom domains**.
 2. Click **Set up a custom domain** and enter your desired subdomain (for example, `logs.robonauts118.org`).
-3. Cloudflare displays the target CNAME value (`team118-pit-advantagescope.pages.dev`).
+3. Cloudflare displays the target CNAME value (`team118-mars.pages.dev`).
 4. Log in to **Wix → Domains → Manage DNS Records** for your team domain:
    - Add a **CNAME** record:
      - **Host Name:** `logs`
-     - **Value / Points To:** `team118-pit-advantagescope.pages.dev`
+     - **Value / Points To:** `team118-mars.pages.dev`
      - **TTL:** Default (1 Hour)
 5. Wait for DNS propagation and automatic SSL certificate issuance in Cloudflare (typically 2–10 minutes).
 6. In the **Wix Editor**, add a navigation menu item or button (for example, **Match Logs**) linking to `https://logs.<your-team-domain>`.

@@ -1,6 +1,6 @@
 # 06 — Testing, Mock-Hardware Rehearsal & Windows 11 Deployment
 
-This guide covers the complete verification and deployment lifecycle for Team 118 Pit AdvantageScope—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal with mentors**, to **failure-tolerant production deployment on the Lenovo ThinkCentre M80q Tiny (Windows 11 Pro) Cart PC and Pit PC**.
+This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal with mentors**, to **failure-tolerant production deployment on the Lenovo ThinkCentre M80q Tiny (Windows 11 Pro) Cart PC and Pit PC**.
 
 ---
 
@@ -10,8 +10,8 @@ This guide covers the complete verification and deployment lifecycle for Team 11
 Run the full automated test suite and linter:
 
 ```powershell
-conda run -n pit-advantagescope pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
-conda run -n pit-advantagescope ruff check shared cart-hub/backend pit-agent tools tests
+conda run -n mars pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+conda run -n mars ruff check shared cart-hub/backend pit-agent tools tests
 ```
 
 `tests/test_chaos_and_windows.py` explicitly verifies competition failure modes:
@@ -31,7 +31,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\run_sandbox.ps1
 In a second terminal, simulate new matches landing on the cart after the buzzer:
 
 ```powershell
-conda run -n pit-advantagescope python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight
+conda run -n mars python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight
 ```
 
 Open:
@@ -83,9 +83,9 @@ All production scripts live in `install.ps1` and `deploy/` and are **Windows Pow
 Official releases are built automatically on `windows-latest` by `.github/workflows/release.yml`:
 1. Runs `ruff`, `pytest`, and PowerShell 5.1 AST syntax validation.
 2. Builds both React frontends (`cart-hub/frontend` and `pit-agent/dashboard`).
-3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`) and **WinSW v2.12.0**, builds a 100% ABI-matched offline `wheelhouse/`, and packs `team118-pit-advantagescope-<version>.zip` + `.sha256`.
+3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`) and **WinSW v2.12.0**, builds a 100% ABI-matched offline `wheelhouse/`, packs `team118-mars-<version>.zip` + `.sha256`, and signs the release with Ed25519 (`.sig`).
 4. Runs an automated **end-to-end smoke test** booting both `pit-agent` and `cart-hub` from the freshly built zip using the bundled Python runtime.
-5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, and `install.ps1`, and refreshes the GitHub Pages portal (`docs-site/`).
+5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, `.sig`, and `install.ps1`.
 
 To cut a release from your dev machine:
 ```powershell
@@ -102,14 +102,11 @@ powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.0
 On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), open **PowerShell as Administrator** and run:
 
 ```powershell
-# Option A — GitHub CLI (after one-time `gh auth login`):
-$p="$env:TEMP\team118-install.ps1"; gh api repos/lukalyc/pit-advantagescope/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content $p -Encoding UTF8; & $p
+# Option A — Public 1-line PowerShell installer (zero tokens or extra tools required):
+$p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
 
-# Option B — Pure PowerShell (prompts once for a read-only GitHub PAT, optionally saves encrypted via DPAPI):
-$t=Read-Host "GitHub Token" -AsSecureString; $env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); $p="$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/lukalyc/pit-advantagescope/contents/install.ps1" -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile $p; & $p
-
-# Option C — 100% Offline USB Install:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-pit-advantagescope-1.0.0.zip
+# Option B — 100% Offline USB Install:
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.0.0.zip
 ```
 
 The wizard handles everything in the correct order:
@@ -122,12 +119,12 @@ The wizard handles everything in the correct order:
 > **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub) and `10.1.18.240` (Pit PC) with **no default gateway** keeps both clear of DHCP collisions and lets the Pit PC route Google Drive traffic over Wi-Fi/cellular.
 
 ### 3.3 One-Click Updates, Remote SSH Deploy & 3-Second Rollback
-- **One-click update on the PC:** Open **Start Menu → Team 118 Pit AdvantageScope → Update to Latest Release** (or run `install.ps1 -UpdateOnly`). Keeps all configs, SQLite ledgers, and match archives untouched.
+- **One-click update on the PC:** Open **Start Menu → Team 118 MARS → Update to Latest Release** (or run `install.ps1 -UpdateOnly`). Keeps all configs, SQLite ledgers, and match archives untouched.
 - **Deploy or rollback locally / over wired SSH (`-SshTarget`):**
 
 ```powershell
 # Deploy a local zip to Cart or Pit over wired SSH:
-powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-pit-advantagescope-1.0.0.zip -SshTarget carthub@10.1.18.250
+powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-mars-1.0.0.zip -SshTarget carthub@10.1.18.250
 
 # Instant 3-second rollback if an issue appears at competition:
 powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollback -SshTarget carthub@10.1.18.250

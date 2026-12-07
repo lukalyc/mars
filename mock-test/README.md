@@ -67,7 +67,7 @@ This folder prepares a **zero-risk, offline-capable mock test** of the Team 118 
 ### Test D — Bonus Competition Stress Tests (Highly Recommended)
 - **Mid-Transfer Cable Yank:** Start a pull from the testbed (or Pit sync) and yank the Ethernet cable halfway through. Replug and verify no corrupt `.part` files survive and the file finishes cleanly with valid SHA-256.
 - **Driver Station Browser Check:** While the DS laptop is on the cart switch, open `http://10.1.18.250:8080/ds` and confirm you can view live status and download the cached `.wpilog` from the Cart Hub without touching the roboRIO.
-- **Simulated Limelight Rewind (Optional without physical Limelight):** Run `conda run -n pit-advantagescope python -m tools.mock_limelight_http --host 127.0.0.1 --port 5801 --simulate-flush-seconds 6 --seed` in a second laptop terminal and add `127.0.0.1:5801` to `limelights:` in `mock-test/cart-mock-config.yaml` to watch the Amber "Limelight Flushing" → Green flow!
+- **Simulated Limelight Rewind (Optional without physical Limelight):** Run `conda run -n mars python -m tools.mock_limelight_http --host 127.0.0.1 --port 5801 --simulate-flush-seconds 6 --seed` in a second laptop terminal and add `127.0.0.1:5801` to `limelights:` in `mock-test/cart-mock-config.yaml` to watch the Amber "Limelight Flushing" → Green flow!
 
 ---
 

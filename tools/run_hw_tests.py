@@ -6,7 +6,7 @@ and SHA-256 integrity, and cleans up every planted file on the roboRIO and USB d
 finally block (never touching real robot logs or D:\\match-logs / D:\\transfer).
 
 Usage:
-    conda run -n pit-advantagescope python -m tools.run_hw_tests --roborio 10.1.18.2 --usb-drive D
+    conda run -n mars python -m tools.run_hw_tests --roborio 10.1.18.2 --usb-drive D
 """
 
 from __future__ import annotations

@@ -119,7 +119,7 @@ jobs:
               throw "RELEASE_SIGNING_PRIVATE_KEY repository secret is not set."
           }
           $ver = "${{ steps.meta.outputs.version }}"
-          $zipPath = (Resolve-Path ".\releases\team118-pit-advantagescope-$ver.zip").Path
+          $zipPath = (Resolve-Path ".\releases\team118-mars-$ver.zip").Path
           $shaPath = "$zipPath.sha256"
           $sigPath = "$zipPath.sig"
           $shaVal = (Get-Content -Path $shaPath -Raw).Trim().Split()[0].ToLowerInvariant()
@@ -137,7 +137,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.meta.outputs.version }}"
-          $zipPath = (Resolve-Path ".\releases\team118-pit-advantagescope-$ver.zip").Path
+          $zipPath = (Resolve-Path ".\releases\team118-mars-$ver.zip").Path
           $smokeInstall = Join-Path $env:RUNNER_TEMP "smoke_install"
           $smokeData = Join-Path $env:RUNNER_TEMP "smoke_data"
           $smokeArchive = Join-Path $env:RUNNER_TEMP "smoke_archive"
@@ -247,7 +247,7 @@ jobs:
           $isPre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
           $repo = "${{ github.repository }}"
           $shaCommit = "${{ github.sha }}"
-          $zipPath = ".\releases\team118-pit-advantagescope-$ver.zip"
+          $zipPath = ".\releases\team118-mars-$ver.zip"
           $shaPath = "$zipPath.sha256"
           $sigPath = "$zipPath.sig"
           $shaLine = (Get-Content -Path $shaPath -Raw).Trim()
@@ -255,28 +255,24 @@ jobs:
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $notesTemplate = @'
-          ## Team 118 Pit AdvantageScope __TAG__
+          ## Team 118 MARS (Match Archive & Robot Sync) __TAG__
 
           Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`) and **Cart Hub** (`cart-hub`).
-          Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, and **WinSW v2.12.0** — **zero prerequisites** required on the target PC.
+          Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, and **WinSW v2.12.0** — **zero prerequisites** and **zero GitHub tokens** required on the target PC.
 
           ### Quick Install / Update on Pit or Cart Windows 11 PC
 
-          **Option A — Using GitHub CLI (`gh auth login` once):**
+          Run in PowerShell:
           ```powershell
-          $p="$env:TEMP\team118-install.ps1"; gh api repos/__REPO__/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Set-Content $p -Encoding UTF8; & $p -Version __TAG__
+          $p="$env:TEMP\mars-install.ps1"; irm "https://raw.githubusercontent.com/__REPO__/main/install.ps1" -OutFile $p; & $p -Version __TAG__
           ```
 
-          **Option B — Built-in PowerShell (prompts for read-only GitHub Token once):**
-          ```powershell
-          $t=Read-Host "GitHub Token" -AsSecureString; $env:GITHUB_TOKEN=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($t)); $p="$env:TEMP\team118-install.ps1"; irm "https://api.github.com/repos/__REPO__/contents/install.ps1" -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept="application/vnd.github.raw"} -OutFile $p; & $p -Version __TAG__
-          ```
-
-          Already installed? Open **Start Menu -> Team 118 Pit AdvantageScope -> Update to Latest Release**.
+          Already installed? Open **Start Menu -> Team 118 MARS -> Update to Latest Release** (or update directly from the Pit/Cart UI).
 
           ### Package Details
-          - **Archive:** `team118-pit-advantagescope-__VER__.zip` (__SIZE__ MB)
+          - **Archive:** `team118-mars-__VER__.zip` (__SIZE__ MB)
           - **SHA-256:** `__SHA__`
+          - **Signature:** Ed25519 signed (`team118-mars-__VER__.zip.sig`)
           - **Commit:** `__COMMIT__`
           '@
           $notesBody = $notesTemplate.
@@ -303,7 +299,7 @@ jobs:
                   "release", "create", $tag,
                   $zipPath, $shaPath, $sigPath, ".\install.ps1",
                   "--repo", $repo,
-                  "--title", "Team 118 Pit AdvantageScope $tag",
+                  "--title", "Team 118 MARS $tag",
                   "--notes-file", $notesPath,
                   "--generate-notes"
               )

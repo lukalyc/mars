@@ -161,7 +161,7 @@ def test_ota_runner_escapes_quotes_in_paths(tmp_path: Path, monkeypatch: pytest.
     """A ' in any path must not break out of the generated PowerShell string literals."""
     evil_dir = tmp_path / "x'; Start-Process calc; '"
     evil_dir.mkdir()
-    pkg = evil_dir / "team118-pit-advantagescope-1.2.0.zip"
+    pkg = evil_dir / "team118-mars-1.2.0.zip"
     with zipfile.ZipFile(pkg, "w") as zf:
         zf.writestr("deploy/deploy.ps1", "Write-Host deploy\n")
 

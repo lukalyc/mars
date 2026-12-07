@@ -327,10 +327,10 @@ if ($CreateDesktopShortcuts) {
 }
 
 if ($CreateStartMenuShortcuts) {
-    Invoke-Step "Create Start Menu shortcuts (Team 118 Pit AdvantageScope)" {
+    Invoke-Step "Create Start Menu shortcuts (Team 118 MARS)" {
         $StartPrograms = [Environment]::GetFolderPath("Programs")
-        $MenuDir = Join-Path $StartPrograms "Team 118 Pit AdvantageScope"
-        New-AppUrlShortcut -Directory $MenuDir -Name "Pit Sync Dashboard" -Url $DashboardUrl -Description "Open Team 118 Pit Sync Dashboard"
+        $MenuDir = Join-Path $StartPrograms "Team 118 MARS"
+        New-AppUrlShortcut -Directory $MenuDir -Name "Pit Sync Dashboard" -Url $DashboardUrl -Description "Open Team 118 MARS Pit Sync Dashboard"
         New-FolderShortcut -Directory $MenuDir -Name "Open Match Archive" -FolderPath $ArchiveRoot -Description "Open local match archive folder"
 
         $updateScript = Join-Path $DeployDir "update.ps1"
@@ -352,7 +352,7 @@ if ($CreateStartMenuShortcuts) {
         }
         $uninstallScript = Join-Path $DeployDir "uninstall.ps1"
         if (Test-Path $uninstallScript) {
-            New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 Pit System" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 Pit AdvantageScope services and shortcuts"
+            New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 MARS" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 MARS services and shortcuts"
         }
     }
 }

@@ -98,9 +98,11 @@ function Resolve-PythonExe {
     if ($PreferredExe -and (Test-Path $PreferredExe)) {
         return $PreferredExe
     }
-    $condaPython = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
-    if (Test-Path $condaPython) {
-        return $condaPython
+    foreach ($envName in @("mars", "pit-advantagescope")) {
+        $condaPython = Join-Path $env:USERPROFILE ".conda\envs\$envName\python.exe"
+        if (Test-Path $condaPython) {
+            return $condaPython
+        }
     }
     $cmd = Get-Command python -ErrorAction SilentlyContinue
     if ($null -ne $cmd) {
@@ -312,7 +314,7 @@ try {
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText((Join-Path $StageRoot "release-manifest.json"), $ManifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
-    $ZipName = "team118-pit-advantagescope-" + $Version + ".zip"
+    $ZipName = "team118-mars-" + $Version + ".zip"
     $ZipPath = Join-Path $ResolvedOut $ZipName
     if (Test-Path $ZipPath) {
         Remove-Item -Path $ZipPath -Force

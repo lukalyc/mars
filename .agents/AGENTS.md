@@ -1,4 +1,4 @@
-# Agent Guidelines — Team 118 Pit AdvantageScope
+# Agent Guidelines — Team 118 MARS (Match Archive & Robot Sync)
 
 ## Git & Commit Discipline
 - **Commit work frequently in clean, organized commits.** Group related changes into logical, atomic commits (e.g., separate a performance fix, a feature change, and documentation/agent-config updates) rather than lumping unrelated work into one giant commit.

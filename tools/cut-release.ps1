@@ -56,7 +56,10 @@ try {
         }
         Write-Host "  [OK] All $($psFiles.Count) PowerShell scripts parsed cleanly." -ForegroundColor Green
 
-        $condaPy = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+        $condaPy = Join-Path $env:USERPROFILE ".conda\envs\mars\python.exe"
+        if (-not (Test-Path $condaPy)) {
+            $condaPy = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+        }
         $pyExe = if (Test-Path $condaPy) { $condaPy } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
         if ($pyExe) {
             Write-Host "[2/4] Running ruff & pytest..." -ForegroundColor Cyan
@@ -126,7 +129,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
     }
 
-    & git tag -a $Tag -m "Team 118 Pit AdvantageScope $Tag"
+    & git tag -a $Tag -m "Team 118 MARS $Tag"
     if ($LASTEXITCODE -ne 0) { throw "git tag failed." }
 
     $shouldPush = $Push
@@ -142,7 +145,7 @@ try {
         & git push origin $Tag
         if ($LASTEXITCODE -ne 0) { throw "git push origin $Tag failed." }
         Write-Host "`nPushed $Tag! Watch the GitHub Actions release build at:" -ForegroundColor Green
-        Write-Host "  https://github.com/lukalyc/pit-advantagescope/actions/workflows/release.yml" -ForegroundColor Cyan
+        Write-Host "  https://github.com/lukalyc/mars/actions/workflows/release.yml" -ForegroundColor Cyan
     }
     else {
         Write-Host "`nTag $Tag created locally. Push when ready:" -ForegroundColor Yellow

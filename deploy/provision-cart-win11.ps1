@@ -381,10 +381,10 @@ if ($CreateDesktopShortcuts) {
 }
 
 if ($CreateStartMenuShortcuts) {
-    Invoke-Step "Create Start Menu shortcuts (Team 118 Pit AdvantageScope)" {
+    Invoke-Step "Create Start Menu shortcuts (Team 118 MARS)" {
         $StartPrograms = [Environment]::GetFolderPath("Programs")
-        $MenuDir = Join-Path $StartPrograms "Team 118 Pit AdvantageScope"
-        New-AppUrlShortcut -Directory $MenuDir -Name "Cart Hub UI" -Url $CartUrl -Description "Open Team 118 Cart Hub UI"
+        $MenuDir = Join-Path $StartPrograms "Team 118 MARS"
+        New-AppUrlShortcut -Directory $MenuDir -Name "Cart Hub UI" -Url $CartUrl -Description "Open Team 118 MARS Cart Hub UI"
         New-PowerShellShortcut -Directory $MenuDir -Name "Launch Cart Kiosk (Fullscreen)" -ScriptPath $KioskLauncher -Description "Launch fullscreen Cart Hub touchscreen kiosk"
 
         $updateScript = Join-Path $DeployDir "update.ps1"
@@ -406,7 +406,7 @@ if ($CreateStartMenuShortcuts) {
         }
         $uninstallScript = Join-Path $DeployDir "uninstall.ps1"
         if (Test-Path $uninstallScript) {
-            New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 Cart System" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 Pit AdvantageScope services and shortcuts"
+            New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 MARS" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 MARS services and shortcuts"
         }
     }
 }

@@ -13,7 +13,7 @@ export const DEMO_PIT_UPDATES: PitUpdateSnapshot = {
   latest_tag: "v1.1.0",
   latest_published_at: "2026-03-14T13:00:00Z",
   latest_release_notes: "One-brain Pit-to-Cart OTA updates and dashboard polish.",
-  latest_asset_name: "team118-pit-advantagescope-1.1.0.zip",
+  latest_asset_name: "team118-mars-1.1.0.zip",
   latest_asset_size_mb: 40.5,
   latest_sha256: "demo",
   pit_update_available: true,

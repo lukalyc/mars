@@ -16,15 +16,17 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 
 function Resolve-PythonExe {
-    $condaPython = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
-    if (Test-Path $condaPython) {
-        return $condaPython
+    foreach ($envName in @("mars", "pit-advantagescope")) {
+        $condaPython = Join-Path $env:USERPROFILE ".conda\envs\$envName\python.exe"
+        if (Test-Path $condaPython) {
+            return $condaPython
+        }
     }
     $cmd = Get-Command python -ErrorAction SilentlyContinue
     if ($null -ne $cmd) {
         return $cmd.Source
     }
-    throw "Python executable not found. Activate 'pit-advantagescope' conda env or add python to PATH."
+    throw "Python executable not found. Activate the 'mars' conda env or add python to PATH."
 }
 
 $PythonExe = Resolve-PythonExe

@@ -1,20 +1,17 @@
 ﻿<#
 .SYNOPSIS
-Team 118 Pit AdvantageScope — One-Command Installer & Interactive Setup Wizard.
+Team 118 MARS (Match Archive & Robot Sync) — One-Command Installer & Interactive Setup Wizard.
 Downloads the latest (or specified) official GitHub Release, verifies SHA-256,
 installs the self-contained Python 3.12 runtime + packages, configures the Pit Station
 or Cart Hub interactively, registers background services, and creates Desktop & Start Menu shortcuts.
 
-Supports private GitHub repositories via:
-  - GitHub CLI (`gh auth login`), OR
-  - GitHub Personal Access Token (prompted once and stored encrypted with Windows DPAPI), OR
-  - `-GitHubToken` / `$env:GITHUB_TOKEN`, OR
-  - Offline local package via `-Package path\to\release.zip`.
+Works with zero tokens on the public lukalyc/mars repository (also supports optional
+-GitHubToken / $env:GITHUB_TOKEN for private forks, or offline -Package path\to\release.zip).
 
 Windows PowerShell 5.1 compatible.
 #>
 param(
-    [string]$Repo = "lukalyc/pit-advantagescope",
+    [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
     [ValidateSet("", "Pit", "Cart")]
     [string]$Role = "",
@@ -45,7 +42,7 @@ function Test-IsAdmin {
 function Write-Banner {
     Write-Host ""
     Write-Host "================================================================" -ForegroundColor Cyan
-    Write-Host "  Team 118 Pit AdvantageScope  |  Production Setup Wizard" -ForegroundColor Cyan
+    Write-Host "  Team 118 MARS (Match Archive & Robot Sync)  |  Setup Wizard" -ForegroundColor Cyan
     Write-Host "================================================================" -ForegroundColor Cyan
     Write-Host ""
 }
@@ -130,7 +127,7 @@ function Get-GhCliToken {
 function Get-GitHubHeaders {
     param([string]$Token = "")
     $h = @{
-        "User-Agent" = "Team118-PitAdvantageScope-Installer"
+        "User-Agent" = "Team118-MARS-Installer"
         "Accept"     = "application/vnd.github+json"
     }
     if ($Token) {
@@ -245,7 +242,7 @@ function Invoke-GitHubAssetDownload {
             $req = [System.Net.HttpWebRequest]::Create($apiAssetUrl)
             $req.Method = "GET"
             $req.Accept = "application/octet-stream"
-            $req.UserAgent = "Team118-PitAdvantageScope-Installer"
+            $req.UserAgent = "Team118-MARS-Installer"
             $req.Headers.Add("Authorization", "Bearer $Token")
             $req.AllowAutoRedirect = $false
             $req.Timeout = 30000
@@ -464,7 +461,7 @@ elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
     Write-Host "  [1] Update to latest release (keep existing settings & data)"
     Write-Host "  [2] Reconfigure settings & update"
     Write-Host "  [3] Rollback to previous version"
-    Write-Host "  [4] Uninstall Team 118 Pit AdvantageScope"
+    Write-Host "  [4] Uninstall Team 118 MARS"
     $actionChoice = Read-Default -Prompt "Choose action" -Default "1"
     switch ($actionChoice) {
         "1" {
@@ -522,12 +519,10 @@ try {
     else {
         Write-Host "`nStep 2: Checking GitHub Releases ($Repo)..." -ForegroundColor Cyan
 
-        # Resolve token automatically: param -> env -> DPAPI saved -> gh CLI
+        # Use explicit/env token only when provided; public lukalyc/mars needs no token at all
         $tok = $GitHubToken
         if (-not $tok -and $env:GITHUB_TOKEN) { $tok = $env:GITHUB_TOKEN }
         if (-not $tok -and $env:GH_TOKEN) { $tok = $env:GH_TOKEN }
-        if (-not $tok) { $tok = Get-SavedGitHubToken }
-        if (-not $tok) { $tok = Get-GhCliToken }
 
         $release = Resolve-GitHubRelease -RepoSlug $Repo -RequestedVersion $Version -TokenRef ([ref]$tok)
         $ResolvedVersion = $release.tag_name
@@ -542,9 +537,12 @@ try {
             }
         }
 
-        $zipAsset = $release.assets | Where-Object { $_.name -like "team118-pit-advantagescope-*.zip" } | Select-Object -First 1
+        $zipAsset = $release.assets | Where-Object { $_.name -like "team118-mars-*.zip" } | Select-Object -First 1
         if ($null -eq $zipAsset) {
-            throw "Release '$($release.tag_name)' does not contain a team118-pit-advantagescope-*.zip asset."
+            $zipAsset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+        }
+        if ($null -eq $zipAsset) {
+            throw "Release '$($release.tag_name)' does not contain a release .zip asset."
         }
         $shaAsset = $release.assets | Where-Object { $_.name -eq ($zipAsset.name + ".sha256") } | Select-Object -First 1
 
@@ -752,7 +750,7 @@ try {
     $CfgFile = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
     Write-Host ""
     Write-Host "================================================================" -ForegroundColor Green
-    Write-Host "  Team 118 $Role Station Setup Complete!" -ForegroundColor Green
+    Write-Host "  Team 118 MARS $Role Station Setup Complete!" -ForegroundColor Green
     Write-Host "================================================================" -ForegroundColor Green
     Write-Host "  Release     : $ResolvedVersion"
     Write-Host "  Dashboard   : $DashUrl"
@@ -763,7 +761,7 @@ try {
     }
     Write-Host "  Service     : $ServiceName"
     if ($CreateDesktop) {
-        Write-Host "  Shortcuts   : Created on Desktop & Start Menu (Team 118 Pit AdvantageScope)"
+        Write-Host "  Shortcuts   : Created on Desktop & Start Menu (Team 118 MARS)"
     }
     if ($verifyExit -ne 0) {
         Write-Warning "One or more core health checks failed. Check logs in $DataRoot\logs."

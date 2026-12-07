@@ -14,7 +14,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== Team 118 Pit AdvantageScope Uninstaller ===" -ForegroundColor Yellow
+Write-Host "=== Team 118 MARS Uninstaller ===" -ForegroundColor Yellow
 Write-Host "InstallRoot : $InstallRoot"
 Write-Host "DataRoot    : $DataRoot (preserved unless -PurgeData is passed)"
 
@@ -63,6 +63,12 @@ foreach ($fwName in @("Team118-PitAgent-mDNS", "Team118-CartHub-HTTP", "Team118-
 # 4. Remove Desktop & Start Menu shortcuts
 $Desktop = [Environment]::GetFolderPath("Desktop")
 foreach ($scName in @(
+    "Team 118 MARS Pit Dashboard.lnk",
+    "Team 118 MARS Pit Dashboard.url",
+    "Team 118 MARS Match Archive.lnk",
+    "Team 118 MARS Cart Hub.lnk",
+    "Team 118 MARS Cart Hub.url",
+    "Team 118 MARS Cart Kiosk (Fullscreen).lnk",
     "Team 118 Pit Dashboard.lnk",
     "Team 118 Pit Dashboard.url",
     "Team 118 Pit Sync Dashboard.lnk",
@@ -79,10 +85,12 @@ foreach ($scName in @(
 }
 
 $StartPrograms = [Environment]::GetFolderPath("Programs")
-$MenuDir = Join-Path $StartPrograms "Team 118 Pit AdvantageScope"
-if (Test-Path $MenuDir) {
-    Write-Host "Removing Start Menu folder $MenuDir..." -ForegroundColor DarkGray
-    Remove-Item -Path $MenuDir -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($menuName in @("Team 118 MARS", "Team 118 Pit AdvantageScope")) {
+    $MenuDir = Join-Path $StartPrograms $menuName
+    if (Test-Path $MenuDir) {
+        Write-Host "Removing Start Menu folder $MenuDir..." -ForegroundColor DarkGray
+        Remove-Item -Path $MenuDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 5. Remove InstallRoot (handle junction safely first)
