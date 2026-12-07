@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,7 @@ from frc_match_core.http_security import (
 from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.config import PitConfig
-from pit_agent.sync_engine import signed_cart_headers
+from pit_agent.sync_engine import send_signed_cart_request
 
 PAIR_TOKEN = "team118-super-secret-pair"
 
@@ -258,8 +260,9 @@ async def test_pit_cart_pairing_token_and_allowed_hosts(tmp_path: Path) -> None:
     # Paired Pit signs each request over a fresh Cart nonce
     async with _client(cart_app, peer="10.1.18.240") as paired:
         base = "http://10.1.18.250:8080"
-        headers = await signed_cart_headers(paired, base, PAIR_TOKEN, "GET", f"{base}/api/bundles")
-        ok = await paired.get("/api/bundles", params={"role": "pit"}, headers=headers)
+        ok = await send_signed_cart_request(
+            paired, base, PAIR_TOKEN, "GET", f"{base}/api/bundles", params={"role": "pit"}, verify_response=True
+        )
         assert ok.status_code == 200
 
     # Pit with allowed_cart_hosts refuses rogue hosts and Pit with wrong pairing_token refuses mismatched Cart
@@ -352,54 +355,108 @@ async def test_cart_pairing_proof_is_challenge_bound(tmp_path: Path) -> None:
         assert "pairing_proof" not in (await api.get("/api/health", params={"challenge": "not-hex"})).json()
 
 
+async def _sign(
+    api: httpx.AsyncClient, method: str, path: str, query: str = "", body: bytes = b"", token: str = PAIR_TOKEN
+) -> dict[str, str]:
+    nonce = (await api.get("/api/pairing/nonce")).json()["nonce"]
+    sig = compute_pit_request_signature(token, nonce, method, path, query, hashlib.sha256(body).hexdigest())
+    return {"X-Team118-Pair-Nonce": nonce, "X-Team118-Pair-Signature": sig}
+
+
 @pytest.mark.asyncio
 async def test_cart_rejects_replayed_or_redirected_pit_signatures(tmp_path: Path) -> None:
     app = _paired_cart_app(tmp_path)
     await app.state.controller.initialize()
-    base = "http://10.1.18.250:8080"
+    offer = json.dumps({"latest_version": "9.9.9"}).encode()
+    jtype = {"Content-Type": "application/json"}
     async with _client(app, peer="10.1.18.240") as api:
-        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "GET", f"{base}/api/bundles")
-        assert (await api.get("/api/bundles", params={"role": "pit"}, headers=headers)).status_code == 200
-        # Same nonce + signature again: burned
-        assert (await api.get("/api/bundles", params={"role": "pit"}, headers=headers)).status_code == 403
+        headers = await _sign(api, "GET", "/api/bundles", "role=pit")
+        assert (await api.get("/api/bundles?role=pit", headers=headers)).status_code == 200
+        # Same nonce + signature again: spent
+        assert (await api.get("/api/bundles?role=pit", headers=headers)).status_code == 403
         # A signature for one endpoint can't be used on another
-        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "GET", f"{base}/api/bundles")
-        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=headers)
+        headers = await _sign(api, "GET", "/api/bundles", "role=pit")
+        resp = await api.post("/api/update/notify", content=offer, headers={**headers, **jtype})
         assert resp.status_code == 403
+        # The body is signed: a swapped body is refused
+        headers = await _sign(api, "POST", "/api/update/notify", body=offer)
+        swapped = json.dumps({"latest_version": "6.6.6"}).encode()
+        assert (await api.post("/api/update/notify", content=swapped, headers={**headers, **jtype})).status_code == 403
+        # The query is signed too
+        headers = await _sign(api, "GET", "/api/bundles", "role=pit")
+        assert (await api.get("/api/bundles?role=pit&x=1", headers=headers)).status_code == 403
         # Wrong token
-        headers = await signed_cart_headers(api, base, "wrong-secret", "POST", f"{base}/api/update/notify")
-        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=headers)
-        assert resp.status_code == 403
-        # A nonce the Cart never issued
+        headers = await _sign(api, "POST", "/api/update/notify", body=offer, token="wrong-secret")
+        assert (await api.post("/api/update/notify", content=offer, headers={**headers, **jtype})).status_code == 403
+        # A nonce the Cart never issued (right shape, wrong MAC)
+        forged_nonce = "ef" * 40
         forged = {
-            "X-Team118-Pair-Nonce": "ef" * 16,
+            "X-Team118-Pair-Nonce": forged_nonce,
             "X-Team118-Pair-Signature": compute_pit_request_signature(
-                PAIR_TOKEN, "ef" * 16, "POST", "/api/update/notify"
+                PAIR_TOKEN, forged_nonce, "POST", "/api/update/notify", "", hashlib.sha256(offer).hexdigest()
             ),
         }
-        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=forged)
-        assert resp.status_code == 403
+        assert (await api.post("/api/update/notify", content=offer, headers={**forged, **jtype})).status_code == 403
         # Percent-encoded paths sign the same way on both ends (passes auth, then 404 for the unknown bundle)
-        ack_url = f"{base}/api/bundles/Q%201/ack-pit-sync"
-        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "POST", ack_url)
+        headers = await _sign(api, "POST", "/api/bundles/Q 1/ack-pit-sync")
         assert (await api.post("/api/bundles/Q%201/ack-pit-sync", headers=headers)).status_code == 404
-        headers = await signed_cart_headers(api, base, PAIR_TOKEN, "POST", f"{base}/api/update/notify")
-        resp = await api.post("/api/update/notify", json={"latest_version": "9.9.9"}, headers=headers)
-        assert resp.status_code == 200
+        headers = await _sign(api, "POST", "/api/update/notify", body=offer)
+        assert (await api.post("/api/update/notify", content=offer, headers={**headers, **jtype})).status_code == 200
+        # A signed multipart upload passes pairing and reaches the endpoint (then fails the release signature)
+        base = "http://10.1.18.250:8080"
+        resp = await send_signed_cart_request(
+            api,
+            base,
+            PAIR_TOKEN,
+            "POST",
+            f"{base}/api/update/apply",
+            data={"version": "9.9.9", "sha256": "a" * 64, "signature": "x"},
+            files={"package": ("x.zip", b"PK\x05\x06" + b"\x00" * 18, "application/zip")},
+        )
+        assert resp.status_code == 400 and "signature verification" in resp.text, resp.text
 
 
-def test_pairing_nonces_expire_and_stay_bounded() -> None:
+@pytest.mark.asyncio
+async def test_pit_rejects_a_tampered_bundle_list(tmp_path: Path) -> None:
+    """A device relaying Pit<->Cart traffic can't rewrite the manifests the Pit syncs from."""
+    app = _paired_cart_app(tmp_path)
+    await app.state.controller.initialize()
+    inner = httpx.ASGITransport(app=app, client=("10.1.18.240", 50000))
+
+    class Relay(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            resp = await inner.handle_async_request(request)
+            if request.url.path == "/api/bundles":
+                await resp.aread()
+                return httpx.Response(resp.status_code, headers=resp.headers, content=b'[{"evil": true}]')
+            return resp
+
+    base = "http://10.1.18.250:8080"
+    async with httpx.AsyncClient(transport=Relay(), base_url=base) as relayed:
+        with pytest.raises(PermissionError, match="failed pairing verification"):
+            await send_signed_cart_request(
+                relayed, base, PAIR_TOKEN, "GET", f"{base}/api/bundles", params={"role": "pit"}, verify_response=True
+            )
+
+
+def test_pairing_nonces_are_stateless_single_use_and_expire() -> None:
     now = [1000.0]
-    store = PairingNonceStore(ttl_seconds=60, max_size=3, clock=lambda: now[0])
+    store = PairingNonceStore(ttl_seconds=60, clock=lambda: now[0])
     sign = lambda n: compute_pit_request_signature(PAIR_TOKEN, n, "POST", "/x")  # noqa: E731
     old = store.issue()
     now[0] += 61
-    assert not store.verify_request(PAIR_TOKEN, old, sign(old), "POST", "/x")
-    nonces = [store.issue() for _ in range(5)]
-    assert not store.verify_request(PAIR_TOKEN, nonces[0], sign(nonces[0]), "POST", "/x")  # evicted
-    assert store.verify_request(PAIR_TOKEN, nonces[-1], sign(nonces[-1]), "POST", "/x")
-    assert not store.verify_request(PAIR_TOKEN, nonces[-2], "zz" * 32, "POST", "/x")
-    assert not store.verify_request(PAIR_TOKEN, nonces[-2], "é" * 64, "POST", "/x")
+    assert not store.verify_request(PAIR_TOKEN, old, sign(old), "POST", "/x")  # expired
+    # Issuing thousands of nonces can't push out a live one
+    live = store.issue()
+    for _ in range(5000):
+        store.issue()
+    assert store.verify_request(PAIR_TOKEN, live, sign(live), "POST", "/x")
+    assert not store.verify_request(PAIR_TOKEN, live, sign(live), "POST", "/x")  # spent
+    other = store.issue()
+    assert not store.verify_request(PAIR_TOKEN, other, "zz" * 32, "POST", "/x")
+    assert not store.verify_request(PAIR_TOKEN, other, "\u00e9" * 64, "POST", "/x")
+    # Another Cart process (different secret) didn't issue it
+    assert not PairingNonceStore(clock=lambda: now[0]).verify_request(PAIR_TOKEN, other, sign(other), "POST", "/x")
     assert store.verify_request("", None, None, "POST", "/x")  # pairing off
 
 

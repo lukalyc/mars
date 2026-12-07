@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 from frc_match_core import (
@@ -23,11 +25,13 @@ from frc_match_core import (
 )
 from frc_match_core.http_security import (
     PAIRING_NONCE_HEADER,
+    PAIRING_RESPONSE_HEADER,
     PAIRING_SIGNATURE_HEADER,
     compute_cart_challenge_proof,
     compute_pit_request_signature,
     new_pairing_challenge,
     split_host,
+    verify_cart_response,
 )
 from frc_match_core.storage import UnsafePathError, safe_join
 from pydantic import BaseModel
@@ -52,20 +56,46 @@ async def verify_cart_pairing(client: httpx.AsyncClient, base_url: str, pairing_
         raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
 
 
-async def signed_cart_headers(
-    client: httpx.AsyncClient, base_url: str, pairing_token: str, method: str, url: str
-) -> dict[str, str]:
-    """Headers authenticating one Pit request: a signature over a fresh single-use Cart nonce."""
+async def send_signed_cart_request(
+    client: httpx.AsyncClient,
+    base_url: str,
+    pairing_token: str,
+    method: str,
+    url: str,
+    *,
+    verify_response: bool = False,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Send one Pit request to the Cart, signed over a fresh Cart nonce (method, path, query, body).
+
+    With ``verify_response`` the Cart's MAC over the response body is checked too, so a device
+    relaying traffic can't alter what the Pit receives.
+    """
+    request = client.build_request(method, url, **kwargs)
     token = (pairing_token or "").strip()
     if not token:
-        return {}
-    resp = await client.get(f"{base_url.rstrip('/')}/api/pairing/nonce")
-    resp.raise_for_status()
-    nonce = str(resp.json().get("nonce") or "")
-    signature = compute_pit_request_signature(token, nonce, method, unquote(urlsplit(url).path))
+        return await client.send(request)
+    nonce_resp = await client.get(f"{base_url.rstrip('/')}/api/pairing/nonce")
+    nonce_resp.raise_for_status()
+    nonce = str(nonce_resp.json().get("nonce") or "")
+    body = request.read()
+    signature = compute_pit_request_signature(
+        token,
+        nonce,
+        method,
+        request.url.path,
+        request.url.query.decode("latin-1"),
+        hashlib.sha256(body).hexdigest(),
+    )
     if not signature:
         raise PermissionError("Cart Hub returned an invalid pairing nonce.")
-    return {PAIRING_NONCE_HEADER: nonce, PAIRING_SIGNATURE_HEADER: signature}
+    request.headers[PAIRING_NONCE_HEADER] = nonce
+    request.headers[PAIRING_SIGNATURE_HEADER] = signature
+    response = await client.send(request)
+    if verify_response and response.status_code < 400:
+        if not verify_cart_response(token, nonce, response.content, response.headers.get(PAIRING_RESPONSE_HEADER)):
+            raise PermissionError(f"Cart Hub at {base_url} sent a response that failed pairing verification.")
+    return response
 
 
 class PitLiveStatus(BaseModel):
@@ -145,10 +175,12 @@ class PitSyncEngine:
             return False
         return compute_file_sha256(local_path) == entry.sha256
 
-    async def cart_auth_headers(
-        self, client: httpx.AsyncClient, base_url: str, method: str, url: str
-    ) -> dict[str, str]:
-        return await signed_cart_headers(client, base_url, self.config.pairing_token, method, url)
+    async def send_to_cart(
+        self, client: httpx.AsyncClient, base_url: str, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        return await send_signed_cart_request(
+            client, base_url, self.config.pairing_token, method, url, **kwargs
+        )
 
     def is_cart_url_allowed(self, base_url: str) -> bool:
         """Return True iff ``base_url`` is permitted by ``allowed_cart_hosts`` (when configured)."""
@@ -181,11 +213,8 @@ class PitSyncEngine:
             pulled_count = 0
             try:
                 await self.verify_cart_trust(base, client)
-                bundles_url = f"{base}/api/bundles"
-                resp = await client.get(
-                    bundles_url,
-                    params={"role": "pit"},
-                    headers=await self.cart_auth_headers(client, base, "GET", bundles_url),
+                resp = await self.send_to_cart(
+                    client, base, "GET", f"{base}/api/bundles", params={"role": "pit"}, verify_response=True
                 )
                 resp.raise_for_status()
                 remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
@@ -291,9 +320,7 @@ class PitSyncEngine:
                     if newly_added or rmanifest.sync_state.pit_pc != "complete":
                         try:
                             ack_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync"
-                            await client.post(
-                                ack_url, headers=await self.cart_auth_headers(client, base, "POST", ack_url)
-                            )
+                            await self.send_to_cart(client, base, "POST", ack_url)
                         except Exception:
                             pass
 

@@ -51,10 +51,13 @@ from frc_match_core import (
 )
 from frc_match_core.http_security import (
     PAIRING_NONCE_HEADER,
+    PAIRING_RESPONSE_HEADER,
     PAIRING_SIGNATURE_HEADER,
+    PairingBodyDigestMiddleware,
     PairingNonceStore,
     RequestGuardMiddleware,
     compute_cart_challenge_proof,
+    compute_cart_response_mac,
     is_loopback_client,
 )
 from frc_match_core.models import utc_now
@@ -313,6 +316,7 @@ def create_app(
 
     # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
     # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
+    app.add_middleware(PairingBodyDigestMiddleware)
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     def require_kiosk(request: Request) -> None:
@@ -323,14 +327,24 @@ def create_app(
 
     pairing_nonces = PairingNonceStore()
 
-    def require_paired_pit(request: Request) -> None:
-        """When pairing_token is configured, require a Pit signature over a single-use Cart nonce."""
+    async def require_paired_pit(request: Request) -> None:
+        """When pairing_token is configured, require a Pit signature over a single-use Cart nonce
+        covering the method, path, query and body."""
+        if not ctrl.config.pairing_token.strip():
+            return
+        digest = request.scope.get(PairingBodyDigestMiddleware.SCOPE_KEY)
+        if digest is None:
+            raise HTTPException(status_code=403, detail="Pit pairing signature required")
+        if not digest.complete:
+            await request.body()  # endpoints without body params haven't read it yet
         if not pairing_nonces.verify_request(
             ctrl.config.pairing_token,
             request.headers.get(PAIRING_NONCE_HEADER),
             request.headers.get(PAIRING_SIGNATURE_HEADER),
             request.method,
             request.scope["path"],
+            request.scope.get("query_string", b"").decode("latin-1"),
+            digest.hexdigest(),
         ):
             raise HTTPException(status_code=403, detail="Pit pairing signature required")
 
@@ -353,7 +367,7 @@ def create_app(
 
     @app.get("/api/pairing/nonce")
     async def pairing_nonce() -> dict[str, str]:
-        """Single-use nonce the Pit signs for its next protected request."""
+        """Single-use nonce the Pit signs for its next protected request (stateless; see PairingNonceStore)."""
         return {"nonce": pairing_nonces.issue()}
 
     @app.get("/api/version")
@@ -572,7 +586,7 @@ def create_app(
     async def list_bundles(request: Request, role: str | None = None) -> Response:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
-            require_paired_pit(request)
+            await require_paired_pit(request)
             ctrl.state.mark_pit_seen(sync_completed=False)
             await ctrl.state.notify(force=False)
         elif client_role == "ds":
@@ -582,7 +596,14 @@ def create_app(
         payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
-        return JSONResponse(content=payload, headers=headers)
+        response = JSONResponse(content=payload, headers=headers)
+        if client_role == "pit" and ctrl.config.pairing_token.strip():
+            # MAC the manifests so a device relaying Pit<->Cart traffic can't alter them
+            nonce = request.headers.get(PAIRING_NONCE_HEADER, "")
+            response.headers[PAIRING_RESPONSE_HEADER] = compute_cart_response_mac(
+                ctrl.config.pairing_token, nonce, bytes(response.body)
+            )
+        return response
 
     @app.get("/api/bundles/{bundle_id}")
     async def get_bundle(bundle_id: str) -> dict[str, Any]:

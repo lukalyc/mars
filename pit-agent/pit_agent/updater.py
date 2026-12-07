@@ -29,7 +29,7 @@ from frc_match_core.models import utc_now
 from pydantic import BaseModel
 
 from .config import PitConfig
-from .sync_engine import PitLiveStatus, signed_cart_headers, verify_cart_pairing
+from .sync_engine import PitLiveStatus, send_signed_cart_request, verify_cart_pairing
 
 logger = logging.getLogger(__name__)
 
@@ -428,10 +428,12 @@ class PitUpdateManager:
                 )
             return dest_zip, actual_sha
 
-    async def _cart_auth_headers(
-        self, client: httpx.AsyncClient, base_url: str, method: str, url: str
-    ) -> dict[str, str]:
-        return await signed_cart_headers(client, base_url, self.config.pairing_token, method, url)
+    async def _send_to_cart(
+        self, client: httpx.AsyncClient, base_url: str, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        return await send_signed_cart_request(
+            client, base_url, self.config.pairing_token, method, url, **kwargs
+        )
 
     async def _verify_cart_trust(self, base_url: str, client: httpx.AsyncClient) -> None:
         base = base_url.rstrip("/")
@@ -477,11 +479,8 @@ class PitUpdateManager:
                         asset_size_mb=self.latest.asset_size_mb,
                         pit_version=self.pit_version,
                     )
-                    notify_url = f"{base}/api/update/notify"
-                    nresp = await client.post(
-                        notify_url,
-                        json=offer.model_dump(mode="json"),
-                        headers=await self._cart_auth_headers(client, base, "POST", notify_url),
+                    nresp = await self._send_to_cart(
+                        client, base, "POST", f"{base}/api/update/notify", json=offer.model_dump(mode="json")
                     )
                     if nresp.status_code == 200:
                         self._last_notified_cart_key = notify_key
@@ -548,12 +547,13 @@ class PitUpdateManager:
                 try:
                     await self._verify_cart_trust(target_url, client)
                     payload_bytes = zip_path.read_bytes()
-                    apply_url = f"{target_url}/api/update/apply"
-                    resp = await client.post(
-                        apply_url,
+                    resp = await self._send_to_cart(
+                        client,
+                        target_url,
+                        "POST",
+                        f"{target_url}/api/update/apply",
                         data={"version": rel.version, "sha256": sha256, "signature": rel.signature},
                         files={"package": (zip_path.name, payload_bytes, "application/zip")},
-                        headers=await self._cart_auth_headers(client, target_url, "POST", apply_url),
                     )
                     if resp.status_code == 409:
                         # Cart only installs updates confirmed on its own touchscreen (issue #2).
