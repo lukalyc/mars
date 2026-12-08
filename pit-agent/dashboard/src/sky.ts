@@ -3,8 +3,9 @@
 //   viewport-sized <canvas class="sky-canvas"> inside `.stars`.
 // - Replaces animated SVG CSS backgrounds (which force Firefox to CPU re-rasterize
 //   giant 1720x1180 + 1560x1060 SVGs + 50 Gaussian blurs at 60 FPS).
-// - Pauses completely when `document.hidden` or `prefers-reduced-motion: reduce`,
-//   and paces idle animation at ~20 FPS (ramping to 60 FPS only during mouse parallax).
+// - Pauses completely when `document.hidden`; under `prefers-reduced-motion: reduce`
+//   draws one still frame. Paces idle animation at ~20 FPS (ramping to 60 FPS only
+//   during mouse parallax).
 // - Spawns occasional satellites and arcing shooting stars into `.stars` behind the UI.
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
@@ -495,7 +496,13 @@ function spawnShootingStar() {
 
   // Burn out in a twinkle where the head stops
   window.setTimeout(() => {
-    if (document.hidden || !root.isConnected) return;
+    if (
+      document.hidden ||
+      !root.isConnected ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
     const spark = document.createElement("span");
     spark.className = "sky-twinkle";
     root.appendChild(spark);
@@ -526,7 +533,12 @@ export function startSkyEvents() {
   if (started) return;
   started = true;
   mountStarfieldCanvas();
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  every(9000, 22000, spawnSatellite);
-  every(3500, 9000, spawnShootingStar);
+  // Checked on every spawn, not once at startup, so turning reduced motion on or off
+  // while the page is open stops or resumes satellites and shooting stars.
+  const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const unlessReducedMotion = (spawn: () => void) => () => {
+    if (!reduceMotionMq.matches) spawn();
+  };
+  every(9000, 22000, unlessReducedMotion(spawnSatellite));
+  every(3500, 9000, unlessReducedMotion(spawnShootingStar));
 }
