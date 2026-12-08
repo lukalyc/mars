@@ -37,3 +37,5 @@ node_modules/
 # AdvantageScope Lite vendor & generated static assets
 web-portal/vendor/
 web-portal/public/ascope/
+
+/.notes/
