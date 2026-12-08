@@ -9,7 +9,7 @@ import {
   Tablet,
   Upload,
 } from "lucide-react";
-import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import type { CartLiveStatus, DebriefDeviceState, DeviceTransferState } from "../types";
 import { formatBytes } from "../utils";
 import { PressableButton } from "./PressableButton";
@@ -33,7 +33,7 @@ function SpringProgressTrack({
   trackClass?: string;
 }) {
   const clamped = Math.min(100, Math.max(0, pct));
-  const animated = useSpringValue(clamped, APPLE_SPRINGS.meter);
+  const animated = useSpringValue(clamped, SPRING_PRESETS.meter);
   return (
     <div className={`w-full overflow-hidden rounded-full ${trackClass} ${heightClass}`}>
       <div
@@ -663,7 +663,7 @@ export function LiveView({
                   Dock debrief tablets to sync
                 </div>
                 <p className="max-w-xs text-[14px] text-hig-ink-tertiary">
-                  Connect Lenovo tablets via USB-C Ethernet + PD for instant match review.
+                  Connect debrief tablets via USB-C Ethernet + PD for instant match review.
                 </p>
               </div>
             )}

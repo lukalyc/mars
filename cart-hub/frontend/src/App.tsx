@@ -17,7 +17,7 @@ import {
 } from "./components/TopBarControls";
 import { TopNavBar, type CartViewTab } from "./components/TopNavBar";
 import { DEMO_BUNDLES, DEMO_CONFIG, DEMO_DIAG, DEMO_STATUS } from "./demoData";
-import { APPLE_SPRINGS, useReducedMotion, useSpringValue } from "./motion/spring";
+import { SPRING_PRESETS, useReducedMotion, useSpringValue } from "./motion/spring";
 import type {
   CartConfig,
   CartLiveStatus,
@@ -102,7 +102,7 @@ export function App() {
   const prevShuttleStateRef = useRef<string | null>(null);
 
   const reducedMotion = useReducedMotion();
-  const activeTabProgress = useSpringValue(tabIndex(tab), APPLE_SPRINGS.view);
+  const activeTabProgress = useSpringValue(tabIndex(tab), SPRING_PRESETS.view);
 
   const refreshBundles = async () => {
     if (isDemo) return;
@@ -346,7 +346,7 @@ export function App() {
   const pendingPitCount =
     status?.unsynced_pit_bundles ??
     bundles.filter((b) => b.sync_state.pit_pc !== "complete").length;
-  // On Archive in demo mode, surface the 1 pending Pit sync badge matching Cart — Archive — Apple HIG
+  // On Archive in demo mode, surface 1 pending Pit sync badge for preview consistency
   const effectivePendingPit =
     isDemo && tab === "archive" ? 1 : pendingPitCount;
 

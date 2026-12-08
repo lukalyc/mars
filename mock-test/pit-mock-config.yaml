@@ -18,8 +18,8 @@ rclone_remote: "team118-gdrive:"
 rclone_root_folder: FRC_MatchData_MockTest
 rclone_max_backoff_seconds: 120.0
 
-# FFmpeg auto-skips cleanly if not installed; transcodes Limelight .avi -> .mp4 if present
-ffmpeg_enabled: true
+# Cart Hub handles Limelight .avi -> .mp4 transcoding by default; enable here only as a fallback
+ffmpeg_enabled: false
 ffmpeg_executable: ffmpeg
 advantagescope_exe: null
 scan_system_drives: true

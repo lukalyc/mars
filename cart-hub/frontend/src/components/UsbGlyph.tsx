@@ -5,8 +5,7 @@ interface UsbGlyphProps {
 }
 
 /**
- * Exact domain USB flash-drive vector extracted verbatim from design/cart-screen.pen
- * (matching design/USB-icon.png) with viewBox [0, 0, 30, 24].
+ * Inline SVG USB flash-drive icon (viewBox 0 0 30 24).
  */
 export function UsbGlyph({
   colorClass = "text-hig-ok",

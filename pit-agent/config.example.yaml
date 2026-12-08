@@ -14,7 +14,7 @@ rclone_remote: "team118-gdrive:"
 rclone_root_folder: FRC_MatchData
 rclone_max_backoff_seconds: 120.0
 
-# Limelight .avi -> .mp4 transcoding now runs on Cart Hub (enable here only as a fallback)
+# Limelight .avi -> .mp4 transcoding runs on Cart Hub by default (enable here only as a fallback)
 ffmpeg_enabled: false
 ffmpeg_executable: ffmpeg
 advantagescope_exe: null

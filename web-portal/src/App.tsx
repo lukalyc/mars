@@ -234,7 +234,7 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col bg-hig-canvas text-hig-ink-primary">
-      {/* Top Bar (Apple HIG 80px desktop / responsive) */}
+      {/* Top Bar (80px desktop / responsive) */}
       <header className="flex min-h-[76px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-hig-sep-hairline bg-hig-topbar px-6 py-3">
         <div className="flex items-center gap-4">
           <PressableButton
@@ -607,7 +607,7 @@ export function App() {
                               />
                             ) : (
                               <div className="rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-4 text-[14px] text-hig-ink-secondary">
-                                Raw MJPEG `.avi` clip — download to view locally, or wait for Pit PC FFmpeg `.mp4` transcode.
+                                Raw MJPEG `.avi` clip — download to view locally, or wait for Cart Hub FFmpeg `.mp4` transcode.
                               </div>
                             )}
                           </div>

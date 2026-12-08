@@ -37,7 +37,7 @@ class PitConfig(BaseModel):
     rclone_base_backoff_seconds: float = 5.0
     rclone_max_backoff_seconds: float = 120.0
 
-    # Limelight .avi -> .mp4 conversion now runs on Cart Hub so debrief tablets get playable MP4s.
+    # Limelight .avi -> .mp4 conversion runs on Cart Hub by default so debrief tablets get playable MP4s.
     # Leave disabled on Pit by default; set true only as an opt-in fallback if Cart has no FFmpeg.
     ffmpeg_enabled: bool = False
     ffmpeg_executable: str = "ffmpeg"

@@ -14,7 +14,7 @@ import {
   Timer,
   X,
 } from "lucide-react";
-import { APPLE_SPRINGS, PressableButton, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
 import type { PitUpdateSnapshot } from "../types";
 import { UsbGlyph } from "./UsbGlyph";
 
@@ -456,7 +456,7 @@ export function PitFeedbackOverlay({
 }: PitFeedbackOverlayProps) {
   const animatedPct = useSpringValue(
     Math.min(100, Math.max(0, progressPct)),
-    APPLE_SPRINGS.meter
+    SPRING_PRESETS.meter
   );
 
   if (kind === "updates") {

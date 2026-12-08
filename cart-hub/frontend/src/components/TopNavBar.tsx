@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Activity, FolderArchive } from "lucide-react";
-import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import { PressableButton } from "./PressableButton";
 import {
   ChimeToggleButton,
@@ -102,12 +102,12 @@ export function TopNavBar({
 
   const springLeft = useSpringValue(
     pillRect?.left ?? 4,
-    APPLE_SPRINGS.segment,
+    SPRING_PRESETS.segment,
     !shouldAnimate
   );
   const springWidth = useSpringValue(
     pillRect?.width ?? 108,
-    APPLE_SPRINGS.segment,
+    SPRING_PRESETS.segment,
     !shouldAnimate
   );
   const pillVisible = (activeTab === "live" || activeTab === "archive") && pillRect !== null;

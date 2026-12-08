@@ -4,7 +4,7 @@ Exports full rotating logs + live diagnostics JSON + network routing snapshot
 from either the Cart Hub (port 8080) or Pit Agent (port 8090) into a single folder
 you can share for debugging.
 Example:
-  powershell -ExecutionPolicy Bypass -File .\export-logs.ps1 -OutDir D:\transfer\debug-logs
+  powershell -ExecutionPolicy Bypass -File .\export-logs.ps1 -OutDir .\debug-logs
 #>
 param(
     [string]$OutDir = ""
@@ -14,11 +14,7 @@ $ErrorActionPreference = "Continue"
 $Stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
 $HostName = $env:COMPUTERNAME
 if (-not $OutDir) {
-    if (Test-Path "D:\transfer") {
-        $OutDir = "D:\transfer\debug-$HostName-$Stamp"
-    } else {
-        $OutDir = Join-Path (Get-Location).Path "debug-$HostName-$Stamp"
-    }
+    $OutDir = Join-Path (Get-Location).Path "debug-$HostName-$Stamp"
 }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 

@@ -56,13 +56,13 @@ export function PitStatesPreview() {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="flex flex-col gap-1">
           <span className="font-mono text-[12px] font-bold tracking-[0.1em] text-hig-brand">
-            APPLE HIG · PIT PIPELINE STATE SPEC
+            PIT PIPELINE · STATE REFERENCE
           </span>
           <h1 className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary">
             Pit top-bar pipeline &amp; overlay states
           </h1>
           <p className="text-[15px] text-hig-ink-secondary">
-            Conforms 100% to Cart UI standards: ≥ 52×52pt targets, clean Lucide vector badges, and 4-tier non-color states.
+            Shared touch and status standards: ≥ 52×52pt targets, vector badges, and 4-tier non-color states.
           </p>
         </div>
 
@@ -121,7 +121,7 @@ export function PitStatesPreview() {
       <div className="flex min-h-0 flex-1 gap-6">
         <section className="flex w-[700px] shrink-0 flex-col gap-3 rounded-hig-card border border-hig-sep-hairline hig-glass p-5">
           <h2 className="text-[18px] font-semibold text-hig-ink-primary">
-            Top-bar pipeline abstractions (replaces 4 status cards)
+            Top-bar pipeline controls
           </h2>
           <div className="flex flex-1 flex-col justify-between">
             <div className="flex items-center justify-between border-b border-hig-sep-hairline py-3.5">

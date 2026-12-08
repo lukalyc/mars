@@ -4,7 +4,7 @@ Generates realistic-sized mock field-side match video (.mp4) files on a USB driv
 (e.g. D:\FRCMatchVideo\) for testing Team 118 Cart Hub field-video auto-ingest,
 progress bars, match pairing, and "Pick Different Clip" overrides.
 
-Leaves all other folders on the USB drive (such as D:\transfer) untouched.
+Leaves all other folders on the USB drive (such as existing folders) untouched.
 
 Examples:
   # Create 1 fresh 25 MB clip on D:\FRCMatchVideo\ (auto-pulled immediately)

@@ -15,7 +15,7 @@ import {
   Server,
   Tablet,
 } from "lucide-react";
-import { APPLE_SPRINGS, useSpringValue } from "../motion/spring";
+import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import type { CartConfig, CartLiveStatus, DiagnosticsSnapshot } from "../types";
 import { PressableButton } from "./PressableButton";
 
@@ -47,7 +47,7 @@ function AccessibleSwitch({
   showDivider: boolean;
   onToggle: () => void;
 }) {
-  const thumbX = useSpringValue(checked ? 28 : 0, APPLE_SPRINGS.toggle);
+  const thumbX = useSpringValue(checked ? 28 : 0, SPRING_PRESETS.toggle);
 
   return (
     <PressableButton
@@ -215,7 +215,7 @@ export function SystemView({
     },
     {
       name: "Pit PC",
-      sub: "10.1.18.240 · 118PITPC",
+      sub: "10.1.18.240 · Pit Station",
       icon: Server,
       ok: pitOk,
       status: pitOk ? "Online" : "Offline",
