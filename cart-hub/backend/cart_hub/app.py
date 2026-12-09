@@ -50,11 +50,16 @@ from frc_match_core import (
     verify_release_signature,
 )
 from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
+    PAIRING_CHALLENGE_HEADER,
+    PAIRING_NONCE_HEADER,
+    PAIRING_RESPONSE_HEADER,
+    PAIRING_SIGNATURE_HEADER,
+    PairingBodyDigestMiddleware,
+    PairingNonceStore,
     RequestGuardMiddleware,
-    compute_cart_identity_proof,
+    compute_cart_challenge_proof,
+    compute_cart_response_mac,
     is_loopback_client,
-    verify_pairing_token,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment, validate_event_code
@@ -312,6 +317,7 @@ def create_app(
 
     # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
     # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
+    app.add_middleware(PairingBodyDigestMiddleware)
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     def require_kiosk(request: Request) -> None:
@@ -320,23 +326,51 @@ def create_app(
         if not is_loopback_client(client, ctrl.config.control_allowed_ips):
             raise HTTPException(status_code=403, detail="Only available on the Cart touchscreen")
 
-    def require_paired_pit(request: Request) -> None:
-        """When pairing_token is configured, require a matching X-Team118-Pair-Token from the Pit PC."""
-        if not verify_pairing_token(request.headers.get(PAIRING_TOKEN_HEADER), ctrl.config.pairing_token):
-            raise HTTPException(status_code=403, detail="Pit pairing token required")
+    pairing_nonces = PairingNonceStore()
+
+    async def require_paired_pit(request: Request) -> None:
+        """When pairing_token is configured, require a Pit signature over a single-use Cart nonce
+        covering the method, path, query and body."""
+        if not ctrl.config.pairing_token.strip():
+            return
+        digest = request.scope.get(PairingBodyDigestMiddleware.SCOPE_KEY)
+        if digest is None:
+            raise HTTPException(status_code=403, detail="Pit pairing signature required")
+        if not digest.complete:
+            await request.body()  # endpoints without body params haven't read it yet
+        if not pairing_nonces.verify_request(
+            ctrl.config.pairing_token,
+            request.headers.get(PAIRING_NONCE_HEADER),
+            request.headers.get(PAIRING_SIGNATURE_HEADER),
+            request.method,
+            request.scope["path"],
+            request.scope.get("query_string", b"").decode("latin-1"),
+            digest.hexdigest(),
+            request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
+        ):
+            raise HTTPException(status_code=403, detail="Pit pairing signature required")
 
     kiosk_only = [Depends(require_kiosk)]
     paired_pit_only = [Depends(require_paired_pit)]
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
-        return {
+    async def health(challenge: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "status": "ok",
             "team_number": ctrl.config.team_number,
             "version": ctrl.state.app_version,
             "pairing_required": bool(ctrl.config.pairing_token.strip()),
-            "pairing_proof": compute_cart_identity_proof(ctrl.config.pairing_token),
         }
+        # Answer a Pit challenge so it can tell this Cart from a rogue one without sending the token
+        proof = compute_cart_challenge_proof(ctrl.config.pairing_token, challenge or "")
+        if proof:
+            payload["pairing_proof"] = proof
+        return payload
+
+    @app.get("/api/pairing/nonce")
+    async def pairing_nonce() -> dict[str, str]:
+        """Single-use nonce the Pit signs for its next protected request (stateless; see PairingNonceStore)."""
+        return {"nonce": pairing_nonces.issue()}
 
     @app.get("/api/version")
     async def get_version(role: str | None = None) -> dict[str, Any]:
@@ -554,7 +588,7 @@ def create_app(
     async def list_bundles(request: Request, role: str | None = None) -> Response:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
-            require_paired_pit(request)
+            await require_paired_pit(request)
             ctrl.state.mark_pit_seen(sync_completed=False)
             await ctrl.state.notify(force=False)
         elif client_role == "ds":
@@ -564,7 +598,18 @@ def create_app(
         payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
-        return JSONResponse(content=payload, headers=headers)
+        response = JSONResponse(content=payload, headers=headers)
+        if client_role == "pit" and ctrl.config.pairing_token.strip():
+            # MAC the manifests (and pending-transcode header) against the Pit's own challenge, so a
+            # device relaying Pit<->Cart traffic can't alter them or replay an older list
+            response.headers[PAIRING_RESPONSE_HEADER] = compute_cart_response_mac(
+                ctrl.config.pairing_token,
+                request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
+                response.status_code,
+                bytes(response.body),
+                headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+            )
+        return response
 
     @app.get("/api/bundles/{bundle_id}")
     async def get_bundle(bundle_id: str) -> dict[str, Any]:

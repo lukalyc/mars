@@ -23,7 +23,7 @@ class PitConfig(BaseModel):
     cart_hub_url: str | None = None
     # Optional Cart host/IP allowlist (e.g. ["10.1.18.250"]). When set, rogue mDNS carts are ignored.
     allowed_cart_hosts: list[str] = Field(default_factory=list)
-    # Optional shared secret pairing this Pit Station with its Cart Hub (verified on /api/health).
+    # Optional shared secret pairing this Pit Station with its Cart Hub (challenge-response; never sent).
     pairing_token: str = ""
     # Optional Ed25519 public key override (base64 raw 32 bytes) for isolated tests.
     release_signing_public_key: str | None = None
