@@ -78,26 +78,49 @@ export function useSpringValue(
     const stiffness = omega * omega;
     const damping = 2 * dampingRatio * omega;
 
+    // Explicit Euler only stays stable below a step-size threshold, and that threshold
+    // depends on the spring's frequency: for the 0.22s/0.88 press preset it is ~30ms.
+    // Clamping a long frame to one large step therefore made the spring diverge (the
+    // value grew ~30x per frame, alternating sign), so a pressed button visibly shook and
+    // grew instead of settling. Sub-stepping keeps the integration stable for any frame
+    // time: slow frames take more, smaller steps rather than one unstable one.
+    const MAX_STEP_SECONDS = 0.004;
+    const MAX_FRAME_SECONDS = 0.25;
+
     const step = (now: number) => {
       if (lastTimeRef.current === null) {
         lastTimeRef.current = now;
       }
-      const dt = Math.min(0.032, Math.max(0.001, (now - lastTimeRef.current) / 1000));
+      const frameDt = Math.min(
+        MAX_FRAME_SECONDS,
+        Math.max(0.001, (now - lastTimeRef.current) / 1000)
+      );
       lastTimeRef.current = now;
 
-      const x = posRef.current;
-      const v = velRef.current;
-      const dx = x - targetRef.current;
-      const accel = -stiffness * dx - damping * v;
+      let remaining = frameDt;
+      while (remaining > 1e-9) {
+        const h = Math.min(MAX_STEP_SECONDS, remaining);
+        remaining -= h;
+        const accel = -stiffness * (posRef.current - targetRef.current) - damping * velRef.current;
+        velRef.current += accel * h;
+        posRef.current += velRef.current * h;
+      }
 
-      const nextV = v + accel * dt;
-      const nextX = x + nextV * dt;
-
-      posRef.current = nextX;
-      velRef.current = nextV;
+      // Safety net: even a future regression in the integrator must never reach the DOM
+      // as an exploding transform. Legitimate overshoot on these presets is < 1%.
+      const low = Math.min(1, targetRef.current) - 0.05;
+      const high = Math.max(1, targetRef.current) + 0.05;
+      if (posRef.current < low) {
+        posRef.current = low;
+        velRef.current = 0;
+      } else if (posRef.current > high) {
+        posRef.current = high;
+        velRef.current = 0;
+      }
 
       const settled =
-        Math.abs(targetRef.current - nextX) < precision && Math.abs(nextV) < precision * 4;
+        Math.abs(targetRef.current - posRef.current) < precision &&
+        Math.abs(velRef.current) < precision * 4;
 
       if (settled) {
         posRef.current = targetRef.current;
@@ -108,7 +131,7 @@ export function useSpringValue(
         return;
       }
 
-      setValue(nextX);
+      setValue(posRef.current);
       rafRef.current = requestAnimationFrame(step);
     };
 
