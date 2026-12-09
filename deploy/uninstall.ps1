@@ -172,6 +172,18 @@ if (Test-Path $NetworkBackupPath) {
     }
 }
 
+# 5b. Undo the kiosk shell before its launcher disappears.
+# A cart set up with deploy/enable-cart-kiosk.ps1 runs C:\Team118\launch-kiosk.ps1 as its
+# shell; this uninstall deletes that file, and a dangling shell boots to a blank screen with
+# no Explorer and no taskbar to recover from.
+$userWinlogon = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
+$kioskShell = (Get-ItemProperty -Path $userWinlogon -Name "Shell" -ErrorAction SilentlyContinue).Shell
+if ($kioskShell -and $kioskShell -match "launch-kiosk\.ps1") {
+    Remove-ItemProperty -Path $userWinlogon -Name "Shell" -ErrorAction SilentlyContinue
+    Write-Host "Removed the kiosk shell: the next sign-in starts Explorer normally." -ForegroundColor Green
+    Write-Host "Sign-in is still automatic if it was enabled - run deploy/enable-cart-kiosk.ps1 -Revert to restore the sign-in screen." -ForegroundColor Yellow
+}
+
 # 6. Remove InstallRoot (handle junction safely first)
 if (Test-Path $InstallRoot) {
     $currentLink = Join-Path $InstallRoot "current"

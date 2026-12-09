@@ -199,7 +199,8 @@ The cart must survive an unattended power cycle: flip the switch on the cart and
 | :--- | :--- | :--- |
 | `Team118-CartHub` service | WinSW (Automatic) | Starts the web app at boot, **before** anyone logs in. Nothing about the backend needs a session. |
 | Windows auto-logon | Winlogon registry | Signs the kiosk account in automatically, so an interactive session exists for a browser to draw into. |
-| `Team118-CartKiosk` task | Task Scheduler (`AtLogOn`) | Runs `C:\Team118\launch-kiosk.ps1`, which waits for `/api/health` and opens Edge/Chrome fullscreen at `http://127.0.0.1:8080`. |
+| `Team118-CartKiosk` task | Task Scheduler (`AtLogOn`) | **Explorer mode only:** runs `C:\Team118\launch-kiosk.ps1`, which waits for `/api/health` and opens Edge/Chrome fullscreen at `http://127.0.0.1:8080`. |
+| Kiosk shell (taskbar gone) | Per-user `Winlogon\Shell` | Replaces the kiosk account's shell with the launcher, so Explorer - and with it the taskbar, tray, clock and Start menu - never starts. |
 
 Only the middle row is optional infrastructure: without it the cart stops at the Windows sign-in screen, which is what a stock install does after a reboot. Enable it once per cart with:
 
@@ -207,7 +208,16 @@ Only the middle row is optional infrastructure: without it the cart stops at the
 powershell -ExecutionPolicy Bypass -File C:\Team118\current\deploy\enable-cart-kiosk.ps1
 ```
 
-It prompts for the kiosk account's Windows password, enables `AutoAdminLogon`, removes the lock screen, stops the display timeout from demanding a password again, suppresses Edge first-run/restore prompts, re-registers the kiosk task **without the default 3-day execution limit** (which would otherwise close a cart left running over a weekend), and prints what the next boot will do. `-Revert` restores the normal sign-in screen.
+It prompts for the kiosk account's Windows password, enables `AutoAdminLogon`, removes the lock screen, stops the display timeout from demanding a password again, suppresses Edge first-run/restore prompts, and prints what the next boot will do.
+
+**The taskbar is removed, not auto-hidden.** On a touchscreen, auto-hide is not enough: a swipe from the bottom edge (or a stray tap during a match) brings the taskbar and Start menu back over the Hub. So the default mode replaces the kiosk account's shell with `launch-kiosk.ps1`; when the browser exits the launcher reopens it, and if the browser cannot start at all it launches `explorer.exe` so the cart is recoverable instead of black. In this mode the `Team118-CartKiosk` task is disabled (two launchers would open two windows) and the provisioner skips re-registering it.
+
+- `-KeepTaskbar` keeps Explorer and uses the `AtLogOn` task instead. The task is also registered **without the default 3-day execution limit**, which would otherwise close a cart left running over a weekend.
+- `-WriteLauncherOnly` rewrites `launch-kiosk.ps1` without touching auto-logon, shell or task settings (and validates the generated script before any of them change).
+- `-Revert` restores the normal sign-in screen, the Explorer shell and the kiosk task.
+
+> [!IMPORTANT]
+> If the cart ever boots to a blank screen, `Ctrl+Alt+Del` still works (it is handled below the shell): Task Manager > File > Run new task > `explorer.exe`, then re-run the script with `-Revert`. `uninstall.ps1` also clears a dangling kiosk shell automatically, because its launcher file is about to be deleted.
 
 > [!WARNING]
 > Auto-logon keeps the Windows password in `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\DefaultPassword`, readable by anyone with local Administrator on that PC. The cart is physically controlled and its kiosk account is an admin account by design (it runs the installer), so this is accepted for the cart only. **Never** use a personal or domain account for the kiosk, and never enable auto-logon on the Pit PC, which holds the Google Drive credentials.

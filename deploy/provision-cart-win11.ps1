@@ -382,26 +382,49 @@ $KioskScriptBody = @"
 if (-not (Test-Path `$edge)) { `$edge = "`${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe" }
 `$chrome = "`${env:ProgramFiles}\Google\Chrome\Application\chrome.exe"
 `$browser = if (Test-Path `$edge) { `$edge } elseif (Test-Path `$chrome) { `$chrome } else { `$null }
-if (`$null -eq `$browser) { throw "No Edge or Chrome binary found for kiosk mode." }
-for (`$i = 0; `$i -lt 25; `$i++) {
-    try {
-        `$r = Invoke-WebRequest -Uri "$CartUrl/api/health" -UseBasicParsing -TimeoutSec 2
-        if (`$r.StatusCode -eq 200) { break }
-    } catch {}
-    Start-Sleep -Seconds 1
+if (`$null -eq `$browser) {
+    # No browser: leave the cart usable instead of a black screen with no shell.
+    Start-Process "explorer.exe"
+    exit 1
 }
-& `$browser --kiosk "$CartUrl" --noerrdialogs --disable-infobars --disable-pinch --overscroll-history-navigation=0
+for (`$attempt = 0; `$attempt -lt 50; `$attempt++) {
+    for (`$i = 0; `$i -lt 30; `$i++) {
+        try {
+            `$r = Invoke-WebRequest -Uri "$CartUrl/api/health" -UseBasicParsing -TimeoutSec 2
+            if (`$r.StatusCode -eq 200) { break }
+        } catch {}
+        Start-Sleep -Seconds 1
+    }
+    & `$browser --kiosk "$CartUrl" --noerrdialogs --disable-infobars --disable-pinch --overscroll-history-navigation=0
+    # Closing kiosk Edge must not leave a blank touchscreen: bring it back.
+    Start-Sleep -Seconds 2
+}
+Start-Process "explorer.exe"
 "@
 
 Invoke-Step "Write $KioskLauncher" {
     [System.IO.File]::WriteAllText($KioskLauncher, $KioskScriptBody, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-if (-not $SkipKiosk) {
+# A cart that boots into a kiosk shell (deploy/enable-cart-kiosk.ps1) already runs the launcher
+# as its shell; registering the at-logon task too would open a second browser window.
+$KioskShellActive = $false
+try {
+    $shellValue = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "Shell" -ErrorAction Stop).Shell
+    if ($shellValue -and $shellValue -match "launch-kiosk\.ps1") { $KioskShellActive = $true }
+}
+catch { $KioskShellActive = $false }
+
+if (-not $SkipKiosk -and $KioskShellActive) {
+    Write-Host "[SKIP]    Team118-CartKiosk task: this account's shell already is the kiosk launcher" -ForegroundColor DarkGray
+}
+elseif (-not $SkipKiosk) {
     Invoke-Step "Register kiosk auto-launch task (Team118-CartKiosk)" {
         $kioskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$KioskLauncher`""
         $kioskTrigger = New-ScheduledTaskTrigger -AtLogOn
-        Register-ScheduledTask -TaskName "Team118-CartKiosk" -Action $kioskAction -Trigger $kioskTrigger -Force | Out-Null
+        # The default 3-day execution limit would close a cart left running over a weekend.
+        $kioskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+        Register-ScheduledTask -TaskName "Team118-CartKiosk" -Action $kioskAction -Trigger $kioskTrigger -Settings $kioskSettings -Force | Out-Null
     }
 }
 
