@@ -188,3 +188,28 @@ Because the Cart Hub serves its web app on the Cart LAN (`http://10.1.18.250:808
 - When the DS is plugged into the cart, `tools/ds_log_pusher.py` watches `C:\Users\Public\Documents\FRC\Log Files\` and pushes new **Driver Station logs** (`.dslog`, `.dsevents`) to `POST /api/ds/upload`.
 - Bookmark `http://10.1.18.250:8080/ds` on the Driver Station browser.
 - Whenever the DS is plugged into the cart, the Drive Team can view the live transfer status and click **`Download Q42 Log to DS`** (pulling directly from the Cart's NVMe cache over Gigabit Ethernet without hitting the roboRIO a second time!).
+
+---
+
+## 6. Boot Behaviour (Kiosk Without a Login)
+
+The cart must survive an unattended power cycle: flip the switch on the cart and the Hub UI must be on screen a minute later, with nobody touching a keyboard.
+
+| Piece | Owner | Behaviour |
+| :--- | :--- | :--- |
+| `Team118-CartHub` service | WinSW (Automatic) | Starts the web app at boot, **before** anyone logs in. Nothing about the backend needs a session. |
+| Windows auto-logon | Winlogon registry | Signs the kiosk account in automatically, so an interactive session exists for a browser to draw into. |
+| `Team118-CartKiosk` task | Task Scheduler (`AtLogOn`) | Runs `C:\Team118\launch-kiosk.ps1`, which waits for `/api/health` and opens Edge/Chrome fullscreen at `http://127.0.0.1:8080`. |
+
+Only the middle row is optional infrastructure: without it the cart stops at the Windows sign-in screen, which is what a stock install does after a reboot. Enable it once per cart with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Team118\current\deploy\enable-cart-kiosk.ps1
+```
+
+It prompts for the kiosk account's Windows password, enables `AutoAdminLogon`, removes the lock screen, stops the display timeout from demanding a password again, suppresses Edge first-run/restore prompts, re-registers the kiosk task **without the default 3-day execution limit** (which would otherwise close a cart left running over a weekend), and prints what the next boot will do. `-Revert` restores the normal sign-in screen.
+
+> [!WARNING]
+> Auto-logon keeps the Windows password in `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\DefaultPassword`, readable by anyone with local Administrator on that PC. The cart is physically controlled and its kiosk account is an admin account by design (it runs the installer), so this is accepted for the cart only. **Never** use a personal or domain account for the kiosk, and never enable auto-logon on the Pit PC, which holds the Google Drive credentials.
+
+Keep the kiosk account's password free of a scheduled change, and if it is ever changed, re-run the script (auto-logon also silently stops working after a Windows Hello PIN change if the account has no password).
