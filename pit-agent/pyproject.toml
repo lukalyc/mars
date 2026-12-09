@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pit-agent"
-version = "1.1.6"
+version = "1.1.7"
 description = "Team 118 Windows 11 Pit Sync Agent, Shuttle Watcher, FFmpeg Transcoder, and Google Shared Drive Uploader"
 requires-python = ">=3.12"
 dependencies = [
