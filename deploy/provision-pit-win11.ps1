@@ -280,9 +280,21 @@ if (-not $SkipPower) {
 if (-not $SkipFirewall) {
     if ($IsAdmin) {
         Invoke-Step -Optional "Ensure Firewall rule for mDNS discovery (UDP 5353)" {
-            if (-not (Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue)) {
-                New-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private,Domain | Out-Null
+            # A new/re-plugged LAN is classified Public by Windows, which would silently block
+            # a Private,Domain-only rule and stop the Pit from seeing Cart Hub announcements.
+            # Match every profile; bind to the pit adapter when one was chosen.
+            $ruleArgs = @{
+                DisplayName = "Team118-PitAgent-mDNS"
+                Direction   = "Inbound"
+                Protocol    = "UDP"
+                LocalPort   = 5353
+                Action      = "Allow"
+                Profile     = if ($PitNicName) { @("Any") } else { @("Private", "Domain") }
             }
+            if ($PitNicName) { $ruleArgs["InterfaceAlias"] = $PitNicName }
+            Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue |
+                Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            New-NetFirewallRule @ruleArgs | Out-Null
         }
     }
     else {

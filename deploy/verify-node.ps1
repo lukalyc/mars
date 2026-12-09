@@ -118,7 +118,24 @@ catch {
     Add-Check -Name "Disk Free Space" -Passed $false -Detail $_.Exception.Message -Critical $false
 }
 
-# 3. Role-specific checks
+# 3. LAN interconnect reporting (advisory)
+# A missing 10.TE.AM.x address or a Public network profile is the usual reason two nodes
+# "cannot see each other" even when both services are healthy - report both up front.
+$ipv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_.IPAddress -notlike "127.*" })
+$addrSummary = ($ipv4 | ForEach-Object { "$($_.InterfaceAlias)=$($_.IPAddress)/$($_.PrefixLength)" }) -join ", "
+$hasTeamLan = @($ipv4 | Where-Object { $_.IPAddress -match '^10\.1\.18\.' }).Count -gt 0
+Add-Check -Name "Robot/Cart LAN (10.1.18.x)" -Passed $hasTeamLan -Critical $false `
+    -Detail $(if ($hasTeamLan) { $addrSummary } else { "no 10.1.18.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
+
+$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
+    Where-Object { $_.InterfaceAlias })
+$profileSummary = ($profiles | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join ", "
+$hasPrivate = @($profiles | Where-Object { $_.NetworkCategory -ne "Public" }).Count -gt 0
+Add-Check -Name "Network Profile (firewall)" -Passed $hasPrivate -Critical $false `
+    -Detail $(if ($hasPrivate) { $profileSummary } else { "every connected interface is Public, so the Cart Hub/mDNS rules are blocked until a profile is Private ($profileSummary)" })
+
+# 4. Role-specific checks
 if ($Role -eq "Cart") {
     $upWireless = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
         ($_.Name -match "Wi-Fi|Wireless|Bluetooth" -or $_.InterfaceDescription -match "Wi-Fi|Wireless|Bluetooth|802\.11") -and $_.Status -eq "Up"

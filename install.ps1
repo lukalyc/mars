@@ -877,7 +877,7 @@ try {
             }
         }
 
-        $disableWireless = Read-YesNo -Prompt "Disable Wi-Fi & Bluetooth now for FRC radio compliance? (Say N on a dev/test laptop)" -Default $false
+        $disableWireless = Read-YesNo -Prompt "Disable Wi-Fi & Bluetooth now for FRC radio compliance? (N on a dev/test PC, or if Wi-Fi is your only internet)" -Default $false
         if (-not $disableWireless) { $ProvisionArgs["SkipWirelessDisable"] = $true }
 
         $autoKiosk = Read-YesNo -Prompt "Auto-launch fullscreen Cart Kiosk browser on Windows sign-in?" -Default $true

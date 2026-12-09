@@ -301,11 +301,28 @@ if ($IsAdmin) {
 # 3. Windows Firewall Rules
 if (-not $SkipFirewall -and $IsAdmin) {
     Invoke-Step -Optional "Ensure Firewall rules for Cart Hub HTTP ($HttpPort) and mDNS (UDP 5353)" {
-        if (-not (Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -ErrorAction SilentlyContinue)) {
-            New-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -Direction Inbound -Protocol TCP -LocalPort $HttpPort -Action Allow -Profile Private,Domain | Out-Null
-        }
-        if (-not (Get-NetFirewallRule -DisplayName "Team118-CartHub-mDNS" -ErrorAction SilentlyContinue)) {
-            New-NetFirewallRule -DisplayName "Team118-CartHub-mDNS" -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private,Domain | Out-Null
+        # Plugging the cart into a different LAN makes Windows create a NEW network profile,
+        # which it classifies as Public by default - and a Private,Domain-only rule silently
+        # stops matching, so the Pit can neither connect to :8080 nor discover the cart.
+        # These rules therefore match every profile. When the adapter is known they are also
+        # bound to it, so they do not widen exposure on any other interface.
+        foreach ($spec in @(
+            @{ Name = "Team118-CartHub-HTTP"; Protocol = "TCP"; Port = $HttpPort },
+            @{ Name = "Team118-CartHub-mDNS"; Protocol = "UDP"; Port = 5353 }
+        )) {
+            $ruleArgs = @{
+                DisplayName = $spec.Name
+                Direction   = "Inbound"
+                Protocol    = $spec.Protocol
+                LocalPort   = $spec.Port
+                Action      = "Allow"
+                Profile     = if ($RobotNicName) { @("Any") } else { @("Private", "Domain") }
+            }
+            if ($RobotNicName) { $ruleArgs["InterfaceAlias"] = $RobotNicName }
+            # Recreate so an existing Private,Domain-only rule is upgraded rather than kept.
+            Get-NetFirewallRule -DisplayName $spec.Name -ErrorAction SilentlyContinue |
+                Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            New-NetFirewallRule @ruleArgs | Out-Null
         }
     }
 }
