@@ -570,8 +570,13 @@ try {
     $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($ResolvedPackage)
     try {
         foreach ($entry in $zipArchive.Entries) {
-            if ($entry.FullName -like "deploy/*" -and $entry.Name) {
-                $targetPath = Join-Path $BootstrapDir ($entry.FullName -replace "/", "\")
+            # Zip entry names may use either separator: the ZIP spec (and .NET Core's
+            # CreateFromDirectory) use "/", while .NET Framework on Windows writes "\".
+            # Normalize so both layouts bootstrap correctly.
+            $entryName = $entry.FullName.Replace([char]92, [char]47)
+            # Skip directory entries and any entry that would escape the temp bootstrap dir.
+            if ($entryName -like "deploy/*" -and -not $entryName.EndsWith("/") -and $entryName -notmatch '(^|/)\.\.(/|$)') {
+                $targetPath = Join-Path $BootstrapDir ($entryName.Replace([char]47, [char]92))
                 $targetParent = Split-Path -Parent $targetPath
                 if (-not (Test-Path $targetParent)) { New-Item -ItemType Directory -Path $targetParent -Force | Out-Null }
                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)

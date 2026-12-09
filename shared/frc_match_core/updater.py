@@ -18,7 +18,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import BaseModel
 
-from .storage import compute_file_sha256
+from .storage import UnsafePathError, compute_file_sha256, safe_join
 
 logger = logging.getLogger(__name__)
 
@@ -227,12 +227,18 @@ def launch_detached_deploy(
     # Extract deploy/deploy.ps1 from the release zip
     extracted_deploy = staging_dir / "deploy" / "deploy.ps1"
     with zipfile.ZipFile(pkg, "r") as zf:
-        deploy_members = [m for m in zf.namelist() if m.startswith("deploy/") and not m.endswith("/")]
-        if "deploy/deploy.ps1" not in deploy_members:
+        # Entry names are "/"-separated per APPNOTE, but archives produced by .NET
+        # Framework's ZipFile::CreateFromDirectory on Windows use "\" instead (this is how
+        # v1.1.0 shipped). Normalize both layouts before matching.
+        deploy_members = [(m, m.replace("\\", "/")) for m in zf.namelist()]
+        deploy_members = [(m, n) for m, n in deploy_members if n.startswith("deploy/") and not n.endswith("/")]
+        if not any(normalized == "deploy/deploy.ps1" for _, normalized in deploy_members):
             raise ValueError(f"Release archive {pkg.name} is missing deploy/deploy.ps1")
-        for member in deploy_members:
-            target = (staging_dir / member).resolve()
-            if not target.is_relative_to(staging_dir.resolve()):
+        for member, normalized in deploy_members:
+            try:
+                target = safe_join(staging_dir, normalized)
+            except UnsafePathError:
+                logger.warning("Skipping unsafe archive member %r in %s", member, pkg.name)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(member) as src, open(target, "wb") as dst:

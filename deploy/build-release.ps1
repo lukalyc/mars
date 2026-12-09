@@ -320,13 +320,37 @@ try {
         Remove-Item -Path $ZipPath -Force
     }
     Write-Host "Compressing $ZipPath..."
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $StageRoot,
-        $ZipPath,
-        [System.IO.Compression.CompressionLevel]::Optimal,
-        $false
-    )
+    # ZipFile::CreateFromDirectory writes "\" separators under .NET Framework (Windows
+    # PowerShell 5.1), which violates APPNOTE 4.4.17.1 and breaks "/"-based consumers such
+    # as install.ps1's bootstrap extraction and the Python OTA updater. Build the entries
+    # explicitly so the archive is conformant no matter which shell runs this build.
+    $StageFull = [System.IO.Path]::GetFullPath($StageRoot).TrimEnd([char]92)
+    $ZipStream = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::Create)
+    try {
+        $Archive = New-Object System.IO.Compression.ZipArchive($ZipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $StagedFiles = Get-ChildItem -Path $StageRoot -Recurse -File -Force
+            foreach ($file in $StagedFiles) {
+                $RelName = $file.FullName.Substring($StageFull.Length).TrimStart([char]92).Replace([char]92, [char]47)
+                $Entry = $Archive.CreateEntry($RelName, [System.IO.Compression.CompressionLevel]::Optimal)
+                # ZIP timestamps start at 1980; leave older files at the default (now).
+                if ($file.LastWriteTime.Year -ge 1980) {
+                    $Entry.LastWriteTime = [System.DateTimeOffset]$file.LastWriteTime
+                }
+                $EntryStream = $Entry.Open()
+                try {
+                    $FileStream = [System.IO.File]::OpenRead($file.FullName)
+                    try { $FileStream.CopyTo($EntryStream) }
+                    finally { $FileStream.Dispose() }
+                }
+                finally { $EntryStream.Dispose() }
+            }
+        }
+        finally { $Archive.Dispose() }
+    }
+    finally { $ZipStream.Dispose() }
 
     $HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $ShaPath = $ZipPath + ".sha256"
