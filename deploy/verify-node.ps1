@@ -62,6 +62,8 @@ function Find-ToolPath {
         (Join-Path $InstallRoot "current\bin"),
         "C:\ProgramData\Team118\bin",
         "C:\ProgramData\Team118\platform-tools",
+        # Machine-scope winget links live under Program Files; user-scope under the profile.
+        (Join-Path $env:ProgramFiles "WinGet\Links"),
         "C:\ProgramData\Microsoft\WinGet\Links",
         (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links")
     )
@@ -126,11 +128,22 @@ if ($Role -eq "Cart") {
     $ipRouter = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "IPEnableRouter" -ErrorAction SilentlyContinue).IPEnableRouter
     Add-Check -Name "IP Forwarding Off" -Passed ($null -eq $ipRouter -or $ipRouter -eq 0) -Detail ("IPEnableRouter=" + $(if ($null -eq $ipRouter) { "0 (default)" } else { $ipRouter })) -Critical $true
 
+    # Honour the absolute path the wizard wrote into the config (that is what the service
+    # actually runs), then fall back to PATH / known tool dirs.
+    $ffmpegSetting = "ffmpeg"
+    $cartConfigPath = Join-Path $DataRoot "cart-config.yaml"
+    if (Test-Path $cartConfigPath) {
+        $cartCfgText = Get-Content -Path $cartConfigPath -Raw
+        if ($cartCfgText -match '(?m)^\s*ffmpeg_executable\s*:\s*"?([^"\r\n#]+)"?') {
+            $ffmpegSetting = $Matches[1].Trim()
+        }
+    }
+
     $adbPath = Find-ToolPath -ExeName "adb"
     Add-Check -Name "ADB Binary" -Passed ($adbPath -ne "") -Detail $(if ($adbPath) { $adbPath } else { "adb not found (optional: Android media tablet USB offload)" }) -Critical $false
 
-    $ffmpegPath = Find-ToolPath -ExeName "ffmpeg"
-    Add-Check -Name "ffmpeg Binary" -Passed ($ffmpegPath -ne "") -Detail $(if ($ffmpegPath) { $ffmpegPath } else { "not found - REQUIRED for Limelight .avi -> .mp4 conversion (winget install Gyan.FFmpeg, or copy ffmpeg.exe to C:\ProgramData\Team118\bin)" }) -Critical $false
+    $ffmpegPath = Find-ToolPath -ExeName $ffmpegSetting
+    Add-Check -Name "ffmpeg Binary" -Passed ($ffmpegPath -ne "") -Detail $(if ($ffmpegPath) { $ffmpegPath } else { "not found (configured as '$ffmpegSetting') - REQUIRED for Limelight .avi -> .mp4 conversion" }) -Critical $false
 }
 else {
     # Check whether rclone is enabled in pit-config.yaml

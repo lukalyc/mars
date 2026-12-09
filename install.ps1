@@ -364,7 +364,7 @@ function Select-EthernetAdapter {
     }
 
     Write-Host "`nSelect wired Ethernet adapter for $PurposeLabel ($TargetIp/24, no gateway):" -ForegroundColor Cyan
-    Write-Host "  [0] Skip network configuration (keep current IP settings)"
+    Write-Host "  [0] Skip network configuration (no 10.TE.AM.x address - robot/Cart unreachable)"
     for ($i = 0; $i -lt $adapters.Count; $i++) {
         $a = $adapters[$i]
         $ips = @(Get-NetIPAddress -InterfaceAlias $a.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
@@ -738,13 +738,25 @@ try {
     }
 
     # Step 3: Interactive Configuration Wizard
-    # Say this BEFORE asking, so nobody answers a page of questions that are then discarded.
+    # Decide keep-vs-overwrite BEFORE asking, so nobody answers a page of questions that are
+    # then discarded. This matters most for a fresh install after uninstall.ps1, which
+    # deliberately leaves the config behind.
     $ExistingConfigPath = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
     if ((Test-Path $ExistingConfigPath) -and -not $ForceConfig) {
         Write-Host ""
         Write-Host "  Existing config found: $ExistingConfigPath" -ForegroundColor Yellow
-        Write-Host "  It will be KEPT as-is - the answers below will NOT overwrite it." -ForegroundColor Yellow
-        Write-Host "  Use menu option [2] Reconfigure if you want to change these settings." -ForegroundColor Yellow
+        if ($NonInteractive) {
+            Write-Host "  Keeping it as-is - the answers below will NOT overwrite it." -ForegroundColor Yellow
+            Write-Host "  Pass -ForceConfig to overwrite it." -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "  [1] Keep it as-is (these settings stay as they are)" -ForegroundColor Yellow
+            Write-Host "  [2] Reconfigure now (overwrite it from the answers below)" -ForegroundColor Yellow
+            if ((Read-Default -Prompt "  Choose" -Default "1") -eq "2") {
+                $ForceConfig = $true
+                Write-Host "  Overwriting $ExistingConfigPath" -ForegroundColor Cyan
+            }
+        }
     }
     Write-Host "`nStep 3: Configure $Role Station" -ForegroundColor Cyan
     $TeamNumber = [int](Read-Default -Prompt "FRC Team Number" -Default "118")
@@ -911,6 +923,19 @@ try {
     if ($CreateDesktop) {
         Write-Host "  Shortcuts   : Created on Desktop & Start Menu (Team 118 MARS)"
     }
+    # A skipped NIC step is easy to miss in the provisioning scroll, but it is the difference
+    # between a working station and one that cannot see the robot at all. Re-check for real.
+    $roleSideIp = if ($Role -eq "Cart") { "10.1.18.250" } else { "10.1.18.240" }
+    $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -eq $roleSideIp }).Count -gt 0
+    if (-not $hasRoleSideIp) {
+        Write-Host ""
+        Write-Warning "ACTION REQUIRED: this PC has no $roleSideIp address."
+        Write-Warning "The $Role station cannot reach $(if ($Role -eq 'Cart') { 'the roboRIO, radio or Limelights' } else { 'the Cart Hub on the 10.TE.AM.0/24 link' }) until it is added."
+        Write-Host "  Add it now (keeps DHCP and internet):" -ForegroundColor Yellow
+        Write-Host "    New-NetIPAddress -InterfaceAlias '<adapter name>' -IPAddress $roleSideIp -PrefixLength 24" -ForegroundColor Yellow
+    }
+
     if ($provisionWarning) {
         Write-Warning "Provisioning was incomplete: $provisionWarning"
         Write-Warning "Re-run this wizard and choose [2] Reconfigure to retry the skipped steps."
