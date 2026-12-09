@@ -365,7 +365,8 @@ if (-not $SkipServiceRegistration) {
             $pyW = Join-Path (Join-Path $CurrentDir "venv") "Scripts\pythonw.exe"
             $pyExe = if (Test-Path $pyW) { $pyW } else { Join-Path (Join-Path $CurrentDir "venv") "Scripts\python.exe" }
             $action = New-ScheduledTaskAction -Execute $pyExe -Argument "-m pit_agent.app --config `"$ConfigPath`"" -WorkingDirectory $CurrentDir
-            $trigger = New-ScheduledTaskTrigger -AtLogOn
+            # A headless pit PC has to start uploading without anyone logging in.
+            $trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
             Register-ScheduledTask -TaskName "Team118-PitAgent" -Action $action -Trigger $trigger -Settings $settings -Description "Team 118 FRC Pit Sync & Google Shared Drive Uploader" -Force | Out-Null
         }

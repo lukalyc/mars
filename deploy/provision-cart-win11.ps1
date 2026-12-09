@@ -411,6 +411,7 @@ $WinSwExe = Join-Path $CurrentBin "winsw.exe"
 $WinSwXmlSrc = Join-Path (Join-Path $CurrentDir "deploy") "winsw\Team118-CartHub.xml"
 
 if (-not $SkipServiceRegistration) {
+    # Falls back to a Scheduled Task only when WinSW is unavailable (non-admin install).
     Invoke-Step "Register Team118-CartHub service (WinSW or Scheduled Task)" {
         if ($IsAdmin -and (Test-Path $WinSwExe) -and (Test-Path $WinSwXmlSrc)) {
             $svcExe = Join-Path $InstallRoot "Team118-CartHub.exe"
@@ -423,6 +424,17 @@ if (-not $SkipServiceRegistration) {
             Copy-Item -Path $WinSwExe -Destination $svcExe -Force
             $xmlBody = Get-Content -Path $WinSwXmlSrc -Raw
             $xmlBody = $xmlBody.Replace("C:\Team118", $InstallRoot).Replace("C:\ProgramData\Team118", $DataRoot)
+            # adb lives in a directory that is not on the machine PATH yet in this session, and
+            # a service started by the SCM keeps the environment the SCM cached at boot. WinSW
+            # builds its child environment from this <env> block, so putting the directory here
+            # makes adb visible to the service on its next restart - no reboot required.
+            if ($AdbDir) {
+                $pathMatch = [regex]::Match($xmlBody, '<env name="PATH" value="([^"]*)')
+                if ($pathMatch.Success -and $pathMatch.Groups[1].Value -notlike "*$AdbDir*") {
+                    $insertAt = $pathMatch.Groups[1].Index
+                    $xmlBody = $xmlBody.Substring(0, $insertAt) + $AdbDir + ";" + $xmlBody.Substring($insertAt)
+                }
+            }
             [System.IO.File]::WriteAllText($svcXml, $xmlBody, (New-Object System.Text.UTF8Encoding($false)))
             if ($null -eq $existingSvc) {
                 & $svcExe install | Out-Null

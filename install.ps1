@@ -427,6 +427,52 @@ function Resolve-ToolExe {
     return ""
 }
 
+function Install-PlatformTools {
+    param([string]$DestRoot)
+    # adb connects to the Android media tablet over USB (video/mp4 offload). It is not a
+    # single binary: adb.exe loads AdbWinApi.dll + AdbWinUsbApi.dll from its own directory,
+    # so it is installed as a whole folder rather than via a WinGet "Links" shim (whose
+    # directory only holds the adb.exe link).
+    $target = Join-Path $DestRoot "platform-tools"
+    $existing = Resolve-ToolExe -ExeName "adb"
+    if ($existing) {
+        $existingDir = Split-Path -Parent $existing
+        if (Test-Path (Join-Path $existingDir "AdbWinApi.dll")) {
+            Write-Host "  [OK] adb already installed -> $existing" -ForegroundColor Green
+            return $existingDir
+        }
+    }
+    if (Test-Path (Join-Path $target "adb.exe")) { return $target }
+    if (-not (Read-YesNo -Prompt "  adb (Android media tablet USB offload) is not installed. Download Android platform-tools (~15 MB)?" -Default $true)) {
+        return ""
+    }
+    $zip = Join-Path ([IO.Path]::GetTempPath()) "platform-tools-latest-windows.zip"
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Write-Host "  Downloading Android platform-tools..." -ForegroundColor Cyan
+        $prevProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zip -UseBasicParsing
+        }
+        finally { $ProgressPreference = $prevProgress }
+        if (-not (Test-Path $DestRoot)) { New-Item -ItemType Directory -Path $DestRoot -Force | Out-Null }
+        Expand-Archive -Path $zip -DestinationPath $DestRoot -Force
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        if (Test-Path (Join-Path $target "adb.exe")) {
+            Write-Host "  [OK] adb installed -> $(Join-Path $target 'adb.exe')" -ForegroundColor Green
+            return $target
+        }
+        Write-Warning "  platform-tools archive did not contain platform-tools\adb.exe"
+        return ""
+    }
+    catch {
+        Write-Warning "  Could not install Android platform-tools: $($_.Exception.Message)"
+        Write-Host "  Manual: download platform-tools-latest-windows.zip from https://dl.google.com/android/repository/ and extract it to $DestRoot" -ForegroundColor DarkGray
+        return ""
+    }
+}
+
 function Try-InstallWingetTool {
     param([string]$ExeName, [string]$WingetId, [string]$FriendlyName, [string]$ManualHint = "")
     $existing = Resolve-ToolExe -ExeName $ExeName
@@ -843,12 +889,16 @@ try {
                 -ManualHint "download ffmpeg-release-essentials.zip from https://www.gyan.dev/ffmpeg/builds/ and copy ffmpeg.exe to C:\ProgramData\Team118\bin" | Out-Null
         }
         # ffmpeg must be reachable from the LocalSystem service, not just this user's PATH:
-        # the config takes an absolute path, and adb (no config key) needs its dir on the
-        # machine PATH - both are applied by the provisioner below.
+        # the config takes an absolute path, and adb (no config key) needs its directory on
+        # the service PATH - both are applied by the provisioner below.
         $resolvedFFmpeg = Resolve-ToolExe -ExeName "ffmpeg"
         if ($resolvedFFmpeg) { $ProvisionArgs["FFmpegExe"] = $resolvedFFmpeg }
-        $resolvedAdb = Resolve-ToolExe -ExeName "adb"
-        if ($resolvedAdb) { $ProvisionArgs["AdbDir"] = (Split-Path -Parent $resolvedAdb) }
+        $adbDir = if (-not $NonInteractive) { Install-PlatformTools -DestRoot $DataRoot } else { "" }
+        if (-not $adbDir) {
+            $resolvedAdb = Resolve-ToolExe -ExeName "adb"
+            if ($resolvedAdb) { $adbDir = Split-Path -Parent $resolvedAdb }
+        }
+        if ($adbDir) { $ProvisionArgs["AdbDir"] = $adbDir }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
             $ProvisionArgs["SkipSsh"] = $true
