@@ -56,6 +56,15 @@ try {
         }
         Write-Host "  [OK] All $($psFiles.Count) PowerShell scripts parsed cleanly." -ForegroundColor Green
 
+        # The LAN addressing policy decides whether a station keeps its internet, so its
+        # decision ladder is exercised against stubbed adapters before anything is tagged.
+        $lanPolicyTest = Join-Path $ScriptDir "test-lan-policy.ps1"
+        if (Test-Path $lanPolicyTest) {
+            Write-Host "[1b/4] Running LAN addressing policy test..." -ForegroundColor Cyan
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $lanPolicyTest
+            if ($LASTEXITCODE -ne 0) { throw "LAN addressing policy test failed." }
+        }
+
         $condaPy = Join-Path $env:USERPROFILE ".conda\envs\mars\python.exe"
         if (-not (Test-Path $condaPy)) {
             $condaPy = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"

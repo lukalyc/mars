@@ -96,6 +96,27 @@ function Read-YesNo {
     return ($val.Trim() -match "^(y|yes)$")
 }
 
+function Read-EventCode {
+    <#
+    .SYNOPSIS
+    Ask for an FRC event code and refuse to store something that is not one.
+    .DESCRIPTION
+    Event codes are alphanumeric (TXHOU, TXMAN, TXCL2, CODE, cmptx). Anything else - "UNSET",
+    "n/a", a sentence - ends up in cart-config.yaml and then in every bundle folder, so the
+    bundle can no longer be matched back to the event's official results.
+    #>
+    param([string]$Prompt, [string]$Default = "TXHOU")
+    if ($NonInteractive) { return $Default }
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $value = Read-Default -Prompt $Prompt -Default $Default
+        if ($value -match "^[A-Za-z0-9]{2,12}$") { return $value.ToUpperInvariant() }
+        Write-Host ("  '{0}' is not a valid event code - use the letters/digits from the log filename," -f $value) -ForegroundColor Yellow
+        Write-Host "  e.g. TXHOU, TXMAN, CODE (2-12 alphanumeric characters, no spaces)" -ForegroundColor Yellow
+    }
+    Write-Host ("  Falling back to '{0}'. Re-run the wizard to change it." -f $Default) -ForegroundColor Yellow
+    return $Default
+}
+
 function Get-SavedGitHubToken {
     if (-not (Test-Path $TokenStorePath)) { return "" }
     try {
@@ -377,16 +398,19 @@ function Select-EthernetAdapter {
         $idx = [int]$pick
         if ($idx -ge 1 -and $idx -le $adapters.Count) {
             $chosen = $adapters[$idx - 1]
-            # Windows allows several IPv4 addresses per adapter. Adding the 10.TE.AM.x address
-            # as an *alias* keeps the existing DHCP lease and default gateway, so a single-NIC
-            # machine keeps internet + Google Drive uploads while still reaching the robot LAN.
-            # Replacing the address on the adapter that carries the default route disconnects it.
+            # Windows allows several IPv4 addresses per adapter, and the wizard adds the
+            # 10.TE.AM.x address as a *secondary* address so the DHCP gateway and DNS servers
+            # stay. That assumption is verified after the change: newer Windows 11 builds drop
+            # DHCP when a manual address is added, in which case deploy/lan-address.ps1 pins the
+            # current LAN configuration as static (same IP, gateway, DNS) so the internet - and
+            # the Google Drive uploads that depend on it - keep working.
             if (Test-AdapterHasDefaultRoute -Name $chosen.Name) {
                 Write-Host ""
                 Write-Host "  '$($chosen.Name)' currently carries this PC's default route (INTERNET)." -ForegroundColor Yellow
                 Write-Host "  Recommended: keep its current settings and ADD $TargetIp/24 as a secondary" -ForegroundColor Yellow
-                Write-Host "  address. Windows keeps the DHCP gateway, so internet and uploads stay up." -ForegroundColor Yellow
-                if (-not (Read-YesNo -Prompt "  Add $TargetIp/24 to '$($chosen.Name)' as a secondary address (keeps internet)?" -Default $true)) {
+                Write-Host "  address. The wizard verifies the internet afterwards and pins the current" -ForegroundColor Yellow
+                Write-Host "  LAN address as static if Windows will not hold both - so uploads keep working." -ForegroundColor Yellow
+                if (-not (Read-YesNo -Prompt "  Add $TargetIp/24 to '$($chosen.Name)' without losing internet?" -Default $true)) {
                     Write-Host "  Replacing the address instead would disconnect this PC from the internet." -ForegroundColor Yellow
                     Write-Host "  Undo later with: netsh interface ipv4 set address name=`"$($chosen.Name)`" source=dhcp" -ForegroundColor DarkGray
                     if (-not (Read-YesNo -Prompt "  REPLACE '$($chosen.Name)' IP settings with static $TargetIp/24 anyway?" -Default $false)) {
@@ -866,7 +890,7 @@ try {
         }
     }
     else {
-        $ProvisionArgs["EventCode"] = Read-Default -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
+        $ProvisionArgs["EventCode"] = Read-EventCode -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
         $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default "10.1.18.250"
 
         if ($IsAdmin -and -not $NonInteractive) {
@@ -982,8 +1006,9 @@ try {
         Write-Host ""
         Write-Warning "ACTION REQUIRED: this PC has no $roleSideIp address."
         Write-Warning "The $Role station cannot reach $(if ($Role -eq 'Cart') { 'the roboRIO, radio or Limelights' } else { 'the Cart Hub on the 10.TE.AM.0/24 link' }) until it is added."
-        Write-Host "  Add it now (keeps DHCP and internet):" -ForegroundColor Yellow
-        Write-Host "    New-NetIPAddress -InterfaceAlias '<adapter name>' -IPAddress $roleSideIp -PrefixLength 24" -ForegroundColor Yellow
+        Write-Host "  Add it now (keeps the internet up):" -ForegroundColor Yellow
+        Write-Host "    .\lan-address.ps1 -> Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $roleSideIp" -ForegroundColor Yellow
+        Write-Host "  (from $InstallRoot\current\deploy, or re-run this wizard and pick the adapter)" -ForegroundColor DarkGray
     }
 
     if ($provisionWarning) {

@@ -429,34 +429,54 @@ if ($CreateStartMenuShortcuts) {
 
 # Pit LAN addressing (Admin only).
 # Runs LAST on purpose: changing an adapter's address can remove internet access, which would
-# otherwise break the Windows Update / winget steps above. The default mode ADDS the address as
-# a secondary alias, so a single-NIC PC keeps DHCP + its default gateway (and uploads keep working).
+# otherwise break the Windows Update / winget steps above. Set-TeamLanAddress (deploy/lan-address.ps1)
+# owns the policy: add 10.TE.AM.x without losing the DHCP gateway/DNS, verify the internet, and
+# roll back rather than leave this PC isolated. On Windows builds that cannot hold DHCP and a
+# secondary address together it pins the current LAN lease as static so both still work.
 if ($PitNicName) {
     if ($IsAdmin) {
-        $nicMode = if ($ReplaceAddress) { "replacing its current IP settings" } else { "as an additional address, keeping DHCP" }
-        Invoke-Step -Optional "Configure Pit Ethernet '$PitNicName' to $PitIp/24 (no gateway, $nicMode)" {
+        $LanHelper = Join-Path $DeployDir "lan-address.ps1"
+        if (-not (Test-Path $LanHelper)) { $LanHelper = Join-Path $PSScriptRoot "lan-address.ps1" }
+        if (-not (Test-Path $LanHelper)) { throw "lan-address.ps1 not found next to $PSCommandPath" }
+        . $LanHelper
+
+        Invoke-Step -Optional "Configure Pit Ethernet '$PitNicName' to $PitIp/24 (keeping internet access)" {
             $hadDefaultRoute = @(Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue).Count -gt 0
             Write-NetworkBackup -AdapterName $PitNicName -StaticIp $PitIp
-            if ($ReplaceAddress) {
-                & netsh interface ipv4 set address name="$PitNicName" source=static address=$PitIp mask=255.255.255.0 gateway=none | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                    Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                    Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Disabled | Out-Null
-                    New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 | Out-Null
-                }
-                if ($hadDefaultRoute) {
-                    Write-Warning "'$PitNicName' was this PC's internet adapter; it is now isolated on the pit LAN."
-                    Write-Host "       Undo: netsh interface ipv4 set address name=`"$PitNicName`" source=dhcp" -ForegroundColor Yellow
-                    Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
-                }
-            }
-            elseif (-not (Get-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -ErrorAction SilentlyContinue)) {
-                # Secondary address: the DHCP lease and default gateway stay untouched, so
-                # internet access (and Google Shared Drive uploads) keep working on this NIC.
-                New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 -ErrorAction Stop | Out-Null
-            }
+            $backup = $null
+            $backupPath = Join-Path $DataRoot "network-backup.json"
+            if (Test-Path $backupPath) { try { $backup = Get-Content -Path $backupPath -Raw | ConvertFrom-Json } catch { $backup = $null } }
+
+            $statePath = Join-Path $DataRoot "network-state.json"
+            $lan = Set-TeamLanAddress -AdapterName $PitNicName -TeamIp $PitIp -PrefixLength 24 -Backup $backup -StatePath $statePath -ReplaceAddress:$ReplaceAddress
+            Write-TeamLanState -Path $statePath -Result $lan
             Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
+
+            switch ($lan.Mode) {
+                "already" { Write-Host "       $($lan.Detail)." -ForegroundColor DarkGray }
+                "alias"   { Write-Host "       $($lan.Detail)." -ForegroundColor Green }
+                "repaired" { Write-Host "       $($lan.Detail)." -ForegroundColor Green }
+                "team-only" {
+                    Write-Host "       $($lan.Detail)." -ForegroundColor DarkGray
+                }
+                "pinned"  {
+                    Write-Host "       $($lan.Detail)." -ForegroundColor Yellow
+                    Write-Host "       DHCP is now off on '$PitNicName': $($lan.LanIp) is static. Reserve that address" -ForegroundColor Yellow
+                    Write-Host "       for this PC in the lab/router DHCP server so it can never be handed to another device." -ForegroundColor Yellow
+                }
+                "replaced" {
+                    Write-Warning "'$PitNicName' now has only $PitIp/24: this PC has no internet, so Google Drive uploads pause until you restore it."
+                    Write-Host "       Undo: netsh interface ipv4 set address name=`"$PitNicName`" source=dhcp" -ForegroundColor Yellow
+                }
+                default {
+                    # 'rolled-back' and 'failed' reach here on purpose: the internet must never
+                    # be left broken, so this optional step fails loudly instead of passing.
+                    if ($hadDefaultRoute) {
+                        Write-Warning "'$PitNicName' no longer carries this PC's default route: $($lan.Detail)"
+                    }
+                    throw "Pit LAN addressing failed ($($lan.Mode)): $($lan.Detail)"
+                }
+            }
         }
     }
     else {
@@ -465,8 +485,8 @@ if ($PitNicName) {
 }
 elseif ($WarnMissingNic) {
     Write-Warning "Pit LAN address NOT configured: this PC has no $PitIp/24 address, so anything on the 10.TE.AM.0/24 wired network (Cart, switch) is unreachable from it."
-    Write-Host "       Add it now (keeps DHCP/internet) with:" -ForegroundColor Yellow
-    Write-Host "         New-NetIPAddress -InterfaceAlias '<adapter name>' -IPAddress $PitIp -PrefixLength 24" -ForegroundColor Yellow
+    Write-Host "       Add it now (keeps internet) by re-running the wizard and picking the adapter, or from deploy/lan-address.ps1:" -ForegroundColor Yellow
+    Write-Host "         Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $PitIp" -ForegroundColor Yellow
 }
 
 if ($script:OptionalFailures.Count -gt 0) {

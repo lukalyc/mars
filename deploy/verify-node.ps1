@@ -26,6 +26,11 @@ $Checks = @()
 $CriticalFailures = 0
 $Warnings = 0
 
+# Shared network policy helpers - the same file the provisioners use, so the health check
+# judges the adapter with the identical DHCP/gateway/DNS logic that configured it.
+$LanHelper = Join-Path (Split-Path -Parent $PSCommandPath) "lan-address.ps1"
+if (Test-Path $LanHelper) { . $LanHelper }
+
 function Add-Check {
     param(
         [string]$Name,
@@ -134,6 +139,52 @@ $profileSummary = ($profiles | ForEach-Object { "$($_.InterfaceAlias)=$($_.Netwo
 $hasPrivate = @($profiles | Where-Object { $_.NetworkCategory -ne "Public" }).Count -gt 0
 Add-Check -Name "Network Profile (firewall)" -Passed $hasPrivate -Critical $false `
     -Detail $(if ($hasPrivate) { $profileSummary } else { "every connected interface is Public, so the Cart Hub/mDNS rules are blocked until a profile is Private ($profileSummary)" })
+
+# Internet reachability. The Pit uploads match bundles to Google Shared Drive, and an install
+# that added the team address must never cost this PC its internet - so report the route, the
+# gateway and a real (cache-bypassing) DNS answer instead of assuming DHCP survived.
+$defaultRoute = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue) | Select-Object -First 1
+$internetOk = $false
+$internetDetail = "no default route on any adapter - Google Shared Drive uploads stay paused until this PC has internet"
+if ($null -ne $defaultRoute) {
+    if (Get-Command Test-TeamLanInternet -ErrorAction SilentlyContinue) {
+        $internet = Test-TeamLanInternet -AdapterName $defaultRoute.InterfaceAlias -Gateway ([string]$defaultRoute.NextHop)
+        $internetOk = [bool]$internet.Ok
+        $internetDetail = "$($defaultRoute.InterfaceAlias) -> $($defaultRoute.NextHop): $($internet.Detail); DNS: $($internet.DnsDetail)"
+    }
+    else {
+        $gatewayPing = [bool](Test-Connection -ComputerName ([string]$defaultRoute.NextHop) -Count 2 -Quiet -ErrorAction SilentlyContinue)
+        $internetOk = $gatewayPing
+        $internetDetail = "$($defaultRoute.InterfaceAlias) -> $($defaultRoute.NextHop) (gateway $(if ($gatewayPing) { "answers" } else { "does not answer" }))"
+    }
+}
+Add-Check -Name "Internet Access (route + DNS)" -Passed $internetOk -Critical $false -Detail $internetDetail
+
+# What the installer did to this adapter, checked against the live NIC rather than trusted:
+# a days-old 'pinned' record must not report PASS while the pinned gateway is dead.
+$lanStatePath = Join-Path $DataRoot "network-state.json"
+$lanState = $null
+if (Get-Command Read-TeamLanState -ErrorAction SilentlyContinue) { $lanState = Read-TeamLanState -Path $lanStatePath }
+if ($null -eq $lanState) {
+    Add-Check -Name "LAN addressing mode" -Passed $false -Critical $false `
+        -Detail "not recorded ($lanStatePath is missing) - the setup wizard records what it did to the NIC; re-run it so this machine's addressing is auditable"
+}
+else {
+    $recordedOk = if (Get-Command Test-TeamLanStateHealthy -ErrorAction SilentlyContinue) { [bool](Test-TeamLanStateHealthy -State $lanState) } else { $true }
+    $liveTeamPresent = @($ipv4 | Where-Object { $_.IPAddress -eq [string]$lanState.team_ip }).Count -gt 0
+    $teamText = if ($liveTeamPresent) { "present" } else { "MISSING from the adapter" }
+    $internetText = if ($internetOk) { "up" } else { "down" }
+    $modeOk = $recordedOk -and $liveTeamPresent
+    $modeDetail = "mode=$($lanState.mode); team=$($lanState.team_ip) ($teamText); lan=$($lanState.lan_ip); dhcp=$($lanState.dhcp); internet=$internetText; recorded $($lanState.recorded_at)"
+    if ($lanState.mode -eq "pinned") {
+        # Pinning is deliberate on this Windows build, but it only works while the pinned
+        # gateway is alive; a dead pin looks exactly like "the venue has no internet".
+        $modeOk = $modeOk -and $internetOk
+        $modeDetail += " - reserve $($lanState.lan_ip) for this PC in the DHCP server"
+        if (-not $internetOk) { $modeDetail += "; the pinned gateway is unreachable, so re-run the wizard on the internet wire to repair it" }
+    }
+    Add-Check -Name "LAN addressing mode" -Passed $modeOk -Critical $false -Detail $modeDetail
+}
 
 # 4. Role-specific checks
 if ($Role -eq "Cart") {

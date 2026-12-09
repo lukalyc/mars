@@ -1,0 +1,227 @@
+<#
+.SYNOPSIS
+Offline policy test for deploy/lan-address.ps1 (Set-TeamLanAddress).
+
+.DESCRIPTION
+Set-TeamLanAddress decides how one wired NIC ends up holding both the team address and this
+PC's internet configuration. The OS behaviour it compensates for was measured (see the header
+of deploy/lan-address.ps1), so this test stubs the OS-facing cmdlets and walks the topologies a
+Pit and a Cart actually meet:
+
+  - a wire with DHCP + internet where the secondary address is harmless (alias)
+  - the same wire on a Windows build that drops DHCP (pinned)
+  - the same wire where pinning still breaks the internet (rolled-back, internet restored)
+  - a cart/robot switch with no DHCP server and no gateway (team-only)
+  - an already-configured machine, a wizard re-run, an operator-chosen replacement
+  - a stale pin that must be re-examined instead of trusted
+
+Nothing here touches a real adapter. Run it directly or via tools/cut-release.ps1, which does.
+Windows PowerShell 5.1 compatible.
+#>
+
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
+. (Join-Path (Join-Path $RepoRoot "deploy") "lan-address.ps1")
+
+$script:TeamIp = "10.1.18.240"
+$script:Sim = $null
+$script:Failures = 0
+$script:ScenarioCount = 0
+
+function Reset-Sim {
+    param([hashtable]$Overrides = @{})
+    # Wire characteristics first, so the initial adapter state can be derived from them.
+    $wire = @{
+        DhcpServer        = $true
+        LeaseIp           = "192.168.50.31"
+        LeaseGateway      = "192.168.50.1"
+        LeaseDns          = @("192.168.50.1")
+        InternetReachable = $true
+        AddDisablesDhcp   = $true
+        ResetKeepsManual  = $false
+        PinWorks          = $true
+    }
+    foreach ($key in $Overrides.Keys) { if ($wire.ContainsKey($key)) { $wire[$key] = $Overrides[$key] } }
+
+    # Pre-change state: a DHCP lease when the wire has a server, nothing otherwise.
+    $state = [ordered]@{
+        Addresses  = @()
+        Dhcp       = "Enabled"
+        Gateway    = ""
+        Dns        = @()
+        HasApipa   = $false
+    }
+    if ($wire.DhcpServer) {
+        $state.Addresses = @([string]$wire.LeaseIp)
+        $state.Gateway = [string]$wire.LeaseGateway
+        $state.Dns = @($wire.LeaseDns)
+    }
+    else {
+        $state.HasApipa = $true
+    }
+    foreach ($key in $Overrides.Keys) { if ($state.Contains($key)) { $state[$key] = $Overrides[$key] } }
+
+    $script:Sim = [ordered]@{}
+    foreach ($key in $state.Keys) { $script:Sim[$key] = $state[$key] }
+    foreach ($key in $wire.Keys) { $script:Sim[$key] = $wire[$key] }
+}
+
+function Build-Snapshot {
+    param([string]$AdapterName, [string]$TeamIp)
+    $addresses = @($script:Sim.Addresses)
+    $usable = @($addresses | Where-Object { $_ -notlike "169.254.*" })
+    $lanIp = @($usable | Where-Object { $_ -ne $TeamIp }) | Select-Object -First 1
+    $prefix = 0
+    if ($lanIp) { $prefix = 24 }
+    return [pscustomobject]@{
+        Adapter         = $AdapterName
+        Addresses       = $addresses
+        UsableAddresses = $usable
+        HasTeamIp       = (@($usable | Where-Object { $_ -eq $TeamIp }).Count -gt 0)
+        LanIp           = if ($lanIp) { [string]$lanIp } else { "" }
+        LanPrefixLength = $prefix
+        HasDefaultRoute = [bool]$script:Sim.Gateway
+        Gateway         = [string]$script:Sim.Gateway
+        DnsServers      = @($script:Sim.Dns)
+        Dhcp            = [string]$script:Sim.Dhcp
+        HasApipa        = [bool]$script:Sim.HasApipa
+    }
+}
+
+# ---- OS-facing stubs (override the real implementations for this run only) ----
+function Get-TeamLanSnapshot {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [string]$TeamIp = "")
+    return (Build-Snapshot -AdapterName $AdapterName -TeamIp $TeamIp)
+}
+
+function Test-TeamLanInternet {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [string]$Gateway = "", [string[]]$DnsServers = @())
+    $snapshot = Build-Snapshot -AdapterName $AdapterName -TeamIp ""
+    $ok = $snapshot.HasDefaultRoute -and [bool]$script:Sim.InternetReachable
+    return [pscustomobject]@{
+        Ok              = $ok
+        HasDefaultRoute = $snapshot.HasDefaultRoute
+        Gateway         = $snapshot.Gateway
+        GatewayPingOk   = $ok
+        DnsOk           = $ok
+        DnsDetail       = if ($ok) { "stub answered" } else { "stub: no answer" }
+        Detail          = if ($ok) { "stub: route reachable" } else { "stub: no reachable route" }
+    }
+}
+
+function Wait-TeamLanInternet {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [int]$TimeoutSeconds = 10, [int]$PollSeconds = 2)
+    return (Test-TeamLanInternet -AdapterName $AdapterName)
+}
+
+function Add-TeamLanIpv4 {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [Parameter(Mandatory = $true)][string]$Ip, [int]$PrefixLength = 24)
+    if ($script:Sim.Addresses -contains $Ip) { return $true }
+    if ($script:Sim.Dhcp -eq "Enabled" -and $script:Sim.AddDisablesDhcp) {
+        # The measured failure: DHCP off, lease released, gateway and DNS gone.
+        $script:Sim.Dhcp = "Disabled"
+        $script:Sim.Addresses = @($script:Sim.Addresses | Where-Object { $_ -ne $script:Sim.LeaseIp })
+        $script:Sim.Gateway = ""
+        $script:Sim.Dns = @()
+    }
+    $script:Sim.Addresses = @(@($script:Sim.Addresses) + $Ip)
+    return $true
+}
+
+function Remove-TeamLanIpv4 {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [Parameter(Mandatory = $true)][string]$Ip)
+    $script:Sim.Addresses = @($script:Sim.Addresses | Where-Object { $_ -ne $Ip })
+}
+
+function Reset-AdapterToDhcp {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [string]$TeamIp = "", [int]$WaitSeconds = 25)
+    $keep = @($script:Sim.Addresses | Where-Object { $_ -notlike "192.168.50.*" })
+    $script:Sim.Dhcp = "Enabled"
+    if ($script:Sim.ResetKeepsManual) { $script:Sim.Addresses = $keep } else { $script:Sim.Addresses = @() }
+    $script:Sim.Gateway = ""
+    $script:Sim.Dns = @()
+    $script:Sim.HasApipa = $false
+    if ($script:Sim.DhcpServer) {
+        $script:Sim.Addresses = @(@($script:Sim.Addresses) + $script:Sim.LeaseIp)
+        $script:Sim.Gateway = [string]$script:Sim.LeaseGateway
+        $script:Sim.Dns = @($script:Sim.LeaseDns)
+        # A live DHCP lease means this wire answers; the stub cannot infer that, so model it.
+        $script:Sim.InternetReachable = $true
+    }
+    else {
+        $script:Sim.Addresses = @(@($script:Sim.Addresses) + "169.254.10.10")
+        $script:Sim.HasApipa = $true
+    }
+    return (Build-Snapshot -AdapterName $AdapterName -TeamIp $TeamIp)
+}
+
+function Set-AdapterPinnedLan {
+    param([Parameter(Mandatory = $true)][string]$AdapterName, [Parameter(Mandatory = $true)][string]$Ip, [int]$PrefixLength = 24, [string]$Gateway = "", [string[]]$DnsServers = @())
+    if (-not $script:Sim.PinWorks) {
+        return [pscustomobject]@{ ExitCode = 1; Output = "stub: pin rejected" }
+    }
+    $script:Sim.Addresses = @($Ip)
+    $script:Sim.Dhcp = "Disabled"
+    $script:Sim.Gateway = [string]$Gateway
+    $script:Sim.Dns = @($DnsServers)
+    $script:Sim.HasApipa = $false
+    return [pscustomobject]@{ ExitCode = 0; Output = "stub: pinned" }
+}
+
+# ---- assertions ----
+function Assert-Scenario {
+    param([string]$Name, $Result, [string]$ExpectedMode, [bool]$ExpectedTeamIp, [bool]$ExpectedInternet = $false)
+    $script:ScenarioCount++
+    $present = @($script:Sim.Addresses | Where-Object { $_ -eq $script:TeamIp }).Count -gt 0
+    $problems = @()
+    if ($Result.Mode -ne $ExpectedMode) { $problems += "mode=$($Result.Mode), expected $ExpectedMode" }
+    if ($present -ne $ExpectedTeamIp) { $problems += "team address present=$present, expected $ExpectedTeamIp" }
+    if ($ExpectedInternet -and -not $Result.InternetOk) { $problems += "internet not reported up" }
+    if ($Result.Mode -eq "pinned" -and -not $script:Sim.Gateway) { $problems += "pinned without a gateway" }
+    if ($problems.Count -eq 0) {
+        Write-Host ("[PASS] {0,-34} mode={1} team={2}" -f $Name, $Result.Mode, $present) -ForegroundColor Green
+    }
+    else {
+        $script:Failures++
+        Write-Host ("[FAIL] {0,-34} {1}" -f $Name, ($problems -join "; ")) -ForegroundColor Red
+        Write-Host ("       detail: {0}" -f $Result.Detail) -ForegroundColor DarkGray
+        Write-Host ("       actions: {0}" -f (($Result.Actions) -join " | ")) -ForegroundColor DarkGray
+    }
+}
+
+function Invoke-Scenario {
+    param([string]$Name, [hashtable]$Overrides = @{}, [string]$ExpectedMode, [bool]$ExpectedTeamIp, [bool]$ExpectedInternet = $false, [switch]$ReplaceAddress, [string]$StatePath = "")
+    Reset-Sim -Overrides $Overrides
+    $result = Set-TeamLanAddress -AdapterName "Ethernet Test" -TeamIp $script:TeamIp -PrefixLength 24 -StatePath $StatePath -ReplaceAddress:$ReplaceAddress
+    Assert-Scenario -Name $Name -Result $result -ExpectedMode $ExpectedMode -ExpectedTeamIp $ExpectedTeamIp -ExpectedInternet $ExpectedInternet
+}
+
+Write-Host "=== Team 118 MARS - LAN addressing policy test ===" -ForegroundColor Cyan
+
+Invoke-Scenario -Name "alias (DHCP survives)" -Overrides @{ AddDisablesDhcp = $false } -ExpectedMode "alias" -ExpectedTeamIp $true -ExpectedInternet $true
+Invoke-Scenario -Name "pinned (OS drops DHCP)" -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true
+Invoke-Scenario -Name "rolled-back (pin breaks net)" -Overrides @{ PinWorks = $false } -ExpectedMode "rolled-back" -ExpectedTeamIp $false -ExpectedInternet $true
+Invoke-Scenario -Name "team-only (no DHCP server)" -Overrides @{ DhcpServer = $false; Dhcp = "Enabled" } -ExpectedMode "team-only" -ExpectedTeamIp $true
+Invoke-Scenario -Name "already (configured, no net)" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled" } -ExpectedMode "already" -ExpectedTeamIp $true
+Invoke-Scenario -Name "already (configured, internet)" -Overrides @{ Addresses = @("192.168.50.31", "10.1.18.240"); Gateway = "192.168.50.1"; Dns = @("192.168.50.1") } -ExpectedMode "already" -ExpectedTeamIp $true -ExpectedInternet $true
+Invoke-Scenario -Name "replaced (operator choice)" -Overrides @{ AddDisablesDhcp = $false } -ExpectedMode "replaced" -ExpectedTeamIp $true -ReplaceAddress
+Invoke-Scenario -Name "repaired (DHCP comes back)" -Overrides @{ ResetKeepsManual = $true } -ExpectedMode "repaired" -ExpectedTeamIp $true -ExpectedInternet $true
+Invoke-Scenario -Name "never pin the robot subnet" -Overrides @{ LeaseIp = "10.1.18.50"; LeaseGateway = "10.1.18.4" } -ExpectedMode "rolled-back" -ExpectedTeamIp $false
+
+# A pin goes stale when the machine moves to a wire whose gateway is gone.
+$statePath = Join-Path $env:TEMP "mars-lan-policy-state.json"
+$state = [ordered]@{ mode = "pinned"; team_ip = $script:TeamIp; lan_ip = "192.168.50.31"; gateway = "192.168.50.1"; dhcp = "Disabled"; recorded_at = "2026-01-01T00:00:00Z" }
+[System.IO.File]::WriteAllText($statePath, ($state | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+Invoke-Scenario -Name "stale pin repaired on net wire" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; Gateway = ""; InternetReachable = $false } -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true -StatePath $statePath
+Invoke-Scenario -Name "stale pin on docked wire" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; DhcpServer = $false; Gateway = ""; InternetReachable = $false } -ExpectedMode "team-only" -ExpectedTeamIp $true -StatePath $statePath
+Remove-Item -Path $statePath -Force -ErrorAction SilentlyContinue
+
+Write-Host ""
+if ($script:Failures -gt 0) {
+    Write-Host ("{0} of {1} scenarios FAILED." -f $script:Failures, $script:ScenarioCount) -ForegroundColor Red
+    exit 1
+}
+Write-Host ("All {0} scenarios passed." -f $script:ScenarioCount) -ForegroundColor Green
+exit 0

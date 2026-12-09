@@ -513,34 +513,54 @@ if ($CreateStartMenuShortcuts) {
 
 # 9. NIC Configuration (Robot LAN with NO gateway + optional Pit DHCP).
 # Runs LAST on purpose: changing an adapter's address can remove internet access, which would
-# otherwise break the Windows Update / winget steps above. The default mode ADDS the address as
-# a secondary alias, so a single-NIC cart keeps DHCP/internet while also reaching the robot.
+# otherwise break the Windows Update / winget steps above. Set-TeamLanAddress (deploy/lan-address.ps1)
+# owns the policy: add 10.TE.AM.x without losing the DHCP gateway/DNS, verify the internet, and
+# roll back rather than leave this cart isolated. On Windows builds that cannot hold DHCP and a
+# secondary address together it pins the current LAN lease as static so both still work.
 if ($RobotNicName) {
     if ($IsAdmin) {
-        $nicMode = if ($ReplaceAddress) { "replacing its current IP settings" } else { "as an additional address, keeping DHCP" }
-        Invoke-Step -Optional "Configure Robot NIC '$RobotNicName' to $RobotIp/24 (no gateway, $nicMode)" {
+        $LanHelper = Join-Path $DeployDir "lan-address.ps1"
+        if (-not (Test-Path $LanHelper)) { $LanHelper = Join-Path $PSScriptRoot "lan-address.ps1" }
+        if (-not (Test-Path $LanHelper)) { throw "lan-address.ps1 not found next to $PSCommandPath" }
+        . $LanHelper
+
+        Invoke-Step -Optional "Configure Robot NIC '$RobotNicName' to $RobotIp/24 (keeping internet access)" {
             $hadDefaultRoute = @(Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue).Count -gt 0
             Write-NetworkBackup -AdapterName $RobotNicName -StaticIp $RobotIp
-            if ($ReplaceAddress) {
-                & netsh interface ipv4 set address name="$RobotNicName" source=static address=$RobotIp mask=255.255.255.0 gateway=none | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    Get-NetIPAddress -InterfaceAlias $RobotNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                    Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                    Set-NetIPInterface -InterfaceAlias $RobotNicName -Dhcp Disabled | Out-Null
-                    New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 | Out-Null
-                }
-                if ($hadDefaultRoute) {
-                    Write-Warning "'$RobotNicName' was this PC's internet adapter; it is now isolated on the robot LAN."
-                    Write-Host "       Undo: netsh interface ipv4 set address name=`"$RobotNicName`" source=dhcp" -ForegroundColor Yellow
-                    Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
-                }
-            }
-            elseif (-not (Get-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -ErrorAction SilentlyContinue)) {
-                # Secondary address: DHCP lease + default gateway stay, so the cart keeps its
-                # lab/internet connectivity and gains the roboRIO/Limelight LAN.
-                New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 -ErrorAction Stop | Out-Null
-            }
+            $backup = $null
+            $backupPath = Join-Path $DataRoot "network-backup.json"
+            if (Test-Path $backupPath) { try { $backup = Get-Content -Path $backupPath -Raw | ConvertFrom-Json } catch { $backup = $null } }
+
+            $statePath = Join-Path $DataRoot "network-state.json"
+            $lan = Set-TeamLanAddress -AdapterName $RobotNicName -TeamIp $RobotIp -PrefixLength 24 -Backup $backup -StatePath $statePath -ReplaceAddress:$ReplaceAddress
+            Write-TeamLanState -Path $statePath -Result $lan
             Set-NetConnectionProfile -InterfaceAlias $RobotNicName -NetworkCategory Private -ErrorAction SilentlyContinue
+
+            switch ($lan.Mode) {
+                "already" { Write-Host "       $($lan.Detail)." -ForegroundColor DarkGray }
+                "alias"   { Write-Host "       $($lan.Detail)." -ForegroundColor Green }
+                "repaired" { Write-Host "       $($lan.Detail)." -ForegroundColor Green }
+                "team-only" {
+                    Write-Host "       $($lan.Detail)." -ForegroundColor DarkGray
+                }
+                "pinned"  {
+                    Write-Host "       $($lan.Detail)." -ForegroundColor Yellow
+                    Write-Host "       DHCP is now off on '$RobotNicName': $($lan.LanIp) is static. Reserve that address" -ForegroundColor Yellow
+                    Write-Host "       for this cart in the lab/router DHCP server so it can never be handed to another device." -ForegroundColor Yellow
+                }
+                "replaced" {
+                    Write-Warning "'$RobotNicName' now has only $RobotIp/24: this cart has no internet until you restore it."
+                    Write-Host "       Undo: netsh interface ipv4 set address name=`"$RobotNicName`" source=dhcp" -ForegroundColor Yellow
+                }
+                default {
+                    # 'rolled-back' and 'failed' reach here on purpose: the internet must never
+                    # be left broken, so this optional step fails loudly instead of passing.
+                    if ($hadDefaultRoute) {
+                        Write-Warning "'$RobotNicName' no longer carries this cart's default route: $($lan.Detail)"
+                    }
+                    throw "Robot LAN addressing failed ($($lan.Mode)): $($lan.Detail)"
+                }
+            }
         }
     }
     else {
@@ -549,14 +569,27 @@ if ($RobotNicName) {
 }
 elseif ($WarnMissingNic) {
     Write-Warning "Robot LAN address NOT configured: this cart has no $RobotIp/24 address, so the roboRIO (10.TE.AM.2), radio and Limelights are unreachable."
-    Write-Host "       Add it now (keeps DHCP/internet) with:" -ForegroundColor Yellow
-    Write-Host "         New-NetIPAddress -InterfaceAlias '<adapter name>' -IPAddress $RobotIp -PrefixLength 24" -ForegroundColor Yellow
+    Write-Host "       Add it now (keeps internet) by re-running the wizard and picking the adapter, or from deploy/lan-address.ps1:" -ForegroundColor Yellow
+    Write-Host "         Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $RobotIp" -ForegroundColor Yellow
 }
 
+# Optional second NIC used as the Pit/lab uplink on a dual-homed cart: it must end up on DHCP
+# so internet comes back after a re-plug. Enabling DHCP alone does not re-acquire a lease, so
+# renew explicitly instead of leaving the adapter addressless.
 if ($PitNicName -and $IsAdmin) {
     Invoke-Step -Optional "Configure Pit NIC '$PitNicName' as DHCP (Private profile)" {
-        Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-        Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Enabled | Out-Null
+        $LanHelper = Join-Path $DeployDir "lan-address.ps1"
+        if (-not (Test-Path $LanHelper)) { $LanHelper = Join-Path $PSScriptRoot "lan-address.ps1" }
+        if (Test-Path $LanHelper) {
+            . $LanHelper
+            $pitSnap = Reset-AdapterToDhcp -AdapterName $PitNicName
+            $lease = if ($pitSnap.LanIp) { $pitSnap.LanIp } else { "no address yet" }
+            Write-Host "       '$PitNicName' lease: $lease" -ForegroundColor DarkGray
+        }
+        else {
+            Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Enabled | Out-Null
+            & ipconfig /renew $PitNicName | Out-Null
+        }
         Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
     }
 }

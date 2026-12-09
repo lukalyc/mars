@@ -106,14 +106,37 @@ if (Test-Path $NetworkBackupPath) {
                 Write-Host "Restoring previous IP configuration on '$adapter'..." -ForegroundColor Cyan
                 $dns = @($nb.dns_servers) | Where-Object { $_ }
                 if ([string]$nb.dhcp -eq "Enabled") {
-                    Set-NetIPInterface -InterfaceAlias $adapter -AddressFamily IPv4 -Dhcp Enabled -ErrorAction SilentlyContinue
-                    Get-NetIPAddress -InterfaceAlias $adapter -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                        Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
-                        Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                    if ($dns.Count -eq 0) {
-                        Set-DnsClientServerAddress -InterfaceAlias $adapter -ResetServerAddresses -ErrorAction SilentlyContinue
+                    $lanHelper = Join-Path $PSScriptRoot "lan-address.ps1"
+                    if (Test-Path $lanHelper) {
+                        . $lanHelper
+                        $restored = Reset-AdapterToDhcp -AdapterName $adapter -WaitSeconds 20
+                        $restoredIps = @($restored.UsableAddresses)
+                        if ($restoredIps.Count -gt 0) {
+                            Write-Host "  '$adapter' is back on DHCP ($($restoredIps -join ', '))." -ForegroundColor Green
+                        }
+                        else {
+                            Write-Host "  '$adapter' has DHCP enabled but no lease yet - run 'ipconfig /renew $adapter'." -ForegroundColor Yellow
+                        }
                     }
-                    Write-Host "  '$adapter' is back on DHCP." -ForegroundColor Green
+                    else {
+                        Set-NetIPInterface -InterfaceAlias $adapter -AddressFamily IPv4 -Dhcp Enabled -ErrorAction SilentlyContinue
+                        Get-NetIPAddress -InterfaceAlias $adapter -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                            Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
+                            Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                        Set-DnsClientServerAddress -InterfaceAlias $adapter -ResetServerAddresses -ErrorAction SilentlyContinue
+                        # Enabling DHCP does not re-acquire a lease on its own - renew, or the adapter
+                        # stays addressless and the PC looks offline after an uninstall.
+                        & ipconfig /renew $adapter | Out-Null
+                        Start-Sleep -Seconds 3
+                        $restoredIps = @(Get-NetIPAddress -InterfaceAlias $adapter -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                            Where-Object { $_.IPAddress -notlike "169.254.*" } | ForEach-Object { $_.IPAddress })
+                        if ($restoredIps.Count -gt 0) {
+                            Write-Host "  '$adapter' is back on DHCP ($($restoredIps -join ', '))." -ForegroundColor Green
+                        }
+                        else {
+                            Write-Host "  '$adapter' DHCP enabled but no lease yet - run 'ipconfig /renew $adapter'." -ForegroundColor Yellow
+                        }
+                    }
                 }
                 else {
                     $firstAddr = @($nb.addresses)[0]
@@ -169,7 +192,7 @@ if ($PurgeData -and (Test-Path $DataRoot)) {
 else {
     # install-meta.json / network-backup.json describe an installation that no longer exists;
     # leaving them behind makes the next run report a stale "existing installation" role.
-    foreach ($staleName in @("install-meta.json", "network-backup.json")) {
+    foreach ($staleName in @("install-meta.json", "network-backup.json", "network-state.json")) {
         $stalePath = Join-Path $DataRoot $staleName
         if (Test-Path $stalePath) {
             Remove-Item -Path $stalePath -Force -ErrorAction SilentlyContinue

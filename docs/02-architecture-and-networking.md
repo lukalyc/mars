@@ -16,7 +16,7 @@ Networking is the single biggest source of hidden bugs in FRC pit/cart systems. 
 
 To minimize hardware failure points (no USB-to-Ethernet adapter) and keep networking easy for students to understand and troubleshoot at competition, the Cart Hub uses **only its single onboard Gigabit Ethernet port**. The Cart Switch and Pit Switch share a single flat wired Layer-2 subnet: **Team 118's `10.1.18.0/24`**.
 
-- **Why this works cleanly:** Pit internet arrives on the Pit PC(s) via **Wi-Fi or cellular**, leaving the Pit wired Ethernet switch purely local (no router or DHCP server). Every static cart/pit device is placed in the **`.240`–`.250` range** with **no default gateway**, staying completely clear of both robot infrastructure (`.1`–`.19`) and the standard FRC/lab DHCP pool (`.20`–`.199`), while never hijacking the Pit PC's internet connection.
+- **Why this works cleanly:** every static cart/pit device is placed in the **`.240`–`.250` range**, staying completely clear of both robot infrastructure (`.1`–`.19`) and the standard FRC/lab DHCP pool (`.20`–`.199`). The pit switch *may* also carry an uplink (lab or venue internet) on the same wire, in which case one NIC holds both the team address and the DHCP LAN address — see **“How the installer keeps the internet alive”** below for how that is reconciled.
 
 ```mermaid
 flowchart TB
@@ -54,13 +54,32 @@ The cart houses **2–3 debrief devices** plugged into the cart over wired conne
 - **If USB 3.2 Android tablets:** Each tablet connects to the Cart Hub's powered USB 3.2 hub for pre-authorized ADB sync.
 
 ### Pit Internet & Pit Computers
-- The pit has **1–2 linked Windows computers** connected to a purely local unmanaged Pit Gigabit Switch.
-- The pit gets internet via **venue Wi-Fi or cellular** directly on the Pit PC, used only as a client uplink for Google Drive sync (the pit never runs its own access point/hotspot). If there is no internet, nothing uploads — this is intended — and sync resumes automatically when connectivity returns.
+- The pit has **1–2 linked Windows computers** connected to a pit Gigabit Switch.
+- **One wired NIC carries both networks.** The same cable that reaches the Cart also reaches the pit's internet uplink, so the Pit NIC holds the team address **and** the LAN (DHCP) address at once. There is no second NIC and no requirement for Wi-Fi.
 - Cart docking = **pit power** (charges/powers the cart) + **one Pit Ethernet cable** linking the Cart Switch to the Pit Switch. After handoff, the cart is out of the data path.
+- If there is no internet, nothing uploads — this is intended — and sync resumes automatically when connectivity returns.
+
+#### How the installer keeps the internet alive (`deploy/lan-address.ps1`)
+
+The documented "keep DHCP and add 10.TE.AM.x as a secondary address" approach only works on Windows builds that leave DHCP enabled when a manual address appears. **Verified on Windows 11 10.0.26300:** adding a manual IPv4 address to a DHCP adapter immediately sets `Dhcp=Disabled`, releases the lease, drops the default route and clears the DNS servers, and re-enabling DHCP wipes the manual address again. A real Pit install lost its internet this way and `rclone` failed with `lookup www.googleapis.com: no such host`.
+
+`Set-TeamLanAddress` (used by both provisioners) therefore measures instead of assuming:
+
+| Step | Action | Result reported |
+| :--- | :--- | :--- |
+| 1 | Add `10.TE.AM.x/24` to the adapter | — |
+| 2 | Verify default route + gateway ping + a **cache-bypassing** DNS query | mode `alias` when DHCP survived |
+| 3 | If DHCP was disabled, re-enable it and renew the lease, then re-add the team address | mode `repaired` |
+| 4 | If the OS will not hold both, pin the LAN lease (same IP, mask, gateway, DNS) as static and keep the team address | mode `pinned` |
+| 5 | If the internet still does not come back, roll the adapter back to DHCP | mode `rolled-back` + the step fails loudly |
+
+- **`pinned` is the normal outcome on current Windows 11**, so DHCP ends up off on the Pit/Cart NIC: the LAN address becomes static at the value the lease last provided. **Reserve that address for the PC in the DHCP server** so it can never be handed to another device.
+- The decision is recorded in `C:\ProgramData\Team118\network-state.json`; `deploy/diagnose-link.ps1` prints it and `deploy/verify-node.ps1` reports the internet route, the DNS answer and the mode on every health check.
+- Reverting is always `netsh interface ipv4 set address name="<adapter>" source=dhcp` (followed by `ipconfig /renew`), which `deploy/uninstall.ps1` does automatically from `network-backup.json`.
 
 ### Static Address Map (`10.1.18.0/24`)
 
-All wired cart/pit infrastructure lives in `.240`–`.250` (outside `.1`–`.19` robot stack and `.20`–`.199` DHCP pool) with **no default gateway**:
+All wired cart/pit infrastructure lives in `.240`–`.250` (outside `.1`–`.19` robot stack and `.20`–`.199` DHCP pool). The team address itself never carries a default gateway; what the *adapter* does with the gateway depends on whether the same NIC also carries the internet (see §2 above):
 
 | Device | Interface | IP Configuration | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -68,17 +87,17 @@ All wired cart/pit infrastructure lives in `.240`–`.250` (outside `.1`–`.19`
 | **roboRIO** | On-robot | `10.1.18.2/24` | `.wpilog` and `.hoot` SFTP source |
 | **Driver Station Laptop** | Wired Ethernet | `10.1.18.5/24` (or DHCP) | Robot control + DS log upload to Cart Hub |
 | **Limelights / Coprocessors** | On-robot | `10.1.18.6`–`.19/24` | Limelight Rewind HTTP source (`:5801`) |
-| **Cart Computing Hub** | Onboard Gigabit RJ45 (single NIC) | Static `10.1.18.250/24` (**no gateway**) | Pulls robot/DS/media data; transcodes `.avi`; serves bundles to Pit PC & debrief devices |
-| **Pit PC #1** | Wired Gigabit RJ45 | Static `10.1.18.240/24` (**no gateway**) | Pulls bundles from Cart Hub (`10.1.18.250`); internet routes out Wi-Fi/cellular |
+| **Cart Computing Hub** | Onboard Gigabit RJ45 (single NIC) | Static `10.1.18.250/24` (**no gateway**, unless this NIC also carries the internet — then `pinned`) | Pulls robot/DS/media data; transcodes `.avi`; serves bundles to Pit PC & debrief devices |
+| **Pit PC #1** | Wired Gigabit RJ45 | Static `10.1.18.240/24` (**no gateway** on the team address; `pinned` when the same NIC carries the internet) | Pulls bundles from Cart Hub (`10.1.18.250`); internet on the same NIC when the pit switch has an uplink |
 | **Pit PC #2 (if used)** | Wired Gigabit RJ45 | Static `10.1.18.241/24` (**no gateway**) | Secondary pit station on the local wired LAN |
 | **Debrief Tablets (if Ethernet)** | USB-C GbE + PD dock | Static `10.1.18.245`–`.247/24` (**no gateway**) | Pulls matched bundle from Cart Hub for flight crew debrief |
 | **Cart Wi-Fi / BT** | Built-in wireless adapter | **Remove antenna; disable in BIOS & OS** | Guaranteed FRC competition radio compliance |
 
 ### Three Operational Rules for Single-NIC Simplicity
 Because the Cart Switch and Pit Switch share one Layer-2 broadcast domain when docked, follow these three simple rules:
-1. **Keep the Pit Switch purely local (no router / no venue or lab uplink on the Pit Switch):** Internet connects to the Pit PC via Wi-Fi/cellular (or a separate NIC on the Pit PC if wired venue internet is ever used). Never bridge a powered-on VH-109 robot radio onto any lab or venue switch carrying DHCP or external traffic.
+1. **A powered-on VH-109 robot radio never shares a switch with DHCP or external traffic:** the Pit switch may carry the pit's internet uplink (and the shared Pit NIC relies on it), but never bridge the robot radio onto a switch that carries a DHCP server or venue internet.
 2. **Never plug two `10.1.18.2` robots onto the combined switch at the same time:** Unplug the competition robot from the cart before plugging the cart into the Pit Switch if a practice robot or `10.1.18.2` test bench is also connected to that Pit Switch.
-3. **Never assign a default gateway on the wired `10.1.18.240+` NICs:** Leaving the default gateway blank on the Pit PC wired NIC guarantees Windows always routes Google Drive traffic over Wi-Fi/cellular and ignores any DHCP broadcasts.
+3. **The team address itself never carries a gateway; the adapter's LAN identity does.** `10.TE.AM.240+` is added as a gateway-less secondary address. On a wire that also provides DHCP (the pit switch with an uplink), Windows pins the LAN lease as static so both addresses coexist — that pinned configuration *does* keep the DHCP gateway and DNS servers on the NIC, deliberately, so uploads keep working. On a purely local wire nothing is pinned and the adapter has no gateway at all.
 
 > [!TIP]
 > **Bonus Benefit:** Because the Pit PC and Cart Switch share `10.1.18.0/24`, pit crew can also reach the roboRIO (`10.1.18.2`) or Limelight web interfaces (`10.1.18.11+`) directly from the Pit PC over the Pit Uplink cable whenever the robot is on the cart — no second tether needed.
