@@ -234,19 +234,58 @@ if (`$null -eq `$browser) {
     Start-Process "explorer.exe"
     exit 1
 }
-for (`$attempt = 0; `$attempt -lt 50; `$attempt++) {
+
+# Launch kiosk Edge in its own profile. Without `$kioskProfile a running Edge instance would
+# just receive another normal tab and the launched process would exit at once - which made the
+# relaunch loop below add a new tab every couple of seconds.
+`$kioskProfile = Join-Path `$env:LOCALAPPDATA "Team118Kiosk"
+`$kioskArgs = @(
+    "--kiosk", "http://127.0.0.1:8080",
+    "--user-data-dir=`$kioskProfile",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--noerrdialogs",
+    "--disable-infobars",
+    "--disable-pinch",
+    "--overscroll-history-navigation=0"
+)
+
+function Test-KioskBrowserRunning {
+    `$procs = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue)
+    if (`$procs.Count -eq 0) { return `$false }
+    return (@(`$procs | Where-Object { `$_.CommandLine -and `$_.CommandLine -match '--kiosk' }).Count -gt 0)
+}
+
+`$failures = 0
+while (`$true) {
+    # Wait for the Cart Hub service before drawing a page nobody can refresh.
     for (`$i = 0; `$i -lt 30; `$i++) {
         try {
-            `$r = Invoke-WebRequest -Uri "$CartUrl/api/health" -UseBasicParsing -TimeoutSec 2
+            `$r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/api/health" -UseBasicParsing -TimeoutSec 2
             if (`$r.StatusCode -eq 200) { break }
         } catch {}
         Start-Sleep -Seconds 1
     }
-    & `$browser --kiosk "$CartUrl" --noerrdialogs --disable-infobars --disable-pinch --overscroll-history-navigation=0
-    # Closing kiosk Edge must not leave a blank touchscreen: bring it back.
-    Start-Sleep -Seconds 2
+    # Launch only when no kiosk browser exists: relaunching into a live instance is what caused
+    # the tab-per-second flood. Detect by command line, not by process name, so a normal Edge
+    # window never counts as the kiosk.
+    if (-not (Test-KioskBrowserRunning)) {
+        Start-Process -FilePath `$browser -ArgumentList `$kioskArgs
+        Start-Sleep -Seconds 10
+        if (Test-KioskBrowserRunning) {
+            `$failures = 0
+        } else {
+            `$failures++
+            # Edge is dying on start (bad install, blocked by policy, corrupt profile): stop the
+            # loop and leave a usable desktop instead of flashing windows forever.
+            if (`$failures -ge 5) {
+                Start-Process "explorer.exe"
+                exit 1
+            }
+        }
+    }
+    Start-Sleep -Seconds 5
 }
-Start-Process "explorer.exe"
 "@
     [System.IO.File]::WriteAllText($KioskLauncher, $body, (New-Object System.Text.UTF8Encoding($false)))
     $launcherErrors = $null

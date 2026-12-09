@@ -213,6 +213,7 @@ It prompts for the kiosk account's Windows password, enables `AutoAdminLogon`, r
 **The taskbar is removed, not auto-hidden.** On a touchscreen, auto-hide is not enough: a swipe from the bottom edge (or a stray tap during a match) brings the taskbar and Start menu back over the Hub. So the default mode replaces the kiosk account's shell with `launch-kiosk.ps1`; when the browser exits the launcher reopens it, and if the browser cannot start at all it launches `explorer.exe` so the cart is recoverable instead of black. In this mode the `Team118-CartKiosk` task is disabled (two launchers would open two windows) and the provisioner skips re-registering it.
 
 - `-KeepTaskbar` keeps Explorer and uses the `AtLogOn` task instead. The task is also registered **without the default 3-day execution limit**, which would otherwise close a cart left running over a weekend.
+- The launcher runs the kiosk in its **own Edge profile** (`%LOCALAPPDATA%\Team118Kiosk`) and only ever starts a browser when no kiosk browser is running. Both are load-bearing: launching into an already-running Edge hands the URL to that instance and the launched process exits immediately, so a naive "relaunch when the browser exits" loop adds a new dashboard tab every couple of seconds.
 - `-WriteLauncherOnly` rewrites `launch-kiosk.ps1` without touching auto-logon, shell or task settings (and validates the generated script before any of them change).
 - `-Revert` restores the normal sign-in screen, the Explorer shell and the kiosk task.
 
