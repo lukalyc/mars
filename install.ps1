@@ -23,7 +23,10 @@ param(
     [switch]$UpdateOnly,
     [switch]$NonInteractive,
     [switch]$ForceConfig,
-    [switch]$SkipShortcuts
+    [switch]$SkipShortcuts,
+    # Replace the chosen adapter's IP settings instead of adding the 10.TE.AM.x address as a
+    # secondary alias. The default keeps DHCP/internet intact on single-NIC machines.
+    [switch]$ReplaceAddress
 )
 
 $ErrorActionPreference = "Stop"
@@ -360,7 +363,7 @@ function Select-EthernetAdapter {
         return ""
     }
 
-    Write-Host "`nSelect wired Ethernet adapter for $PurposeLabel (static $TargetIp/24, no gateway):" -ForegroundColor Cyan
+    Write-Host "`nSelect wired Ethernet adapter for $PurposeLabel ($TargetIp/24, no gateway):" -ForegroundColor Cyan
     Write-Host "  [0] Skip network configuration (keep current IP settings)"
     for ($i = 0; $i -lt $adapters.Count; $i++) {
         $a = $adapters[$i]
@@ -374,18 +377,23 @@ function Select-EthernetAdapter {
         $idx = [int]$pick
         if ($idx -ge 1 -and $idx -le $adapters.Count) {
             $chosen = $adapters[$idx - 1]
-            # A pit/robot LAN adapter must be a dedicated NIC. Re-pointing the adapter that
-            # carries the default route at a gateway-less static 10.x address silently cuts
-            # the PC off the internet (and with it Windows Update, winget, and GitHub).
+            # Windows allows several IPv4 addresses per adapter. Adding the 10.TE.AM.x address
+            # as an *alias* keeps the existing DHCP lease and default gateway, so a single-NIC
+            # machine keeps internet + Google Drive uploads while still reaching the robot LAN.
+            # Replacing the address on the adapter that carries the default route disconnects it.
             if (Test-AdapterHasDefaultRoute -Name $chosen.Name) {
                 Write-Host ""
-                Write-Warning "Adapter '$($chosen.Name)' currently carries this PC's default route (INTERNET)."
-                Write-Host "  Setting it to static $TargetIp/24 with no gateway will DISCONNECT it from the internet." -ForegroundColor Yellow
-                Write-Host "  A production station should use a dedicated second NIC for the $PurposeLabel." -ForegroundColor Yellow
-                Write-Host "  To undo later: netsh interface ipv4 set address name=`"$($chosen.Name)`" source=dhcp" -ForegroundColor DarkGray
-                if (-not (Read-YesNo -Prompt "  Still reconfigure '$($chosen.Name)' as the $PurposeLabel adapter?" -Default $false)) {
-                    Write-Host "  Keeping current IP settings for '$($chosen.Name)'." -ForegroundColor DarkGray
-                    return ""
+                Write-Host "  '$($chosen.Name)' currently carries this PC's default route (INTERNET)." -ForegroundColor Yellow
+                Write-Host "  Recommended: keep its current settings and ADD $TargetIp/24 as a secondary" -ForegroundColor Yellow
+                Write-Host "  address. Windows keeps the DHCP gateway, so internet and uploads stay up." -ForegroundColor Yellow
+                if (-not (Read-YesNo -Prompt "  Add $TargetIp/24 to '$($chosen.Name)' as a secondary address (keeps internet)?" -Default $true)) {
+                    Write-Host "  Replacing the address instead would disconnect this PC from the internet." -ForegroundColor Yellow
+                    Write-Host "  Undo later with: netsh interface ipv4 set address name=`"$($chosen.Name)`" source=dhcp" -ForegroundColor DarkGray
+                    if (-not (Read-YesNo -Prompt "  REPLACE '$($chosen.Name)' IP settings with static $TargetIp/24 anyway?" -Default $false)) {
+                        Write-Host "  Keeping current IP settings for '$($chosen.Name)'." -ForegroundColor DarkGray
+                        return ""
+                    }
+                    $script:ReplaceAddress = $true
                 }
             }
             return $chosen.Name
@@ -394,27 +402,76 @@ function Select-EthernetAdapter {
     return ""
 }
 
+function Get-ToolSearchDirs {
+    # winget installs land in per-user or machine WinGet links dirs that are NOT on a service's
+    # PATH, and LocalSystem (which runs the Pit/Cart service) cannot see a user's PATH at all.
+    @(
+        (Join-Path $InstallRoot "current\bin"),
+        (Join-Path $DataRoot "bin"),
+        (Join-Path $DataRoot "platform-tools"),
+        "C:\ProgramData\Microsoft\WinGet\Links",
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links"),
+        (Join-Path $env:ProgramFiles "WinGet\Links")
+    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+}
+
+function Resolve-ToolExe {
+    param([string]$ExeName)
+    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $fileName = if ($ExeName -match "\.exe$") { $ExeName } else { "$ExeName.exe" }
+    foreach ($dir in (Get-ToolSearchDirs)) {
+        $candidate = Join-Path $dir $fileName
+        if (Test-Path $candidate) { return $candidate }
+    }
+    return ""
+}
+
 function Try-InstallWingetTool {
-    param([string]$ExeName, [string]$WingetId, [string]$FriendlyName)
-    if (Get-Command $ExeName -ErrorAction SilentlyContinue) {
-        Write-Host "  [OK] $FriendlyName already installed." -ForegroundColor Green
-        return
+    param([string]$ExeName, [string]$WingetId, [string]$FriendlyName, [string]$ManualHint = "")
+    $existing = Resolve-ToolExe -ExeName $ExeName
+    if ($existing) {
+        Write-Host "  [OK] $FriendlyName already installed -> $existing" -ForegroundColor Green
+        return $existing
     }
     $wg = Get-Command winget -ErrorAction SilentlyContinue
     if ($null -eq $wg) {
-        Write-Warning "  [MISSING] $FriendlyName not found (and winget unavailable). Install manually: $WingetId"
-        return
+        Write-Warning "  [MISSING] $FriendlyName not found and winget is unavailable."
+        if ($ManualHint) { Write-Host "  Manual install: $ManualHint" -ForegroundColor DarkGray }
+        return ""
     }
-    if (Read-YesNo -Prompt "  $FriendlyName ($ExeName) is not installed. Install now via winget?" -Default $true) {
-        Write-Host "  Installing $FriendlyName via winget..." -ForegroundColor Cyan
-        & $wg.Source install --id $WingetId --exact --accept-source-agreements --accept-package-agreements --silent
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "  [OK] $FriendlyName installed." -ForegroundColor Green
-        }
-        else {
-            Write-Warning "  winget install for $FriendlyName returned exit code $LASTEXITCODE. You can install later with: winget install $WingetId"
+    if (-not (Read-YesNo -Prompt "  $FriendlyName ($ExeName) is not installed. Install now via winget?" -Default $true)) {
+        return ""
+    }
+    Write-Host "  Installing $FriendlyName via winget..." -ForegroundColor Cyan
+    $installArgs = @("install", "--id", $WingetId, "--exact", "--accept-source-agreements", "--accept-package-agreements", "--silent")
+    $code = 1
+    if ($IsAdmin) {
+        # winget refuses to write a user-scope package from an elevated shell
+        # ("not permitted from an administrator context"); ask for machine scope so the
+        # LocalSystem service can see the tool too, then fall back to the default scope.
+        & $wg.Source @installArgs --scope machine
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            Write-Host "  Machine-scope install failed (exit $code); retrying with the package default scope..." -ForegroundColor DarkGray
+            & $wg.Source @installArgs
+            $code = $LASTEXITCODE
         }
     }
+    else {
+        & $wg.Source @installArgs
+        $code = $LASTEXITCODE
+    }
+    # A freshly installed tool is not on this process's PATH (the env block was captured at
+    # startup), so locate it explicitly instead of trusting Get-Command.
+    $resolved = Resolve-ToolExe -ExeName $ExeName
+    if ($resolved) {
+        Write-Host "  [OK] $FriendlyName installed -> $resolved" -ForegroundColor Green
+        return $resolved
+    }
+    Write-Warning "  winget install for $FriendlyName returned exit code $code and the tool is still not findable."
+    if ($ManualHint) { Write-Host "  Manual install: $ManualHint" -ForegroundColor DarkGray }
+    return ""
 }
 
 function Find-AdvantageScopeLocal {
@@ -681,15 +738,24 @@ try {
     }
 
     # Step 3: Interactive Configuration Wizard
+    # Say this BEFORE asking, so nobody answers a page of questions that are then discarded.
+    $ExistingConfigPath = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
+    if ((Test-Path $ExistingConfigPath) -and -not $ForceConfig) {
+        Write-Host ""
+        Write-Host "  Existing config found: $ExistingConfigPath" -ForegroundColor Yellow
+        Write-Host "  It will be KEPT as-is - the answers below will NOT overwrite it." -ForegroundColor Yellow
+        Write-Host "  Use menu option [2] Reconfigure if you want to change these settings." -ForegroundColor Yellow
+    }
     Write-Host "`nStep 3: Configure $Role Station" -ForegroundColor Cyan
     $TeamNumber = [int](Read-Default -Prompt "FRC Team Number" -Default "118")
     $CreateDesktop = if ($SkipShortcuts) { $false } else { $true }
     $CreateStartMenu = if ($SkipShortcuts) { $false } else { $true }
 
     $ProvisionArgs = @{
-        TeamNumber  = $TeamNumber
-        InstallRoot = $InstallRoot
-        DataRoot    = $DataRoot
+        TeamNumber    = $TeamNumber
+        InstallRoot   = $InstallRoot
+        DataRoot      = $DataRoot
+        WarnMissingNic = $true
     }
     if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
 
@@ -705,7 +771,10 @@ try {
 
         if ($IsAdmin -and -not $NonInteractive) {
             $pitNic = Select-EthernetAdapter -PurposeLabel "Pit Ethernet LAN" -TargetIp "10.1.18.240"
-            if ($pitNic) { $ProvisionArgs["PitNicName"] = $pitNic }
+            if ($pitNic) {
+                $ProvisionArgs["PitNicName"] = $pitNic
+                if ($ReplaceAddress) { $ProvisionArgs["ReplaceAddress"] = $true }
+            }
         }
 
         $enableRclone = Read-YesNo -Prompt "Enable automatic Google Shared Drive uploads (rclone)?" -Default $true
@@ -726,8 +795,13 @@ try {
 
         if (-not $NonInteractive -and $enableRclone) {
             Write-Host "`nOptional helper tool (rclone for Google Shared Drive uploads):" -ForegroundColor Cyan
-            Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone"
+            Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone" `
+                -ManualHint "download from https://rclone.org/downloads/ and copy rclone.exe to C:\ProgramData\Team118\bin" | Out-Null
         }
+        # Point the config at the real binary: the service runs as LocalSystem and does not
+        # inherit this user's PATH, so a bare "rclone" name would fail to resolve there.
+        $resolvedRclone = Resolve-ToolExe -ExeName "rclone"
+        if ($resolvedRclone) { $ProvisionArgs["RcloneExe"] = $resolvedRclone }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
             $ProvisionArgs["SkipSsh"] = $true
@@ -739,7 +813,10 @@ try {
 
         if ($IsAdmin -and -not $NonInteractive) {
             $robotNic = Select-EthernetAdapter -PurposeLabel "Cart Robot/Switch Ethernet" -TargetIp $ProvisionArgs["RobotIp"]
-            if ($robotNic) { $ProvisionArgs["RobotNicName"] = $robotNic }
+            if ($robotNic) {
+                $ProvisionArgs["RobotNicName"] = $robotNic
+                if ($ReplaceAddress) { $ProvisionArgs["ReplaceAddress"] = $true }
+            }
         }
 
         $disableWireless = Read-YesNo -Prompt "Disable Wi-Fi & Bluetooth now for FRC radio compliance? (Say N on a dev/test laptop)" -Default $false
@@ -750,8 +827,16 @@ try {
 
         if (-not $NonInteractive) {
             Write-Host "`nOptional helper tool (FFmpeg for Limelight .avi -> .mp4 debrief tablet conversion):" -ForegroundColor Cyan
-            Try-InstallWingetTool -ExeName "ffmpeg" -WingetId "Gyan.FFmpeg" -FriendlyName "FFmpeg"
+            Try-InstallWingetTool -ExeName "ffmpeg" -WingetId "Gyan.FFmpeg" -FriendlyName "FFmpeg" `
+                -ManualHint "download ffmpeg-release-essentials.zip from https://www.gyan.dev/ffmpeg/builds/ and copy ffmpeg.exe to C:\ProgramData\Team118\bin" | Out-Null
         }
+        # ffmpeg must be reachable from the LocalSystem service, not just this user's PATH:
+        # the config takes an absolute path, and adb (no config key) needs its dir on the
+        # machine PATH - both are applied by the provisioner below.
+        $resolvedFFmpeg = Resolve-ToolExe -ExeName "ffmpeg"
+        if ($resolvedFFmpeg) { $ProvisionArgs["FFmpegExe"] = $resolvedFFmpeg }
+        $resolvedAdb = Resolve-ToolExe -ExeName "adb"
+        if ($resolvedAdb) { $ProvisionArgs["AdbDir"] = (Split-Path -Parent $resolvedAdb) }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
             $ProvisionArgs["SkipSsh"] = $true

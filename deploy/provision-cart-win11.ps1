@@ -12,6 +12,12 @@ param(
     [int]$HttpPort = 8080,
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
+    # Absolute ffmpeg.exe path resolved by the wizard (the service runs as LocalSystem and
+    # cannot see the installer's user PATH). Empty means "rely on PATH".
+    [string]$FFmpegExe = "",
+    # Directory holding adb.exe + its DLLs; there is no config key for adb, so it is appended
+    # to the machine PATH (which the service does see).
+    [string]$AdbDir = "",
     [string]$AuthorizedSshKeyPath = "",
     [string]$PairingToken = "",
     [bool]$CreateDesktopShortcuts = $true,
@@ -23,6 +29,11 @@ param(
     [switch]$SkipFirewall,
     [switch]$SkipSsh,
     [switch]$SkipServiceRegistration,
+    # Replace the adapter's IP settings instead of adding the 10.TE.AM.x address as an alias.
+    [switch]$ReplaceAddress,
+    # Only the install/reconfigure path wants a warning when no NIC was chosen; the update
+    # fast path leaves the machine's networking alone and must stay quiet.
+    [switch]$WarnMissingNic,
     [switch]$DryRun
 )
 
@@ -189,6 +200,7 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $ll1Ip = "10.$teamHigh.$teamLow.11"
     $ll2Ip = "10.$teamHigh.$teamLow.12"
     $pairingYamlVal = if ($PairingToken) { "`"$PairingToken`"" } else { '""' }
+    $ffmpegExeVal = if ($FFmpegExe) { $FFmpegExe } else { "ffmpeg" }
     $defaultYaml = @"
 team_number: $TeamNumber
 default_event_code: $EventCode
@@ -220,7 +232,7 @@ enable_adb_adapter: true
 enable_ifuse_adapter: false
 enable_mass_storage_adapter: true
 ffmpeg_enabled: true
-ffmpeg_executable: ffmpeg
+ffmpeg_executable: $ffmpegExeVal
 data_dir: $CartDataDir
 log_dir: $LogsDir
 frontend_dist_dir: $FrontendDist
@@ -231,6 +243,37 @@ frontend_dist_dir: $FrontendDist
 }
 else {
     Write-Host "[KEEP] Preserving existing $ConfigPath (pass -ForceConfig to overwrite)" -ForegroundColor DarkGray
+    # Still point the kept config at the binary the wizard resolved, otherwise the service
+    # keeps looking for a bare "ffmpeg" that is not on the LocalSystem PATH.
+    if ($FFmpegExe) {
+        Invoke-Step "Update ffmpeg_executable in $ConfigPath" {
+            $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+            if ($cfgText -match '(?m)^\s*ffmpeg_executable\s*:') {
+                $patched = [regex]::Replace($cfgText, '(?m)^\s*ffmpeg_executable\s*:.*$', "ffmpeg_executable: $FFmpegExe")
+            }
+            else {
+                $patched = $cfgText.TrimEnd() + "`nffmpeg_executable: $FFmpegExe`n"
+            }
+            [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
+}
+
+# adb has no config key (cart-hub probes it with shutil.which), so it has to be on the
+# machine PATH for the LocalSystem service to find it. adb.exe also needs the two
+# AdbWinApi*.dll files, hence a directory rather than a single exe.
+if ($AdbDir -and (Test-Path (Join-Path $AdbDir "adb.exe"))) {
+    if ($IsAdmin) {
+        $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+        if ($machinePath -and $machinePath -notlike "*$AdbDir*") {
+            Invoke-Step -Optional "Add $AdbDir to the machine PATH (adb for the Android media tablet)" {
+                [Environment]::SetEnvironmentVariable("Path", ($machinePath.TrimEnd(";") + ";" + $AdbDir), "Machine")
+            }
+        }
+    }
+    else {
+        Write-Host "[SKIP] Adding $AdbDir to the machine PATH requires Administrator privileges." -ForegroundColor DarkGray
+    }
 }
 
 # 2. FRC Radio Compliance
@@ -346,14 +389,19 @@ if (-not $SkipKiosk) {
 }
 
 Write-Host "`nChecking Cart external tools:"
+# Report the binary the service will actually run: when the wizard resolved an absolute path
+# (because the LocalSystem service cannot see a user's PATH) a bare Get-Command would lie.
 foreach ($tool in @("ffmpeg", "adb")) {
-    $found = Get-Command $tool -ErrorAction SilentlyContinue
+    $probe = $tool
+    if ($tool -eq "ffmpeg" -and $FFmpegExe) { $probe = $FFmpegExe }
+    elseif ($tool -eq "adb" -and $AdbDir) { $probe = Join-Path $AdbDir "adb.exe" }
+    $found = Get-Command $probe -ErrorAction SilentlyContinue
     if ($null -ne $found) {
         Write-Host "  [OK] $tool -> $($found.Source)" -ForegroundColor Green
     }
     else {
-        $hint = if ($tool -eq "ffmpeg") { "winget install Gyan.FFmpeg (needed for Limelight .mp4 conversion)" } else { "optional (only needed for Android media tablet USB offload)" }
-        Write-Warning "  [MISSING] $tool not found on PATH. $hint"
+        $hint = if ($tool -eq "ffmpeg") { "REQUIRED for Limelight .mp4 conversion: winget install Gyan.FFmpeg, or copy ffmpeg.exe to C:\ProgramData\Team118\bin" } else { "optional (only needed for Android media tablet USB offload)" }
+        Write-Warning "  [MISSING] $tool not found. $hint"
     }
 }
 
@@ -434,32 +482,46 @@ if ($CreateStartMenuShortcuts) {
     }
 }
 
-# 9. NIC Configuration (Isolated Robot LAN with NO gateway + optional Pit DHCP).
-# Runs LAST on purpose: assigning a static 10.x address with no gateway removes internet access
-# from that adapter, which would otherwise break the Windows Update / winget steps above.
+# 9. NIC Configuration (Robot LAN with NO gateway + optional Pit DHCP).
+# Runs LAST on purpose: changing an adapter's address can remove internet access, which would
+# otherwise break the Windows Update / winget steps above. The default mode ADDS the address as
+# a secondary alias, so a single-NIC cart keeps DHCP/internet while also reaching the robot.
 if ($RobotNicName) {
     if ($IsAdmin) {
-        Invoke-Step -Optional "Configure Robot NIC '$RobotNicName' static $RobotIp/24 (no gateway)" {
+        $nicMode = if ($ReplaceAddress) { "replacing its current IP settings" } else { "as an additional address, keeping DHCP" }
+        Invoke-Step -Optional "Configure Robot NIC '$RobotNicName' to $RobotIp/24 (no gateway, $nicMode)" {
             $hadDefaultRoute = @(Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue).Count -gt 0
             Write-NetworkBackup -AdapterName $RobotNicName -StaticIp $RobotIp
-            & netsh interface ipv4 set address name="$RobotNicName" source=static address=$RobotIp mask=255.255.255.0 gateway=none | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Get-NetIPAddress -InterfaceAlias $RobotNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                Set-NetIPInterface -InterfaceAlias $RobotNicName -Dhcp Disabled | Out-Null
-                New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 | Out-Null
+            if ($ReplaceAddress) {
+                & netsh interface ipv4 set address name="$RobotNicName" source=static address=$RobotIp mask=255.255.255.0 gateway=none | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Get-NetIPAddress -InterfaceAlias $RobotNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                    Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+                    Set-NetIPInterface -InterfaceAlias $RobotNicName -Dhcp Disabled | Out-Null
+                    New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 | Out-Null
+                }
+                if ($hadDefaultRoute) {
+                    Write-Warning "'$RobotNicName' was this PC's internet adapter; it is now isolated on the robot LAN."
+                    Write-Host "       Undo: netsh interface ipv4 set address name=`"$RobotNicName`" source=dhcp" -ForegroundColor Yellow
+                    Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
+                }
+            }
+            elseif (-not (Get-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -ErrorAction SilentlyContinue)) {
+                # Secondary address: DHCP lease + default gateway stay, so the cart keeps its
+                # lab/internet connectivity and gains the roboRIO/Limelight LAN.
+                New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 -ErrorAction Stop | Out-Null
             }
             Set-NetConnectionProfile -InterfaceAlias $RobotNicName -NetworkCategory Private -ErrorAction SilentlyContinue
-            if ($hadDefaultRoute) {
-                Write-Warning "'$RobotNicName' was this PC's internet adapter; it is now isolated on the robot LAN."
-                Write-Host "       Undo: netsh interface ipv4 set address name=`"$RobotNicName`" source=dhcp" -ForegroundColor Yellow
-                Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
-            }
         }
     }
     else {
         Write-Warning "Skipping NIC configuration for '$RobotNicName' (requires Administrator privileges)."
     }
+}
+elseif ($WarnMissingNic) {
+    Write-Warning "Robot LAN address NOT configured: this cart has no $RobotIp/24 address, so the roboRIO (10.TE.AM.2), radio and Limelights are unreachable."
+    Write-Host "       Add it now (keeps DHCP/internet) with:" -ForegroundColor Yellow
+    Write-Host "         New-NetIPAddress -InterfaceAlias '<adapter name>' -IPAddress $RobotIp -PrefixLength 24" -ForegroundColor Yellow
 }
 
 if ($PitNicName -and $IsAdmin) {

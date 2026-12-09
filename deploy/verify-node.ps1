@@ -49,6 +49,28 @@ function Add-Check {
     }
 }
 
+function Find-ToolPath {
+    param([string]$ExeName)
+    # Get-Command resolves bare names on PATH and also accepts an absolute path.
+    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    $fileName = if ($ExeName -match "\.exe$") { $ExeName } else { "$ExeName.exe" }
+    # The service runs as LocalSystem, so tools the wizard installed outside this session's
+    # PATH (bundled bin, ProgramData, WinGet links) are still valid - probe those dirs so this
+    # check reports what the service actually sees instead of "not on PATH".
+    $dirs = @(
+        (Join-Path $InstallRoot "current\bin"),
+        "C:\ProgramData\Team118\bin",
+        "C:\ProgramData\Team118\platform-tools",
+        "C:\ProgramData\Microsoft\WinGet\Links",
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links")
+    )
+    foreach ($dir in $dirs) {
+        if ($dir -and (Test-Path (Join-Path $dir $fileName))) { return (Join-Path $dir $fileName) }
+    }
+    return ""
+}
+
 # Show installed release info if available
 $ManifestPath = Join-Path (Join-Path $InstallRoot "current") "release-manifest.json"
 $InstalledVersion = "unknown"
@@ -104,11 +126,11 @@ if ($Role -eq "Cart") {
     $ipRouter = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "IPEnableRouter" -ErrorAction SilentlyContinue).IPEnableRouter
     Add-Check -Name "IP Forwarding Off" -Passed ($null -eq $ipRouter -or $ipRouter -eq 0) -Detail ("IPEnableRouter=" + $(if ($null -eq $ipRouter) { "0 (default)" } else { $ipRouter })) -Critical $true
 
-    $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
-    Add-Check -Name "ADB Binary" -Passed ($null -ne $adbCmd) -Detail $(if ($adbCmd) { $adbCmd.Source } else { "adb not on PATH (only needed for Android media tablet)" }) -Critical $false
+    $adbPath = Find-ToolPath -ExeName "adb"
+    Add-Check -Name "ADB Binary" -Passed ($adbPath -ne "") -Detail $(if ($adbPath) { $adbPath } else { "adb not found (optional: Android media tablet USB offload)" }) -Critical $false
 
-    $ffmpegCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
-    Add-Check -Name "ffmpeg Binary" -Passed ($null -ne $ffmpegCmd) -Detail $(if ($ffmpegCmd) { $ffmpegCmd.Source } else { "not installed (install via: winget install Gyan.FFmpeg for debrief .mp4 conversion)" }) -Critical $false
+    $ffmpegPath = Find-ToolPath -ExeName "ffmpeg"
+    Add-Check -Name "ffmpeg Binary" -Passed ($ffmpegPath -ne "") -Detail $(if ($ffmpegPath) { $ffmpegPath } else { "not found - REQUIRED for Limelight .avi -> .mp4 conversion (winget install Gyan.FFmpeg, or copy ffmpeg.exe to C:\ProgramData\Team118\bin)" }) -Critical $false
 }
 else {
     # Check whether rclone is enabled in pit-config.yaml
@@ -123,14 +145,18 @@ else {
         if ($cfgText -match '(?m)^\s*rclone_remote\s*:\s*"?([^"\r\n#]+)"?') {
             $rcloneRemote = $Matches[1].Trim()
         }
+        if ($cfgText -match '(?m)^\s*rclone_executable\s*:\s*"?([^"\r\n#]+)"?') {
+            $rcloneExeSetting = $Matches[1].Trim()
+        }
     }
 
-    $rcloneCmd = Get-Command rclone -ErrorAction SilentlyContinue
-    Add-Check -Name "rclone Binary" -Passed ($null -ne $rcloneCmd) -Detail $(if ($rcloneCmd) { $rcloneCmd.Source } else { "not installed (install via: winget install Rclone.Rclone)" }) -Critical $false
+    $rcloneExeSetting = if ($rcloneExeSetting) { $rcloneExeSetting } else { "rclone" }
+    $rclonePath = Find-ToolPath -ExeName $rcloneExeSetting
+    Add-Check -Name "rclone Binary" -Passed ($rclonePath -ne "") -Detail $(if ($rclonePath) { $rclonePath } else { "not found (configured as '$rcloneExeSetting'; install via winget install Rclone.Rclone or copy rclone.exe to C:\ProgramData\Team118\bin)" }) -Critical $false
 
-    if ($rcloneEnabled -and $null -ne $rcloneCmd) {
+    if ($rcloneEnabled -and $rclonePath -ne "") {
         try {
-            & $rcloneCmd.Source lsd $rcloneRemote --max-depth 1 2>$null | Out-Null
+            & $rclonePath lsd $rcloneRemote --max-depth 1 2>$null | Out-Null
             Add-Check -Name "Google Shared Drive (rclone)" -Passed ($LASTEXITCODE -eq 0) -Detail $(if ($LASTEXITCODE -eq 0) { "$rcloneRemote reachable" } else { "$rcloneRemote not configured or offline (run 'rclone config')" }) -Critical $false
         }
         catch {

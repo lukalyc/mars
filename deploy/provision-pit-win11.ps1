@@ -17,6 +17,9 @@ param(
     [bool]$EnableRclone = $true,
     [string]$RcloneRemote = "team118-gdrive:",
     [string]$RcloneRootFolder = "FRC_MatchData",
+    # Absolute rclone.exe path resolved by the wizard (the service runs as LocalSystem and
+    # cannot see the installer's user PATH). Empty means "rely on PATH".
+    [string]$RcloneExe = "",
     [string]$AdvantageScopeExe = "",
     [string]$AuthorizedSshKeyPath = "",
     [string]$PairingToken = "",
@@ -28,6 +31,11 @@ param(
     [switch]$SkipFirewall,
     [switch]$SkipSsh,
     [switch]$SkipServiceRegistration,
+    # Replace the adapter's IP settings instead of adding the 10.TE.AM.x address as an alias.
+    [switch]$ReplaceAddress,
+    # Only the install/reconfigure path wants a warning when no NIC was chosen; the update
+    # fast path leaves the machine's networking alone and must stay quiet.
+    [switch]$WarnMissingNic,
     [switch]$DryRun
 )
 
@@ -209,6 +217,7 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     } else {
         " []"
     }
+    $rcloneExeVal = if ($RcloneExe) { $RcloneExe } else { "rclone" }
     $defaultYaml = @"
 team_number: $TeamNumber
 archive_root: $ArchiveRoot
@@ -221,7 +230,7 @@ pairing_token: $pairingYamlVal
 enable_mdns: true
 poll_interval_seconds: 2.0
 rclone_enabled: $rcloneEnabledStr
-rclone_executable: rclone
+rclone_executable: $rcloneExeVal
 rclone_remote: "$RcloneRemote"
 rclone_root_folder: $RcloneRootFolder
 rclone_max_backoff_seconds: 120.0
@@ -239,6 +248,20 @@ dashboard_dist_dir: $DashboardDist
 }
 else {
     Write-Host "[KEEP] Preserving existing $ConfigPath (pass -ForceConfig to overwrite)" -ForegroundColor DarkGray
+    # Still point the kept config at the binary the wizard resolved, otherwise the service
+    # keeps looking for a bare "rclone" that is not on the LocalSystem PATH.
+    if ($RcloneExe) {
+        Invoke-Step "Update rclone_executable in $ConfigPath" {
+            $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+            if ($cfgText -match '(?m)^\s*rclone_executable\s*:') {
+                $patched = [regex]::Replace($cfgText, '(?m)^\s*rclone_executable\s*:.*$', "rclone_executable: $RcloneExe")
+            }
+            else {
+                $patched = $cfgText.TrimEnd() + "`nrclone_executable: $RcloneExe`n"
+            }
+            [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
 }
 
 if (-not $SkipPower) {
@@ -299,13 +322,16 @@ if (-not $SkipSsh -and $IsAdmin) {
 }
 
 Write-Host "`nChecking Pit external tools:"
+# Report the binary the service will actually run: when the wizard resolved an absolute path
+# (because the LocalSystem service cannot see a user's PATH) a bare Get-Command would lie.
 foreach ($tool in @("rclone")) {
-    $found = Get-Command $tool -ErrorAction SilentlyContinue
+    $probe = if ($tool -eq "rclone" -and $RcloneExe) { $RcloneExe } else { $tool }
+    $found = Get-Command $probe -ErrorAction SilentlyContinue
     if ($null -ne $found) {
         Write-Host "  [OK] $tool -> $($found.Source)" -ForegroundColor Green
     }
     else {
-        Write-Warning "  [MISSING] $tool not found on PATH. Install with: winget install Rclone.Rclone"
+        Write-Warning "  [MISSING] $tool not found. Install with: winget install Rclone.Rclone (or copy rclone.exe to C:\ProgramData\Team118\bin and set rclone_executable in the config)"
     }
 }
 
@@ -388,32 +414,46 @@ if ($CreateStartMenuShortcuts) {
     }
 }
 
-# Optional Pit NIC static IP configuration (Admin only).
-# Runs LAST on purpose: assigning a static 10.1.18.x address with no gateway removes internet
-# access from that adapter, which would otherwise break the Windows Update / winget steps above.
+# Pit LAN addressing (Admin only).
+# Runs LAST on purpose: changing an adapter's address can remove internet access, which would
+# otherwise break the Windows Update / winget steps above. The default mode ADDS the address as
+# a secondary alias, so a single-NIC PC keeps DHCP + its default gateway (and uploads keep working).
 if ($PitNicName) {
     if ($IsAdmin) {
-        Invoke-Step -Optional "Configure Pit Ethernet '$PitNicName' to static $PitIp/24 (no gateway)" {
+        $nicMode = if ($ReplaceAddress) { "replacing its current IP settings" } else { "as an additional address, keeping DHCP" }
+        Invoke-Step -Optional "Configure Pit Ethernet '$PitNicName' to $PitIp/24 (no gateway, $nicMode)" {
             $hadDefaultRoute = @(Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue).Count -gt 0
             Write-NetworkBackup -AdapterName $PitNicName -StaticIp $PitIp
-            & netsh interface ipv4 set address name="$PitNicName" source=static address=$PitIp mask=255.255.255.0 gateway=none | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Disabled | Out-Null
-                New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 | Out-Null
+            if ($ReplaceAddress) {
+                & netsh interface ipv4 set address name="$PitNicName" source=static address=$PitIp mask=255.255.255.0 gateway=none | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                    Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+                    Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Disabled | Out-Null
+                    New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 | Out-Null
+                }
+                if ($hadDefaultRoute) {
+                    Write-Warning "'$PitNicName' was this PC's internet adapter; it is now isolated on the pit LAN."
+                    Write-Host "       Undo: netsh interface ipv4 set address name=`"$PitNicName`" source=dhcp" -ForegroundColor Yellow
+                    Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
+                }
+            }
+            elseif (-not (Get-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -ErrorAction SilentlyContinue)) {
+                # Secondary address: the DHCP lease and default gateway stay untouched, so
+                # internet access (and Google Shared Drive uploads) keep working on this NIC.
+                New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 -ErrorAction Stop | Out-Null
             }
             Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
-            if ($hadDefaultRoute) {
-                Write-Warning "'$PitNicName' was this PC's internet adapter; it is now isolated on the pit LAN."
-                Write-Host "       Undo: netsh interface ipv4 set address name=`"$PitNicName`" source=dhcp" -ForegroundColor Yellow
-                Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
-            }
         }
     }
     else {
         Write-Warning "Skipping NIC configuration for '$PitNicName' (requires Administrator privileges)."
     }
+}
+elseif ($WarnMissingNic) {
+    Write-Warning "Pit LAN address NOT configured: this PC has no $PitIp/24 address, so anything on the 10.TE.AM.0/24 wired network (Cart, switch) is unreachable from it."
+    Write-Host "       Add it now (keeps DHCP/internet) with:" -ForegroundColor Yellow
+    Write-Host "         New-NetIPAddress -InterfaceAlias '<adapter name>' -IPAddress $PitIp -PrefixLength 24" -ForegroundColor Yellow
 }
 
 if ($script:OptionalFailures.Count -gt 0) {
