@@ -33,6 +33,34 @@ $TokenStoreDir = Join-Path $env:LOCALAPPDATA "Team118"
 $TokenStorePath = Join-Path $TokenStoreDir "github-token.dat"
 $MetaFile = Join-Path $DataRoot "install-meta.json"
 
+function Write-InstallMeta {
+    param([string]$Version)
+    # Written as soon as the release is staged, not at the end of the wizard: if provisioning
+    # fails part-way, the next run must still know which role this machine is.
+    $metaObj = [ordered]@{
+        role         = $Role
+        repo         = $Repo
+        version      = $Version
+        install_root = $InstallRoot
+        data_root    = $DataRoot
+        archive_root = $ArchiveRoot
+        installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    $metaParent = Split-Path -Parent $MetaFile
+    if ($metaParent -and -not (Test-Path $metaParent)) {
+        New-Item -ItemType Directory -Path $metaParent -Force | Out-Null
+    }
+    [System.IO.File]::WriteAllText($MetaFile, ($metaObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Get-InstalledRoleFallback {
+    # Older releases (and interrupted runs) may have no install-meta.json even though a role
+    # config exists on disk; infer the role so the menu never shows "Unknown".
+    if (Test-Path (Join-Path $DataRoot "cart-config.yaml")) { return "Cart" }
+    if (Test-Path (Join-Path $DataRoot "pit-config.yaml")) { return "Pit" }
+    return "Unknown"
+}
+
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
@@ -165,6 +193,16 @@ function Resolve-GitHubRelease {
             $TokenRef.Value = ""
         }
         elseif ($statusCode -ne 404 -and $statusCode -ne 401 -and $statusCode -ne 403) {
+            if ($statusCode -eq 0) {
+                throw @"
+Cannot reach GitHub (network/DNS failure for api.github.com): $($_.Exception.Message)
+  If this PC was just provisioned, its Pit/Cart LAN adapter may have been switched to static
+  10.x.x.x with no gateway. Restore internet access with:
+      netsh interface ipv4 set address name=`"<adapter name>`" source=dhcp
+  Or install fully offline from a release zip:
+      .\install.ps1 -Package .\team118-mars-<version>.zip
+"@
+            }
             throw "Failed to query GitHub Releases ($apiUrl): $($_.Exception.Message)"
         }
     }
@@ -302,6 +340,12 @@ function Invoke-GitHubAssetDownload {
     Move-Item -Path $tmpPath -Destination $DestPath -Force
 }
 
+function Test-AdapterHasDefaultRoute {
+    param([string]$Name)
+    $routes = @(Get-NetRoute -InterfaceAlias $Name -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue)
+    return ($routes.Count -gt 0)
+}
+
 function Select-EthernetAdapter {
     param([string]$PurposeLabel, [string]$TargetIp)
     $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
@@ -322,13 +366,29 @@ function Select-EthernetAdapter {
         $a = $adapters[$i]
         $ips = @(Get-NetIPAddress -InterfaceAlias $a.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
         $ipLabel = if ($ips.Count -gt 0) { $ips -join ", " } else { "no IPv4" }
-        Write-Host ("  [{0}] {1}  ({2}, {3}, IP: {4})" -f ($i + 1), $a.Name, $a.Status, $a.LinkSpeed, $ipLabel)
+        $routeLabel = if (Test-AdapterHasDefaultRoute -Name $a.Name) { ", INTERNET" } else { "" }
+        Write-Host ("  [{0}] {1}  ({2}, {3}, IP: {4}{5})" -f ($i + 1), $a.Name, $a.Status, $a.LinkSpeed, $ipLabel, $routeLabel)
     }
     $pick = Read-Default -Prompt "Adapter number" -Default "0"
     if ($pick -match "^\d+$") {
         $idx = [int]$pick
         if ($idx -ge 1 -and $idx -le $adapters.Count) {
-            return $adapters[$idx - 1].Name
+            $chosen = $adapters[$idx - 1]
+            # A pit/robot LAN adapter must be a dedicated NIC. Re-pointing the adapter that
+            # carries the default route at a gateway-less static 10.x address silently cuts
+            # the PC off the internet (and with it Windows Update, winget, and GitHub).
+            if (Test-AdapterHasDefaultRoute -Name $chosen.Name) {
+                Write-Host ""
+                Write-Warning "Adapter '$($chosen.Name)' currently carries this PC's default route (INTERNET)."
+                Write-Host "  Setting it to static $TargetIp/24 with no gateway will DISCONNECT it from the internet." -ForegroundColor Yellow
+                Write-Host "  A production station should use a dedicated second NIC for the $PurposeLabel." -ForegroundColor Yellow
+                Write-Host "  To undo later: netsh interface ipv4 set address name=`"$($chosen.Name)`" source=dhcp" -ForegroundColor DarkGray
+                if (-not (Read-YesNo -Prompt "  Still reconfigure '$($chosen.Name)' as the $PurposeLabel adapter?" -Default $false)) {
+                    Write-Host "  Keeping current IP settings for '$($chosen.Name)'." -ForegroundColor DarkGray
+                    return ""
+                }
+            }
+            return $chosen.Name
         }
     }
     return ""
@@ -451,7 +511,7 @@ if ($UpdateOnly) {
     }
 }
 elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
-    $curRole = if ($ExistingMeta -and $ExistingMeta.role) { $ExistingMeta.role } else { "Unknown" }
+    $curRole = if ($ExistingMeta -and $ExistingMeta.role) { $ExistingMeta.role } else { Get-InstalledRoleFallback }
     Write-Host "`nExisting installation detected:" -ForegroundColor Cyan
     Write-Host "  Version : v$($CurrentManifest.version) (git $($CurrentManifest.git_commit))"
     Write-Host "  Role    : $curRole"
@@ -614,16 +674,7 @@ try {
             }
         }
 
-        $metaObj = [ordered]@{
-            role         = $Role
-            repo         = $Repo
-            version      = $ResolvedVersion
-            install_root = $InstallRoot
-            data_root    = $DataRoot
-            archive_root = $ArchiveRoot
-            installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        }
-        [System.IO.File]::WriteAllText($MetaFile, ($metaObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+        Write-InstallMeta -Version $ResolvedVersion
 
         Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
         exit 0
@@ -719,6 +770,10 @@ try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot -NoStart
     if ($LASTEXITCODE -ne 0) { throw "Release extraction/install failed (exit $LASTEXITCODE)." }
 
+    # Save installation metadata for future 1-click updates (before provisioning, so a failed
+    # optional provisioning step can never leave the role unknown on the next run)
+    Write-InstallMeta -Version $ResolvedVersion
+
     # Step 5: Provision config, networking, service, and shortcuts
     Write-Host "`nStep 5: Provisioning $Role station & creating shortcuts..." -ForegroundColor Cyan
     $ProvScript = if ($Role -eq "Cart") {
@@ -728,19 +783,22 @@ try {
         Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
     }
     $global:LASTEXITCODE = 0
-    & $ProvScript @ProvisionArgs
-
-    # Save installation metadata for future 1-click updates
-    $metaObj = [ordered]@{
-        role         = $Role
-        repo         = $Repo
-        version      = $ResolvedVersion
-        install_root = $InstallRoot
-        data_root    = $DataRoot
-        archive_root = $ArchiveRoot
-        installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $provisionWarning = $null
+    try {
+        & $ProvScript @ProvisionArgs
+        if ($LASTEXITCODE -ne 0) {
+            $provisionWarning = "Provisioning reported $LASTEXITCODE skipped/failed step(s)."
+        }
     }
-    [System.IO.File]::WriteAllText($MetaFile, ($metaObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+    catch {
+        # Provisioning failures (Windows Update unavailable, missing capabilities, NIC errors)
+        # must not stop the service start + health check below: those report what actually works.
+        $provisionWarning = $_.Exception.Message
+    }
+    if ($provisionWarning) {
+        Write-Warning "Provisioning did not fully complete: $provisionWarning"
+        Write-Host "  Continuing to service start & health check. Re-run this wizard with -ForceConfig to retry." -ForegroundColor DarkGray
+    }
 
     # Step 6: Start service & run health check
     Write-Host "`nStep 6: Starting $ServiceName and running health check..." -ForegroundColor Cyan
@@ -767,6 +825,10 @@ try {
     Write-Host "  Service     : $ServiceName"
     if ($CreateDesktop) {
         Write-Host "  Shortcuts   : Created on Desktop & Start Menu (Team 118 MARS)"
+    }
+    if ($provisionWarning) {
+        Write-Warning "Provisioning was incomplete: $provisionWarning"
+        Write-Warning "Re-run this wizard and choose [2] Reconfigure to retry the skipped steps."
     }
     if ($verifyExit -ne 0) {
         Write-Warning "One or more core health checks failed. Check logs in $DataRoot\logs."

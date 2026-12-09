@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Python%203.12-0a0a0a)
 
-**Status:** Actively maintained (`v1.1.0`). **License:** No open-source license file is currently included in this repository (all rights reserved unless a license is added).
+**Status:** Actively maintained (`v1.1.2`). **License:** No open-source license file is currently included in this repository (all rights reserved unless a license is added).
 
 ## Why MARS?
 
@@ -25,16 +25,20 @@ Target Pit and Cart PCs need **no Python, Conda, Node.js, or Git**—only PowerS
 Open **PowerShell as Administrator** and run:
 
 ```powershell
-$p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
+$p = "$env:TEMP\mars-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; if (Test-Path $p) { & $p }
 ```
 
 For a 100% offline USB install using a downloaded release zip:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.1.0.zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.1.2.zip
 ```
 
 The interactive wizard verifies the SHA-256 checksum and Ed25519 signature, prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
+
+> **NIC safety:** the pit/robot LAN address is static with **no gateway**, so it must be assigned to a *dedicated* second NIC. The wizard flags any adapter that carries the default route (`INTERNET` in the list) and asks before reconfiguring it. The previous IP config is saved to `C:\ProgramData\Team118\network-backup.json` and restored by `uninstall.ps1`. To undo by hand: `netsh interface ipv4 set address name="<adapter>" source=dhcp`.
+
+Optional provisioning steps (OpenSSH Server, power tuning, firewall rules, NIC changes) are best-effort: if one fails (for example `Add-WindowsCapability` cannot reach Windows Update on an offline pit PC), the installer warns, still registers the service and shortcuts, and the summary tells you to re-run the wizard with **[2] Reconfigure** to retry.
 
 ## Try Locally (Zero-Hardware Sandbox)
 

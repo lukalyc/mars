@@ -295,7 +295,7 @@ jobs:
 
           Run in PowerShell:
           ```powershell
-          $p="$env:TEMP\mars-install.ps1"; irm "https://raw.githubusercontent.com/__REPO__/main/install.ps1" -OutFile $p; & $p -Version __TAG__
+          $p = "$env:TEMP\mars-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue; irm "https://raw.githubusercontent.com/__REPO__/main/install.ps1" -OutFile $p; if (Test-Path $p) { & $p -Version __TAG__ }
           ```
 
           Already installed? Open **Start Menu -> Team 118 MARS -> Update to Latest Release** (or update directly from the Pit/Cart UI).

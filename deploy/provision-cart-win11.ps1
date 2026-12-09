@@ -37,13 +37,61 @@ function Test-IsAdmin {
 $IsAdmin = Test-IsAdmin
 
 function Invoke-Step {
-    param([string]$Label, [scriptblock]$Action)
+    param([string]$Label, [scriptblock]$Action, [switch]$Optional)
     if ($DryRun) {
         Write-Host "[DRY-RUN] $Label" -ForegroundColor Yellow
         return
     }
     Write-Host "[APPLY] $Label" -ForegroundColor Cyan
-    & $Action
+    if (-not $Optional) {
+        & $Action
+        return
+    }
+    # Optional steps (network, SSH, power, firewall) depend on Windows features, Windows
+    # Update reachability, or admin rights. A failure here must never abort provisioning:
+    # the service registration and shortcuts that follow are what make the install usable.
+    try {
+        & $Action
+    }
+    catch {
+        $msg = $_.Exception.Message
+        Write-Warning "[WARN] $Label failed: $msg"
+        Write-Host "       Continuing with the remaining steps. Re-run this wizard with -ForceConfig to retry." -ForegroundColor DarkGray
+        $script:OptionalFailures += "$Label ($msg)"
+    }
+}
+
+$script:OptionalFailures = @()
+
+function Write-NetworkBackup {
+    param([string]$AdapterName, [string]$StaticIp)
+    $backupPath = Join-Path $DataRoot "network-backup.json"
+    if (Test-Path $backupPath) { return }
+    $addresses = @(Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
+        ForEach-Object { [ordered]@{ ip = $_.IPAddress; prefix_length = [int]$_.PrefixLength } })
+    $gateways = @(Get-NetRoute -InterfaceAlias $AdapterName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.NextHop })
+    $dnsServers = @(Get-DnsClientServerAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.ServerAddresses })
+    $dhcp = (Get-NetIPInterface -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue).Dhcp
+    $payload = [ordered]@{
+        adapter           = $AdapterName
+        dhcp              = [string]$dhcp
+        addresses         = $addresses
+        gateways          = $gateways
+        dns_servers       = $dnsServers
+        configured_static = $StaticIp
+        saved_at          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    try {
+        $json = $payload | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText($backupPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "       Previous IP config saved to $backupPath (restored by uninstall.ps1)." -ForegroundColor DarkGray
+    }
+    catch {
+        Write-Warning "Could not save previous IP config to $backupPath : $($_.Exception.Message)"
+    }
 }
 
 function Find-ChromiumBrowser {
@@ -185,37 +233,10 @@ else {
     Write-Host "[KEEP] Preserving existing $ConfigPath (pass -ForceConfig to overwrite)" -ForegroundColor DarkGray
 }
 
-# 2. NIC Configuration (Isolated Robot LAN with NO gateway + optional Pit DHCP)
-if ($RobotNicName) {
-    if ($IsAdmin) {
-        Invoke-Step "Configure Robot NIC '$RobotNicName' static $RobotIp/24 (no gateway)" {
-            & netsh interface ipv4 set address name="$RobotNicName" source=static address=$RobotIp mask=255.255.255.0 gateway=none | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Get-NetIPAddress -InterfaceAlias $RobotNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                Set-NetIPInterface -InterfaceAlias $RobotNicName -Dhcp Disabled | Out-Null
-                New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 | Out-Null
-            }
-            Set-NetConnectionProfile -InterfaceAlias $RobotNicName -NetworkCategory Private -ErrorAction SilentlyContinue
-        }
-    }
-    else {
-        Write-Warning "Skipping NIC configuration for '$RobotNicName' (requires Administrator privileges)."
-    }
-}
-
-if ($PitNicName -and $IsAdmin) {
-    Invoke-Step "Configure Pit NIC '$PitNicName' as DHCP (Private profile)" {
-        Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-        Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Enabled | Out-Null
-        Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
-    }
-}
-
-# 3. FRC Radio Compliance
+# 2. FRC Radio Compliance
 if ($IsAdmin) {
     if (-not $SkipWirelessDisable) {
-        Invoke-Step "Disable Wi-Fi and Bluetooth adapters & verify IPEnableRouter=0" {
+        Invoke-Step -Optional "Disable Wi-Fi and Bluetooth adapters & verify IPEnableRouter=0" {
             $wireless = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
                 $_.Name -match "Wi-Fi|Wireless|Bluetooth" -or $_.InterfaceDescription -match "Wi-Fi|Wireless|Bluetooth|802\.11"
             }
@@ -228,15 +249,15 @@ if ($IsAdmin) {
         }
     }
     else {
-        Invoke-Step "Verify IPEnableRouter=0 (leaving Wi-Fi/BT enabled per -SkipWirelessDisable)" {
+        Invoke-Step -Optional "Verify IPEnableRouter=0 (leaving Wi-Fi/BT enabled per -SkipWirelessDisable)" {
             Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "IPEnableRouter" -Value 0
         }
     }
 }
 
-# 4. Windows Firewall Rules
+# 3. Windows Firewall Rules
 if (-not $SkipFirewall -and $IsAdmin) {
-    Invoke-Step "Ensure Firewall rules for Cart Hub HTTP ($HttpPort) and mDNS (UDP 5353)" {
+    Invoke-Step -Optional "Ensure Firewall rules for Cart Hub HTTP ($HttpPort) and mDNS (UDP 5353)" {
         if (-not (Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -ErrorAction SilentlyContinue)) {
             New-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -Direction Inbound -Protocol TCP -LocalPort $HttpPort -Action Allow -Profile Private,Domain | Out-Null
         }
@@ -246,9 +267,9 @@ if (-not $SkipFirewall -and $IsAdmin) {
     }
 }
 
-# 5. Power & USB Selective Suspend Hardening
+# 4. Power & USB Selective Suspend Hardening
 if (-not $SkipPower -and $IsAdmin) {
-    Invoke-Step "Disable sleep, hibernate, screen timeout, and USB selective suspend" {
+    Invoke-Step -Optional "Disable sleep, hibernate, screen timeout, and USB selective suspend" {
         & powercfg /change standby-timeout-ac 0
         & powercfg /change standby-timeout-dc 0
         & powercfg /change monitor-timeout-ac 0
@@ -260,9 +281,11 @@ if (-not $SkipPower -and $IsAdmin) {
     }
 }
 
-# 6. Built-in Windows OpenSSH Server
+# 5. Built-in Windows OpenSSH Server
 if (-not $SkipSsh -and $IsAdmin) {
-    Invoke-Step "Enable Windows OpenSSH Server (sshd)" {
+    # Add-WindowsCapability pulls the OpenSSH Feature-on-Demand from Windows Update, so this
+    # legitimately fails on an offline cart PC (0x80240438). It must not abort provisioning.
+    Invoke-Step -Optional "Enable Windows OpenSSH Server (sshd)" {
         $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" -ErrorAction SilentlyContinue
         if ($null -ne $cap -and $cap.State -ne "Installed") {
             Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" | Out-Null
@@ -290,7 +313,7 @@ if (-not $SkipSsh -and $IsAdmin) {
     }
 }
 
-# 7. Kiosk Browser Launcher
+# 6. Kiosk Browser Launcher
 $KioskLauncher = Join-Path $InstallRoot "launch-kiosk.ps1"
 $CartUrl = "http://127.0.0.1:$HttpPort"
 $KioskScriptBody = @"
@@ -334,7 +357,7 @@ foreach ($tool in @("ffmpeg", "adb")) {
     }
 }
 
-# 8. Service Registration
+# 7. Service Registration
 $CurrentBin = Join-Path $CurrentDir "bin"
 $WinSwExe = Join-Path $CurrentBin "winsw.exe"
 $WinSwXmlSrc = Join-Path (Join-Path $CurrentDir "deploy") "winsw\Team118-CartHub.xml"
@@ -370,7 +393,7 @@ if (-not $SkipServiceRegistration) {
     }
 }
 
-# 9. Desktop & Start Menu Shortcuts
+# 8. Desktop & Start Menu Shortcuts
 $DeployDir = Join-Path $CurrentDir "deploy"
 if ($CreateDesktopShortcuts) {
     Invoke-Step "Create Desktop shortcuts (Cart Hub UI & Kiosk Launcher)" {
@@ -409,6 +432,49 @@ if ($CreateStartMenuShortcuts) {
             New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 MARS" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 MARS services and shortcuts"
         }
     }
+}
+
+# 9. NIC Configuration (Isolated Robot LAN with NO gateway + optional Pit DHCP).
+# Runs LAST on purpose: assigning a static 10.x address with no gateway removes internet access
+# from that adapter, which would otherwise break the Windows Update / winget steps above.
+if ($RobotNicName) {
+    if ($IsAdmin) {
+        Invoke-Step -Optional "Configure Robot NIC '$RobotNicName' static $RobotIp/24 (no gateway)" {
+            $hadDefaultRoute = @(Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue).Count -gt 0
+            Write-NetworkBackup -AdapterName $RobotNicName -StaticIp $RobotIp
+            & netsh interface ipv4 set address name="$RobotNicName" source=static address=$RobotIp mask=255.255.255.0 gateway=none | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Get-NetIPAddress -InterfaceAlias $RobotNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                Get-NetRoute -InterfaceAlias $RobotNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+                Set-NetIPInterface -InterfaceAlias $RobotNicName -Dhcp Disabled | Out-Null
+                New-NetIPAddress -InterfaceAlias $RobotNicName -IPAddress $RobotIp -PrefixLength 24 | Out-Null
+            }
+            Set-NetConnectionProfile -InterfaceAlias $RobotNicName -NetworkCategory Private -ErrorAction SilentlyContinue
+            if ($hadDefaultRoute) {
+                Write-Warning "'$RobotNicName' was this PC's internet adapter; it is now isolated on the robot LAN."
+                Write-Host "       Undo: netsh interface ipv4 set address name=`"$RobotNicName`" source=dhcp" -ForegroundColor Yellow
+                Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
+            }
+        }
+    }
+    else {
+        Write-Warning "Skipping NIC configuration for '$RobotNicName' (requires Administrator privileges)."
+    }
+}
+
+if ($PitNicName -and $IsAdmin) {
+    Invoke-Step -Optional "Configure Pit NIC '$PitNicName' as DHCP (Private profile)" {
+        Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+        Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Enabled | Out-Null
+        Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
+    }
+}
+
+if ($script:OptionalFailures.Count -gt 0) {
+    Write-Host "`nCart Hub provisioning finished with $($script:OptionalFailures.Count) optional step(s) skipped:" -ForegroundColor Yellow
+    foreach ($f in $script:OptionalFailures) { Write-Host "  - $f" -ForegroundColor Yellow }
+    Write-Host "The Cart Hub service and shortcuts were still installed. Fix the items above and re-run the wizard." -ForegroundColor DarkGray
+    exit 1
 }
 
 Write-Host "`nCart Hub provisioning finished." -ForegroundColor Green

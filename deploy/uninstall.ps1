@@ -93,7 +93,63 @@ foreach ($menuName in @("Team 118 MARS", "Team 118 Pit AdvantageScope")) {
     }
 }
 
-# 5. Remove InstallRoot (handle junction safely first)
+# 5. Restore the adapter IP config that provisioning replaced (only if it still holds our IP)
+$NetworkBackupPath = Join-Path $DataRoot "network-backup.json"
+if (Test-Path $NetworkBackupPath) {
+    try {
+        $nb = Get-Content -Path $NetworkBackupPath -Raw | ConvertFrom-Json
+        $adapter = [string]$nb.adapter
+        $staticIp = [string]$nb.configured_static
+        if ($adapter -and $staticIp) {
+            $currentIps = @(Get-NetIPAddress -InterfaceAlias $adapter -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+            if ($currentIps -contains $staticIp) {
+                Write-Host "Restoring previous IP configuration on '$adapter'..." -ForegroundColor Cyan
+                $dns = @($nb.dns_servers) | Where-Object { $_ }
+                if ([string]$nb.dhcp -eq "Enabled") {
+                    Set-NetIPInterface -InterfaceAlias $adapter -AddressFamily IPv4 -Dhcp Enabled -ErrorAction SilentlyContinue
+                    Get-NetIPAddress -InterfaceAlias $adapter -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                        Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
+                        Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                    if ($dns.Count -eq 0) {
+                        Set-DnsClientServerAddress -InterfaceAlias $adapter -ResetServerAddresses -ErrorAction SilentlyContinue
+                    }
+                    Write-Host "  '$adapter' is back on DHCP." -ForegroundColor Green
+                }
+                else {
+                    $firstAddr = @($nb.addresses)[0]
+                    if ($null -ne $firstAddr -and $firstAddr.ip) {
+                        $prefix = if ($firstAddr.prefix_length) { [int]$firstAddr.prefix_length } else { 24 }
+                        $gw = @($nb.gateways) | Select-Object -First 1
+                        Get-NetIPAddress -InterfaceAlias $adapter -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                            Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
+                            Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                        $newIpArgs = @{
+                            InterfaceAlias = $adapter
+                            IPAddress      = [string]$firstAddr.ip
+                            PrefixLength   = $prefix
+                            ErrorAction    = "SilentlyContinue"
+                        }
+                        if ($gw) { $newIpArgs["DefaultGateway"] = [string]$gw }
+                        New-NetIPAddress @newIpArgs | Out-Null
+                        if ($dns.Count -gt 0) {
+                            Set-DnsClientServerAddress -InterfaceAlias $adapter -ServerAddresses $dns -ErrorAction SilentlyContinue
+                        }
+                        Write-Host "  '$adapter' restored to static $($firstAddr.ip)/$prefix." -ForegroundColor Green
+                    }
+                }
+            }
+            else {
+                Write-Host "Leaving '$adapter' IP settings alone (it no longer has $staticIp)." -ForegroundColor DarkGray
+            }
+        }
+    }
+    catch {
+        Write-Warning "Could not restore the previous IP configuration: $($_.Exception.Message)"
+        Write-Host "  Restore manually: netsh interface ipv4 set address name=`"<adapter>`" source=dhcp" -ForegroundColor Yellow
+    }
+}
+
+# 6. Remove InstallRoot (handle junction safely first)
 if (Test-Path $InstallRoot) {
     $currentLink = Join-Path $InstallRoot "current"
     if (Test-Path $currentLink) {
@@ -109,6 +165,17 @@ if (Test-Path $InstallRoot) {
 if ($PurgeData -and (Test-Path $DataRoot)) {
     Write-Host "Purging config & ledger data at $DataRoot..." -ForegroundColor Yellow
     Remove-Item -Path $DataRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+else {
+    # install-meta.json / network-backup.json describe an installation that no longer exists;
+    # leaving them behind makes the next run report a stale "existing installation" role.
+    foreach ($staleName in @("install-meta.json", "network-backup.json")) {
+        $stalePath = Join-Path $DataRoot $staleName
+        if (Test-Path $stalePath) {
+            Remove-Item -Path $stalePath -Force -ErrorAction SilentlyContinue
+            Write-Host "Removed stale install state $staleName." -ForegroundColor DarkGray
+        }
+    }
 }
 
 Write-Host "`nUninstall complete." -ForegroundColor Green

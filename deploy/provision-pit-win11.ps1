@@ -42,13 +42,61 @@ function Test-IsAdmin {
 $IsAdmin = Test-IsAdmin
 
 function Invoke-Step {
-    param([string]$Label, [scriptblock]$Action)
+    param([string]$Label, [scriptblock]$Action, [switch]$Optional)
     if ($DryRun) {
         Write-Host "[DRY-RUN] $Label" -ForegroundColor Yellow
         return
     }
     Write-Host "[APPLY] $Label" -ForegroundColor Cyan
-    & $Action
+    if (-not $Optional) {
+        & $Action
+        return
+    }
+    # Optional steps (network, SSH, power, firewall) depend on Windows features, Windows
+    # Update reachability, or admin rights. A failure here must never abort provisioning:
+    # the service registration and shortcuts that follow are what make the install usable.
+    try {
+        & $Action
+    }
+    catch {
+        $msg = $_.Exception.Message
+        Write-Warning "[WARN] $Label failed: $msg"
+        Write-Host "       Continuing with the remaining steps. Re-run this wizard with -ForceConfig to retry." -ForegroundColor DarkGray
+        $script:OptionalFailures += "$Label ($msg)"
+    }
+}
+
+$script:OptionalFailures = @()
+
+function Write-NetworkBackup {
+    param([string]$AdapterName, [string]$StaticIp)
+    $backupPath = Join-Path $DataRoot "network-backup.json"
+    if (Test-Path $backupPath) { return }
+    $addresses = @(Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
+        ForEach-Object { [ordered]@{ ip = $_.IPAddress; prefix_length = [int]$_.PrefixLength } })
+    $gateways = @(Get-NetRoute -InterfaceAlias $AdapterName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.NextHop })
+    $dnsServers = @(Get-DnsClientServerAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.ServerAddresses })
+    $dhcp = (Get-NetIPInterface -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue).Dhcp
+    $payload = [ordered]@{
+        adapter          = $AdapterName
+        dhcp             = [string]$dhcp
+        addresses        = $addresses
+        gateways         = $gateways
+        dns_servers      = $dnsServers
+        configured_static = $StaticIp
+        saved_at         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    try {
+        $json = $payload | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText($backupPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "       Previous IP config saved to $backupPath (restored by uninstall.ps1)." -ForegroundColor DarkGray
+    }
+    catch {
+        Write-Warning "Could not save previous IP config to $backupPath : $($_.Exception.Message)"
+    }
 }
 
 function Find-ChromiumBrowser {
@@ -193,28 +241,9 @@ else {
     Write-Host "[KEEP] Preserving existing $ConfigPath (pass -ForceConfig to overwrite)" -ForegroundColor DarkGray
 }
 
-# Optional Pit NIC static IP configuration (Admin only)
-if ($PitNicName) {
-    if ($IsAdmin) {
-        Invoke-Step "Configure Pit Ethernet '$PitNicName' to static $PitIp/24 (no gateway)" {
-            & netsh interface ipv4 set address name="$PitNicName" source=static address=$PitIp mask=255.255.255.0 gateway=none | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-                Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Disabled | Out-Null
-                New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 | Out-Null
-            }
-            Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
-        }
-    }
-    else {
-        Write-Warning "Skipping NIC configuration for '$PitNicName' (requires Administrator privileges)."
-    }
-}
-
 if (-not $SkipPower) {
     if ($IsAdmin) {
-        Invoke-Step "Disable sleep and USB selective suspend on Pit PC" {
+        Invoke-Step -Optional "Disable sleep and USB selective suspend on Pit PC" {
             & powercfg /change standby-timeout-ac 0
             & powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
             & powercfg /SETACTIVE SCHEME_CURRENT
@@ -227,7 +256,7 @@ if (-not $SkipPower) {
 
 if (-not $SkipFirewall) {
     if ($IsAdmin) {
-        Invoke-Step "Ensure Firewall rule for mDNS discovery (UDP 5353)" {
+        Invoke-Step -Optional "Ensure Firewall rule for mDNS discovery (UDP 5353)" {
             if (-not (Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue)) {
                 New-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private,Domain | Out-Null
             }
@@ -239,7 +268,9 @@ if (-not $SkipFirewall) {
 }
 
 if (-not $SkipSsh -and $IsAdmin) {
-    Invoke-Step "Enable Windows OpenSSH Server (sshd)" {
+    # Add-WindowsCapability pulls the OpenSSH Feature-on-Demand from Windows Update, so this
+    # legitimately fails on an offline pit PC (0x80240438). It must not abort provisioning.
+    Invoke-Step -Optional "Enable Windows OpenSSH Server (sshd)" {
         $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" -ErrorAction SilentlyContinue
         if ($null -ne $cap -and $cap.State -ne "Installed") {
             Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" | Out-Null
@@ -355,6 +386,41 @@ if ($CreateStartMenuShortcuts) {
             New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 MARS" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 MARS services and shortcuts"
         }
     }
+}
+
+# Optional Pit NIC static IP configuration (Admin only).
+# Runs LAST on purpose: assigning a static 10.1.18.x address with no gateway removes internet
+# access from that adapter, which would otherwise break the Windows Update / winget steps above.
+if ($PitNicName) {
+    if ($IsAdmin) {
+        Invoke-Step -Optional "Configure Pit Ethernet '$PitNicName' to static $PitIp/24 (no gateway)" {
+            $hadDefaultRoute = @(Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue).Count -gt 0
+            Write-NetworkBackup -AdapterName $PitNicName -StaticIp $PitIp
+            & netsh interface ipv4 set address name="$PitNicName" source=static address=$PitIp mask=255.255.255.0 gateway=none | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Get-NetIPAddress -InterfaceAlias $PitNicName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                Get-NetRoute -InterfaceAlias $PitNicName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+                Set-NetIPInterface -InterfaceAlias $PitNicName -Dhcp Disabled | Out-Null
+                New-NetIPAddress -InterfaceAlias $PitNicName -IPAddress $PitIp -PrefixLength 24 | Out-Null
+            }
+            Set-NetConnectionProfile -InterfaceAlias $PitNicName -NetworkCategory Private -ErrorAction SilentlyContinue
+            if ($hadDefaultRoute) {
+                Write-Warning "'$PitNicName' was this PC's internet adapter; it is now isolated on the pit LAN."
+                Write-Host "       Undo: netsh interface ipv4 set address name=`"$PitNicName`" source=dhcp" -ForegroundColor Yellow
+                Write-Host "       Or run: .\uninstall.ps1 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -ForegroundColor Yellow
+            }
+        }
+    }
+    else {
+        Write-Warning "Skipping NIC configuration for '$PitNicName' (requires Administrator privileges)."
+    }
+}
+
+if ($script:OptionalFailures.Count -gt 0) {
+    Write-Host "`nPit Station provisioning finished with $($script:OptionalFailures.Count) optional step(s) skipped:" -ForegroundColor Yellow
+    foreach ($f in $script:OptionalFailures) { Write-Host "  - $f" -ForegroundColor Yellow }
+    Write-Host "The Pit Agent service and shortcuts were still installed. Fix the items above and re-run the wizard." -ForegroundColor DarkGray
+    exit 1
 }
 
 Write-Host "`nPit Station provisioning finished." -ForegroundColor Green
