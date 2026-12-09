@@ -16,6 +16,9 @@ from .sync_engine import PitSyncEngine
 
 logger = logging.getLogger(__name__)
 SERVICE_TYPE = "_frc-carthub._tcp.local."
+# Default Cart Hub HTTP port (cart_hub.config.http_port default); the Pit has no way to
+# learn a custom port from an mDNS-less network, so this is the documented convention.
+CART_HUB_DEFAULT_PORT = 8080
 
 
 class CartDiscoveryWatcher:
@@ -88,6 +91,13 @@ class CartDiscoveryWatcher:
         candidates = list(self._discovered_urls)
         if self.config.cart_hub_url:
             candidates.append(self.config.cart_hub_url.rstrip("/"))
+        # Last-resort conventional address. mDNS is multicast, and plenty of venue/lab
+        # switches filter it; falling back to the cart's documented 10.TE.AM.250 keeps the
+        # pair working on those networks without any manual configuration.
+        team = self.config.team_number
+        conventional = f"http://10.{team // 100}.{team % 100}.250:{CART_HUB_DEFAULT_PORT}"
+        if conventional not in candidates and self.sync_engine.is_cart_url_allowed(conventional):
+            candidates.append(conventional)
         total_pulled = 0
         any_reachable = False
         for url in candidates:

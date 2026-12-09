@@ -234,6 +234,24 @@ class CartHubController:
             ]
         if self.config.enable_mdns:
             await self.mdns.start()
+            # Registration can fail transiently (startup race for port 5353, an adapter added
+            # after boot, ...). Without a retry the cart silently stays invisible to the Pit
+            # for the whole session, so keep trying until it sticks.
+            if not self.mdns.registered:
+                self._tasks.append(asyncio.create_task(self._mdns_watchdog(), name="mdns_watchdog"))
+
+    async def _mdns_watchdog(self) -> None:
+        """Retry mDNS registration until it succeeds (checked every 60s)."""
+        while not self.mdns.registered:
+            await asyncio.sleep(60)
+            if self.mdns.registered:
+                return
+            logger.info("Retrying mDNS registration (previous error: %s)", self.mdns.last_error or "none")
+            try:
+                await self.mdns.stop()
+            except Exception:
+                pass
+            await self.mdns.start()
 
     async def stop_background_workers(self) -> None:
         self.robot_worker.stop()
@@ -330,12 +348,16 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        # mdns info is included so "the Pit cannot see the cart" can be diagnosed from
+        # another machine over HTTP, without logging into the cart.
         return {
             "status": "ok",
             "team_number": ctrl.config.team_number,
             "version": ctrl.state.app_version,
             "pairing_required": bool(ctrl.config.pairing_token.strip()),
             "pairing_proof": compute_cart_identity_proof(ctrl.config.pairing_token),
+            "mdns_enabled": bool(ctrl.config.enable_mdns),
+            "mdns": ctrl.mdns.status(),
         }
 
     @app.get("/api/version")

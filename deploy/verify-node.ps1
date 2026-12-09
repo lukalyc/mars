@@ -196,6 +196,27 @@ else {
     elseif (-not $rcloneEnabled) {
         Add-Check -Name "Google Shared Drive (rclone)" -Passed $true -Detail "disabled in pit-config.yaml" -Critical $false
     }
+
+    # Pit -> Cart reachability. The Pit initiates every sync, so this is THE link that has to
+    # work. mDNS is multicast and frequently filtered by venue/lab switches; a configured
+    # cart_hub_url always works, so report the URL that was actually probed.
+    $cartTeam = 118
+    if ($cfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $cartTeam = [int]$Matches[1] }
+    $cartUrlSetting = ""
+    if ($cfgText -match '(?m)^\s*cart_hub_url\s*:\s*"?([^"\r\n#]+)"?') { $cartUrlSetting = $Matches[1].Trim() }
+    if (-not $cartUrlSetting -or $cartUrlSetting -eq "null") {
+        $cartUrlSetting = "http://10.$([math]::Floor($cartTeam / 100)).$($cartTeam % 100).250:8080"
+    }
+    $cartUrlSetting = $cartUrlSetting.TrimEnd("/")
+    try {
+        $cartHealth = Invoke-RestMethod -Uri "$cartUrlSetting/api/health" -TimeoutSec 5
+        Add-Check -Name "Cart Hub reachable" -Passed $true -Critical $false `
+            -Detail "$cartUrlSetting -> v$($cartHealth.version)"
+    }
+    catch {
+        Add-Check -Name "Cart Hub reachable" -Passed $false -Critical $false `
+            -Detail "$cartUrlSetting unreachable. If mDNS is filtered by the switch, set cart_hub_url: http://<cart-ip>:8080 in pit-config.yaml (cart ipconfig /all shows it)."
+    }
 }
 
 if ($Json) {
