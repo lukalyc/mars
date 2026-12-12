@@ -6,7 +6,6 @@ import {
   PitFeedbackOverlay,
   type PitCartVisualState,
   type PitDriveVisualState,
-  type PitFfmpegVisualState,
   type PitOverlayKind,
   type PitShuttleVisualState,
   type PitUpdateVisualState,
@@ -29,19 +28,6 @@ function mapShuttleState(status: PitLiveStatus | null): PitShuttleVisualState {
   if (status.shuttle_safe_to_remove) return "safe_to_remove";
   if (status.shuttle_connected) return "safe_to_remove";
   return "disabled";
-}
-
-function mapFfmpegState(
-  status: PitLiveStatus | null,
-  tab: PitViewTab,
-  isDemo: boolean
-): PitFfmpegVisualState {
-  if (!status) return "disabled";
-  if (status.ffmpeg_enabled === false) return "disabled";
-  if (!status.ffmpeg_available) return "missing";
-  if (isDemo && tab === "matches") return "ready";
-  if (status.ffmpeg_active_file || status.ffmpeg_pending_count > 0) return "transcoding";
-  return "ready";
 }
 
 function mapDriveState(status: PitLiveStatus | null): PitDriveVisualState {
@@ -403,7 +389,6 @@ export function App() {
 
   const cartState = mapCartState(status);
   const shuttleState = mapShuttleState(status);
-  const ffmpegState = mapFfmpegState(status, tab, isDemo);
   const driveState = mapDriveState(status);
   const updateUi = mapUpdateState(status, updates);
   const totalCount = Math.max(status?.matches_total ?? 0, matches.length);
@@ -423,8 +408,6 @@ export function App() {
         matchCount={totalCount}
         cartState={cartState}
         shuttleState={shuttleState}
-        ffmpegState={ffmpegState}
-        ffmpegQueuedCount={status?.ffmpeg_pending_count ?? 1}
         driveState={driveState}
         drivePendingCount={status?.upload_pending_count ?? 1}
         updateState={updateUi.state}
@@ -439,10 +422,6 @@ export function App() {
             curr === "shuttle_safe" ? null : "shuttle_safe"
           )
         }
-        onFfmpegClick={() => {
-          setActiveOverlay(null);
-          setTab("pipeline");
-        }}
         onDriveClick={() => {
           const target: PitOverlayKind =
             driveState === "attention" ? "drive_fault" : "drive_uploading";
@@ -466,10 +445,9 @@ export function App() {
             <PitFeedbackOverlay
               kind={activeOverlay}
               matchCount={totalCount}
-              activeFile={status?.upload_active_file ?? "P15_field.mp4"}
-              pendingCount={status?.upload_pending_count ?? 1}
+              activeFile={status?.upload_active_file ?? ""}
+              pendingCount={status?.upload_pending_count ?? 0}
               failedCount={status?.upload_failed_count ?? 0}
-              progressPct={72}
               updates={updates}
               checkingUpdates={checkingUpdates}
               onCheckUpdates={checkUpdatesNow}

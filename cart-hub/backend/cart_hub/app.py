@@ -125,6 +125,10 @@ class DownloadPathsRequest(BaseModel):
     remote_paths: list[str]
 
 
+class TranscodeRequest(BaseModel):
+    relative_path: str
+
+
 class DownloadClipsRequest(BaseModel):
     clip_ids: list[str]
 
@@ -663,6 +667,43 @@ def create_app(
             headers={"Accept-Ranges": "bytes"},
         )
 
+    @app.post("/api/bundles/{bundle_id}/transcode", dependencies=kiosk_only, status_code=202)
+    async def transcode_bundle_file(bundle_id: str, body: TranscodeRequest) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
+        entry = next((f for f in found[1].files if f.relative_path == body.relative_path), None)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="File not found")
+
+        # The worker owns the conversion policy; this route only maps its verdict onto HTTP.
+        outcome = ctrl.transcode_worker.classify_entry(bundle_id, entry)
+        if outcome == "not_convertible":
+            raise HTTPException(status_code=400, detail="Only Limelight .avi clips can be converted")
+        if outcome == "ffmpeg_unavailable":
+            raise HTTPException(status_code=503, detail="FFmpeg is not installed on the Cart.")
+        if outcome == "already_converted":
+            return {
+                "queued": False,
+                "already_converted": True,
+                "bundle_id": bundle_id,
+                "relative_path": body.relative_path,
+            }
+        if outcome == "already_queued":
+            return {
+                "queued": False,
+                "already_queued": True,
+                "bundle_id": bundle_id,
+                "relative_path": body.relative_path,
+            }
+
+        if not await ctrl.transcode_worker.enqueue_bundle_entry(bundle_id, entry):
+            raise HTTPException(
+                status_code=409,
+                detail="Could not queue the conversion. Retry from the archive.",
+            )
+        return {"queued": True, "bundle_id": bundle_id, "relative_path": body.relative_path}
+
     @app.post("/api/session/match", dependencies=kiosk_only)
     async def set_active_match(body: SetMatchRequest) -> dict[str, Any]:
         parsed = parse_manual_match_label(body.match_label)
@@ -720,8 +761,12 @@ def create_app(
     async def list_robot_logs() -> list[dict[str, Any]]:
         try:
             logs = await ctrl.robot_worker.list_remote_logs()
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"roboRIO unavailable: {exc}") from exc
+        except Exception:
+            logger.warning("Failed to list roboRIO logs", exc_info=True)
+            raise HTTPException(
+                status_code=503,
+                detail="No roboRIO found. Connect the robot over Ethernet and retry.",
+            ) from None
         return [
             {
                 "filename": item.filename,
@@ -740,7 +785,14 @@ def create_app(
 
     @app.post("/api/robot/download", dependencies=kiosk_only)
     async def download_robot_logs(body: DownloadPathsRequest) -> dict[str, int]:
-        count = await ctrl.robot_worker.sync_once(force_manual_paths=body.remote_paths)
+        try:
+            count = await ctrl.robot_worker.sync_once(force_manual_paths=body.remote_paths)
+        except Exception:
+            logger.warning("Failed to download roboRIO logs", exc_info=True)
+            raise HTTPException(
+                status_code=503,
+                detail="Could not copy logs from the roboRIO. Check the Cart logs.",
+            ) from None
         return {"downloaded": count}
 
     @app.get("/api/media/clips", dependencies=kiosk_only)

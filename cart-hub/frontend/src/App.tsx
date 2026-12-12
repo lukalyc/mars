@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { AlertTriangle, X } from "lucide-react";
 import { ArchiveView } from "./components/ArchiveView";
 import { BrowseLogsModal } from "./components/BrowseLogsModal";
 import { DriverStationView } from "./components/DriverStationView";
@@ -24,7 +24,7 @@ import type {
   DiagnosticsSnapshot,
   MatchManifest,
 } from "./types";
-import { formatBytes, playCompletionChime } from "./utils";
+import { formatBytes, playCompletionChime, readErrorDetail } from "./utils";
 
 function mapShuttleVisualState(status: CartLiveStatus | null): UsbVisualState {
   if (!status) return "missing";
@@ -93,8 +93,11 @@ export function App() {
   const [showMatchKeypad, setShowMatchKeypad] = useState(false);
   const [reassignBundle, setReassignBundle] = useState<MatchManifest | null>(null);
   const [showBrowseLogs, setShowBrowseLogs] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [showPickMedia, setShowPickMedia] = useState(false);
   const [selectedBundleDetail, setSelectedBundleDetail] = useState<MatchManifest | null>(null);
+  const [convertingPath, setConvertingPath] = useState<string | null>(null);
+  const [convertError, setConvertError] = useState<string | null>(null);
 
   const prevSafeRobotRef = useRef(false);
   const prevSafeMediaRef = useRef(false);
@@ -252,6 +255,44 @@ export function App() {
     setReassignBundle(null);
     setSelectedBundleDetail(null);
     await refreshBundles();
+  };
+
+  const handleConvertAvi = async (relativePath: string) => {
+    if (!selectedBundleDetail || convertingPath) return;
+    setConvertingPath(relativePath);
+    setConvertError(null);
+    try {
+      const resp = await fetch(
+        `/api/bundles/${encodeURIComponent(selectedBundleDetail.bundle_id)}/transcode`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ relative_path: relativePath }),
+        }
+      );
+      if (!resp.ok) {
+        setConvertError((await readErrorDetail(resp)) ?? "Conversion request failed.");
+        return;
+      }
+      const body = (await resp.json().catch(() => ({}))) as {
+        queued?: boolean;
+        already_converted?: boolean;
+        already_queued?: boolean;
+      };
+      if (body.queued === false) {
+        // A no-op queue result only counts as success when the MP4 already exists.
+        if (body.already_converted !== true && body.already_queued !== true) {
+          setConvertError("Could not start the conversion. Retry from the archive.");
+          return;
+        }
+      }
+      setSelectedBundleDetail(null);
+      await refreshBundles();
+    } catch {
+      setConvertError("Could not reach the cart backend.");
+    } finally {
+      setConvertingPath(null);
+    }
   };
 
   const handleEjectShuttle = async () => {
@@ -435,6 +476,30 @@ export function App() {
         </>
       )}
 
+      {/* Persistent copy failure banner (the log browser closes before the copy finishes) */}
+      {copyError && (
+        <div
+          role="alert"
+          className="hig-popover-top-right fixed top-[88px] right-6 z-40 flex w-[460px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3"
+        >
+          <div className="flex min-w-0 items-center gap-3.5">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-hig-err-text" />
+            <div className="min-w-0">
+              <div className="text-[14px] font-semibold text-hig-err-text">
+                Could not copy robot logs
+              </div>
+              <div className="text-[13px] text-hig-ink-secondary">{copyError}</div>
+            </div>
+          </div>
+          <PressableButton
+            onClick={() => setCopyError(null)}
+            className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            Dismiss
+          </PressableButton>
+        </div>
+      )}
+
       {/* Main Workspace with Interruptible Spring View Transition */}
       <main
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
@@ -449,7 +514,10 @@ export function App() {
           <LiveView
             status={status}
             onOpenMatchKeypad={() => setShowMatchKeypad(true)}
-            onOpenBrowseLogs={() => setShowBrowseLogs(true)}
+            onOpenBrowseLogs={() => {
+              setCopyError(null);
+              setShowBrowseLogs(true);
+            }}
             onOpenPickMedia={() => setShowPickMedia(true)}
           />
         )}
@@ -459,7 +527,11 @@ export function App() {
             bundles={bundles}
             selectedBundleId={selectedBundleId}
             onSelectBundle={(b) => setSelectedBundleId(b.bundle_id)}
-            onOpenBundleDetail={(b) => setSelectedBundleDetail(b)}
+            onOpenBundleDetail={(b) => {
+              setConvertError(null);
+              setConvertingPath(null);
+              setSelectedBundleDetail(b);
+            }}
             onRefresh={refreshBundles}
             onStartNewSession={handleStartNewSession}
             freeGb={status?.disk_cart_free_gb ?? 394}
@@ -512,7 +584,10 @@ export function App() {
       {showBrowseLogs && (
         <BrowseLogsModal
           onClose={() => setShowBrowseLogs(false)}
-          onDownloadComplete={refreshBundles}
+          onDownloadComplete={(error) => {
+            refreshBundles();
+            if (error) setCopyError(error);
+          }}
         />
       )}
 
@@ -534,7 +609,10 @@ export function App() {
             <div className="mb-4 flex items-center justify-between gap-3">
               <div>
                 <h3 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary hig-tabular">
-                  {selectedBundleDetail.display_name} · {selectedBundleDetail.event_code}
+                  {selectedBundleDetail.display_name} ·{" "}
+                  {selectedBundleDetail.event_code === "UNMATCHED"
+                    ? "No FMS log"
+                    : selectedBundleDetail.event_code}
                 </h3>
                 <div className="font-mono text-[13px] text-hig-ink-tertiary">
                   {selectedBundleDetail.bundle_id}
@@ -543,39 +621,84 @@ export function App() {
               <PressableButton
                 onClick={() => setSelectedBundleDetail(null)}
                 aria-label="Close bundle details"
-                className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                data-tip="Close bundle details."
+                className="hig-tip flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
               >
                 <X className="h-5 w-5" />
               </PressableButton>
             </div>
 
             <div className="flex-1 space-y-2 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
-              {selectedBundleDetail.files.map((f) => (
-                <div
-                  key={f.relative_path}
-                  className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline hig-glass px-4 py-3"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
-                      {f.relative_path}
-                    </div>
-                    <div className="text-[12px] text-hig-ink-tertiary">
-                      {f.category} · {f.source_device}
-                    </div>
+              {selectedBundleDetail.event_code === "UNMATCHED" && (
+                <div className="rounded-hig-control border border-hig-warn-border bg-hig-warn-surface px-4 py-3">
+                  <div className="text-[14px] font-semibold text-hig-warn-text">
+                    Not matched to a session
                   </div>
-                  <div className="shrink-0 font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
-                    {formatBytes(f.size_bytes)}
+                  <div className="text-[13px] text-hig-ink-secondary">
+                    This bundle came from a test/practice log or from a clip pulled before a
+                    match was selected.
                   </div>
                 </div>
-              ))}
+              )}
+              {selectedBundleDetail.files.map((f) => {
+                // Mirror the backend rule: only Limelight `.avi` clips convert, and the
+                // sibling path is the relative path with a `.mp4` suffix.
+                const convertible =
+                  f.category === "limelight_video" &&
+                  f.original_filename.toLowerCase().endsWith(".avi") &&
+                  /\.avi$/i.test(f.relative_path);
+                const mp4Path = convertible
+                  ? f.relative_path.replace(/\.avi$/i, ".mp4")
+                  : null;
+                const showConvert =
+                  mp4Path !== null &&
+                  !selectedBundleDetail.files.some((other) => other.relative_path === mp4Path);
+                return (
+                  <div
+                    key={f.relative_path}
+                    className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline hig-glass px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
+                        {f.relative_path}
+                      </div>
+                      <div className="text-[12px] text-hig-ink-tertiary">
+                        {f.category} · {f.source_device}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3">
+                      <div className="font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
+                        {formatBytes(f.size_bytes)}
+                      </div>
+                      {showConvert && (
+                        <PressableButton
+                          onClick={() => handleConvertAvi(f.relative_path)}
+                          disabled={convertingPath !== null}
+                          className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                        >
+                          {convertingPath === f.relative_path
+                            ? "Converting…"
+                            : "Convert .avi to .mp4"}
+                        </PressableButton>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
+
+            {convertError && (
+              <p className="mt-3 text-[12px] text-hig-err-text">{convertError}</p>
+            )}
 
             <div className="mt-5 flex justify-end gap-3">
               <PressableButton
                 onClick={() => setReassignBundle(selectedBundleDetail)}
                 className="flex h-[52px] items-center justify-center rounded-hig-control hig-btn-tertiary px-5 text-[15px] hig-hover-surface"
               >
-                Change match label
+                {selectedBundleDetail.event_code === "UNMATCHED"
+                  ? "Assign to match"
+                  : "Change match label"}
               </PressableButton>
               <PressableButton
                 onClick={() => setSelectedBundleDetail(null)}

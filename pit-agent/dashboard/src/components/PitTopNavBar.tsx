@@ -4,12 +4,10 @@ import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/sprin
 import {
   PitCartLinkButton,
   PitDriveSyncButton,
-  PitFfmpegButton,
   PitShuttleButton,
   PitUpdateButton,
   type PitCartVisualState,
   type PitDriveVisualState,
-  type PitFfmpegVisualState,
   type PitShuttleVisualState,
   type PitUpdateVisualState,
 } from "./PitTopBarControls";
@@ -24,8 +22,6 @@ interface PitTopNavBarProps {
   matchCount: number;
   cartState: PitCartVisualState;
   shuttleState: PitShuttleVisualState;
-  ffmpegState: PitFfmpegVisualState;
-  ffmpegQueuedCount: number;
   driveState: PitDriveVisualState;
   drivePendingCount: number;
   updateState?: PitUpdateVisualState;
@@ -33,7 +29,6 @@ interface PitTopNavBarProps {
   updateDismissed?: boolean;
   onCartClick: () => void;
   onShuttleClick: () => void;
-  onFfmpegClick: () => void;
   onDriveClick: () => void;
   onUpdateClick?: () => void;
 }
@@ -46,8 +41,6 @@ export function PitTopNavBar({
   matchCount,
   cartState,
   shuttleState,
-  ffmpegState,
-  ffmpegQueuedCount,
   driveState,
   drivePendingCount,
   updateState = "up_to_date",
@@ -55,7 +48,6 @@ export function PitTopNavBar({
   updateDismissed = false,
   onCartClick,
   onShuttleClick,
-  onFfmpegClick,
   onDriveClick,
   onUpdateClick,
 }: PitTopNavBarProps) {
@@ -191,11 +183,6 @@ export function PitTopNavBar({
         <PitCartLinkButton state={cartState} onClick={onCartClick} />
         <PitShuttleButton state={shuttleState} onClick={onShuttleClick} />
         <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
-        <PitFfmpegButton
-          state={ffmpegState}
-          queuedCount={ffmpegQueuedCount}
-          onClick={onFfmpegClick}
-        />
         <PitDriveSyncButton
           state={driveState}
           pendingCount={drivePendingCount}

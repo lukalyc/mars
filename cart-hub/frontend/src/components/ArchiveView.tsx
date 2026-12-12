@@ -110,6 +110,18 @@ function formatManifestRows(files: BundleFileEntry[]) {
   return rows.slice(0, 6);
 }
 
+// Mirrors the backend convert rule: a Limelight `.avi` clip whose `.mp4` sibling is
+// missing can still be converted from the bundle file list.
+function hasUnconvertedAviClip(files: BundleFileEntry[]): boolean {
+  return files.some((f) => {
+    if (f.category !== "limelight_video") return false;
+    if (!f.original_filename.toLowerCase().endsWith(".avi")) return false;
+    if (!/\.avi$/i.test(f.relative_path)) return false;
+    const mp4Path = f.relative_path.replace(/\.avi$/i, ".mp4");
+    return !files.some((other) => other.relative_path === mp4Path);
+  });
+}
+
 export function ArchiveView({
   bundles,
   selectedBundleId,
@@ -125,8 +137,10 @@ export function ArchiveView({
     bundles.find((b) => b.bundle_id === selectedBundleId) ?? bundles[0] ?? null;
 
   const manifestRows = selected ? formatManifestRows(selected.files) : [];
+  const unconvertedAvi = selected ? hasUnconvertedAviClip(selected.files) : false;
   const shuttleSynced = selected?.sync_state.shuttle_ssd === "complete";
   const pitSynced = selected?.sync_state.pit_pc === "complete";
+  const selectedUnmatched = selected?.event_code === "UNMATCHED";
 
   return (
     <div className="flex min-h-full w-full flex-col gap-5 p-6">
@@ -189,6 +203,7 @@ export function ArchiveView({
                   b.sync_state.pit_pc === "complete" &&
                   b.sync_state.shuttle_ssd === "complete";
                 const isPitPending = b.sync_state.pit_pc !== "complete";
+                const isUnmatched = b.event_code === "UNMATCHED";
 
                 return (
                   <PressableButton
@@ -217,15 +232,17 @@ export function ArchiveView({
                       )}
 
                       <span
-                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-bold hig-tabular ${
-                          isSel
-                            ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
-                            : isPitPending
-                              ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
-                              : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
+                        className={`flex h-[46px] min-w-[76px] max-w-[140px] shrink-0 items-center justify-center overflow-hidden rounded-hig-badge border font-mono text-[17px] font-bold hig-tabular ${
+                          isUnmatched
+                            ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                            : isSel
+                              ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
+                              : isPitPending
+                                ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                                : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
                         }`}
                       >
-                        {b.display_name}
+                        <span className="truncate px-2 leading-none">{b.display_name}</span>
                       </span>
 
                       <div className="ml-1 flex min-w-0 flex-col gap-1">
@@ -237,7 +254,9 @@ export function ArchiveView({
                           {summarizeBundle(b)}
                         </span>
                         <span className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
-                          Updated {formatTime(b.updated_at)}
+                          {isUnmatched
+                            ? `No FMS · Updated ${formatTime(b.updated_at)}`
+                            : `Updated ${formatTime(b.updated_at)}`}
                         </span>
                       </div>
                     </div>
@@ -293,8 +312,13 @@ export function ArchiveView({
                       Selected match
                     </span>
                     <h2 className="text-[26px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
-                      {selected.display_name} · {selected.event_code}
+                      {selected.display_name} · {selectedUnmatched ? "No FMS log" : selected.event_code}
                     </h2>
+                    {selectedUnmatched && (
+                      <p className="text-[13px] text-hig-ink-tertiary">
+                        Not matched to a session — open the files to assign a match.
+                      </p>
+                    )}
                   </div>
                   <span className="shrink-0 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-2.5 py-1.5 font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
                     {formatTime(selected.updated_at)}
@@ -369,6 +393,12 @@ export function ArchiveView({
                 <FolderOpen className="h-5 w-5" />
                 <span>Open {selected.display_name} files</span>
               </PressableButton>
+
+              {unconvertedAvi && (
+                <p className="mt-2 shrink-0 text-center text-[13px] text-hig-ink-tertiary">
+                  Contains .avi clips — open the files to convert them to .mp4.
+                </p>
+              )}
             </>
           ) : (
             <div className="flex flex-1 items-center justify-center text-[15px] text-hig-ink-tertiary">

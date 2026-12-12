@@ -16,7 +16,7 @@ The Cart Touchscreen is the primary human interface for the entire system. In th
    - Responsive flex/grid layout scaling cleanly across **7" to 12" landscape capacitive touchscreens** (`1024×600` up to `1920×1080`).
    - Minimum touch target size: **60×60 px** (primary buttons **72px tall**).
    - High-contrast **Dark Mode** by default (easy to read under bright arena lights without blinding glare).
-   - Zero hover states, zero tiny scrollbars, zero text typing required during normal operation (numeric keypad modal if manually entering a match number).
+   - No hover required, zero tiny scrollbars, zero text typing required during normal operation (numeric keypad modal if manually entering a match number). Icon-only status controls additionally show a short description on hover/focus for desktop/mouse use — these are never needed to operate the screen.
 4. **Audio Feedback (Optional Small USB Speaker/Buzzer):** Distinct pleasant chime when the **Media Tablet is safe to unplug** and when the **Robot is safe to power off** — crew doesn't even have to stare at the screen while pushing the cart.
 
 ---
@@ -167,6 +167,7 @@ Tapping `[ Details ]` lets you:
 - Reassign a misplaced video or non-FMS log to a different match.
 - Re-queue a match to Pit or Shuttle SSD.
 - See exact filenames and sizes (including multi-log matches after a reboot).
+- Convert a Limelight `.avi` that reached the archive unconverted: the manifest panel flags it with *"Contains .avi clips"*, and the bundle file list offers **`Convert .avi to .mp4`**.
 
 ### Screen 4: Shuttle Safe-Eject Overlay
 When tapping **`⏏ EJECT SHUTTLE SSD`**:

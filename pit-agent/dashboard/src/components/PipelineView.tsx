@@ -1,5 +1,4 @@
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowUpCircle,
   Check,
@@ -9,15 +8,15 @@ import {
   CloudUpload,
   Cpu,
   Download,
-  Film,
   HardDrive,
   Laptop,
   Lock,
   Network,
   RefreshCw,
 } from "lucide-react";
-import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
+import { PressableButton } from "../motion/spring";
 import type { PitLiveStatus, PitUpdateSnapshot } from "../types";
+import { PitUpdateSteps } from "./PitUpdateSteps";
 
 interface PipelineViewProps {
   status: PitLiveStatus | null;
@@ -35,21 +34,6 @@ interface PipelineViewProps {
   syncingCart?: boolean;
   scanningShuttle?: boolean;
   checkingUpdates?: boolean;
-}
-
-function SpringBar({ pct, colorClass }: { pct: number; colorClass: string }) {
-  const animated = useSpringValue(
-    Math.min(100, Math.max(0, pct)),
-    SPRING_PRESETS.meter
-  );
-  return (
-    <div className="h-2.5 w-full overflow-hidden rounded-full bg-hig-inset">
-      <div
-        className={`h-full rounded-full ${colorClass}`}
-        style={{ width: `${animated.toFixed(1)}%` }}
-      />
-    </div>
-  );
 }
 
 export function PipelineView({
@@ -72,9 +56,6 @@ export function PipelineView({
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
   const shuttleSyncing = Boolean(status?.shuttle_syncing);
-  const ffmpegEnabled = status?.ffmpeg_enabled !== false;
-  const ffmpegAvailable = Boolean(status?.ffmpeg_available);
-  const ffmpegActive = Boolean(status?.ffmpeg_active_file);
   const driveFault = (status?.upload_failed_count ?? 0) > 0;
   const driveUploading = Boolean(status?.upload_active_file);
   const rcloneAvailable = Boolean(status?.rclone_available);
@@ -85,10 +66,10 @@ export function PipelineView({
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
           <h1 className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary">
-            Sync &amp; transcode pipeline
+            Sync pipeline
           </h1>
           <p className="text-[15px] text-hig-ink-secondary hig-tabular">
-            Windows 11 Pit Station · 10.1.18.240 · Local archive{" "}
+            Pit Station · Team {status?.team_number ?? 118} · Local archive{" "}
             {status?.archive_root || "C:\\FRC_MatchData"}
           </p>
         </div>
@@ -272,86 +253,10 @@ export function PipelineView({
 
         {/* Right Column: Transcode & Google Shared Drive */}
         <div className="flex flex-col gap-5">
-          {/* Limelight -> MP4 Transcode Card */}
-          <section
-            aria-label="Limelight to MP4 transcoder"
-            className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
-          >
-            <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
-              <div className="flex items-center gap-2.5">
-                <Film className="h-5 w-5 text-hig-active" />
-                <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
-                  Limelight → MP4 transcode
-                </h2>
-              </div>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[12px] font-bold ${
-                  !ffmpegEnabled || ffmpegAvailable
-                    ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                    : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
-                }`}
-              >
-                {!ffmpegEnabled || ffmpegAvailable ? (
-                  <Check className="h-3 w-3 text-hig-ok" strokeWidth={3.2} />
-                ) : (
-                  <AlertTriangle className="h-3 w-3 text-hig-warn" />
-                )}
-                <span>
-                  {!ffmpegEnabled
-                    ? "On Cart Hub"
-                    : ffmpegAvailable
-                      ? "FFmpeg ready"
-                      : "No FFmpeg"}
-                </span>
-              </span>
-            </div>
-
-            <div
-              className={`flex flex-col gap-3 rounded-hig-tile px-6 py-5 ${
-                ffmpegActive
-                  ? "hig-verdict-active border border-hig-active-border"
-                  : "border border-hig-sep-hairline bg-hig-inset"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="truncate font-mono text-[16px] font-bold text-hig-ink-primary">
-                    {!ffmpegEnabled
-                      ? "Converted on Cart Hub"
-                      : status?.ffmpeg_active_file
-                        ? `${status.ffmpeg_active_file} → .mp4`
-                        : "Transcode queue idle"}
-                  </span>
-                  <span
-                    className={`text-[14px] hig-tabular ${
-                      ffmpegActive ? "text-hig-active-text" : "text-hig-ink-tertiary"
-                    }`}
-                  >
-                    {!ffmpegEnabled
-                      ? "Limelight rewind clips are transcoded to .mp4 on the Cart PC for driver debrief tablets."
-                      : ffmpegActive
-                        ? `Converting MJPEG clip to H.264 for web playback · ${status?.ffmpeg_pending_count ?? 0} clip queued`
-                        : `${status?.ffmpeg_pending_count ?? 0} clips queued for H.264 web conversion`}
-                  </span>
-                </div>
-                {ffmpegActive && (
-                  <span className="shrink-0 font-mono text-[32px] font-bold leading-none text-hig-active hig-tabular">
-                    64%
-                  </span>
-                )}
-              </div>
-
-              <SpringBar
-                pct={ffmpegActive ? 64 : 0}
-                colorClass={ffmpegActive ? "bg-hig-active" : "bg-hig-control"}
-              />
-            </div>
-          </section>
-
           {/* Google Shared Drive Sync Card */}
           <section
             aria-label="Google Shared Drive sync"
-            className="flex min-h-[280px] flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
+            className="flex shrink-0 flex-col gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
           >
             <div className="flex flex-col gap-4">
               <div className="flex items-center justify-between gap-2">
@@ -398,24 +303,13 @@ export function PipelineView({
                   <span className="truncate font-mono text-[15px] font-semibold text-hig-ink-primary">
                     {status?.upload_active_file
                       ? `Uploading ${status.upload_active_file}`
-                      : "All synced bundles uploaded"}
+                      : "All bundles uploaded"}
                   </span>
                   <span className="shrink-0 font-mono text-[13px] font-semibold text-hig-active-text hig-tabular">
                     {status?.upload_pending_count ?? 0} pending ·{" "}
                     {status?.upload_failed_count ?? 0} failed
                   </span>
                 </div>
-
-                <SpringBar
-                  pct={driveUploading ? 72 : driveFault ? 100 : 100}
-                  colorClass={
-                    driveFault
-                      ? "bg-hig-alert"
-                      : driveUploading
-                        ? "bg-hig-active"
-                        : "bg-hig-ok"
-                  }
-                />
 
                 {status?.upload_last_error && (
                   <p className="truncate font-mono text-[12px] text-hig-err-text">
@@ -472,7 +366,7 @@ export function PipelineView({
                   ? `Latest GitHub Release: v${updates.latest_version}${
                       updates.latest_asset_size_mb ? ` (${updates.latest_asset_size_mb} MB)` : ""
                     }`
-                  : "Pit checks GitHub Releases over internet and pushes verified updates to Cart over Ethernet"}
+                  : "Not checked yet"}
               </p>
             </div>
           </div>
@@ -569,15 +463,7 @@ export function PipelineView({
           </div>
         </div>
 
-        {(updates?.detail || updates?.error) && (
-          <p
-            className={`font-mono text-[12px] ${
-              updates.error ? "text-hig-err-text" : "text-hig-ink-secondary"
-            }`}
-          >
-            {updates.error || updates.detail}
-          </p>
-        )}
+        {updates && <PitUpdateSteps updates={updates} />}
       </section>
     </div>
   );

@@ -89,14 +89,16 @@ export function PickMediaModal({ onClose, onDone }: Props) {
             <PressableButton
               onClick={loadClips}
               aria-label="Refresh media clips"
-              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+              data-tip="Refresh clip list."
+              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface hig-tip"
             >
               <RefreshCw className={`h-5 w-5 ${loading ? "animate-spin" : ""}`} />
             </PressableButton>
             <PressableButton
               onClick={onClose}
               aria-label="Close media picker"
-              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+              data-tip="Close media picker."
+              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface hig-tip"
             >
               <X className="h-5 w-5" />
             </PressableButton>

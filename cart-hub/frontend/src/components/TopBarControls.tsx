@@ -47,6 +47,7 @@ export function UsbShuttleButton({
       badgeInk: string;
       badgeContent: ReactNode;
       label: string;
+      tip: string;
     }
   > = {
     ready: {
@@ -57,6 +58,7 @@ export function UsbShuttleButton({
       badgeInk: "text-hig-ok-ink",
       badgeContent: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "USB shuttle ready to pull. Tap for safe eject.",
+      tip: "USB shuttle safe to unplug.",
     },
     syncing: {
       frame:
@@ -66,6 +68,7 @@ export function UsbShuttleButton({
       badgeInk: "text-hig-ink-inverse",
       badgeContent: String(Math.max(1, remainingFiles)),
       label: `USB shuttle syncing ${remainingFiles} files (${Math.round(progressPct)}%).`,
+      tip: "Mirroring to USB shuttle.",
     },
     missing: {
       frame:
@@ -75,6 +78,7 @@ export function UsbShuttleButton({
       badgeInk: "text-hig-ink-primary",
       badgeContent: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "No USB shuttle detected. Plug in drive to resume mirroring.",
+      tip: "No USB shuttle connected.",
     },
     ejected: {
       frame:
@@ -84,6 +88,7 @@ export function UsbShuttleButton({
       badgeInk: "text-hig-ok-ink",
       badgeContent: <ArrowUp className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "USB shuttle cleanly unmounted. Safe to unplug.",
+      tip: "USB shuttle unmounted.",
     },
     disabled: {
       frame:
@@ -93,6 +98,7 @@ export function UsbShuttleButton({
       badgeInk: "text-hig-ink-tertiary",
       badgeContent: <Minus className="h-[10px] w-[10px]" strokeWidth={3} />,
       label: "USB shuttle mirroring disabled.",
+      tip: "Shuttle mirroring off.",
     },
   };
 
@@ -105,7 +111,8 @@ export function UsbShuttleButton({
       aria-label={s.label}
       aria-expanded={ariaExpanded}
       data-testid={`usb-shuttle-${state}`}
-      className={`relative h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
+      data-tip={s.tip}
+      className={`hig-tip hig-tip-end relative h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
     >
       <span
         className={`pointer-events-none absolute left-[13px] ${
@@ -157,6 +164,7 @@ export function PitStatusButton({
       badgeInk: string;
       badgeContent: ReactNode;
       label: string;
+      tip: string;
     }
   > = {
     online: {
@@ -167,6 +175,7 @@ export function PitStatusButton({
       badgeInk: "text-hig-ok-ink",
       badgeContent: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "Pit PC Ethernet link online and synced.",
+      tip: "Pit PC connected.",
     },
     pending: {
       frame:
@@ -176,6 +185,7 @@ export function PitStatusButton({
       badgeInk: "text-hig-ink-inverse",
       badgeContent: String(Math.max(1, pendingCount)),
       label: `Pit PC Ethernet warning: ${pendingCount} match pending sync.`,
+      tip: `Pit PC connected · ${pendingCount} matches pending.`,
     },
     offline: {
       frame:
@@ -185,6 +195,7 @@ export function PitStatusButton({
       badgeInk: "text-hig-ink-primary",
       badgeContent: <X className="h-[11px] w-[11px]" strokeWidth={3.2} />,
       label: "Pit PC Ethernet link offline.",
+      tip: "Pit PC disconnected.",
     },
     disabled: {
       frame:
@@ -194,6 +205,7 @@ export function PitStatusButton({
       badgeInk: "text-hig-ink-tertiary",
       badgeContent: <Minus className="h-[10px] w-[10px]" strokeWidth={3} />,
       label: "Pit PC uplink disabled.",
+      tip: "Pit uplink disabled.",
     },
   };
 
@@ -205,7 +217,8 @@ export function PitStatusButton({
       disabled={state === "disabled"}
       aria-label={s.label}
       data-testid={`pit-uplink-${state}`}
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+      data-tip={s.tip}
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
     >
       <Server className={`h-[22px] w-[22px] -translate-x-0.5 translate-y-0.5 ${s.icon}`} />
       <span
@@ -233,13 +246,14 @@ export function DsStatusButton({
   return (
     <PressableButton
       onClick={onClick}
+      data-tip={connected ? "Driver Station connected." : "No Driver Station connected."}
       aria-label={
         connected
           ? `Driver Station connected (${count} files ingested)`
           : "No Driver Station laptops connected"
       }
       data-testid={`ds-status-${state}`}
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${
         connected
           ? "border border-hig-active-border bg-hig-active-surface"
           : " bg-hig-inset"
@@ -277,7 +291,8 @@ export function ChimeToggleButton({ enabled, onClick }: ChimeToggleButtonProps) 
       aria-label={enabled ? "Completion chimes on. Tap to mute." : "Completion chimes muted. Tap to enable."}
       onClick={onClick}
       data-testid={`chime-${enabled ? "on" : "muted"}`}
-      className={`flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control ${
+      data-tip={enabled ? "Chimes on." : "Chimes muted."}
+      className={`hig-tip hig-tip-end flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control ${
         enabled
           ? "border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
           : " bg-hig-inset text-hig-ink-disabled"
@@ -305,7 +320,8 @@ export function SystemCogButton({ active, hasUpdate = false, onClick }: SystemCo
       aria-pressed={active}
       onClick={onClick}
       data-testid={`system-cog-${active ? "active" : "default"}`}
-      className={`relative flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border ${
+      data-tip={hasUpdate ? "System & settings · update available." : "System & settings."}
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border ${
         active
           ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
           : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"

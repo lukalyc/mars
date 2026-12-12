@@ -62,7 +62,8 @@ export function MatchKeypadModal({
           <PressableButton
             onClick={onClose}
             aria-label="Close match keypad"
-            className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+            data-tip="Close without saving."
+            className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface hig-tip"
           >
             <X className="h-5 w-5" />
           </PressableButton>

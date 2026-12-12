@@ -14,7 +14,7 @@ This stack optimizes for **competition reliability**, **fast transfers**, **low 
 | **Cart & Pit Frontend UI** | **React + TypeScript + Vite + Tailwind CSS** | Responsive touch UI (`1024×600` to `1920×1080`) served by FastAPI over localhost and accessible from the Driver Station browser (`http://10.1.18.250:8080`). |
 | **Robot Log Pull** | **`asyncssh` (SFTP)** over Cart LAN (`lvuser@10.1.18.2`) | Native non-blocking Python SFTP pulling WPILib `.wpilog` and CTRE `.hoot` files from `/U/logs`, `/media/sda1/logs`, and `/home/lvuser/logs`. |
 | **Limelight Pull** | **`httpx` (Async HTTP streaming)** to Limelight REST API (`:5801`) | Streams `/recording-list` and `/recording/<file>` directly from all configured Limelights in parallel. |
-| **Media Transcoding (Cart Hub)** | **FFmpeg** (`CartTranscodeWorker`, `ffmpeg_enabled: true`) | Transcodes Limelight MJPEG `.avi` → browser/tablet-friendly H.264 (`yuv420p`) `.mp4` right on the Cart Hub (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). |
+| **Media Transcoding (Cart Hub)** | **FFmpeg** (`CartTranscodeWorker`, `ffmpeg_enabled: true`) | Transcodes Limelight MJPEG `.avi` → browser/tablet-friendly H.264 (`yuv420p`) `.mp4` right on the Cart Hub (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). Per-bundle manual conversion is available via `POST /api/bundles/{id}/transcode` / the Cart archive file list; the Pit dashboard has no transcode UI. |
 | **Field Video Ingest** | **Pluggable `MediaIngestAdapter` Layer**: Android Pre-Authorized ADB + Mass Storage/SD + iOS (`libimobiledevice`/`ifuse`) + HTTP Upload | Keeps multiple hardware paths supported cleanly while Android ADB & SD/SSD deliver **zero-tap** operation. |
 | **Shuttle SSD** | **Rugged USB 3.2 Gen 2 NVMe SSD** formatted **exFAT**, labeled `FRC_SHUTTLE` | Cross-platform (Cart ↔ Windows 11 Pit PC), high-speed transfers, zero driver setup. |
 | **Pit PC Sync Agent** | **Python (`pit-agent` — Windows 11 First-Class)** + local web status dashboard (`http://localhost:8090`) | Built natively for **Windows 11**: mDNS/HTTP Cart sync, drive-letter `FRC_SHUTTLE` auto-ingest, WinSW service auto-start, and 1-click AdvantageScope launch. |
@@ -112,6 +112,7 @@ Built first-class for **Windows 11**:
   2. **Shuttle SSD Sync:** Monitors Windows logical drives (`D:\`–`Z:\`) for `.frc-shuttle.json` and pulls missing bundles immediately on plug-in.
 - **Media Normalization (Cart Hub Primary, Pit Opt-In Fallback):**
   - **Limelight `.avi` → `.mp4`:** Runs `ffmpeg -i input.avi -c:v libx264 -pix_fmt yuv420p -preset veryfast -crf 23 -movflags +faststart output.mp4` on **Cart Hub** (`ffmpeg_enabled: true`) so debrief tablets and web browsers receive playable clips immediately. `pit-agent` leaves `ffmpeg_enabled: false` by default as an opt-in fallback.
+  - **Manual per-bundle recovery:** a clip that slipped past the worker can be converted on demand via `POST /api/bundles/{id}/transcode` / the Cart archive file list; the Pit dashboard has no transcode UI.
 - **Google Shared Drive Sync (`rclone.exe`):**
   - Uses `rclone copy` pointed at your team's **Google Shared Drive** (`team_drive = <SHARED_DRIVE_ID>` configured once via `rclone config` OAuth2 or Service Account).
   - Enforces a **3-tier upload priority queue**: `.wpilog` + `manifest.json` first → Field Video → Limelight clips.

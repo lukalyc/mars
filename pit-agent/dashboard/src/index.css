@@ -618,6 +618,45 @@
   }
 }
 
+/* ---- Hover / focus descriptions for icon-only controls ---- */
+.hig-tip {
+  position: relative;
+}
+
+.hig-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 50%;
+  translate: -50% 0;
+  z-index: 60;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-edge);
+  background-color: rgba(10, 10, 10, 0.96);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms var(--ease-out);
+}
+
+.hig-tip-end::after {
+  left: auto;
+  right: 0;
+  translate: 0 0;
+}
+
+.hig-tip:hover::after,
+.hig-tip:focus-visible::after {
+  opacity: 1;
+  transition-delay: 320ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hig-select-chevron,
   .hig-select::picker(select) {
@@ -635,6 +674,10 @@
     transition-duration: 120ms !important;
     transition-property: opacity !important;
     transform: none !important;
+  }
+
+  .hig-tip::after {
+    transition-duration: 0ms !important;
   }
 }
 

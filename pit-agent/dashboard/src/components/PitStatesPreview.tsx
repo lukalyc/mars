@@ -2,7 +2,6 @@ import {
   PitCartLinkButton,
   PitDriveSyncButton,
   PitFeedbackOverlay,
-  PitFfmpegButton,
   PitShuttleButton,
   type PitShuttleVisualState,
 } from "./PitTopBarControls";
@@ -141,23 +140,6 @@ export function PitStatesPreview() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between border-b border-hig-sep-hairline py-3.5">
-              <div className="flex flex-col gap-1">
-                <span className="text-[16px] font-semibold text-hig-ink-primary">
-                  FFmpeg H.264 transcoder
-                </span>
-                <span className="text-[13px] text-hig-ink-tertiary">
-                  Ready · Converting (1) · Missing binary · Idle
-                </span>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <PitFfmpegButton state="ready" />
-                <PitFfmpegButton state="transcoding" queuedCount={1} />
-                <PitFfmpegButton state="missing" />
-                <PitFfmpegButton state="disabled" />
-              </div>
-            </div>
-
             <div className="flex items-center justify-between py-3.5">
               <div className="flex flex-col gap-1">
                 <span className="text-[16px] font-semibold text-hig-ink-primary">
@@ -188,7 +170,6 @@ export function PitStatesPreview() {
               activeFile="P15_field.mp4"
               pendingCount={1}
               failedCount={0}
-              progressPct={72}
             />
             <PitFeedbackOverlay kind="drive_fault" pendingCount={2} failedCount={0} />
           </div>

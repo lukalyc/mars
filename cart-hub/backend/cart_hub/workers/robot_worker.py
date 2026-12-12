@@ -433,7 +433,13 @@ class RobotLogWorker:
                 season_year=parsed.season_year,
                 match_type=None,
                 match_number=None,
-                display_name=f"TEST_{parsed.time_str[:4]}",
+                # Non-FMS logs carry no match label, so label them by date + time ("03-29
+                # 14:02") instead of a bare "14-02" that reads like a match number and
+                # repeats across days.
+                display_name=(
+                    f"{parsed.date_str[4:6]}-{parsed.date_str[6:8]} "
+                    f"{parsed.time_str[:2]}:{parsed.time_str[2:4]}"
+                ),
                 event_dir="UNMATCHED",
                 match_dir=parsed.match_dir,
                 bundle_id=f"UNMATCHED_{parsed.match_dir}",

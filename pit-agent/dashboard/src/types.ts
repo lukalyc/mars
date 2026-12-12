@@ -21,15 +21,18 @@ export interface PitLiveStatus {
   shuttle_syncing: boolean;
   shuttle_safe_to_remove: boolean;
   shuttle_detail: string;
-  ffmpeg_enabled?: boolean;
-  ffmpeg_available: boolean;
-  ffmpeg_active_file: string | null;
-  ffmpeg_pending_count: number;
   rclone_available: boolean;
   upload_active_file: string | null;
   upload_pending_count: number;
   upload_failed_count: number;
   upload_last_error: string | null;
+  // The Pit Agent still ships an opt-in FFmpeg fallback (config `ffmpeg_enabled`,
+  // default off; Cart Hub owns transcoding). It has no dashboard UI, so these
+  // fields are only here to mirror the /api/status payload.
+  ffmpeg_enabled?: boolean;
+  ffmpeg_available?: boolean;
+  ffmpeg_active_file?: string | null;
+  ffmpeg_pending_count?: number;
   matches_total: number;
   archive_root: string;
   app_version?: string;

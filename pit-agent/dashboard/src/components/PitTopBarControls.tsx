@@ -1,12 +1,10 @@
 import type { ReactNode } from "react";
 import {
-  AlertTriangle,
   ArrowUpCircle,
   Check,
   CloudUpload,
   Cpu,
   Download,
-  Film,
   Laptop,
   Minus,
   Network,
@@ -14,13 +12,13 @@ import {
   Timer,
   X,
 } from "lucide-react";
-import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
+import { PressableButton } from "../motion/spring";
 import type { PitUpdateSnapshot } from "../types";
+import { PitUpdateSteps } from "./PitUpdateSteps";
 import { UsbGlyph } from "./UsbGlyph";
 
 export type PitCartVisualState = "online" | "syncing" | "waiting" | "disabled";
 export type PitShuttleVisualState = "safe_to_remove" | "syncing" | "missing" | "disabled";
-export type PitFfmpegVisualState = "ready" | "transcoding" | "missing" | "disabled";
 export type PitDriveVisualState = "synced" | "uploading" | "attention" | "disabled";
 export type PitUpdateVisualState = "up_to_date" | "available" | "busy" | "error";
 
@@ -73,14 +71,21 @@ export function PitCartLinkButton({
     },
   };
   const s = styles[state];
+  const tip = {
+    online: "Cart connected.",
+    syncing: "Syncing with Cart.",
+    waiting: "Cart disconnected.",
+    disabled: "Cart link disabled.",
+  }[state];
 
   return (
     <PressableButton
       onClick={onClick}
       disabled={state === "disabled"}
       aria-label={s.label}
+      data-tip={tip}
       data-testid={`pit-cart-${state}`}
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
     >
       <Network
         className={`h-[22px] w-[22px] -translate-x-0.5 ${
@@ -154,14 +159,21 @@ export function PitShuttleButton({
     },
   };
   const s = styles[state];
+  const tip = {
+    safe_to_remove: "Shuttle safe to remove.",
+    syncing: "Copying from shuttle.",
+    missing: "Shuttle fault or unplugged.",
+    disabled: "No shuttle inserted.",
+  }[state];
 
   return (
     <PressableButton
       onClick={onClick}
       disabled={state === "disabled"}
       aria-label={s.label}
+      data-tip={tip}
       data-testid={`pit-shuttle-${state}`}
-      className={`relative h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
+      className={`hig-tip hig-tip-end relative h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
     >
       <span
         className={`pointer-events-none absolute left-[13px] ${
@@ -176,87 +188,6 @@ export function PitShuttleButton({
           className="pointer-events-none absolute bottom-[5px] left-[10px] h-[3px] w-[52px] overflow-hidden rounded-full bg-hig-inset"
         >
           <span className="block h-full w-[66%] rounded-full bg-hig-active" />
-        </span>
-      )}
-      <span
-        aria-hidden="true"
-        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
-      >
-        {s.badge}
-      </span>
-    </PressableButton>
-  );
-}
-
-interface PitFfmpegButtonProps {
-  state: PitFfmpegVisualState;
-  queuedCount?: number;
-  onClick?: () => void;
-}
-
-export function PitFfmpegButton({
-  state,
-  queuedCount = 1,
-  onClick,
-}: PitFfmpegButtonProps) {
-  const styles: Record<
-    PitFfmpegVisualState,
-    { frame: string; icon: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
-  > = {
-    ready: {
-      frame: "border border-hig-ok-border bg-hig-surface-raised",
-      icon: "text-hig-ok",
-      badgeBg: "bg-hig-ok",
-      badgeInk: "text-hig-ok-ink",
-      badge: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
-      label: "FFmpeg transcoder ready",
-    },
-    transcoding: {
-      frame: "border border-hig-active-border bg-hig-active-surface",
-      icon: "text-hig-active",
-      badgeBg: "bg-hig-active",
-      badgeInk: "text-hig-ink-inverse",
-      badge: String(Math.max(1, queuedCount)),
-      label: `FFmpeg converting (${queuedCount} queued)`,
-    },
-    missing: {
-      frame: "border border-hig-warn-border bg-hig-warn-surface",
-      icon: "text-hig-warn",
-      badgeBg: "bg-hig-alert",
-      badgeInk: "text-hig-ink-inverse",
-      badge: <AlertTriangle className="h-[11px] w-[11px]" strokeWidth={2.8} />,
-      label: "FFmpeg binary not installed",
-    },
-    disabled: {
-      frame: " bg-hig-inset",
-      icon: "text-hig-ink-disabled",
-      badgeBg: "bg-hig-control",
-      badgeInk: "text-hig-ink-tertiary",
-      badge: <Minus className="h-[10px] w-[10px]" strokeWidth={3} />,
-      label: "FFmpeg transcoder idle",
-    },
-  };
-  const s = styles[state];
-
-  return (
-    <PressableButton
-      onClick={onClick}
-      disabled={state === "disabled"}
-      aria-label={s.label}
-      data-testid={`pit-ffmpeg-${state}`}
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
-    >
-      <Film
-        className={`h-[22px] w-[22px] -translate-x-0.5 ${
-          state === "transcoding" ? "-translate-y-0.5" : "translate-y-0.5"
-        } ${s.icon}`}
-      />
-      {state === "transcoding" && (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-[5px] left-[8px] h-[3px] w-[44px] overflow-hidden rounded-full bg-hig-inset"
-        >
-          <span className="block h-full w-[64%] rounded-full bg-hig-active" />
         </span>
       )}
       <span
@@ -318,14 +249,21 @@ export function PitDriveSyncButton({
     },
   };
   const s = styles[state];
+  const tip = {
+    synced: "Google Drive synced.",
+    uploading: "Uploading to Google Drive.",
+    attention: "Upload fault.",
+    disabled: "Google Drive offline.",
+  }[state];
 
   return (
     <PressableButton
       onClick={onClick}
       disabled={state === "disabled"}
       aria-label={s.label}
+      data-tip={tip}
       data-testid={`pit-drive-${state}`}
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
     >
       <CloudUpload
         className={`h-[22px] w-[22px] -translate-x-0.5 ${
@@ -385,12 +323,22 @@ export function PitUpdateButton({
           ? `Software update available (${count} device${count > 1 ? "s" : ""})`
           : "Software updates";
 
+  const tip =
+    state === "busy"
+      ? "Updating software."
+      : state === "error"
+        ? "Update failed."
+        : state === "available"
+          ? `Update available (${count}).`
+          : "Software up to date.";
+
   return (
     <PressableButton
       onClick={onClick}
       aria-label={label}
+      data-tip={tip}
       data-testid={`pit-update-${state}`}
-      className={`relative flex h-[52px] w-[56px] shrink-0 items-center justify-center rounded-hig-control ${frame}`}
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[56px] shrink-0 items-center justify-center rounded-hig-control ${frame}`}
     >
       {state === "busy" ? (
         <RefreshCw className={`h-[20px] w-[20px] animate-spin ${iconClass}`} />
@@ -425,7 +373,6 @@ interface PitFeedbackOverlayProps {
   activeFile?: string;
   pendingCount?: number;
   failedCount?: number;
-  progressPct?: number;
   updates?: PitUpdateSnapshot | null;
   checkingUpdates?: boolean;
   onCheckUpdates?: () => void;
@@ -439,11 +386,10 @@ interface PitFeedbackOverlayProps {
 
 export function PitFeedbackOverlay({
   kind,
-  matchCount = 14,
-  activeFile = "P15_field.mp4",
-  pendingCount = 1,
+  matchCount = 0,
+  activeFile = "",
+  pendingCount = 0,
   failedCount = 0,
-  progressPct = 72,
   updates,
   checkingUpdates = false,
   onCheckUpdates,
@@ -454,11 +400,6 @@ export function PitFeedbackOverlay({
   onDismiss,
   onRetry,
 }: PitFeedbackOverlayProps) {
-  const animatedPct = useSpringValue(
-    Math.min(100, Math.max(0, progressPct)),
-    SPRING_PRESETS.meter
-  );
-
   if (kind === "updates") {
     const busy =
       updates?.state === "downloading" ||
@@ -485,7 +426,7 @@ export function PitFeedbackOverlay({
                 ? `Latest release v${updates.latest_version}${
                     updates.latest_asset_size_mb ? ` · ${updates.latest_asset_size_mb} MB` : ""
                   }`
-                : updates?.detail || "Checks GitHub Releases over Pit internet"}
+                : updates?.detail || "Not checked yet"}
             </div>
           </div>
 
@@ -566,15 +507,7 @@ export function PitFeedbackOverlay({
           )}
         </div>
 
-        {(updates?.detail || updates?.error) && (
-          <p
-            className={`text-[12px] ${
-              updates?.error ? "text-hig-err-text" : "text-hig-ink-secondary"
-            }`}
-          >
-            {updates.error || updates.detail}
-          </p>
-        )}
+        {updates && <PitUpdateSteps updates={updates} />}
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
           {bothNeed ? (
@@ -618,7 +551,7 @@ export function PitFeedbackOverlay({
               Safe to remove FRC_SHUTTLE
             </div>
             <div className="text-[13px] text-hig-ok-text hig-tabular">
-              {matchCount} matches verified on Pit NVMe · Return to cart
+              {matchCount} matches verified on Pit NVMe
             </div>
           </div>
         </div>
@@ -644,22 +577,15 @@ export function PitFeedbackOverlay({
             <PitDriveSyncButton state="uploading" pendingCount={pendingCount} />
             <div className="min-w-0">
               <div className="truncate text-[16px] font-bold leading-snug text-hig-ink-primary">
-                Uploading {activeFile} to Shared Drive
+                {activeFile
+                  ? `Uploading ${activeFile} to Shared Drive`
+                  : "Uploading to Shared Drive"}
               </div>
               <div className="text-[13px] text-hig-active-text hig-tabular">
-                rclone · {pendingCount} pending · {failedCount} failed · ~12s left
+                {pendingCount} pending · {failedCount} failed
               </div>
             </div>
           </div>
-          <span className="shrink-0 font-mono text-[22px] font-bold text-hig-active hig-tabular">
-            {Math.round(progressPct)}%
-          </span>
-        </div>
-        <div className="h-2 w-full overflow-hidden rounded-full bg-hig-inset">
-          <div
-            className="h-full rounded-full bg-hig-active"
-            style={{ width: `${animatedPct.toFixed(1)}%` }}
-          />
         </div>
       </div>
     );
@@ -677,7 +603,7 @@ export function PitFeedbackOverlay({
             Google Drive upload paused (offline)
           </div>
           <div className="text-[13px] text-hig-err-text hig-tabular">
-            {Math.max(1, pendingCount + failedCount)} files queued locally · Will retry automatically
+            {pendingCount + failedCount} files queued locally · Will retry automatically
           </div>
         </div>
       </div>

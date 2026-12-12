@@ -12,6 +12,7 @@ import logging
 import shutil
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Literal
 
 from frc_match_core import BundleFileEntry, MatchManifest, compute_file_sha256
 from frc_match_core.models import utc_now
@@ -23,6 +24,16 @@ logger = logging.getLogger(__name__)
 
 # Callable(src_avi, part_mp4_dest) -> succeeded
 TranscodeExecutor = Callable[[Path, Path], Awaitable[bool]]
+
+# Public policy verdict for a single bundle entry. The HTTP layer maps these onto status
+# codes so the touchscreen never sees an unexplained `queued: false`.
+TranscodeClassification = Literal[
+    "convertible",
+    "already_converted",
+    "already_queued",
+    "not_convertible",
+    "ffmpeg_unavailable",
+]
 
 
 class CartTranscodeWorker:
@@ -49,6 +60,18 @@ class CartTranscodeWorker:
         if self._transcode_executor is not None:
             return True
         return shutil.which(self.state.config.ffmpeg_executable) is not None
+
+    @staticmethod
+    def _is_convertible_entry(entry: BundleFileEntry) -> bool:
+        """Only Limelight rewind clips recorded as MJPEG `.avi` can be converted."""
+        return entry.category == "limelight_video" and entry.original_filename.lower().endswith(
+            ".avi"
+        )
+
+    @staticmethod
+    def _mp4_relative_path(entry: BundleFileEntry) -> str:
+        """Sibling `.mp4` path this entry would transcode into (POSIX separators)."""
+        return str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
 
     def _resolve_bundle(
         self, bundle_id: str, entry: BundleFileEntry
@@ -80,27 +103,48 @@ class CartTranscodeWorker:
         self.state.ffmpeg_pending_count = self._queue.qsize()
         self.state.ffmpeg_pending_bundles = self.pending_bundle_ids()
 
-    async def enqueue_bundle_entry(self, bundle_id: str, entry: BundleFileEntry) -> bool:
-        """Queue a single Limelight `.avi` entry for background MP4 transcoding."""
+    def _classify_entry(
+        self, bundle_id: str, entry: BundleFileEntry
+    ) -> tuple[TranscodeClassification, tuple[Path, MatchManifest] | None]:
+        """Shared policy check returning the verdict plus the resolved bundle (if any)."""
         if not self.is_ffmpeg_available():
-            self._sync_status_fields()
-            return False
-        if entry.category != "limelight_video" or not entry.original_filename.lower().endswith(".avi"):
-            return False
+            return "ffmpeg_unavailable", None
+        if not self._is_convertible_entry(entry):
+            return "not_convertible", None
 
         resolved = self._resolve_bundle(bundle_id, entry)
         if resolved is None:
+            # Bundle is gone (e.g. a provisional merge landed mid-call); nothing to convert.
+            return "not_convertible", None
+        _, manifest = resolved
+
+        mp4_rel = self._mp4_relative_path(entry)
+        if any(f.relative_path == mp4_rel for f in manifest.files):
+            return "already_converted", resolved
+        if (manifest.bundle_id, entry.relative_path) in self._queued_keys:
+            return "already_queued", resolved
+        return "convertible", resolved
+
+    def classify_entry(self, bundle_id: str, entry: BundleFileEntry) -> TranscodeClassification:
+        """Explain what `enqueue_bundle_entry` would do for this entry, without mutating state.
+
+        This is the read-only policy entry point for the HTTP layer: it never queues work,
+        touches `_queued_keys`, or triggers a status broadcast, so callers can map the
+        verdict onto a meaningful response instead of a silent `queued: false`.
+        """
+        return self._classify_entry(bundle_id, entry)[0]
+
+    async def enqueue_bundle_entry(self, bundle_id: str, entry: BundleFileEntry) -> bool:
+        """Queue a single Limelight `.avi` entry for background MP4 transcoding."""
+        outcome, resolved = self._classify_entry(bundle_id, entry)
+        if outcome == "ffmpeg_unavailable":
+            self._sync_status_fields()
+            return False
+        if outcome != "convertible" or resolved is None:
             return False
         _, manifest = resolved
-        mp4_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
-        if any(f.relative_path == mp4_rel for f in manifest.files):
-            return False
 
-        key = (manifest.bundle_id, entry.relative_path)
-        if key in self._queued_keys:
-            return False
-
-        self._queued_keys.add(key)
+        self._queued_keys.add((manifest.bundle_id, entry.relative_path))
         self._queued_bundle_ids.append(manifest.bundle_id)
         await self._queue.put((manifest.bundle_id, entry))
         self._sync_status_fields()
@@ -163,7 +207,7 @@ class CartTranscodeWorker:
             return None
         bundle_dir, manifest = resolved
 
-        dest_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
+        dest_rel = self._mp4_relative_path(entry)
         if any(f.relative_path == dest_rel for f in manifest.files):
             return None
 

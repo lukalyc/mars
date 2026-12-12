@@ -19,6 +19,17 @@ export function formatTime(iso: string): string {
   }
 }
 
+export async function readErrorDetail(resp: Response): Promise<string | null> {
+  try {
+    const body: unknown = await resp.json();
+    if (typeof body !== "object" || body === null) return null;
+    const detail = (body as { detail?: unknown }).detail;
+    return typeof detail === "string" && detail.trim() ? detail.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function playCompletionChime(kind: "media" | "robot" | "debrief"): void {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;

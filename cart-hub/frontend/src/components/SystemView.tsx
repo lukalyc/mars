@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
+  Check,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -512,16 +513,79 @@ export function SystemView({
               const availVer = status?.update_available_version;
 
               if (uBusy) {
+                // Counterpart of `pit-agent/dashboard/src/components/PitUpdateSteps.tsx`: the Cart
+                // only shows the receive/install leg it drives, while the Pit shows the full
+                // download → verify → push → install chain it orchestrates.
+                const steps = [
+                  "Requested from Pit PC",
+                  "Receiving package",
+                  "Install & restart",
+                ];
+                // Explicit mapping so an unrecognised busy state reads as "receiving", never as a
+                // finished install.
+                let stepIndex: number;
+                switch (uState) {
+                  case "requested":
+                    stepIndex = 0;
+                    break;
+                  case "transferring":
+                    stepIndex = 1;
+                    break;
+                  case "installing":
+                  case "restarting":
+                    stepIndex = 2;
+                    break;
+                  default:
+                    stepIndex = 1;
+                    break;
+                }
+
                 return (
-                  <div className="flex items-center gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5">
-                    <RefreshCw className="h-5 w-5 shrink-0 animate-spin text-hig-active" />
-                    <div className="min-w-0">
-                      <div className="text-[15px] font-bold text-hig-ink-primary">
-                        Updating Cart Hub…
-                      </div>
-                      <div className="truncate text-[13px] text-hig-active-text">
-                        {status?.update_detail || "Receiving verified package from Pit PC"}
-                      </div>
+                  <div className="flex flex-col gap-2.5 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5">
+                    {steps.map((label, idx) => {
+                      const done = idx < stepIndex;
+                      const active = idx === stepIndex;
+                      return (
+                        <div key={label} className="flex items-center gap-2.5">
+                          <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                            {done ? (
+                              <Check className="h-3.5 w-3.5 text-hig-ok" strokeWidth={3} />
+                            ) : active ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin text-hig-active" />
+                            ) : (
+                              <span className="h-1 w-1 rounded-full bg-hig-sep-strong" />
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <div
+                              className={`text-[13px] ${
+                                active
+                                  ? "font-semibold text-hig-ink-primary"
+                                  : "text-hig-ink-tertiary"
+                              }`}
+                            >
+                              {label}
+                            </div>
+                            {active && status?.update_detail && (
+                              <div className="text-[12px] text-hig-active-text">
+                                {status.update_detail}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              }
+
+              if (uState === "error") {
+                return (
+                  <div className="rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5">
+                    <div className="text-[13px] text-hig-err-text">
+                      {status?.update_error ||
+                        status?.update_detail ||
+                        "Update did not finish. Retry from Pit Station."}
                     </div>
                   </div>
                 );

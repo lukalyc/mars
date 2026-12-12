@@ -222,6 +222,7 @@ export function MatchesView({
               matches.map((m, idx) => {
                 const isSel = selected?.bundle_id === m.bundle_id;
                 const isUploaded = m.sync_state.google_drive === "complete";
+                const isUnmatched = m.event_code === "UNMATCHED";
                 return (
                   <PressableButton
                     key={m.bundle_id}
@@ -249,15 +250,15 @@ export function MatchesView({
                       )}
 
                       <span
-                        className={`flex h-[46px] w-[76px] shrink-0 items-center justify-center rounded-hig-badge border font-mono text-[18px] font-bold hig-tabular ${
-                          isSel
+                        className={`flex h-[46px] min-w-[76px] max-w-[140px] shrink-0 items-center justify-center overflow-hidden rounded-hig-badge border font-mono text-[17px] font-bold hig-tabular ${
+                          isSel && !isUnmatched
                             ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
-                            : !isUploaded
+                            : !isUploaded || isUnmatched
                               ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
                               : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
                         }`}
                       >
-                        {m.display_name}
+                        <span className="truncate px-2 leading-none">{m.display_name}</span>
                       </span>
 
                       <div className="ml-1 flex min-w-0 flex-col gap-1">
@@ -269,7 +270,9 @@ export function MatchesView({
                           {summarizePitBundle(m)}
                         </span>
                         <span className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
-                          {m.event_dir} · Updated {formatTime(m.updated_at)}
+                          {isUnmatched
+                            ? `No FMS · ${m.event_dir} · Updated ${formatTime(m.updated_at)}`
+                            : `${m.event_dir} · Updated ${formatTime(m.updated_at)}`}
                         </span>
                       </div>
                     </div>
@@ -326,7 +329,10 @@ export function MatchesView({
                       Selected match
                     </span>
                     <h2 className="text-[26px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
-                      {selected.display_name} · {selected.event_dir}
+                      {selected.display_name} ·{" "}
+                      {selected.event_code === "UNMATCHED"
+                        ? "No FMS log"
+                        : selected.event_dir}
                     </h2>
                   </div>
                   <span className="shrink-0 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-2.5 py-1.5 font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">

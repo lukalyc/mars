@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 
@@ -10,7 +11,9 @@ import httpx
 import pytest
 from cart_hub.app import CartHubController, create_app
 from cart_hub.config import CartConfig
+from frc_match_core import BundleFileEntry, compute_file_sha256
 from frc_match_core.config import LimelightConfig
+from frc_match_core.models import utc_now
 
 from tools.mock_limelight_http import MockLimelightServer, seed_sample_recordings
 from tools.mock_media_drop import create_mock_video, init_mock_shuttle
@@ -160,3 +163,246 @@ async def test_provisional_video_first_merges_into_fms_match(tmp_path: Path) -> 
         assert found is not None
         categories = {f.category for f in found[1].files}
         assert categories == {"robot_log", "field_video"}
+
+
+ROBOT_GONE_DETAIL = "No roboRIO found. Connect the robot over Ethernet and retry."
+
+
+async def _fake_mp4_transcoder(src_avi: Path, part_mp4: Path) -> bool:
+    part_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + src_avi.read_bytes()[:64])
+    return True
+
+
+@pytest.mark.asyncio
+async def test_cart_robot_logs_endpoint_reports_clean_missing_roborio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        roborio_host="127.0.0.1",
+        roborio_port=1,
+        limelights=[],
+        shuttle_mount_paths=[],
+        scan_system_drives=False,
+        enable_mdns=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+    )
+    ctrl = CartHubController(cfg)
+    await ctrl.initialize()
+
+    async def _boom() -> list[object]:
+        raise RuntimeError("sftp handshake timed out")
+
+    monkeypatch.setattr(ctrl.robot_worker, "list_remote_logs", _boom)
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        res = await api.get("/api/robot/logs")
+        assert res.status_code == 503
+        assert res.json()["detail"] == ROBOT_GONE_DETAIL
+        assert "RuntimeError" not in res.text
+        assert "sftp handshake" not in res.text
+
+
+@pytest.mark.asyncio
+async def test_cart_non_fms_log_bundle_uses_short_display_name(tmp_path: Path) -> None:
+    rio_logs = tmp_path / "rio_logs"
+    seed_sample_logs(rio_logs)
+
+    async with MockRoboRioServer(logs_dir=rio_logs) as rio_srv:
+        cfg = CartConfig(
+            data_dir=str(tmp_path / "cart_data"),
+            roborio_host=rio_srv.host,
+            roborio_port=rio_srv.port,
+            limelights=[],
+            shuttle_mount_paths=[],
+            scan_system_drives=False,
+            enable_mdns=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+        )
+        ctrl = CartHubController(cfg)
+        await ctrl.initialize()
+
+        app = create_app(cfg, start_workers=False, controller=ctrl)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+            remote_list = (await api.get("/api/robot/logs")).json()
+            nofms = next(r for r in remote_list if r["filename"] == "FRC_20260320_140215.wpilog")
+            dl_res = await api.post(
+                "/api/robot/download", json={"remote_paths": [nofms["remote_path"]]}
+            )
+            assert dl_res.status_code == 200
+            assert dl_res.json()["downloaded"] == 1
+
+        unmatched = next(b for b in ctrl.store.list_bundles() if b.event_code == "UNMATCHED")
+        # Non-FMS logs read as date + time ("MM-DD HH:MM") so they are not confused with
+        # match labels ("Q42") and stay unique across a multi-day event.
+        assert re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}", unmatched.display_name)
+        assert unmatched.display_name == "03-20 14:02"
+
+
+async def _make_transcode_bundle(
+    tmp_path: Path,
+    *,
+    ffmpeg_enabled: bool = True,
+) -> tuple[CartConfig, CartHubController, str, str, str]:
+    """Build a Q12 bundle holding one Limelight `.avi` plus one robot log."""
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        shuttle_mount_paths=[],
+        scan_system_drives=False,
+        enable_mdns=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        ffmpeg_enabled=ffmpeg_enabled,
+    )
+    ctrl = CartHubController(cfg, transcode_executor=_fake_mp4_transcoder)
+    await ctrl.initialize()
+
+    bdir, manifest = await ctrl.state.set_manual_match(
+        event_code="TXHOU", match_type="Q", match_number=12
+    )
+    avi_rel = "limelight/limelight-front/q12.avi"
+    avi_path = bdir / avi_rel
+    avi_path.parent.mkdir(parents=True, exist_ok=True)
+    avi_path.write_bytes(b"RIFF....AVI_PAYLOAD")
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path=avi_rel,
+            category="limelight_video",
+            source_device="limelight:limelight-front",
+            original_filename="q12.avi",
+            size_bytes=avi_path.stat().st_size,
+            sha256=compute_file_sha256(avi_path),
+            ingested_at=utc_now(),
+        ),
+    )
+    log_rel = "robot/FRC_20260329_143001_TXHOU_Q12.wpilog"
+    log_path = bdir / log_rel
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_bytes(b"WPILOG\x00\x01")
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path=log_rel,
+            category="robot_log",
+            source_device="roborio",
+            original_filename="FRC_20260329_143001_TXHOU_Q12.wpilog",
+            size_bytes=log_path.stat().st_size,
+            sha256=compute_file_sha256(log_path),
+            ingested_at=utc_now(),
+        ),
+    )
+    return cfg, ctrl, manifest.bundle_id, avi_rel, log_rel
+
+
+@pytest.mark.asyncio
+async def test_cart_transcode_endpoint_converts_bundle_avi(tmp_path: Path) -> None:
+    cfg, ctrl, bundle_id, avi_rel, log_rel = await _make_transcode_bundle(tmp_path)
+
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    url = f"/api/bundles/{bundle_id}/transcode"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        queued_res = await api.post(url, json={"relative_path": avi_rel})
+        assert queued_res.status_code == 202
+        assert queued_res.json()["queued"] is True
+        assert queued_res.json()["bundle_id"] == bundle_id
+        assert "already_queued" not in queued_res.json()
+
+        assert await ctrl.transcode_worker.drain_once() == 1
+
+        again_res = await api.post(url, json={"relative_path": avi_rel})
+        assert again_res.status_code == 202
+        assert again_res.json()["already_converted"] is True
+        assert again_res.json()["queued"] is False
+
+        bad_res = await api.post(url, json={"relative_path": log_rel})
+        assert bad_res.status_code == 400
+        assert bad_res.json()["detail"] == "Only Limelight .avi clips can be converted"
+
+        missing_res = await api.post(url, json={"relative_path": "limelight/nope.avi"})
+        assert missing_res.status_code == 404
+        assert missing_res.json()["detail"] == "File not found"
+
+        no_bundle_res = await api.post(
+            "/api/bundles/no_such_bundle/transcode", json={"relative_path": avi_rel}
+        )
+        assert no_bundle_res.status_code == 404
+        assert no_bundle_res.json()["detail"] == "Bundle not found"
+
+
+@pytest.mark.asyncio
+async def test_cart_transcode_endpoint_reports_already_queued_without_duplicate_job(
+    tmp_path: Path,
+) -> None:
+    cfg, ctrl, bundle_id, avi_rel, _log_rel = await _make_transcode_bundle(tmp_path)
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    url = f"/api/bundles/{bundle_id}/transcode"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        first = await api.post(url, json={"relative_path": avi_rel})
+        assert first.status_code == 202
+        assert first.json()["queued"] is True
+        assert "already_queued" not in first.json()
+
+        # A second tap before the worker drains must explain itself instead of silently
+        # answering `queued: false`, and must not queue a duplicate job.
+        second = await api.post(url, json={"relative_path": avi_rel})
+        assert second.status_code == 202
+        assert second.json()["queued"] is False
+        assert second.json()["already_queued"] is True
+        assert second.json()["bundle_id"] == bundle_id
+        assert second.json()["relative_path"] == avi_rel
+        assert ctrl.transcode_worker.pending_bundle_ids() == [bundle_id]
+        assert ctrl.state.ffmpeg_pending_count == 1
+
+        assert await ctrl.transcode_worker.drain_once() == 1
+
+
+@pytest.mark.asyncio
+async def test_cart_transcode_endpoint_reports_missing_ffmpeg(tmp_path: Path) -> None:
+    cfg, ctrl, bundle_id, avi_rel, _log_rel = await _make_transcode_bundle(
+        tmp_path, ffmpeg_enabled=False
+    )
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    url = f"/api/bundles/{bundle_id}/transcode"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        res = await api.post(url, json={"relative_path": avi_rel})
+        assert res.status_code == 503
+        assert res.json()["detail"] == "FFmpeg is not installed on the Cart."
+        assert ctrl.transcode_worker.pending_bundle_ids() == []
+
+
+def test_media_target_filename_sanitizes_display_name(tmp_path: Path) -> None:
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        shuttle_mount_paths=[],
+        scan_system_drives=False,
+        enable_mdns=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+    )
+    ctrl = CartHubController(cfg)
+
+    name = ctrl.media_worker._build_target_filename("TXHOU", "03-29 14:02", "VID_140215.mp4")
+    assert name.startswith("field_TXHOU_03-29-14-02_")
+    assert name.endswith(".mp4")
+    assert not set(name) & set(" :/\\")
+    assert len(name) <= 120
+
+    # A hostile label must not be able to escape the bundle's video/ directory.
+    hostile = ctrl.media_worker._build_target_filename("../..", "Q1/../../x:y", "clip.MOV")
+    assert not set(hostile) & set(" :/\\")
+    assert hostile.endswith(".mov")
+    assert len(hostile) <= 120

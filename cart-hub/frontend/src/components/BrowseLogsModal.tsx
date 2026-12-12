@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
-import { Check, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Check, RefreshCw, X } from "lucide-react";
 import type { RemoteLogFile } from "../types";
-import { formatBytes } from "../utils";
+import { formatBytes, readErrorDetail } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
   onClose: () => void;
-  onDownloadComplete: () => void;
+  onDownloadComplete: (error?: string) => void;
 }
 
 export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
@@ -22,11 +22,14 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
     setError(null);
     try {
       const resp = await fetch("/api/robot/logs");
-      if (!resp.ok) throw new Error(await resp.text());
-      const data: RemoteLogFile[] = await resp.json();
-      setLogs(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach roboRIO");
+      if (resp.ok) {
+        const data: RemoteLogFile[] = await resp.json();
+        setLogs(data);
+        return;
+      }
+      setError((await readErrorDetail(resp)) ?? "Could not reach the roboRIO.");
+    } catch {
+      setError("Could not reach the roboRIO.");
     } finally {
       setLoading(false);
     }
@@ -49,17 +52,26 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
 
   const handleDownload = async () => {
     if (selected.size === 0) return;
+    const paths = Array.from(selected);
     setDownloading(true);
+    // Close first so the operator can watch copy progress on the Live view.
+    onClose();
     try {
-      await fetch("/api/robot/download", {
+      const resp = await fetch("/api/robot/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ remote_paths: Array.from(selected) }),
+        body: JSON.stringify({ remote_paths: paths }),
       });
+      if (!resp.ok) {
+        onDownloadComplete(
+          (await readErrorDetail(resp)) ?? "Could not copy logs from the roboRIO."
+        );
+        return;
+      }
       onDownloadComplete();
-      onClose();
-    } finally {
-      setDownloading(false);
+    } catch {
+      // The dialog is already gone, so the parent surfaces the failure.
+      onDownloadComplete("Could not reach the cart backend.");
     }
   };
 
@@ -88,14 +100,16 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
             <PressableButton
               onClick={fetchLogs}
               aria-label="Refresh roboRIO logs"
-              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+              data-tip="Refresh roboRIO logs."
+              className="hig-tip flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
             >
               <RefreshCw className={`h-5 w-5 ${loading ? "animate-spin" : ""}`} />
             </PressableButton>
             <PressableButton
               onClick={onClose}
               aria-label="Close log browser"
-              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+              data-tip="Close log browser."
+              className="hig-tip flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
             >
               <X className="h-5 w-5" />
             </PressableButton>
@@ -104,7 +118,22 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
 
         <div className="flex-1 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-2.5">
           {error ? (
-            <div className="p-4 text-left text-[14px] text-hig-err-text">{error}</div>
+            <div className="flex items-start gap-3 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-3 text-left">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-hig-err-text" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-semibold text-hig-err-text">{error}</div>
+                <div className="text-[13px] text-hig-ink-secondary">
+                  Connect the robot over Ethernet and retry.
+                </div>
+              </div>
+              <PressableButton
+                onClick={fetchLogs}
+                disabled={loading}
+                className="flex h-9 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-err-text hig-hover-surface"
+              >
+                Retry
+              </PressableButton>
+            </div>
           ) : visibleLogs.length === 0 && !loading ? (
             <div className="p-4 text-left text-[14px] text-hig-ink-tertiary">
               No log files found on roboRIO.

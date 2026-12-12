@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -30,6 +31,18 @@ logger = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}
 ProgressCb = Callable[[int, int, float], None]
+
+# Bundle display names can contain spaces and colons (e.g. non-FMS "03-29 14:02"); filenames
+# must stay portable and must never let a label introduce a path separator.
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_FILENAME_PART_CHARS = 40
+_MAX_FILENAME_STEM_CHARS = 96
+
+
+def sanitize_filename_part(value: str) -> str:
+    """Collapse every run of unsafe characters into a single `-` for use in a filename."""
+    cleaned = _UNSAFE_FILENAME_CHARS.sub("-", value).strip("-.")
+    return (cleaned or "UNKNOWN")[:_MAX_FILENAME_PART_CHARS].strip("-.") or "UNKNOWN"
 
 
 @dataclass(slots=True)
@@ -468,7 +481,11 @@ class MediaIngestWorker:
         ext = raw_ext if raw_ext in VIDEO_EXTENSIONS else ".mp4"
         stamp = utc_now().strftime("%Y%m%d_%H%M%S")
         clean_match = match_label if match_label not in ("READY", "PENDING") else "UNMATCHED"
-        return f"field_{event_code}_{clean_match}_{stamp}{ext}"
+        stem = (
+            f"field_{sanitize_filename_part(event_code)}_"
+            f"{sanitize_filename_part(clean_match)}_{stamp}"
+        )
+        return f"{stem[:_MAX_FILENAME_STEM_CHARS]}{ext}"
 
     async def list_all_clips(self) -> list[MediaClip]:
         cfg = self.state.config
