@@ -376,7 +376,15 @@ if (-not $SkipServiceRegistration) {
         else {
             $pyW = Join-Path (Join-Path $CurrentDir "venv") "Scripts\pythonw.exe"
             $pyExe = if (Test-Path $pyW) { $pyW } else { Join-Path (Join-Path $CurrentDir "venv") "Scripts\python.exe" }
-            $action = New-ScheduledTaskAction -Execute $pyExe -Argument "-m pit_agent.app --config `"$ConfigPath`"" -WorkingDirectory $CurrentDir
+            $wrapperPath = Join-Path $InstallRoot "run-pitagent.ps1"
+            $wrapperBody = @"
+`$env:PYTHONUNBUFFERED = "1"
+`$env:PATH = "$CurrentBin;" + `$env:PATH
+& "$pyExe" -m pit_agent.app --config "$ConfigPath"
+exit `$LASTEXITCODE
+"@
+            [System.IO.File]::WriteAllText($wrapperPath, $wrapperBody, (New-Object System.Text.UTF8Encoding($false)))
+            $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapperPath`"" -WorkingDirectory $CurrentDir
             # A headless pit PC has to start uploading without anyone logging in.
             $trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)

@@ -26,6 +26,10 @@ $PythonStandaloneTag = "20261201"
 $PythonStandaloneVersion = "3.12.16"
 $PythonStandaloneFile = "cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 $PythonStandaloneUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+$FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+$PlatformToolsUrl = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+$RcloneVersion = "v1.69.1"
+$RcloneUrl = "https://downloads.rclone.org/$RcloneVersion/rclone-$RcloneVersion-windows-amd64.zip"
 
 # Resolve all paths to absolute form up front. Relative paths in this script are
 # anchored to the repo root, never to the caller's current directory: anchoring
@@ -91,6 +95,42 @@ function Invoke-DownloadFile {
         $ProgressPreference = $prevProgress
     }
     Move-Item -Path $tmp -Destination $DestPath -Force
+}
+
+function Install-CachedZipTool {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$CacheDir,
+        [Parameter(Mandatory = $true)][string]$DestBinDir,
+        [Parameter(Mandatory = $true)][string[]]$FileNames
+    )
+    $allPresent = $true
+    foreach ($f in $FileNames) {
+        if (-not (Test-Path (Join-Path $DestBinDir $f))) {
+            $allPresent = $false
+            break
+        }
+    }
+    if ($allPresent) { return }
+
+    $tmpZip = Join-Path $CacheDir ("tmp-" + [guid]::NewGuid().ToString("N") + ".zip")
+    $tmpExtract = Join-Path $CacheDir ("tmp-" + [guid]::NewGuid().ToString("N"))
+    try {
+        Invoke-DownloadFile -Url $Url -DestPath $tmpZip
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpExtract)
+        foreach ($f in $FileNames) {
+            $found = Get-ChildItem -Path $tmpExtract -Recurse -File -Filter $f | Select-Object -First 1
+            if (-not $found) {
+                throw "Expected '$f' inside archive downloaded from $Url"
+            }
+            Copy-Item -Path $found.FullName -Destination (Join-Path $DestBinDir $f) -Force
+        }
+    }
+    finally {
+        if (Test-Path $tmpZip) { Remove-Item -Path $tmpZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $tmpExtract) { Remove-Item -Path $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Resolve-PythonExe {
@@ -165,26 +205,27 @@ if (Test-Path $StageRoot) {
 New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
 
 try {
-    # Optional: download pinned standalone Python 3.12 + WinSW into ToolsCacheDir
+    # Optional: download pinned standalone Python 3.12 + WinSW + external tools into ToolsCacheDir
     $PythonBundled = $false
     $BundledPythonVersion = ""
     $StagedPythonExe = ""
+    $CachedBinDir = ""
 
     if ($DownloadTools) {
         if (-not (Test-Path $ToolsCacheDir)) {
             New-Item -ItemType Directory -Path $ToolsCacheDir -Force | Out-Null
         }
-        $cachedBinDir = Join-Path $ToolsCacheDir "bin"
-        if (-not (Test-Path $cachedBinDir)) {
-            New-Item -ItemType Directory -Path $cachedBinDir -Force | Out-Null
+        $CachedBinDir = Join-Path $ToolsCacheDir "bin"
+        if (-not (Test-Path $CachedBinDir)) {
+            New-Item -ItemType Directory -Path $CachedBinDir -Force | Out-Null
         }
-        $cachedWinSw = Join-Path $cachedBinDir "winsw.exe"
+        $cachedWinSw = Join-Path $CachedBinDir "winsw.exe"
         if (-not (Test-Path $cachedWinSw)) {
             Invoke-DownloadFile -Url $WinSwUrl -DestPath $cachedWinSw
         }
-        if (-not $BinDir) {
-            $BinDir = $cachedBinDir
-        }
+        Install-CachedZipTool -Url $FfmpegUrl -CacheDir $ToolsCacheDir -DestBinDir $CachedBinDir -FileNames @("ffmpeg.exe")
+        Install-CachedZipTool -Url $PlatformToolsUrl -CacheDir $ToolsCacheDir -DestBinDir $CachedBinDir -FileNames @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
+        Install-CachedZipTool -Url $RcloneUrl -CacheDir $ToolsCacheDir -DestBinDir $CachedBinDir -FileNames @("rclone.exe")
 
         if (-not $SkipPythonBundle -and -not $PythonRuntimeDir) {
             $cachedPyArchive = Join-Path $ToolsCacheDir $PythonStandaloneFile
@@ -272,19 +313,32 @@ try {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    $BinFiles = @("rclone.exe", "ffmpeg.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "winsw.exe")
     $BundledBins = @()
     $BinStage = Join-Path $StageRoot "bin"
     New-Item -ItemType Directory -Path $BinStage -Force | Out-Null
+    if ($DownloadTools -and $CachedBinDir -and (Test-Path $CachedBinDir)) {
+        foreach ($binName in $BinFiles) {
+            $candidate = Join-Path $CachedBinDir $binName
+            if (Test-Path $candidate) {
+                Copy-Item -Path $candidate -Destination (Join-Path $BinStage $binName) -Force
+            }
+        }
+    }
     if ($BinDir -and -not (Test-Path $BinDir)) {
-        Write-Warning "-BinDir '$BinDir' does not exist; no tool binaries will be bundled."
+        Write-Warning "-BinDir '$BinDir' does not exist; no -BinDir tool binaries will be overlaid."
     }
     if ($BinDir -and (Test-Path $BinDir)) {
-        foreach ($exeName in @("rclone.exe", "ffmpeg.exe", "adb.exe", "winsw.exe")) {
-            $candidate = Join-Path $BinDir $exeName
+        foreach ($binName in $BinFiles) {
+            $candidate = Join-Path $BinDir $binName
             if (Test-Path $candidate) {
-                Copy-Item -Path $candidate -Destination (Join-Path $BinStage $exeName) -Force
-                $BundledBins += $exeName
+                Copy-Item -Path $candidate -Destination (Join-Path $BinStage $binName) -Force
             }
+        }
+    }
+    foreach ($binName in $BinFiles) {
+        if (Test-Path (Join-Path $BinStage $binName)) {
+            $BundledBins += $binName
         }
     }
 
