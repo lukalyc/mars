@@ -1,11 +1,14 @@
+import { useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
   CircleCheck,
+  CloudUpload,
   ExternalLink,
   FolderOpen,
   RefreshCw,
+  Trash2,
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
 import {
@@ -25,6 +28,10 @@ interface MatchesViewProps {
   onSyncCartNow: () => void;
   onOpenAdvantageScope: (bundleId: string) => void;
   onOpenFolder: (bundleId: string) => void;
+  onApproveDrive?: (bundleId: string) => void;
+  onReassignBundle?: (bundle: MatchManifest) => void;
+  onMoveFile?: (bundle: MatchManifest, file: BundleFileEntry) => void;
+  onDeleteBundle?: (bundleId: string) => void;
   archiveRoot: string;
   totalMatchesCount: number;
   syncingCart?: boolean;
@@ -56,71 +63,6 @@ function summarizePitBundle(m: MatchManifest): string {
   return parts.length > 0 ? parts.join(" · ") : `${m.files.length} files synced`;
 }
 
-function buildManifestRows(files: BundleFileEntry[]) {
-  const rows: { key: string; name: string; kind: string; sizeBytes: number }[] = [];
-
-  const wpilogs = files.filter((f) => f.category === "robot_log");
-  if (wpilogs.length > 0) {
-    rows.push({
-      key: "wpilog",
-      name: "Robot telemetry",
-      kind: wpilogs.length > 1 ? `${wpilogs.length} files (.wpilog)` : ".wpilog",
-      sizeBytes: wpilogs.reduce((s, f) => s + f.size_bytes, 0),
-    });
-  }
-
-  const hoots = files.filter((f) => f.category === "hoot_log");
-  if (hoots.length > 0) {
-    rows.push({
-      key: "hoot",
-      name: "CANivore log",
-      kind: hoots.length > 1 ? `${hoots.length} files (.hoot)` : "CTRE .hoot",
-      sizeBytes: hoots.reduce((s, f) => s + f.size_bytes, 0),
-    });
-  }
-
-  const dsLogs = files.filter((f) => f.category === "ds_log");
-  if (dsLogs.length > 0) {
-    rows.push({
-      key: "ds",
-      name: "Driver Station",
-      kind: `${dsLogs.length} file${dsLogs.length === 1 ? "" : "s"} (.dslog)`,
-      sizeBytes: dsLogs.reduce((s, f) => s + f.size_bytes, 0),
-    });
-  }
-
-  const lls = files.filter((f) => f.category === "limelight_video");
-  lls.forEach((f, idx) => {
-    const isMp4 = f.original_filename.toLowerCase().endsWith(".mp4");
-    rows.push({
-      key: `ll-${f.relative_path}`,
-      name: f.source_device || (idx === 0 ? "Limelight Front" : `Limelight ${idx + 1}`),
-      kind: isMp4 ? "H.264 transcoded (.mp4)" : "Raw MJPEG clip (.avi)",
-      sizeBytes: f.size_bytes,
-    });
-  });
-
-  const fvs = files.filter((f) => f.category === "field_video");
-  if (fvs.length > 0) {
-    rows.push({
-      key: "fv",
-      name: "Field video",
-      kind: "Android capture (.mp4)",
-      sizeBytes: fvs.reduce((s, f) => s + f.size_bytes, 0),
-    });
-  }
-
-  if (rows.length === 0) {
-    return files.slice(0, 6).map((f) => ({
-      key: f.relative_path,
-      name: f.original_filename,
-      kind: f.category,
-      sizeBytes: f.size_bytes,
-    }));
-  }
-  return rows.slice(0, 6);
-}
-
 export function MatchesView({
   matches,
   events,
@@ -131,30 +73,59 @@ export function MatchesView({
   onSyncCartNow,
   onOpenAdvantageScope,
   onOpenFolder,
+  onApproveDrive,
+  onReassignBundle,
+  onMoveFile,
+  onDeleteBundle,
   archiveRoot,
   totalMatchesCount,
   syncingCart = false,
 }: MatchesViewProps) {
+  const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const isBundleReview = (m: MatchManifest) =>
+    m.drive_approval === "pending_review" ||
+    m.bundle_kind === "pending" ||
+    m.files.some((f) => f.sort_confidence === "needs_review");
+  const isBundleLocalOnly = (m: MatchManifest) =>
+    m.drive_approval === "local_only" || m.bundle_kind === "test";
+
+  const reviewCount = matches.filter(isBundleReview).length;
+  const testCount = matches.filter(isBundleLocalOnly).length;
+
+  const filteredMatches = matches.filter((m) => {
+    if (filterMode === "matches") return !isBundleLocalOnly(m) && m.event_code !== "UNMATCHED";
+    if (filterMode === "review") return isBundleReview(m);
+    if (filterMode === "test") return isBundleLocalOnly(m);
+    return true;
+  });
+
   const selected =
-    matches.find((m) => m.bundle_id === selectedBundleId) ?? matches[0] ?? null;
+    filteredMatches.find((m) => m.bundle_id === selectedBundleId) ??
+    filteredMatches[0] ??
+    null;
 
   const uploadedCount = matches.filter(
     (m) => m.sync_state.google_drive === "complete"
   ).length;
-  const queuedCount = matches.length - uploadedCount;
+  const queuedCount = matches.filter(
+    (m) =>
+      m.sync_state.google_drive !== "complete" &&
+      !isBundleReview(m) &&
+      !isBundleLocalOnly(m)
+  ).length;
   const displayTotal = Math.max(totalMatchesCount, matches.length);
-  const displayUploaded =
-    displayTotal > matches.length
-      ? displayTotal - queuedCount
-      : uploadedCount;
+  const displayUploaded = uploadedCount;
 
-  const manifestRows = selected ? buildManifestRows(selected.files) : [];
   const canOpenAScope = Boolean(
     selected?.files.some(
       (f) => f.category === "robot_log" || f.category === "hoot_log"
     )
   );
   const driveUploaded = selected?.sync_state.google_drive === "complete";
+  const selectedNeedsReview = selected ? isBundleReview(selected) : false;
+  const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
 
   return (
     <div className="flex min-h-full w-full flex-col gap-5 p-6">
@@ -202,6 +173,30 @@ export function MatchesView({
         </div>
       </div>
 
+      {/* Filter Pills */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {(
+          [
+            ["all", `All (${matches.length})`],
+            ["matches", "Matches"],
+            ["review", `Needs Review (${reviewCount})`],
+            ["test", `Test Runs (${testCount})`],
+          ] as const
+        ).map(([key, label]) => (
+          <PressableButton
+            key={key}
+            onClick={() => setFilterMode(key)}
+            className={`h-10 rounded-full border px-4 text-[13px] font-semibold ${
+              filterMode === key
+                ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
+                : "border-hig-sep-hairline bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
+            }`}
+          >
+            {label}
+          </PressableButton>
+        ))}
+      </div>
+
       {/* Master-Detail Split (880px list / flex-1 inspector) */}
       <div className="flex min-h-0 flex-1 gap-6">
         {/* Left: Match List Card */}
@@ -214,15 +209,17 @@ export function MatchesView({
             aria-label="Pit synced matches"
             className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
           >
-            {matches.length === 0 ? (
+            {filteredMatches.length === 0 ? (
               <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-center text-[15px] text-hig-ink-tertiary">
-                No matches synced yet. Plug the Cart Hub into Pit Ethernet or insert FRC_SHUTTLE.
+                No match bundles in this filter.
               </div>
             ) : (
-              matches.map((m, idx) => {
+              filteredMatches.map((m, idx) => {
                 const isSel = selected?.bundle_id === m.bundle_id;
                 const isUploaded = m.sync_state.google_drive === "complete";
                 const isUnmatched = m.event_code === "UNMATCHED";
+                const mReview = isBundleReview(m);
+                const mLocal = isBundleLocalOnly(m);
                 return (
                   <PressableButton
                     key={m.bundle_id}
@@ -282,15 +279,27 @@ export function MatchesView({
                         className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[13px] font-semibold ${
                           isUploaded
                             ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                            : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                            : mReview
+                              ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                              : mLocal
+                                ? "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
+                                : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
                         }`}
                       >
                         {isUploaded ? (
                           <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
-                        ) : (
+                        ) : mLocal ? null : (
                           <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
                         )}
-                        <span>{isUploaded ? "Drive uploaded" : "Drive queued"}</span>
+                        <span>
+                          {isUploaded
+                            ? "Drive uploaded"
+                            : mReview
+                              ? "Needs Review"
+                              : mLocal
+                                ? "Local only"
+                                : "Drive queued"}
+                        </span>
                       </span>
 
                       <ChevronRight
@@ -307,7 +316,7 @@ export function MatchesView({
 
           <div className="flex shrink-0 items-center justify-between border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
             <span className="text-hig-ink-tertiary hig-tabular">
-              Showing {Math.min(matches.length, 6)} latest of {displayTotal} synced matches
+              Showing {filteredMatches.length} of {displayTotal} synced bundles
             </span>
             <span className="text-hig-ink-secondary">
               Select a match to launch AdvantageScope or open files
@@ -372,57 +381,123 @@ export function MatchesView({
                       ) : (
                         <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
                       )}
-                      <span>{driveUploaded ? "Uploaded" : "Queued"}</span>
+                      <span>
+                        {driveUploaded
+                          ? "Uploaded"
+                          : selectedNeedsReview
+                            ? "Needs Review"
+                            : selectedLocalOnly
+                              ? "Local only"
+                              : "Queued"}
+                      </span>
                     </span>
                   </div>
                 </div>
 
-                {/* File Manifest Rows */}
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-                  {manifestRows.map((row, idx) => (
+                {/* Full Scrollable File List with Per-File Move */}
+                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+                  {selected.files.map((f) => (
                     <div
-                      key={row.key}
-                      className={`flex min-h-[54px] flex-1 items-center justify-between gap-3 py-1.5 ${
-                        idx < manifestRows.length - 1
-                          ? "border-b border-hig-sep-hairline"
-                          : ""
-                      }`}
+                      key={f.relative_path}
+                      className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-3.5 py-2.5"
                     >
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <span className="truncate text-[15px] font-semibold text-hig-ink-primary">
-                          {row.name}
-                        </span>
-                        <span className="truncate font-mono text-[12px] text-hig-ink-tertiary">
-                          {row.kind}
-                        </span>
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-[13px] font-semibold text-hig-ink-primary">
+                          {f.original_filename}
+                        </div>
+                        <div className="truncate text-[12px] text-hig-ink-tertiary">
+                          {f.category}
+                          {f.captured_at ? ` · Filmed ${formatTime(f.captured_at)}` : ""}
+                          {f.sort_confidence ? ` · ${f.sort_confidence.replace("_", " ")}` : ""}
+                        </div>
                       </div>
-                      <span className="shrink-0 font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
-                        {formatBytes(row.sizeBytes)}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        <span className="font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
+                          {formatBytes(f.size_bytes)}
+                        </span>
+                        {onMoveFile && (
+                          <PressableButton
+                            onClick={() => onMoveFile(selected, f)}
+                            className="h-8 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                          >
+                            Move
+                          </PressableButton>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
               </div>
 
               <div className="mt-4 flex shrink-0 flex-col gap-2.5">
+                {(selectedNeedsReview || selectedLocalOnly) &&
+                  selected.event_code !== "UNMATCHED" &&
+                  onApproveDrive && (
+                    <PressableButton
+                      onClick={() => onApproveDrive(selected.bundle_id)}
+                      className="flex h-[52px] w-full items-center justify-center gap-2 rounded-hig-control hig-btn-primary text-[15px]"
+                    >
+                      <CloudUpload className="h-5 w-5" />
+                      <span>Approve &amp; Upload to Drive</span>
+                    </PressableButton>
+                  )}
+
                 <PressableButton
                   disabled={!canOpenAScope}
                   onClick={() => onOpenAdvantageScope(selected.bundle_id)}
                   data-testid="pit-open-advantagescope"
-                  className="flex h-[54px] w-full items-center justify-center gap-2.5 rounded-hig-control hig-btn-primary text-[16px]"
+                  className={`flex h-[52px] w-full items-center justify-center gap-2.5 rounded-hig-control text-[15px] ${
+                    (selectedNeedsReview || selectedLocalOnly) &&
+                    selected.event_code !== "UNMATCHED"
+                      ? "bg-hig-surface-raised font-semibold text-hig-ink-primary hig-hover-surface"
+                      : "hig-btn-primary"
+                  }`}
                 >
                   <ExternalLink className="h-5 w-5" />
                   <span>Open {selected.display_name} in AdvantageScope</span>
                 </PressableButton>
 
-                <PressableButton
-                  onClick={() => onOpenFolder(selected.bundle_id)}
-                  data-testid="pit-open-folder"
-                  className="flex h-[52px] w-full items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
-                >
-                  <FolderOpen className="h-5 w-5 text-hig-ink-secondary" />
-                  <span>Open local folder</span>
-                </PressableButton>
+                <div className="flex items-center gap-2.5">
+                  {onReassignBundle && (
+                    <PressableButton
+                      onClick={() => onReassignBundle(selected)}
+                      className="flex h-11 flex-1 items-center justify-center rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                    >
+                      {selected.event_code === "UNMATCHED"
+                        ? "Assign to match"
+                        : "Change match"}
+                    </PressableButton>
+                  )}
+                  <PressableButton
+                    onClick={() => onOpenFolder(selected.bundle_id)}
+                    data-testid="pit-open-folder"
+                    className="flex h-11 flex-1 items-center justify-center gap-2 rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                  >
+                    <FolderOpen className="h-4 w-4 text-hig-ink-secondary" />
+                    <span>Folder</span>
+                  </PressableButton>
+                  {onDeleteBundle && (
+                    confirmDeleteId === selected.bundle_id ? (
+                      <PressableButton
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          onDeleteBundle(selected.bundle_id);
+                        }}
+                        className="flex h-11 items-center justify-center gap-1.5 rounded-hig-control bg-hig-alert px-3.5 text-[13px] font-bold text-hig-ink-primary"
+                      >
+                        Confirm
+                      </PressableButton>
+                    ) : (
+                      <PressableButton
+                        onClick={() => setConfirmDeleteId(selected.bundle_id)}
+                        aria-label="Delete bundle"
+                        className="flex h-11 w-11 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-tertiary hig-hover-surface"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </PressableButton>
+                    )
+                  )}
+                </div>
               </div>
             </>
           ) : (

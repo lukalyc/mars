@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Activity, FolderArchive } from "lucide-react";
+import { Activity, ChevronDown, FolderArchive } from "lucide-react";
 import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
 import {
   PitCartLinkButton,
@@ -19,6 +19,7 @@ interface PitTopNavBarProps {
   onSelectTab: (tab: PitViewTab) => void;
   teamNumber: number;
   eventCode: string;
+  onEventClick?: () => void;
   matchCount: number;
   cartState: PitCartVisualState;
   shuttleState: PitShuttleVisualState;
@@ -38,6 +39,7 @@ export function PitTopNavBar({
   onSelectTab,
   teamNumber,
   eventCode,
+  onEventClick,
   matchCount,
   cartState,
   shuttleState,
@@ -112,9 +114,15 @@ export function PitTopNavBar({
           )}
         </div>
 
-        <span className="font-mono text-[15px] font-bold tracking-[0.025em] text-hig-ink-secondary hig-tabular">
-          PIT · {eventCode}
-        </span>
+        <PressableButton
+          onClick={onEventClick}
+          data-testid="pit-top-event-btn"
+          aria-label={`Active event ${eventCode}. Click to switch`}
+          className="flex h-[44px] items-center gap-1.5 rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised px-3.5 font-mono text-[14px] font-bold tracking-[0.025em] text-hig-ink-primary hig-hover-surface hig-tabular"
+        >
+          <span>PIT · {eventCode}</span>
+          <ChevronDown className="h-4 w-4 text-hig-ink-tertiary" />
+        </PressableButton>
 
         <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
 
