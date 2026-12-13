@@ -32,16 +32,28 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     Write-Warning "ffmpeg not found on PATH. Install via: winget install Gyan.FFmpeg"
 }
 
-Write-Host "[4/5] Registering Windows Task Scheduler login job..."
+Write-Host "[4/5] Registering Windows Task Scheduler job..."
 $PythonExe = conda run -n mars python -c "import sys; print(sys.executable)"
 $PythonWExe = $PythonExe -replace "python\.exe$", "pythonw.exe"
 if (-not (Test-Path $PythonWExe)) { $PythonWExe = $PythonExe }
 
+$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $Action = New-ScheduledTaskAction -Execute $PythonWExe -Argument "-m pit_agent.app --config `"$ConfigPath`"" -WorkingDirectory $RepoRoot
-$Trigger = New-ScheduledTaskTrigger -AtLogOn
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+$Trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 
-Register-ScheduledTask -TaskName "Team118-PitAgent" -Action $Action -Trigger $Trigger -Settings $Settings -Description "Team 118 FRC Pit Sync & Google Shared Drive Uploader" -Force | Out-Null
+$TaskParams = @{
+    TaskName    = "Team118-PitAgent"
+    Action      = $Action
+    Trigger     = $Trigger
+    Settings    = $Settings
+    Description = "Team 118 FRC Pit Sync & Google Shared Drive Uploader"
+    Force       = $true
+}
+if ($IsAdmin) {
+    $TaskParams["Principal"] = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+}
+Register-ScheduledTask @TaskParams | Out-Null
 
 Write-Host "[5/5] Creating Desktop shortcut for Pit Dashboard..."
 $Desktop = [Environment]::GetFolderPath("Desktop")

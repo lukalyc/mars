@@ -493,8 +493,19 @@ exit `$LASTEXITCODE
             [System.IO.File]::WriteAllText($wrapperPath, $wrapperBody, (New-Object System.Text.UTF8Encoding($false)))
             $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapperPath`"" -WorkingDirectory $CurrentDir
             $trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
-            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
-            Register-ScheduledTask -TaskName "Team118-CartHub" -Action $action -Trigger $trigger -Settings $settings -Description "Team 118 Robot Cart Hub Daemon" -Force | Out-Null
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
+            $taskParams = @{
+                TaskName    = "Team118-CartHub"
+                Action      = $action
+                Trigger     = $trigger
+                Settings    = $settings
+                Description = "Team 118 Robot Cart Hub Daemon"
+                Force       = $true
+            }
+            if ($IsAdmin) {
+                $taskParams["Principal"] = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            }
+            Register-ScheduledTask @taskParams | Out-Null
         }
     }
 }
