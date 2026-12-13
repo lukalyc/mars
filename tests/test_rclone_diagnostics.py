@@ -141,11 +141,12 @@ def test_timer_reprobe_transitions_false_to_true_and_true_to_false(tmp_path: Pat
                 try:
                     await asyncio.sleep(0.08)
                     assert status.rclone_available is False
+                    assert uploaded == []
 
                     # Make rclone appear in PATH -> timer re-probe transitions False -> True
                     which_result = "/usr/bin/rclone"
-                    for _ in range(30):
-                        if status.rclone_available and uploaded:
+                    for _ in range(40):
+                        if status.rclone_available and len(uploaded) >= 2:
                             break
                         await asyncio.sleep(0.05)
 

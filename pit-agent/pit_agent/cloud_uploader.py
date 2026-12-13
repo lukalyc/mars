@@ -373,10 +373,11 @@ class CloudUploadWorker:
         while not self._stop_event.is_set():
             if (time.monotonic() - self._last_reprobe_mono) >= self._reprobe_interval_seconds:
                 await self.recheck_rclone()
-            did_work = await self.process_next()
+            did_work = await self.process_next() if self.status.rclone_available else False
             if not did_work:
+                wait_timeout = min(1.0, max(0.01, self._reprobe_interval_seconds))
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=wait_timeout)
                 except asyncio.TimeoutError:
                     pass
 
