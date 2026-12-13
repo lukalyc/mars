@@ -235,6 +235,15 @@ class PitSyncEngine:
                         continue
                     if await self.ledger.is_bundle_superseded(rmanifest.bundle_id):
                         continue
+                    active_remote_files = [
+                        e
+                        for e in rmanifest.files
+                        if not await self.ledger.is_file_moved_or_deleted(
+                            rmanifest.bundle_id, e.relative_path, e.sha256
+                        )
+                    ]
+                    if not active_remote_files:
+                        continue
                     # Manifests come over the network: reject names that would escape the archive
                     try:
                         bdir, existing_local = self.store.ensure_bundle(
@@ -255,11 +264,7 @@ class PitSyncEngine:
                         continue
 
                     newly_added: list[BundleFileEntry] = []
-                    for entry in rmanifest.files:
-                        if await self.ledger.is_file_moved_or_deleted(
-                            rmanifest.bundle_id, entry.relative_path, entry.sha256
-                        ):
-                            continue
+                    for entry in active_remote_files:
                         try:
                             dest = safe_join(bdir, entry.relative_path)
                         except UnsafePathError as exc:
@@ -414,6 +419,15 @@ class PitSyncEngine:
                     continue
                 if await self.ledger.is_bundle_superseded(smanifest.bundle_id):
                     continue
+                active_shuttle_files = [
+                    e
+                    for e in smanifest.files
+                    if not await self.ledger.is_file_moved_or_deleted(
+                        smanifest.bundle_id, e.relative_path, e.sha256
+                    )
+                ]
+                if not active_shuttle_files:
+                    continue
                 try:
                     sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
                     bdir, _ = self.store.ensure_bundle(
@@ -434,11 +448,7 @@ class PitSyncEngine:
                     continue
 
                 newly_added: list[BundleFileEntry] = []
-                for entry in smanifest.files:
-                    if await self.ledger.is_file_moved_or_deleted(
-                        smanifest.bundle_id, entry.relative_path, entry.sha256
-                    ):
-                        continue
+                for entry in active_shuttle_files:
                     try:
                         src = safe_join(sdir, entry.relative_path)
                         dest = safe_join(bdir, entry.relative_path)
