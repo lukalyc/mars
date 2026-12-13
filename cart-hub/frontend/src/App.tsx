@@ -10,6 +10,7 @@ import { PickMediaModal } from "./components/PickMediaModal";
 import { PressableButton } from "./components/PressableButton";
 import { SystemView } from "./components/SystemView";
 import {
+  PitFeedbackOverlay,
   UsbFeedbackOverlay,
   type DsVisualState,
   type PitVisualState,
@@ -90,6 +91,8 @@ export function App() {
   const [checkingDiag, setCheckingDiag] = useState(false);
 
   const [usbPopoverOpen, setUsbPopoverOpen] = useState(false);
+  const [pitPopoverOpen, setPitPopoverOpen] = useState(false);
+  const [recheckingPit, setRecheckingPit] = useState(false);
   const [showMatchKeypad, setShowMatchKeypad] = useState(false);
   const [reassignBundle, setReassignBundle] = useState<MatchManifest | null>(null);
   const [showBrowseLogs, setShowBrowseLogs] = useState(false);
@@ -130,16 +133,34 @@ export function App() {
     if (isDemo) return;
     setCheckingDiag(true);
     try {
-      const [cfgResp, diagResp] = await Promise.all([
+      const [cfgResp, diagResp, pitResp] = await Promise.all([
         fetch("/api/config"),
         fetch("/api/diagnostics"),
+        fetch("/api/pit/recheck", { method: "POST" }),
       ]);
       if (cfgResp.ok) setConfig(await cfgResp.json());
       if (diagResp.ok) setDiag(await diagResp.json());
+      if (pitResp.ok) setStatus(await pitResp.json());
     } catch {
       // ignore
     } finally {
       setCheckingDiag(false);
+    }
+  };
+
+  const handleRecheckPit = async () => {
+    if (isDemo) return;
+    setRecheckingPit(true);
+    try {
+      const resp = await fetch("/api/pit/recheck", { method: "POST" });
+      if (resp.ok) {
+        const next: CartLiveStatus = await resp.json();
+        setStatus(next);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setRecheckingPit(false);
     }
   };
 
@@ -414,10 +435,16 @@ export function App() {
         usbRemainingFiles={usbRemainingFiles}
         usbProgressPct={usbProgressPct}
         usbPopoverOpen={usbPopoverOpen}
-        onUsbClick={() => setUsbPopoverOpen((v) => !v)}
+        onUsbClick={() => {
+          setPitPopoverOpen(false);
+          setUsbPopoverOpen((v) => !v);
+        }}
         pitState={pitVisualState}
         pitPendingCount={effectivePendingPit}
-        onPitClick={() => handleSelectTab("system")}
+        onPitClick={() => {
+          setUsbPopoverOpen(false);
+          setPitPopoverOpen((v) => !v);
+        }}
         dsState={dsVisualState}
         dsCount={status?.ds_logs_ingested || (status?.ds_connected ? 1 : 0)}
         onDsClick={() => handleSelectTab("system")}
@@ -461,6 +488,28 @@ export function App() {
                 setUsbPopoverOpen(false);
               }}
               onDismiss={() => setUsbPopoverOpen(false)}
+            />
+          </div>
+        </>
+      )}
+
+      {/* Contextual Pit PC Top-Right Popover */}
+      {pitPopoverOpen && (
+        <>
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-20"
+            onPointerDown={() => setPitPopoverOpen(false)}
+          />
+          <div className="fixed top-[88px] right-6 z-30">
+            <PitFeedbackOverlay
+              connected={Boolean(status?.pit_connected)}
+              statusText={status?.pit_status_text ?? "Plug into Pit Ethernet"}
+              pendingCount={effectivePendingPit}
+              lastSyncAt={status?.pit_last_sync_at}
+              rechecking={recheckingPit}
+              onRecheck={handleRecheckPit}
+              onDismiss={() => setPitPopoverOpen(false)}
             />
           </div>
         </>
@@ -547,6 +596,8 @@ export function App() {
             config={config}
             diag={diag}
             onRunDiagnostics={refreshConfigAndDiag}
+            onRecheckPit={handleRecheckPit}
+            recheckingPit={recheckingPit}
             onBackToLive={() => handleSelectTab("live")}
             onToggleSetting={handleToggleSetting}
             onSaveIdentity={saveTeamEventConfig}
