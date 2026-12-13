@@ -280,6 +280,21 @@ else {
         Add-Check -Name "Cart Hub reachable" -Passed $false -Critical $false `
             -Detail "$cartUrlSetting unreachable. If mDNS is filtered by the switch, set cart_hub_url: http://<cart-ip>:8080 in pit-config.yaml (cart ipconfig /all shows it)."
     }
+
+    $ascopeSetting = ""
+    if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:\s*"?([^"\r\n#]+)"?') {
+        $ascopeSetting = $Matches[1].Trim()
+    }
+    if (-not $ascopeSetting -or $ascopeSetting -eq "null") {
+        Add-Check -Name "AdvantageScope Desktop" -Passed $false -Critical $false `
+            -Detail "not configured in pit-config.yaml (set advantagescope_exe or install WPILib / AdvantageScope Desktop)"
+    }
+    else {
+        $ascopeNormalized = $ascopeSetting -replace '\\\\', '\'
+        $ascopeExists = Test-Path $ascopeNormalized
+        Add-Check -Name "AdvantageScope Desktop" -Passed $ascopeExists -Critical $false `
+            -Detail $(if ($ascopeExists) { $ascopeNormalized } else { "configured path not found on disk: $ascopeNormalized" })
+    }
 }
 
 if ($Json) {

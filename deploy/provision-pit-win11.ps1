@@ -31,6 +31,7 @@ param(
     [switch]$SkipFirewall,
     [switch]$SkipSsh,
     [switch]$SkipServiceRegistration,
+    [switch]$SkipDashboardAutoLaunch,
     # Replace the adapter's IP settings instead of adding the 10.TE.AM.x address as an alias.
     [switch]$ReplaceAddress,
     # Only the install/reconfigure path wants a warning when no NIC was chosen; the update
@@ -209,6 +210,20 @@ $PitDataDir = Join-Path $DataRoot "pit_agent"
 $ConfigPath = Join-Path $DataRoot "pit-config.yaml"
 $DashboardDist = Join-Path (Join-Path (Join-Path $InstallRoot "current") "frontend") "pit-agent"
 
+# Auto-resolve rclone.exe from standardized install paths so direct provisioner runs
+# and install.ps1's Update-Only fast path find it without needing -RcloneExe.
+if (-not $RcloneExe) {
+    foreach ($rcloneProbe in @(
+        (Join-Path $InstallRoot "current\bin\rclone.exe"),
+        (Join-Path $DataRoot "bin\rclone.exe")
+    )) {
+        if (Test-Path $rcloneProbe) {
+            $RcloneExe = $rcloneProbe
+            break
+        }
+    }
+}
+
 Invoke-Step "Create $InstallRoot, $DataRoot, $LogsDir, $PitDataDir, $ArchiveRoot" {
     foreach ($d in @($InstallRoot, $DataRoot, $LogsDir, $PitDataDir, $ArchiveRoot)) {
         if (-not (Test-Path $d)) {
@@ -261,13 +276,33 @@ else {
     # Still point the kept config at the binary the wizard resolved, otherwise the service
     # keeps looking for a bare "rclone" that is not on the LocalSystem PATH.
     if ($RcloneExe) {
-        Invoke-Step "Update rclone_executable in $ConfigPath" {
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        $needsRcloneMigration = $true
+        if ($cfgText -match '(?m)^\s*rclone_executable\s*:\s*"?([^"\r\n#]+)"?') {
+            $currentRclone = $Matches[1].Trim()
+            $needsRcloneMigration = (-not $currentRclone) -or ($currentRclone -eq "rclone") -or (-not (Test-Path $currentRclone))
+        }
+        if ($needsRcloneMigration) {
+            Invoke-Step "Update rclone_executable in $ConfigPath" {
+                if ($cfgText -match '(?m)^\s*rclone_executable\s*:') {
+                    $patched = [regex]::Replace($cfgText, '(?m)^\s*rclone_executable\s*:.*$', { param($m) "rclone_executable: $RcloneExe" })
+                }
+                else {
+                    $patched = $cfgText.TrimEnd() + "`nrclone_executable: $RcloneExe`n"
+                }
+                [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+    }
+    if ($AdvantageScopeExe) {
+        Invoke-Step "Update advantagescope_exe in $ConfigPath" {
+            $ascopeYamlVal = "`"$($AdvantageScopeExe -replace '\\', '\\')`""
             $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
-            if ($cfgText -match '(?m)^\s*rclone_executable\s*:') {
-                $patched = [regex]::Replace($cfgText, '(?m)^\s*rclone_executable\s*:.*$', "rclone_executable: $RcloneExe")
+            if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:') {
+                $patched = [regex]::Replace($cfgText, '(?m)^\s*advantagescope_exe\s*:.*$', { param($m) "advantagescope_exe: $ascopeYamlVal" })
             }
             else {
-                $patched = $cfgText.TrimEnd() + "`nrclone_executable: $RcloneExe`n"
+                $patched = $cfgText.TrimEnd() + "`nadvantagescope_exe: $ascopeYamlVal`n"
             }
             [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
         }
@@ -402,13 +437,64 @@ exit `$LASTEXITCODE
             $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapperPath`"" -WorkingDirectory $CurrentDir
             # A headless pit PC has to start uploading without anyone logging in.
             $trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
-            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
-            Register-ScheduledTask -TaskName "Team118-PitAgent" -Action $action -Trigger $trigger -Settings $settings -Description "Team 118 FRC Pit Sync & Google Shared Drive Uploader" -Force | Out-Null
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
+            $taskParams = @{
+                TaskName    = "Team118-PitAgent"
+                Action      = $action
+                Trigger     = $trigger
+                Settings    = $settings
+                Description = "Team 118 FRC Pit Sync & Google Shared Drive Uploader"
+                Force       = $true
+            }
+            if ($IsAdmin) {
+                $taskParams["Principal"] = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            }
+            Register-ScheduledTask @taskParams | Out-Null
         }
     }
 }
 
 $DashboardUrl = "http://127.0.0.1:$DashboardPort"
+$DashboardLauncher = Join-Path $DataRoot "launch-pit-dashboard.ps1"
+if (-not $SkipDashboardAutoLaunch) {
+    Invoke-Step "Register Pit Dashboard auto-launch task (Team118-PitDashboard)" {
+        $launcherBody = @"
+`$ErrorActionPreference = "SilentlyContinue"
+`$url = "http://127.0.0.1:$DashboardPort"
+`$healthUrl = "`$url/api/health"
+for (`$i = 0; `$i -lt 30; `$i++) {
+    try {
+        `$resp = Invoke-WebRequest -Uri `$healthUrl -UseBasicParsing -TimeoutSec 2
+        if (`$resp.StatusCode -eq 200) { break }
+    }
+    catch {}
+    Start-Sleep -Seconds 1
+}
+`$browserCandidates = @(
+    "`${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "`$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+    "`$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+    "`$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+)
+`$browser = `$browserCandidates | Where-Object { `$_ -and (Test-Path `$_) } | Select-Object -First 1
+if (-not `$browser) {
+    `$cmd = Get-Command msedge, chrome -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (`$cmd) { `$browser = `$cmd.Source }
+}
+if (`$browser) {
+    Start-Process -FilePath `$browser -ArgumentList "--app=`$url"
+}
+else {
+    Start-Process `$url
+}
+"@
+        [System.IO.File]::WriteAllText($DashboardLauncher, $launcherBody, (New-Object System.Text.UTF8Encoding($false)))
+        $dashAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$DashboardLauncher`""
+        $dashTrigger = New-ScheduledTaskTrigger -AtLogOn
+        $dashSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName "Team118-PitDashboard" -Action $dashAction -Trigger $dashTrigger -Settings $dashSettings -Description "Team 118 Pit Sync Dashboard Auto-Launch" -Force | Out-Null
+    }
+}
 $DeployDir = Join-Path $CurrentDir "deploy"
 
 if ($CreateDesktopShortcuts) {
