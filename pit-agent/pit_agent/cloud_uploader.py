@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import os
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -87,8 +88,32 @@ class CloudUploadWorker:
         self._stop_event = asyncio.Event()
         self.status.rclone_available = self.is_rclone_available()
 
+    def _local_remote_root(self) -> Path | None:
+        raw = self.config.rclone_remote.strip()
+        if raw.lower().startswith("local:"):
+            base = raw[len("local:") :].strip()
+            if base:
+                return Path(base)
+        return None
+
+    def _resolve_local_remote_target(self, remote_dest: str) -> Path | None:
+        root = self._local_remote_root()
+        if root is None:
+            return None
+        prefix = self.config.rclone_remote.rstrip("/")
+        if not remote_dest.startswith(prefix):
+            return None
+        rel = remote_dest[len(prefix) :].lstrip("/")
+        if not rel:
+            return root
+        return safe_join(root, rel)
+
     def is_rclone_available(self) -> bool:
-        return bool(self._upload_executor is not None or shutil.which(self.config.rclone_executable))
+        return bool(
+            self._upload_executor is not None
+            or self._local_remote_root() is not None
+            or shutil.which(self.config.rclone_executable)
+        )
 
     def remote_dest_path(self, event_dir: str, match_dir: str, relative_path: str) -> str:
         remote = self.config.rclone_remote.rstrip("/")
@@ -191,6 +216,25 @@ class CloudUploadWorker:
         if self._delete_executor is not None:
             await self._delete_executor(remote_dest, is_dir)
             return
+        local_target = self._resolve_local_remote_target(remote_dest)
+        if local_target is not None:
+            def _local_del() -> None:
+                if is_dir:
+                    shutil.rmtree(local_target, ignore_errors=True)
+                else:
+                    local_target.unlink(missing_ok=True)
+                parent = local_target.parent
+                local_root = self._local_remote_root()
+                if (
+                    local_root is not None
+                    and parent.exists()
+                    and parent != local_root
+                    and not any(parent.iterdir())
+                ):
+                    parent.rmdir()
+
+            await asyncio.to_thread(_local_del)
+            return
         if not self.config.rclone_enabled:
             return
         rclone_bin = shutil.which(self.config.rclone_executable)
@@ -260,6 +304,16 @@ class CloudUploadWorker:
     async def _run_rclone_copyto(self, local_path: Path, remote_dest: str) -> None:
         if self._upload_executor is not None:
             await self._upload_executor(local_path, remote_dest)
+            return
+        local_target = self._resolve_local_remote_target(remote_dest)
+        if local_target is not None:
+            def _local_copy() -> None:
+                local_target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = local_target.with_name(f".{local_target.name}.tmp")
+                shutil.copy2(local_path, tmp)
+                os.replace(tmp, local_target)
+
+            await asyncio.to_thread(_local_copy)
             return
 
         rclone_bin = shutil.which(self.config.rclone_executable)

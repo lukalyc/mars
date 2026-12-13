@@ -117,7 +117,8 @@ class TbaScheduleWorker:
         headers: dict[str, str] = {"X-TBA-Auth-Key": api_key}
         if path in self._etags:
             headers["If-None-Match"] = self._etags[path]
-        resp = await client.get(f"{TBA_BASE_URL}{path}", headers=headers)
+        base_url = (self.config.tba_base_url or TBA_BASE_URL).rstrip("/")
+        resp = await client.get(f"{base_url}{path}", headers=headers)
         if resp.status_code == 304:
             return None
         resp.raise_for_status()

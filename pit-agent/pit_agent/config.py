@@ -54,6 +54,7 @@ class PitConfig(BaseModel):
     github_token_file: str | None = None
 
     tba_api_key: str = ""
+    tba_base_url: str = "https://www.thebluealliance.com/api/v3"
     tba_enabled: bool = True
     tba_poll_interval_seconds: float = 300.0
     active_event_code: str | None = None

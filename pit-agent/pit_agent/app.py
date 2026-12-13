@@ -85,6 +85,7 @@ class ManualCartSyncRequest(BaseModel):
 
 class PitConfigUpdateRequest(BaseModel):
     tba_api_key: str | None = None
+    tba_base_url: str | None = None
     tba_enabled: bool | None = None
     active_event_code: str | None = None
     active_event_year: int | None = None
@@ -506,7 +507,10 @@ def create_app(
             setattr(ctrl.config, key, value)
         if ctrl.config_path is not None:
             save_pit_config(ctrl.config_path, ctrl.config)
-        if any(k in updates for k in ("tba_api_key", "tba_enabled", "active_event_code", "active_event_year")):
+        if any(
+            k in updates
+            for k in ("tba_api_key", "tba_base_url", "tba_enabled", "active_event_code", "active_event_year")
+        ):
             await ctrl.tba_worker.refresh_once()
         await ctrl.broadcast_status()
         return ctrl.config.to_public_dict()
