@@ -387,6 +387,24 @@ export function App() {
     }
   };
 
+  const restartPitAgent = async () => {
+    if (isDemo) {
+      showToast("Restarting Pit Agent…");
+      return;
+    }
+    try {
+      const resp = await fetch("/api/system/restart", { method: "POST" });
+      if (resp.ok) {
+        showToast("Pit Agent is restarting…");
+      } else {
+        const err = await resp.json().catch(() => ({ detail: "Restart failed" }));
+        showToast(err.detail || "Could not restart Pit Agent");
+      }
+    } catch {
+      showToast("Could not reach Pit Agent");
+    }
+  };
+
   const cartState = mapCartState(status);
   const shuttleState = mapShuttleState(status);
   const driveState = mapDriveState(status);
@@ -409,7 +427,8 @@ export function App() {
         cartState={cartState}
         shuttleState={shuttleState}
         driveState={driveState}
-        drivePendingCount={status?.upload_pending_count ?? 1}
+        drivePendingCount={status?.upload_pending_count ?? 0}
+        driveUploadPct={status?.upload_active_pct ?? null}
         updateState={updateUi.state}
         updateCount={updateUi.count}
         updateDismissed={updateUi.dismissed}
@@ -424,7 +443,13 @@ export function App() {
         }
         onDriveClick={() => {
           const target: PitOverlayKind =
-            driveState === "attention" ? "drive_fault" : "drive_uploading";
+            driveState === "attention"
+              ? "drive_fault"
+              : driveState === "uploading"
+                ? "drive_uploading"
+                : driveState === "disabled"
+                  ? "drive_disabled"
+                  : "drive_synced";
           setActiveOverlay((curr) => (curr === target ? null : target));
         }}
         onUpdateClick={() => {
@@ -447,7 +472,10 @@ export function App() {
               matchCount={totalCount}
               activeFile={status?.upload_active_file ?? ""}
               pendingCount={status?.upload_pending_count ?? 0}
+              completedCount={status?.upload_completed_count ?? 0}
               failedCount={status?.upload_failed_count ?? 0}
+              uploadPct={status?.upload_active_pct ?? null}
+              uploadLastError={status?.upload_last_error ?? null}
               updates={updates}
               checkingUpdates={checkingUpdates}
               onCheckUpdates={checkUpdatesNow}
@@ -511,6 +539,7 @@ export function App() {
             onApplyPitUpdate={applyPitUpdate}
             onApplyCartUpdate={applyCartUpdate}
             onApplyAllUpdates={applyAllUpdates}
+            onRestartPitAgent={restartPitAgent}
             onBackToMatches={() => setTab("matches")}
             syncingCart={syncingCart}
             scanningShuttle={scanningShuttle}

@@ -55,7 +55,9 @@ class PitLiveStatus(BaseModel):
 
     rclone_available: bool = False
     upload_active_file: str | None = None
+    upload_active_pct: float | None = None
     upload_pending_count: int = 0
+    upload_completed_count: int = 0
     upload_failed_count: int = 0
     upload_last_error: str | None = None
 
