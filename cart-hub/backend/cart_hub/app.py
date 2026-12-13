@@ -11,10 +11,11 @@ import re
 import shutil
 import socket
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import uvicorn
@@ -32,8 +33,12 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
+    BundleEditOp,
     BundleFileEntry,
+    BundleKind,
     BundleStore,
+    DriveApprovalState,
+    EventScheduleSnapshot,
     LimelightConfig,
     NodeVersionResponse,
     StreamingAtomicWriter,
@@ -41,6 +46,7 @@ from frc_match_core import (
     UpdateOfferPayload,
     cleanup_part_files,
     configure_logging,
+    extract_capture_timestamp,
     is_newer_version,
     launch_detached_deploy,
     normalize_version,
@@ -119,6 +125,36 @@ class SetMatchRequest(BaseModel):
     event_code: str | None = None
 
     _event_code_ok = field_validator("event_code")(_check_event_code)
+
+
+class SetEventRequest(BaseModel):
+    event_code: str
+    season_year: int | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
+
+
+class ReassignBundleRequest(BaseModel):
+    match_label: str | None = None
+    event_code: str | None = None
+    bundle_kind: BundleKind | None = None
+    custom_label: str | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
+
+
+class MoveFileRequest(BaseModel):
+    relative_path: str
+    match_label: str | None = None
+    event_code: str | None = None
+    bundle_kind: BundleKind | None = None
+    target_bundle_id: str | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
+
+
+class ConfirmBundleRequest(BaseModel):
+    drive_approval: DriveApprovalState | None = None
 
 
 class DownloadPathsRequest(BaseModel):
@@ -223,6 +259,7 @@ class CartHubController:
         if self._initialized:
             return
         cleanup_part_files(self.config.archive_dir)
+        self.store.prune_empty_bundles()
         await self.ledger.init()
         self._initialized = True
 
@@ -587,7 +624,7 @@ def create_app(
             host = request.client.host if request.client else "10.1.18.5"
             ctrl.state.mark_ds_seen(host)
             await ctrl.state.notify(force=False)
-        payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
+        payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles() if m.files]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
         return JSONResponse(content=payload, headers=headers)
@@ -730,38 +767,212 @@ def create_app(
         await ctrl.state.start_new_session()
         return {"status": "ok"}
 
-    @app.post("/api/bundles/{bundle_id}/reassign", dependencies=kiosk_only)
-    async def reassign_bundle(bundle_id: str, body: SetMatchRequest) -> dict[str, Any]:
-        parsed = parse_manual_match_label(body.match_label)
+    @app.post("/api/session/event", dependencies=kiosk_only)
+    async def set_active_event(body: SetEventRequest) -> dict[str, Any]:
+        ev = validate_event_code(body.event_code.upper())
+        await ctrl.state.set_active_event(ev, season_year=body.season_year, source="manual")
+        return {"event_code": ctrl.state.session.event_code}
+
+    @app.post("/api/session/override/clear", dependencies=kiosk_only)
+    async def clear_manual_override() -> dict[str, str]:
+        await ctrl.state.clear_manual_override()
+        return {"status": "ok"}
+
+    @app.get("/api/schedule")
+    async def get_schedule() -> dict[str, Any]:
+        if ctrl.state.schedule is None:
+            return EventScheduleSnapshot(
+                team_number=ctrl.config.team_number,
+                active_event_code=ctrl.state.session.event_code or ctrl.config.default_event_code,
+            ).model_dump(mode="json")
+        return ctrl.state.schedule.model_dump(mode="json")
+
+    @app.post("/api/schedule", dependencies=paired_pit_only)
+    async def set_schedule(body: EventScheduleSnapshot) -> dict[str, str]:
+        await ctrl.state.set_schedule_snapshot(body)
+        return {"status": "ok"}
+
+    @app.post("/api/arrivals/{arrival_id}/dismiss", dependencies=kiosk_only)
+    async def dismiss_arrival(arrival_id: str) -> dict[str, bool]:
+        dismissed = await ctrl.state.dismiss_arrival(arrival_id)
+        return {"dismissed": dismissed}
+
+    def _resolve_target_fields(
+        src_manifest: Any,
+        *,
+        match_label: str | None,
+        event_code: str | None,
+        bundle_kind: BundleKind | None,
+        custom_label: str | None = None,
+    ) -> tuple[str, int, Literal["P", "Q", "E"] | None, int | None, str, BundleKind]:
+        if bundle_kind == "test":
+            ev = "UNMATCHED"
+            yr = src_manifest.season_year
+            disp = (custom_label or "").strip() or f"Test {utc_now().strftime('%m-%d %H:%M')}"
+            return ev, yr, None, None, disp, "test"
+        if not match_label:
+            raise HTTPException(
+                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+            )
+        parsed = parse_manual_match_label(match_label)
         if parsed is None:
             raise HTTPException(
                 status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
             )
         mtype, mnum = parsed
+        ev = validate_event_code(
+            (
+                event_code
+                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
+                or ctrl.state.session.event_code
+                or ctrl.config.default_event_code
+            ).upper()
+        )
+        return ev, src_manifest.season_year, mtype, mnum, f"{mtype}{mnum}", "match"
+
+    @app.post("/api/bundles/{bundle_id}/reassign", dependencies=kiosk_only)
+    async def reassign_bundle(bundle_id: str, body: ReassignBundleRequest) -> dict[str, Any]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
             raise HTTPException(status_code=404, detail="Source bundle not found")
         src_manifest = found[1]
-        event_code = validate_event_code(
-            (
-                body.event_code
-                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
-                or ctrl.config.default_event_code
-            ).upper()
+        ev, yr, mtype, mnum, display, t_kind = _resolve_target_fields(
+            src_manifest,
+            match_label=body.match_label,
+            event_code=body.event_code,
+            bundle_kind=body.bundle_kind,
+            custom_label=body.custom_label,
         )
-        display = f"{mtype}{mnum}"
-        _, merged = ctrl.store.merge_bundle(
-            bundle_id,
-            target_event_code=event_code,
-            target_season_year=src_manifest.season_year,
+        target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="cart",
+            op_type="reassign_bundle",
+            src_bundle_id=bundle_id,
+            target_bundle_id=target_id,
+            target_event_code=ev,
+            target_season_year=yr,
             target_match_type=mtype,
             target_match_number=mnum,
             target_display_name=display,
+            target_bundle_kind=t_kind,
+            custom_label=body.custom_label,
         )
-        await ctrl.ledger.reassign_bundle_records(bundle_id, merged.bundle_id)
-        ctrl.state.shuttle_sync_event.set()
-        await ctrl.state.notify(force=True)
-        return merged.model_dump(mode="json")
+        await ctrl.state.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(target_id)
+        if refreshed is None:
+            # Check by display_name fallback in case of sanitized test dir
+            for m in ctrl.store.list_bundles():
+                if m.display_name == display and m.event_code == ev:
+                    return m.model_dump(mode="json")
+            raise HTTPException(status_code=500, detail="Reassigned bundle missing")
+        return refreshed[1].model_dump(mode="json")
+
+    @app.post("/api/bundles/{bundle_id}/move-file", dependencies=kiosk_only)
+    async def move_bundle_file(bundle_id: str, body: MoveFileRequest) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Source bundle not found")
+        src_manifest = found[1]
+        norm_rel = body.relative_path.replace("\\", "/")
+        file_entry = next((f for f in src_manifest.files if f.relative_path == norm_rel), None)
+        if file_entry is None:
+            raise HTTPException(status_code=404, detail="File not found in bundle")
+
+        if body.target_bundle_id:
+            target_found = ctrl.store.get_bundle(body.target_bundle_id)
+            if target_found is None:
+                raise HTTPException(status_code=404, detail="Target bundle not found")
+            tm = target_found[1]
+            ev, yr, mtype, mnum, display, t_kind = (
+                tm.event_code,
+                tm.season_year,
+                tm.match_type,
+                tm.match_number,
+                tm.display_name,
+                tm.bundle_kind,
+            )
+            target_id = tm.bundle_id
+        else:
+            ev, yr, mtype, mnum, display, t_kind = _resolve_target_fields(
+                src_manifest,
+                match_label=body.match_label,
+                event_code=body.event_code,
+                bundle_kind=body.bundle_kind,
+            )
+            target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="cart",
+            op_type="move_file",
+            src_bundle_id=bundle_id,
+            src_relative_path=norm_rel,
+            file_sha256=file_entry.sha256,
+            target_bundle_id=target_id,
+            target_event_code=ev,
+            target_season_year=yr,
+            target_match_type=mtype,
+            target_match_number=mnum,
+            target_display_name=display,
+            target_bundle_kind=t_kind,
+        )
+        await ctrl.state.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(target_id)
+        if refreshed is not None:
+            return refreshed[1].model_dump(mode="json")
+        return {"status": "moved", "target_bundle_id": target_id}
+
+    @app.post("/api/bundles/{bundle_id}/confirm", dependencies=kiosk_only)
+    async def confirm_bundle(
+        bundle_id: str, body: ConfirmBundleRequest | None = None
+    ) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="cart",
+            op_type="set_drive_approval",
+            src_bundle_id=bundle_id,
+            drive_approval=body.drive_approval if body else None,
+        )
+        await ctrl.state.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(bundle_id)
+        assert refreshed is not None
+        return refreshed[1].model_dump(mode="json")
+
+    @app.delete("/api/bundles/{bundle_id}", dependencies=kiosk_only)
+    async def delete_bundle_endpoint(bundle_id: str) -> dict[str, str]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="cart",
+            op_type="delete_bundle",
+            src_bundle_id=bundle_id,
+        )
+        await ctrl.state.apply_edit_op(op)
+        return {"status": "deleted", "bundle_id": bundle_id}
+
+    @app.get("/api/edits")
+    async def get_edits(request: Request, role: str | None = None) -> list[dict[str, Any]]:
+        client_role = role or request.headers.get("x-client-role")
+        if client_role == "pit":
+            require_paired_pit(request)
+        else:
+            require_kiosk(request)
+        ops = await ctrl.ledger.list_edits()
+        return [op.model_dump(mode="json") for op in ops]
+
+    @app.post("/api/edits", dependencies=paired_pit_only)
+    async def post_edits(ops: list[BundleEditOp]) -> dict[str, int]:
+        applied = 0
+        for op in ops:
+            if await ctrl.state.apply_edit_op(op, record=True):
+                applied += 1
+        return {"applied": applied}
 
     @app.get("/api/robot/logs", dependencies=kiosk_only)
     async def list_robot_logs() -> list[dict[str, Any]]:
@@ -835,7 +1046,16 @@ def create_app(
         client_ip = request.client.host if request.client else "driver-station"
         ctrl.state.mark_ds_seen(client_ip)
         safe_name = safe_path_segment(Path((file.filename or "driverstation.dslog").replace("\\", "/")).name)
-        bdir, manifest = await ctrl.state.get_or_create_active_bundle()
+        captured_at, capture_source = extract_capture_timestamp(safe_name)
+        if captured_at is None:
+            captured_at = utc_now()
+            capture_source = "ingest_time"
+        bdir, manifest, decision = await ctrl.state.resolve_bundle_for_file(
+            category="ds_log",
+            filename=safe_name,
+            captured_at=captured_at,
+            capture_source=capture_source,
+        )
         rel_path = f"driverstation/{safe_name}"
         dest = safe_join(bdir, rel_path)
 
@@ -855,6 +1075,11 @@ def create_app(
             size_bytes=bytes_written,
             sha256=sha256,
             ingested_at=utc_now(),
+            captured_at=captured_at,
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            suggested_event_code=decision.suggested_event_code,
         )
         ctrl.store.record_file(bdir, entry)
         await ctrl.ledger.mark_ingested(
@@ -933,6 +1158,8 @@ def create_app(
         updates = body.model_dump(exclude_none=True)
         for key, value in updates.items():
             setattr(ctrl.config, key, value)
+        if "default_event_code" in updates:
+            await ctrl.state.set_active_event(updates["default_event_code"], source="manual")
         ctrl.state.rebuild_limelight_states()
         ctrl.state.ffmpeg_available = ctrl.transcode_worker.is_ffmpeg_available()
         if updates.get("ffmpeg_enabled") is True:

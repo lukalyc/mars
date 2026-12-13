@@ -249,7 +249,46 @@ def decide_file_bundle(
     )
     recent_match_label, recent_event = _most_recent_match_suggestion(manifests)
 
-    # 4. Unplausible or missing clock -> refuse to guess blindly.
+    # 4. Non-FMS `.wpilog` carries an explicit WPILib timestamp; group into Test Run before clock gate.
+    if parsed_wpilog is not None and not parsed_wpilog.is_fms:
+        ts_wpilog = _ensure_utc(parsed_wpilog.started_at_utc)
+        best_test: tuple[MatchManifest, float] | None = None
+        for tm, t_start, t_end in extract_test_windows(manifests):
+            if (
+                t_start - timedelta(seconds=TEST_WINDOW_PRE_SECONDS)
+                <= ts_wpilog
+                <= t_end + timedelta(seconds=TEST_WINDOW_POST_SECONDS)
+            ):
+                dist = _distance_to_window(ts_wpilog, t_start, t_end)
+                if best_test is None or dist < best_test[1]:
+                    best_test = (tm, dist)
+        if best_test is not None:
+            tm = best_test[0]
+            return SortDecision(
+                target_kind="test",
+                event_code=tm.event_code,
+                season_year=tm.season_year,
+                display_name=tm.display_name,
+                event_dir=tm.event_dir,
+                match_dir=tm.match_dir,
+                bundle_id=tm.bundle_id,
+                confidence="auto",
+                reason="Grouped with test run",
+            )
+        disp = f"{parsed_wpilog.started_at_utc.strftime('%m-%d %H:%M')}"
+        return SortDecision(
+            target_kind="test",
+            event_code="UNMATCHED",
+            season_year=parsed_wpilog.season_year,
+            display_name=disp,
+            event_dir="UNMATCHED",
+            match_dir=parsed_wpilog.match_dir,
+            bundle_id=f"UNMATCHED_{parsed_wpilog.match_dir}",
+            confidence="verified",
+            reason="Non-FMS robot log",
+        )
+
+    # 5. Unplausible or missing clock -> refuse to guess blindly.
     if not is_plausible_capture_time(captured_at, reference_now=now_utc):
         # Exception: non-FMS wpilog already has a valid filename timestamp unless clock is bogus.
         stamp = now_utc.strftime("%Y%m%d_%H%M%S")

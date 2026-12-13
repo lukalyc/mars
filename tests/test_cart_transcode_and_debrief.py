@@ -184,6 +184,13 @@ async def test_debrief_fallback_pulls_avi_when_cart_ffmpeg_disabled(tmp_path: Pa
     bdir, manifest = await ctrl.state.set_manual_match(
         event_code="TXHOU", match_type="Q", match_number=7
     )
+    bdir, manifest = ctrl.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=manifest.season_year,
+        match_type="Q",
+        match_number=7,
+        display_name="Q7",
+    )
     rel = "limelight/limelight-front/raw_clip.avi"
     avi_path = bdir / rel
     avi_path.parent.mkdir(parents=True, exist_ok=True)

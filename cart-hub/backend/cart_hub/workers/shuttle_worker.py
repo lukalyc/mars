@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
 
 from frc_match_core import (
     BundleStore,
+    EventScheduleSnapshot,
     StreamingAtomicWriter,
     atomic_write_json,
     eject_volume,
@@ -69,7 +71,31 @@ class ShuttleMirrorWorker:
             self.state.shuttle_mount_root = mount
             self.state.shuttle_device.connected = True
             shuttle_store = BundleStore(mount)
-            manifests = self.state.store.list_bundles()
+
+            # Import TBA schedule pushed onto shuttle by Pit if newer than Cart cache
+            shuttle_sched_path = mount / ".frc-schedule.json"
+            if shuttle_sched_path.is_file():
+                try:
+                    snap = EventScheduleSnapshot.model_validate(
+                        json.loads(shuttle_sched_path.read_text(encoding="utf-8"))
+                    )
+                    cur = self.state.schedule
+                    if cur is None or (
+                        snap.fetched_at is not None
+                        and (cur.fetched_at is None or snap.fetched_at > cur.fetched_at)
+                    ):
+                        await self.state.set_schedule_snapshot(snap)
+                except Exception as exc:
+                    logger.debug("Skipping invalid shuttle schedule file: %s", exc)
+
+            # Prune bundles/files superseded by edits so old copies aren't left on Shuttle SSD
+            for op in await self.state.ledger.list_edits():
+                if op.op_type in ("reassign_bundle", "delete_bundle"):
+                    shuttle_store.delete_bundle(op.src_bundle_id)
+                elif op.op_type in ("move_file", "delete_file") and op.src_relative_path:
+                    shuttle_store.delete_file(op.src_bundle_id, op.src_relative_path)
+
+            manifests = [m for m in self.state.store.list_bundles() if m.files]
 
             copied_files = 0
             for manifest in manifests:

@@ -15,6 +15,7 @@ import asyncssh
 from frc_match_core import (
     BundleFileEntry,
     compute_file_sha256,
+    extract_capture_timestamp,
     is_boot_stub,
     is_hoot_log,
     parse_wpilog_filename,
@@ -422,31 +423,19 @@ class RobotLogWorker:
         cfg = self.state.config
         rio = self.state.roborio_state
         parsed = parse_wpilog_filename(remote_file.filename) if remote_file.log_kind == "wpilog" else None
-
-        if parsed and parsed.is_fms:
-            bdir, manifest = await self.state.resolve_bundle_for_fms_log(
-                parsed, activate_session=activate_session
-            )
-        elif parsed:
-            bdir, manifest = self.state.store.ensure_bundle(
-                event_code="UNMATCHED",
-                season_year=parsed.season_year,
-                match_type=None,
-                match_number=None,
-                # Non-FMS logs carry no match label, so label them by date + time ("03-29
-                # 14:02") instead of a bare "14-02" that reads like a match number and
-                # repeats across days.
-                display_name=(
-                    f"{parsed.date_str[4:6]}-{parsed.date_str[6:8]} "
-                    f"{parsed.time_str[:2]}:{parsed.time_str[2:4]}"
-                ),
-                event_dir="UNMATCHED",
-                match_dir=parsed.match_dir,
-                bundle_id=f"UNMATCHED_{parsed.match_dir}",
-            )
-        else:
-            # CTRE .hoot logs (and any non-standard robot logs) attach to the active match bundle
-            bdir, manifest = await self.state.get_or_create_active_bundle()
+        category = "hoot_log" if remote_file.log_kind == "hoot" else "robot_log"
+        captured_at, capture_source = extract_capture_timestamp(
+            remote_file.filename,
+            fallback_mtime_epoch=remote_file.mtime_epoch,
+        )
+        bdir, manifest, decision = await self.state.resolve_bundle_for_file(
+            category=category,
+            filename=remote_file.filename,
+            captured_at=captured_at,
+            capture_source=capture_source,
+            parsed_wpilog=parsed,
+            activate_session=activate_session,
+        )
 
         rel_path = f"robot/{safe_path_segment(remote_file.filename)}"
         dest = safe_join(bdir, rel_path)
@@ -502,12 +491,17 @@ class RobotLogWorker:
 
         entry = BundleFileEntry(
             relative_path=rel_path,
-            category="hoot_log" if remote_file.log_kind == "hoot" else "robot_log",
+            category=category,
             source_device=f"roborio-{cfg.roborio_host}",
             original_filename=remote_file.filename,
             size_bytes=bytes_written,
             sha256=sha256,
             ingested_at=utc_now(),
+            captured_at=captured_at,
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            suggested_event_code=decision.suggested_event_code,
         )
         self.state.store.record_file(bdir, entry)
         await self.state.ledger.mark_ingested(
