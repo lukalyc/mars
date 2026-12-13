@@ -373,6 +373,20 @@ def create_app(
             "archive_root": str(ctrl.config.archive_path.resolve()),
         }
 
+    @app.post("/api/diagnostics/recheck")
+    async def recheck_diagnostics() -> dict[str, Any]:
+        await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
+        if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
+            ctrl.status.ffmpeg_available = ctrl.postprocess.is_ffmpeg_available()
+        await ctrl.broadcast_status()
+        diag = await diagnostics()
+        return {
+            **diag,
+            "rclone_path": ctrl.cloud_uploader.resolved_rclone_path(),
+            "rclone_available": ctrl.status.rclone_available,
+            "upload_pending_count": ctrl.status.upload_pending_count,
+        }
+
     @app.get("/api/diagnostics/bundle")
     async def diagnostics_bundle() -> dict[str, Any]:
         ctrl.status.matches_total = len(ctrl.store.list_bundles())

@@ -81,7 +81,6 @@ export function PitCartLinkButton({
   return (
     <PressableButton
       onClick={onClick}
-      disabled={state === "disabled"}
       aria-label={s.label}
       data-tip={tip}
       data-testid={`pit-cart-${state}`}
@@ -169,7 +168,6 @@ export function PitShuttleButton({
   return (
     <PressableButton
       onClick={onClick}
-      disabled={state === "disabled"}
       aria-label={s.label}
       data-tip={tip}
       data-testid={`pit-shuttle-${state}`}
@@ -261,7 +259,6 @@ export function PitDriveSyncButton({
   return (
     <PressableButton
       onClick={onClick}
-      disabled={state === "disabled"}
       aria-label={s.label}
       data-tip={tip}
       data-testid={`pit-drive-${state}`}
@@ -393,7 +390,9 @@ interface PitFeedbackOverlayProps {
   uploadLastError?: string | null;
   updates?: PitUpdateSnapshot | null;
   checkingUpdates?: boolean;
+  recheckingDrive?: boolean;
   onCheckUpdates?: () => void;
+  onRecheckDrive?: () => void;
   onApplyPitUpdate?: () => void;
   onApplyCartUpdate?: () => void;
   onApplyAllUpdates?: () => void;
@@ -413,7 +412,9 @@ export function PitFeedbackOverlay({
   uploadLastError = null,
   updates,
   checkingUpdates = false,
+  recheckingDrive = false,
   onCheckUpdates,
+  onRecheckDrive,
   onApplyPitUpdate,
   onApplyCartUpdate,
   onApplyAllUpdates,
@@ -634,12 +635,24 @@ export function PitFeedbackOverlay({
             </div>
           </div>
         </div>
-        <PressableButton
-          onClick={onDismiss}
-          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
-        >
-          Dismiss
-        </PressableButton>
+        <div className="flex shrink-0 items-center gap-2">
+          {onRecheckDrive && (
+            <PressableButton
+              onClick={onRecheckDrive}
+              disabled={recheckingDrive}
+              className="flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-hig-control bg-hig-active px-[18px] text-[14px] font-bold text-hig-ink-inverse"
+            >
+              <RefreshCw className={`h-4 w-4 ${recheckingDrive ? "animate-spin" : ""}`} />
+              <span>Recheck rclone</span>
+            </PressableButton>
+          )}
+          <PressableButton
+            onClick={onDismiss}
+            className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            Dismiss
+          </PressableButton>
+        </div>
       </div>
     );
   }

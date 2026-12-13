@@ -97,6 +97,7 @@ export function App() {
     isDemo ? DEMO_PIT_UPDATES : null
   );
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [recheckingDrive, setRecheckingDrive] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
 
@@ -259,6 +260,34 @@ export function App() {
       const res = await resp.json();
       showToast(`Queued ${res.queued} pending files for Google Shared Drive`);
       setActiveOverlay(null);
+    }
+  };
+
+  const recheckDrive = async () => {
+    setRecheckingDrive(true);
+    try {
+      if (isDemo) {
+        showToast("rclone still not found in PATH");
+        return;
+      }
+      const resp = await fetch("/api/diagnostics/recheck", { method: "POST" });
+      if (resp.ok) {
+        const res = await resp.json();
+        if (res.rclone_available) {
+          showToast(
+            res.upload_pending_count > 0
+              ? `Google Shared Drive online · ${res.upload_pending_count} pending`
+              : "Google Shared Drive online"
+          );
+          setActiveOverlay(null);
+        } else {
+          showToast("rclone still unavailable — check config or PATH");
+        }
+      }
+    } catch {
+      showToast("Failed to recheck rclone");
+    } finally {
+      setRecheckingDrive(false);
     }
   };
 
@@ -485,7 +514,9 @@ export function App() {
               uploadLastError={status?.upload_last_error ?? null}
               updates={updates}
               checkingUpdates={checkingUpdates}
+              recheckingDrive={recheckingDrive}
               onCheckUpdates={checkUpdatesNow}
+              onRecheckDrive={recheckDrive}
               onApplyPitUpdate={applyPitUpdate}
               onApplyCartUpdate={applyCartUpdate}
               onApplyAllUpdates={applyAllUpdates}
