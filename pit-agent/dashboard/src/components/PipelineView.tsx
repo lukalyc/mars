@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
@@ -17,6 +17,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
+import { getParallaxEnabled, setParallaxEnabled } from "../sky";
 import type { PitLiveStatus, PitUpdateSnapshot } from "../types";
 import { PitUpdateSteps } from "./PitUpdateSteps";
 
@@ -59,6 +60,23 @@ export function PipelineView({
 }: PipelineViewProps) {
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [parallaxEnabled, setParallaxState] = useState<boolean>(() => getParallaxEnabled());
+
+  useEffect(() => {
+    const syncParallax = () => setParallaxState(getParallaxEnabled());
+    window.addEventListener("team118:parallax-change", syncParallax);
+    window.addEventListener("storage", syncParallax);
+    return () => {
+      window.removeEventListener("team118:parallax-change", syncParallax);
+      window.removeEventListener("storage", syncParallax);
+    };
+  }, []);
+
+  const toggleParallax = () => {
+    const next = !parallaxEnabled;
+    setParallaxEnabled(next);
+    setParallaxState(next);
+  };
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
   const shuttleSyncing = Boolean(status?.shuttle_syncing);
@@ -523,6 +541,58 @@ export function PipelineView({
             </div>
 
             {updates && <PitUpdateSteps updates={updates} />}
+
+            {/* Display preference: Starfield parallax */}
+            <PressableButton
+              role="switch"
+              aria-checked={parallaxEnabled}
+              aria-label={`Starfield parallax, ${parallaxEnabled ? "on" : "off"}`}
+              data-testid="pit-toggle-parallax"
+              pressedScale={0.99}
+              onClick={toggleParallax}
+              className="flex items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-3.5 text-left hig-hover-row"
+            >
+              <div className="min-w-0">
+                <div className="text-[15px] font-semibold text-hig-ink-primary">
+                  Starfield parallax
+                </div>
+                <div className="text-[13px] text-hig-ink-tertiary">
+                  Subtle mouse-tracking depth on the background starfield (saved per browser).
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-3">
+                <span
+                  className={`min-w-[26px] text-right text-[14px] font-semibold ${
+                    parallaxEnabled ? "text-hig-ok-text" : "text-hig-ink-tertiary"
+                  }`}
+                >
+                  {parallaxEnabled ? "On" : "Off"}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`relative inline-flex h-8 w-14 items-center rounded-full border transition-colors duration-150 ${
+                    parallaxEnabled
+                      ? "border-hig-ok bg-hig-ok"
+                      : "border-hig-sep-strong bg-hig-control"
+                  }`}
+                >
+                  <span
+                    className="pointer-events-none absolute left-3 h-2.5 w-[2px] rounded-full bg-hig-ok-ink transition-opacity duration-150"
+                    style={{ opacity: parallaxEnabled ? 1 : 0 }}
+                  />
+                  <span
+                    className="pointer-events-none absolute right-2.5 h-2.5 w-2.5 rounded-full border-[1.5px] border-hig-ink-tertiary transition-opacity duration-150"
+                    style={{ opacity: parallaxEnabled ? 0 : 1 }}
+                  />
+                  <span
+                    className="inline-block h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150"
+                    style={{
+                      transform: `translate3d(${parallaxEnabled ? 26 : 3}px, 0, 0)`,
+                    }}
+                  />
+                </span>
+              </div>
+            </PressableButton>
           </section>
         </div>
       </div>
