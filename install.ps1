@@ -830,6 +830,11 @@ try {
     }
     Write-Host "`nStep 3: Configure $Role Station" -ForegroundColor Cyan
     $TeamNumber = [int](Read-Default -Prompt "FRC Team Number" -Default "118")
+    $teamHigh = [math]::Floor($TeamNumber / 100)
+    $teamLow = $TeamNumber % 100
+    $defaultTeamSubnet = "10.$teamHigh.$teamLow"
+    $defaultPitIp = "$defaultTeamSubnet.240"
+    $defaultCartIp = "$defaultTeamSubnet.250"
     $CreateDesktop = if ($SkipShortcuts) { $false } else { $true }
     $CreateStartMenu = if ($SkipShortcuts) { $false } else { $true }
 
@@ -851,8 +856,9 @@ try {
         $cartUrl = Read-Default -Prompt "Static Cart Hub URL (leave blank for automatic mDNS discovery)" -Default ""
         if ($cartUrl) { $ProvisionArgs["CartHubUrl"] = $cartUrl }
 
+        $ProvisionArgs["PitIp"] = $defaultPitIp
         if ($IsAdmin -and -not $NonInteractive) {
-            $pitNic = Select-EthernetAdapter -PurposeLabel "Pit Ethernet LAN" -TargetIp "10.1.18.240"
+            $pitNic = Select-EthernetAdapter -PurposeLabel "Pit Ethernet LAN" -TargetIp $defaultPitIp
             if ($pitNic) {
                 $ProvisionArgs["PitNicName"] = $pitNic
                 if ($ReplaceAddress) { $ProvisionArgs["ReplaceAddress"] = $true }
@@ -891,7 +897,7 @@ try {
     }
     else {
         $ProvisionArgs["EventCode"] = Read-EventCode -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
-        $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default "10.1.18.250"
+        $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default $defaultCartIp
 
         if ($IsAdmin -and -not $NonInteractive) {
             $robotNic = Select-EthernetAdapter -PurposeLabel "Cart Robot/Switch Ethernet" -TargetIp $ProvisionArgs["RobotIp"]
@@ -999,7 +1005,7 @@ try {
     }
     # A skipped NIC step is easy to miss in the provisioning scroll, but it is the difference
     # between a working station and one that cannot see the robot at all. Re-check for real.
-    $roleSideIp = if ($Role -eq "Cart") { "10.1.18.250" } else { "10.1.18.240" }
+    $roleSideIp = if ($Role -eq "Cart") { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } } else { $defaultPitIp }
     $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -eq $roleSideIp }).Count -gt 0
     if (-not $hasRoleSideIp) {
