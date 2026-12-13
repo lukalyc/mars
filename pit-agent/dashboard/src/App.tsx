@@ -215,6 +215,13 @@ export function App() {
         const res = await resp.json();
         showToast(`Cart sync complete (+${res.pulled} files)`);
         await refreshMatches();
+      } else {
+        const err = await resp.json().catch(() => null);
+        const detail =
+          err && typeof err.detail === "string" && err.detail.trim()
+            ? err.detail
+            : `Cart sync failed (${resp.status})`;
+        showToast(detail);
       }
     } catch {
       showToast("Could not reach Cart Hub");

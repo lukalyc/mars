@@ -8,7 +8,7 @@ param(
     [string]$EventCode = "TXHOU",
     [string]$RobotNicName = "",
     [string]$PitNicName = "",
-    [string]$RobotIp = "10.1.18.250",
+    [string]$RobotIp = "",
     [int]$HttpPort = 8080,
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
@@ -38,6 +38,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $RobotIp) {
+    $RobotIp = "10.$([math]::Floor($TeamNumber / 100)).$($TeamNumber % 100).250"
+}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -77,7 +81,13 @@ $script:OptionalFailures = @()
 function Write-NetworkBackup {
     param([string]$AdapterName, [string]$StaticIp)
     $backupPath = Join-Path $DataRoot "network-backup.json"
-    if (Test-Path $backupPath) { return }
+    if (Test-Path $backupPath) {
+        try {
+            $existing = Get-Content -Path $backupPath -Raw | ConvertFrom-Json
+            if ($null -ne $existing -and [string]$existing.adapter -eq $AdapterName) { return }
+        }
+        catch {}
+    }
     $addresses = @(Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
         ForEach-Object { [ordered]@{ ip = $_.IPAddress; prefix_length = [int]$_.PrefixLength } })
@@ -306,22 +316,27 @@ if (-not $SkipFirewall -and $IsAdmin) {
         # stops matching, so the Pit can neither connect to :8080 nor discover the cart.
         # These rules therefore match every profile. When the adapter is known they are also
         # bound to it, so they do not widen exposure on any other interface.
+        $nicAliases = @($RobotNicName, $PitNicName | Where-Object { $_ } | Select-Object -Unique)
         foreach ($spec in @(
             @{ Name = "Team118-CartHub-HTTP"; Protocol = "TCP"; Port = $HttpPort },
             @{ Name = "Team118-CartHub-mDNS"; Protocol = "UDP"; Port = 5353 }
         )) {
+            $existing = @(Get-NetFirewallRule -DisplayName $spec.Name -ErrorAction SilentlyContinue)
+            if ($nicAliases.Count -eq 0 -and ($existing | Where-Object { [string]$_.Profile -match "Any" })) {
+                # Never downgrade an existing -Profile Any rule back to Private,Domain when NIC alias is omitted on reconfigure.
+                continue
+            }
             $ruleArgs = @{
                 DisplayName = $spec.Name
                 Direction   = "Inbound"
                 Protocol    = $spec.Protocol
                 LocalPort   = $spec.Port
                 Action      = "Allow"
-                Profile     = if ($RobotNicName) { @("Any") } else { @("Private", "Domain") }
+                Profile     = if ($nicAliases.Count -gt 0) { @("Any") } else { @("Private", "Domain") }
             }
-            if ($RobotNicName) { $ruleArgs["InterfaceAlias"] = $RobotNicName }
+            if ($nicAliases.Count -gt 0) { $ruleArgs["InterfaceAlias"] = [string[]]$nicAliases }
             # Recreate so an existing Private,Domain-only rule is upgraded rather than kept.
-            Get-NetFirewallRule -DisplayName $spec.Name -ErrorAction SilentlyContinue |
-                Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue
             New-NetFirewallRule @ruleArgs | Out-Null
         }
     }

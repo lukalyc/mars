@@ -13,7 +13,7 @@ param(
     [int]$DashboardPort = 8090,
     [string]$CartHubUrl = "",
     [string]$PitNicName = "",
-    [string]$PitIp = "10.1.18.240",
+    [string]$PitIp = "",
     [bool]$EnableRclone = $true,
     [string]$RcloneRemote = "team118-gdrive:",
     [string]$RcloneRootFolder = "FRC_MatchData",
@@ -40,6 +40,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $PitIp) {
+    $PitIp = "10.$([math]::Floor($TeamNumber / 100)).$($TeamNumber % 100).240"
+}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -79,7 +83,13 @@ $script:OptionalFailures = @()
 function Write-NetworkBackup {
     param([string]$AdapterName, [string]$StaticIp)
     $backupPath = Join-Path $DataRoot "network-backup.json"
-    if (Test-Path $backupPath) { return }
+    if (Test-Path $backupPath) {
+        try {
+            $existing = Get-Content -Path $backupPath -Raw | ConvertFrom-Json
+            if ($null -ne $existing -and [string]$existing.adapter -eq $AdapterName) { return }
+        }
+        catch {}
+    }
     $addresses = @(Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
         ForEach-Object { [ordered]@{ ip = $_.IPAddress; prefix_length = [int]$_.PrefixLength } })
@@ -283,18 +293,23 @@ if (-not $SkipFirewall) {
             # A new/re-plugged LAN is classified Public by Windows, which would silently block
             # a Private,Domain-only rule and stop the Pit from seeing Cart Hub announcements.
             # Match every profile; bind to the pit adapter when one was chosen.
-            $ruleArgs = @{
-                DisplayName = "Team118-PitAgent-mDNS"
-                Direction   = "Inbound"
-                Protocol    = "UDP"
-                LocalPort   = 5353
-                Action      = "Allow"
-                Profile     = if ($PitNicName) { @("Any") } else { @("Private", "Domain") }
+            $existing = @(Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue)
+            if (-not $PitNicName -and ($existing | Where-Object { [string]$_.Profile -match "Any" })) {
+                # Never downgrade an existing -Profile Any rule back to Private,Domain when NIC alias is omitted on reconfigure.
             }
-            if ($PitNicName) { $ruleArgs["InterfaceAlias"] = $PitNicName }
-            Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue |
-                Remove-NetFirewallRule -ErrorAction SilentlyContinue
-            New-NetFirewallRule @ruleArgs | Out-Null
+            else {
+                $ruleArgs = @{
+                    DisplayName = "Team118-PitAgent-mDNS"
+                    Direction   = "Inbound"
+                    Protocol    = "UDP"
+                    LocalPort   = 5353
+                    Action      = "Allow"
+                    Profile     = if ($PitNicName) { @("Any") } else { @("Private", "Domain") }
+                }
+                if ($PitNicName) { $ruleArgs["InterfaceAlias"] = $PitNicName }
+                $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+                New-NetFirewallRule @ruleArgs | Out-Null
+            }
         }
     }
     else {
