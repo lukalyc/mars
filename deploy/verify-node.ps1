@@ -12,6 +12,7 @@ param(
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
     [string]$ArchiveRoot = "C:\FRC_MatchData",
+    [int]$TeamNumber = 0,
     [switch]$Strict,
     [switch]$Json
 )
@@ -126,12 +127,23 @@ catch {
 # 3. LAN interconnect reporting (advisory)
 # A missing 10.TE.AM.x address or a Public network profile is the usual reason two nodes
 # "cannot see each other" even when both services are healthy - report both up front.
+if ($TeamNumber -le 0) {
+    $TeamNumber = 118
+    $roleConfigPath = if ($Role -eq "Cart") { Join-Path $DataRoot "cart-config.yaml" } else { Join-Path $DataRoot "pit-config.yaml" }
+    if (Test-Path $roleConfigPath) {
+        $roleCfgText = Get-Content -Path $roleConfigPath -Raw
+        if ($roleCfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $TeamNumber = [int]$Matches[1] }
+    }
+}
+$teamPrefix = "10.$([math]::Floor($TeamNumber / 100)).$($TeamNumber % 100)"
+$teamPrefixPattern = '^' + [regex]::Escape("$teamPrefix.")
+
 $ipv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notlike "127.*" })
 $addrSummary = ($ipv4 | ForEach-Object { "$($_.InterfaceAlias)=$($_.IPAddress)/$($_.PrefixLength)" }) -join ", "
-$hasTeamLan = @($ipv4 | Where-Object { $_.IPAddress -match '^10\.1\.18\.' }).Count -gt 0
-Add-Check -Name "Robot/Cart LAN (10.1.18.x)" -Passed $hasTeamLan -Critical $false `
-    -Detail $(if ($hasTeamLan) { $addrSummary } else { "no 10.1.18.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
+$hasTeamLan = @($ipv4 | Where-Object { $_.IPAddress -match $teamPrefixPattern }).Count -gt 0
+Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $hasTeamLan -Critical $false `
+    -Detail $(if ($hasTeamLan) { $addrSummary } else { "no $teamPrefix.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
 
 $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
     Where-Object { $_.InterfaceAlias })
