@@ -43,6 +43,8 @@ class LimelightWorker:
                 payload = resp.json()
                 if isinstance(payload, list):
                     return payload
+        except (httpx.ConnectError, httpx.TimeoutException, OSError):
+            raise
         except Exception:
             pass
 
@@ -175,16 +177,18 @@ class LimelightWorker:
         source_id = f"limelight:{ll_cfg.name}"
 
         try:
-            if not ll_state.connected:
-                ll_state.status = "connecting"
-                ll_state.files_completed = 0
-                ll_state.progress_pct = 0.0
-                ll_state.error = None
-                ll_state.detail = "Scanning recordings..."
-
             async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, read=60.0)) as client:
                 recordings = await self._fetch_recordings(client, base_url)
-                ll_state.connected = True
+                if not ll_state.connected:
+                    ll_state.connected = True
+                    ll_state.status = "connecting"
+                    ll_state.files_completed = 0
+                    ll_state.progress_pct = 0.0
+                    ll_state.error = None
+                    ll_state.detail = "Scanning recordings..."
+                    await self.state.notify(force=False)
+                else:
+                    ll_state.error = None
 
                 if not recordings:
                     ll_state.status = "complete"
@@ -247,7 +251,11 @@ class LimelightWorker:
                 return pulled
 
         except (httpx.ConnectError, httpx.TimeoutException, OSError):
-            if ll_state.connected or ll_state.status == "complete":
+            if (
+                ll_state.connected
+                or ll_state.status != "idle"
+                or ll_state.detail != "Waiting for robot tether"
+            ):
                 ll_state.connected = False
                 ll_state.status = "idle"
                 ll_state.files_completed = 0
@@ -258,7 +266,7 @@ class LimelightWorker:
                 ll_state.speed_mbps = 0.0
                 ll_state.eta_seconds = None
                 ll_state.error = None
-                ll_state.detail = "Waiting for Limelight"
+                ll_state.detail = "Waiting for robot tether"
                 await self.state.notify(force=True)
             return 0
         except Exception as exc:
