@@ -247,11 +247,12 @@ class CartHubController:
             # for the whole session, so keep trying until it sticks.
             if not self.mdns.registered:
                 self._tasks.append(asyncio.create_task(self._mdns_watchdog(), name="mdns_watchdog"))
+        self._tasks.append(asyncio.create_task(self._status_expiry_loop(), name="status_expiry_loop"))
 
     async def _mdns_watchdog(self) -> None:
-        """Retry mDNS registration until it succeeds (checked every 60s)."""
+        """Retry mDNS registration until it succeeds (checked every 10s)."""
         while not self.mdns.registered:
-            await asyncio.sleep(60)
+            await asyncio.sleep(10)
             if self.mdns.registered:
                 return
             logger.info("Retrying mDNS registration (previous error: %s)", self.mdns.last_error or "none")
@@ -260,6 +261,30 @@ class CartHubController:
             except Exception:
                 pass
             await self.mdns.start()
+
+    async def _status_expiry_loop(self) -> None:
+        """Broadcast live status immediately when Pit, DS, or tablet TTLs expire."""
+        def _snapshot_online() -> tuple[bool, bool, dict[str, bool]]:
+            now_mono = time.monotonic()
+            pit_on = (now_mono - self.state.pit_last_seen_mono) < 20.0 if self.state.pit_last_seen_mono else False
+            ds_on = (now_mono - self.state.ds_last_seen_mono) < 20.0 if self.state.ds_last_seen_mono else False
+            debrief_on = {
+                dev_id: (
+                    (now_mono - self.state.debrief_last_seen_mono.get(dev_id, 0.0)) < 12.0
+                    if self.state.debrief_last_seen_mono.get(dev_id, 0.0)
+                    else False
+                )
+                for dev_id in self.state.debrief_devices
+            }
+            return pit_on, ds_on, debrief_on
+
+        prev = _snapshot_online()
+        while True:
+            await asyncio.sleep(2.5)
+            curr = _snapshot_online()
+            if curr != prev:
+                prev = curr
+                await self.state.notify(force=True)
 
     async def stop_background_workers(self) -> None:
         self.robot_worker.stop()
@@ -585,8 +610,14 @@ def create_app(
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             require_paired_pit(request)
+            now_mono = time.monotonic()
+            was_connected = (
+                (now_mono - ctrl.state.pit_last_seen_mono) < 20.0
+                if ctrl.state.pit_last_seen_mono
+                else False
+            )
             ctrl.state.mark_pit_seen(sync_completed=False)
-            await ctrl.state.notify(force=False)
+            await ctrl.state.notify(force=not was_connected)
         elif client_role == "ds":
             host = request.client.host if request.client else "10.1.18.5"
             ctrl.state.mark_ds_seen(host)
@@ -634,6 +665,26 @@ def create_app(
         mime = media_type or "application/octet-stream"
         range_hdr = request.headers.get("range")
 
+        def _iter_file(start_pos: int, total_length: int):
+            last_seen_tick = time.monotonic()
+            with open(target, "rb") as handle:
+                handle.seek(start_pos)
+                remaining = total_length
+                while remaining > 0:
+                    chunk = handle.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    now_tick = time.monotonic()
+                    if now_tick - last_seen_tick >= 5.0:
+                        if client_role == "pit":
+                            ctrl.state.mark_pit_seen(sync_completed=False)
+                        elif client_role == "ds":
+                            host = request.client.host if request.client else "10.1.18.5"
+                            ctrl.state.mark_ds_seen(host)
+                        last_seen_tick = now_tick
+                    yield chunk
+
         if range_hdr:
             try:
                 start, end = _parse_byte_range(range_hdr, file_size)
@@ -641,25 +692,26 @@ def create_app(
                 raise HTTPException(status_code=416, detail=str(exc)) from exc
             length = (end - start) + 1
 
-            def _iter_range():
-                with open(target, "rb") as handle:
-                    handle.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = handle.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                        yield chunk
-
             return StreamingResponse(
-                _iter_range(),
+                _iter_file(start, length),
                 status_code=206,
                 media_type=mime,
                 headers={
                     "Accept-Ranges": "bytes",
                     "Content-Range": f"bytes {start}-{end}/{file_size}",
                     "Content-Length": str(length),
+                    "Content-Disposition": f'attachment; filename="{target.name}"',
+                },
+            )
+
+        if client_role in ("pit", "ds"):
+            return StreamingResponse(
+                _iter_file(0, file_size),
+                status_code=200,
+                media_type=mime,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(file_size),
                     "Content-Disposition": f'attachment; filename="{target.name}"',
                 },
             )
@@ -923,6 +975,19 @@ def create_app(
         logger.info("Debrief device '%s' (%s) ready for %s", dev.label, client_ip, body.bundle_id)
         await ctrl.state.notify(force=True)
         return dev.model_dump(mode="json")
+
+    @app.post("/api/pit/recheck", dependencies=kiosk_only)
+    async def recheck_pit_connection() -> dict[str, Any]:
+        if ctrl.config.enable_mdns:
+            if ctrl.mdns.registered:
+                try:
+                    await ctrl.mdns.stop()
+                except Exception:
+                    pass
+            await ctrl.mdns.start()
+        live = await ctrl.state.build_live_status()
+        await ctrl.state.notify(force=True)
+        return live.model_dump(mode="json")
 
     @app.post("/api/shuttle/eject", dependencies=kiosk_only)
     async def eject_shuttle() -> dict[str, str]:

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -304,14 +305,23 @@ def create_app(
 
     @app.post("/api/sync/cart")
     async def sync_cart_now(body: ManualCartSyncRequest | None = None) -> dict[str, int]:
-        url = (body.cart_url if body and body.cart_url else None) or ctrl.config.cart_hub_url or ctrl.status.cart_url
-        if not url:
+        explicit_url = body.cart_url.strip() if body and body.cart_url and body.cart_url.strip() else None
+        if not explicit_url:
             pulled = await ctrl.cart_discovery.poll_once()
             return {"pulled": pulled}
         try:
-            pulled = await ctrl.sync_engine.sync_from_cart_http(url)
+            pulled = await ctrl.sync_engine.sync_from_cart_http(explicit_url)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            ctrl.sync_engine.status.cart_connected = False
+            ctrl.sync_engine.status.cart_url = None
+            ctrl.sync_engine.status.cart_detail = "Waiting for Cart Ethernet"
+            await ctrl.sync_engine._notify()
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not reach Cart Hub at {explicit_url}: {exc}",
+            ) from exc
         return {"pulled": pulled}
 
     @app.post("/api/sync/shuttle")
