@@ -508,6 +508,57 @@ function Install-PlatformTools {
     }
 }
 
+function Install-RcloneTool {
+    param([string]$DestRoot = "C:\ProgramData\Team118")
+    $existing = Resolve-ToolExe -ExeName "rclone"
+    if ($existing) {
+        Write-Host "  [OK] rclone already installed -> $existing" -ForegroundColor Green
+        return $existing
+    }
+    $binDir = Join-Path $DestRoot "bin"
+    $target = Join-Path $binDir "rclone.exe"
+    if (Test-Path $target) {
+        Write-Host "  [OK] rclone already installed -> $target" -ForegroundColor Green
+        return $target
+    }
+    if (-not (Read-YesNo -Prompt "  rclone (Google Shared Drive uploads) is not installed. Download rclone (~20 MB) to $binDir?" -Default $true)) {
+        return ""
+    }
+    $zip = Join-Path ([IO.Path]::GetTempPath()) "rclone-current-windows-amd64.zip"
+    $extractDir = Join-Path ([IO.Path]::GetTempPath()) ("rclone-extract-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Write-Host "  Downloading rclone..." -ForegroundColor Cyan
+        $prevProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zip -UseBasicParsing
+        }
+        finally { $ProgressPreference = $prevProgress }
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+        $foundExe = Get-ChildItem -Path $extractDir -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $foundExe) {
+            if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
+            Copy-Item -Path $foundExe.FullName -Destination $target -Force
+        }
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $target) {
+            Write-Host "  [OK] rclone installed -> $target" -ForegroundColor Green
+            return $target
+        }
+        Write-Warning "  rclone archive did not contain rclone.exe"
+    }
+    catch {
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Warning "  Direct rclone download failed: $($_.Exception.Message). Falling back to winget..."
+    }
+    return (Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone" `
+        -ManualHint "download from https://rclone.org/downloads/ and copy rclone.exe to C:\ProgramData\Team118\bin")
+}
+
 function Try-InstallWingetTool {
     param([string]$ExeName, [string]$WingetId, [string]$FriendlyName, [string]$ManualHint = "")
     $existing = Resolve-ToolExe -ExeName $ExeName
@@ -558,8 +609,16 @@ function Try-InstallWingetTool {
 function Find-AdvantageScopeLocal {
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA "Programs\AdvantageScope\AdvantageScope.exe"),
-        (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe")
+        (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "AdvantageScope\AdvantageScope.exe")
     )
+    $wpilibRoot = "C:\Users\Public\wpilib"
+    if (Test-Path $wpilibRoot) {
+        $yearDirs = Get-ChildItem -Path $wpilibRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($yd in $yearDirs) {
+            $candidates += (Join-Path $yd.FullName "AdvantageScope\AdvantageScope.exe")
+        }
+    }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path $c)) { return $c }
     }
@@ -897,21 +956,49 @@ try {
         $foundAscope = Find-AdvantageScopeLocal
         if ($foundAscope) {
             Write-Host "  [OK] Detected AdvantageScope Desktop: $foundAscope" -ForegroundColor Green
-            $ProvisionArgs["AdvantageScopeExe"] = $foundAscope
         }
         else {
-            Write-Host "  [INFO] AdvantageScope Desktop not auto-detected (you can install it anytime)." -ForegroundColor DarkGray
+            Write-Warning "  AdvantageScope Desktop was not auto-detected."
+            Write-Host "  Install WPILib (includes AdvantageScope) or AdvantageScope Desktop from https://docs.advantagescope.org/" -ForegroundColor Yellow
+        }
+        if (-not $NonInteractive) {
+            $ascopePrompt = if ($foundAscope) {
+                "  Press Enter to accept, or enter a custom AdvantageScope folder / .exe path"
+            }
+            else {
+                "  Enter AdvantageScope folder or AdvantageScope.exe path (or press Enter to skip)"
+            }
+            while ($true) {
+                $rawAscope = Read-Host $ascopePrompt
+                if ($null -eq $rawAscope) { $rawAscope = "" }
+                $cleanAscope = $rawAscope.Trim().Trim('"').Trim()
+                if (-not $cleanAscope) { break }
+                if (Test-Path $cleanAscope -PathType Container) {
+                    $cleanAscope = Join-Path $cleanAscope "AdvantageScope.exe"
+                }
+                if (Test-Path $cleanAscope -PathType Leaf) {
+                    $foundAscope = $cleanAscope
+                    Write-Host "  [OK] Using AdvantageScope Desktop: $foundAscope" -ForegroundColor Green
+                    break
+                }
+                Write-Warning "  AdvantageScope executable not found at: $cleanAscope"
+            }
+        }
+        if ($foundAscope) {
+            $ProvisionArgs["AdvantageScopeExe"] = $foundAscope
         }
 
         if (-not $NonInteractive -and $enableRclone) {
             Write-Host "`nOptional helper tool (rclone for Google Shared Drive uploads):" -ForegroundColor Cyan
-            Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone" `
-                -ManualHint "download from https://rclone.org/downloads/ and copy rclone.exe to C:\ProgramData\Team118\bin" | Out-Null
+            Install-RcloneTool -DestRoot $DataRoot | Out-Null
         }
         # Point the config at the real binary: the service runs as LocalSystem and does not
         # inherit this user's PATH, so a bare "rclone" name would fail to resolve there.
         $resolvedRclone = Resolve-ToolExe -ExeName "rclone"
         if ($resolvedRclone) { $ProvisionArgs["RcloneExe"] = $resolvedRclone }
+
+        $autoDash = Read-YesNo -Prompt "Auto-launch Pit Dashboard window on Windows sign-in?" -Default $true
+        if (-not $autoDash) { $ProvisionArgs["SkipDashboardAutoLaunch"] = $true }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
             $ProvisionArgs["SkipSsh"] = $true
