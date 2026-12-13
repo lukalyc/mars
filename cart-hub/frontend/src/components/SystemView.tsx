@@ -25,6 +25,8 @@ interface SystemViewProps {
   config: CartConfig | null;
   diag: DiagnosticsSnapshot | null;
   onRunDiagnostics: () => void;
+  onRecheckPit?: () => void;
+  recheckingPit?: boolean;
   onBackToLive: () => void;
   onToggleSetting: (field: keyof CartConfig, val: boolean) => void;
   onSaveIdentity: (teamNumber: number, defaultEventCode: string, roborioHost: string) => void;
@@ -186,6 +188,8 @@ export function SystemView({
   config,
   diag,
   onRunDiagnostics,
+  onRecheckPit,
+  recheckingPit = false,
   onBackToLive,
   onToggleSetting,
   onSaveIdentity,
@@ -410,26 +414,43 @@ export function SystemView({
                         </div>
                       </div>
 
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-[5px] text-[13px] font-semibold ${
-                          row.ok
-                            ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                            : isFault
-                              ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
-                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
-                        }`}
-                      >
-                        {row.ok ? (
-                          <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
-                        ) : (
-                          <CircleAlert
-                            className={`h-3.5 w-3.5 ${
-                              isFault ? "text-hig-err" : "text-hig-ink-tertiary"
-                            }`}
-                          />
+                      <div className="flex shrink-0 items-center gap-2">
+                        {row.name === "Pit PC" && onRecheckPit && (
+                          <PressableButton
+                            onClick={onRecheckPit}
+                            disabled={recheckingPit}
+                            data-testid="system-recheck-pit"
+                            className="flex h-8 items-center gap-1.5 rounded-hig-control border border-hig-sep-strong bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface disabled:opacity-60"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 text-hig-ink-secondary ${
+                                recheckingPit ? "animate-spin" : ""
+                              }`}
+                            />
+                            <span>Recheck</span>
+                          </PressableButton>
                         )}
-                        <span>{row.status}</span>
-                      </span>
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-[5px] text-[13px] font-semibold ${
+                            row.ok
+                              ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                              : isFault
+                                ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
+                                : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                          }`}
+                        >
+                          {row.ok ? (
+                            <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
+                          ) : (
+                            <CircleAlert
+                              className={`h-3.5 w-3.5 ${
+                                isFault ? "text-hig-err" : "text-hig-ink-tertiary"
+                              }`}
+                            />
+                          )}
+                          <span>{row.status}</span>
+                        </span>
+                      </div>
                     </div>
                   );
                 })}
