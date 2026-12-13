@@ -195,6 +195,27 @@ function createSpriteBank(dpr: number): SpriteBank {
   return { dots, sparkles, dotPad: 1 / 0.65, sparklePad: 1 / 0.72 };
 }
 
+const PARALLAX_STORAGE_KEY = "team118.sky.parallax";
+const PARALLAX_EVENT = "team118:parallax-change";
+
+export function getParallaxEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(PARALLAX_STORAGE_KEY);
+    return raw !== "false" && raw !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setParallaxEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(PARALLAX_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+  window.dispatchEvent(new CustomEvent<boolean>(PARALLAX_EVENT, { detail: enabled }));
+}
+
 function mountStarfieldCanvas() {
   const layers = buildLayers();
   const canvas = document.createElement("canvas");
@@ -205,6 +226,7 @@ function mountStarfieldCanvas() {
 
   const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   let reducedMotion = reduceMotionMq.matches;
+  let parallaxEnabled = getParallaxEnabled();
   let width = 0;
   let height = 0;
   let dpr = 1;
@@ -357,7 +379,7 @@ function mountStarfieldCanvas() {
   window.addEventListener(
     "pointermove",
     (e) => {
-      if (reducedMotion || e.pointerType !== "mouse") return;
+      if (reducedMotion || !parallaxEnabled || e.pointerType !== "mouse") return;
       targetPx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
       targetPy = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
       if (!document.hidden && !rafId) {
@@ -370,6 +392,32 @@ function mountStarfieldCanvas() {
     },
     { passive: true }
   );
+
+  const applyParallaxPref = (enabled: boolean) => {
+    parallaxEnabled = enabled;
+    if (!parallaxEnabled) {
+      targetPx = 0;
+      targetPy = 0;
+      if (!reducedMotion && !document.hidden && !rafId) {
+        if (timerId) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+  };
+
+  window.addEventListener(PARALLAX_EVENT, (e) => {
+    const detail = (e as CustomEvent<boolean>).detail;
+    applyParallaxPref(typeof detail === "boolean" ? detail : getParallaxEnabled());
+  });
+
+  window.addEventListener("storage", (e) => {
+    if (e.key === PARALLAX_STORAGE_KEY) {
+      applyParallaxPref(getParallaxEnabled());
+    }
+  });
 
   window.addEventListener("resize", resize, { passive: true });
 

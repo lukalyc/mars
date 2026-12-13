@@ -55,3 +55,19 @@ def test_shared_starfield_files_stay_in_sync() -> None:
     pit_css = (REPO_ROOT / "pit-agent/dashboard/src/index.css").read_text(encoding="utf-8")
     cart_css = (REPO_ROOT / "cart-hub/frontend/src/index.css").read_text(encoding="utf-8")
     assert pit_css == cart_css
+
+
+def test_pit_parallax_toggle_persists_in_local_storage() -> None:
+    """Pit UI exposes a persistent starfield parallax toggle wired to sky.ts."""
+    sky_src = SKY_TS_FILES[0].read_text(encoding="utf-8")
+    assert "getParallaxEnabled" in sky_src
+    assert "setParallaxEnabled" in sky_src
+    assert "localStorage" in sky_src
+    assert "team118.sky.parallax" in sky_src
+
+    pipeline_src = (
+        REPO_ROOT / "pit-agent/dashboard/src/components/PipelineView.tsx"
+    ).read_text(encoding="utf-8")
+    assert "pit-toggle-parallax" in pipeline_src
+    assert "setParallaxEnabled" in pipeline_src
+    assert "getParallaxEnabled" in pipeline_src
