@@ -238,16 +238,24 @@ class LimelightWorker:
                 if pulled > 0:
                     ll_state.files_completed += pulled
                     self.state.shuttle_sync_event.set()
-                ll_state.status = "complete"
-                ll_state.progress_pct = 100.0
-                ll_state.eta_seconds = 0.0
-                ll_state.error = None
-                ll_state.detail = (
+                new_detail = (
                     f"Done · {ll_state.files_completed} clip{'s' if ll_state.files_completed != 1 else ''}"
                     if ll_state.files_completed > 0
                     else "Connected · Up to date"
                 )
-                await self.state.notify(force=True)
+                changed = (
+                    pulled > 0
+                    or ll_state.status != "complete"
+                    or ll_state.detail != new_detail
+                    or ll_state.error is not None
+                )
+                ll_state.status = "complete"
+                ll_state.progress_pct = 100.0
+                ll_state.eta_seconds = 0.0
+                ll_state.error = None
+                ll_state.detail = new_detail
+                if changed:
+                    await self.state.notify(force=True)
                 return pulled
 
         except (httpx.ConnectError, httpx.TimeoutException, OSError):

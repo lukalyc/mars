@@ -151,18 +151,42 @@ class CartDiscoveryWatcher:
         if not candidates:
             return 0
 
-        async with httpx.AsyncClient(timeout=2.0) as probe_client:
-            probe_results = await asyncio.gather(
-                *(self._probe_url(probe_client, url) for url in candidates),
-                return_exceptions=True,
-            )
-
         reachable_urls: list[str] = []
-        for url, result in zip(candidates, probe_results):
-            if result is True:
-                reachable_urls.append(url)
+        async with httpx.AsyncClient(timeout=2.0) as probe_client:
+            # Fast path: probe primary candidate (known cart_url or configured cart_hub_url) first
+            primary = candidates[0]
+            if await self._probe_url(probe_client, primary):
+                reachable_urls.append(primary)
             else:
-                self._record_failure(url)
+                self._record_failure(primary)
+                rest = candidates[1:]
+                if rest:
+                    tasks = {
+                        asyncio.create_task(self._probe_url(probe_client, url)): url
+                        for url in rest
+                    }
+                    pending = set(tasks.keys())
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
+                            url = tasks[task]
+                            ok = False
+                            try:
+                                ok = task.result() is True
+                            except Exception:
+                                ok = False
+                            if ok:
+                                reachable_urls.append(url)
+                            else:
+                                self._record_failure(url)
+                        if reachable_urls:
+                            for p in pending:
+                                p.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            break
 
         total_pulled = 0
         any_reachable = False

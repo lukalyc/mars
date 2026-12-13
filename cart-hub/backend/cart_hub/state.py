@@ -235,6 +235,8 @@ class CartRuntimeState:
 
         self._broadcast_cb: BroadcastFn | None = None
         self._last_broadcast_mono = 0.0
+        self._last_broadcast_payload: dict[str, Any] | None = None
+        self._disk_usage_cache: tuple[float, float, float, float | None, float | None] | None = None
 
     def set_broadcast_callback(self, cb: BroadcastFn) -> None:
         self._broadcast_cb = cb
@@ -298,15 +300,20 @@ class CartRuntimeState:
         return dev
 
     async def notify(self, force: bool = False) -> None:
-        """Broadcast live status snapshot, throttling high-frequency chunk updates."""
+        """Broadcast live status snapshot, throttling high-frequency chunk updates and skipping unchanged snapshots."""
         if self._broadcast_cb is None:
             return
         now = time.monotonic()
         if not force and (now - self._last_broadcast_mono) < 0.12:
             return
-        self._last_broadcast_mono = now
         snapshot = await self.build_live_status()
-        await self._broadcast_cb(snapshot.model_dump(mode="json"))
+        payload = snapshot.model_dump(mode="json")
+        comparable = {k: v for k, v in payload.items() if k != "updated_at"}
+        if self._last_broadcast_payload == comparable:
+            return
+        self._last_broadcast_mono = now
+        self._last_broadcast_payload = comparable
+        await self._broadcast_cb(payload)
 
     async def resolve_bundle_for_fms_log(
         self, parsed: ParsedWpilog, *, activate_session: bool = True
@@ -516,12 +523,10 @@ class CartRuntimeState:
             return "error", False
         return "idle", False
 
-    async def build_live_status(self) -> CartLiveStatus:
-        manifests = self.store.list_bundles()
-        robot_card_status, safe_robot = self._compute_robot_card()
-        media_card_status, safe_media = self._compute_media_card()
-
+    def _read_disk_usage_sync(self) -> tuple[float, float, float | None, float | None]:
         cart_usage = shutil.disk_usage(self.config.archive_dir)
+        cart_free = round(cart_usage.free / (1024**3), 1)
+        cart_total = round(cart_usage.total / (1024**3), 1)
         shuttle_free: float | None = None
         shuttle_total: float | None = None
         if self.shuttle_mount_root and self.shuttle_mount_root.exists():
@@ -531,6 +536,25 @@ class CartRuntimeState:
                 shuttle_total = round(su.total / (1024**3), 1)
             except OSError:
                 pass
+        return cart_free, cart_total, shuttle_free, shuttle_total
+
+    async def _get_disk_usage(self) -> tuple[float, float, float | None, float | None]:
+        now = time.monotonic()
+        cached = self._disk_usage_cache
+        if cached is not None and (now - cached[0]) < 5.0:
+            return cached[1], cached[2], cached[3], cached[4]
+        cart_free, cart_total, shuttle_free, shuttle_total = await asyncio.to_thread(
+            self._read_disk_usage_sync
+        )
+        self._disk_usage_cache = (now, cart_free, cart_total, shuttle_free, shuttle_total)
+        return cart_free, cart_total, shuttle_free, shuttle_total
+
+    async def build_live_status(self) -> CartLiveStatus:
+        manifests = self.store.list_bundles()
+        robot_card_status, safe_robot = self._compute_robot_card()
+        media_card_status, safe_media = self._compute_media_card()
+
+        cart_free_gb, cart_total_gb, shuttle_free, shuttle_total = await self._get_disk_usage()
 
         unsynced_pit = sum(1 for m in manifests if m.sync_state.pit_pc != "complete")
         mirrored_count = sum(1 for m in manifests if m.sync_state.shuttle_ssd == "complete")
@@ -605,8 +629,8 @@ class CartRuntimeState:
             ffmpeg_pending_bundles=list(self.ffmpeg_pending_bundles),
             ffmpeg_last_error=self.ffmpeg_last_error,
             match_count=len(manifests),
-            disk_cart_free_gb=round(cart_usage.free / (1024**3), 1),
-            disk_cart_total_gb=round(cart_usage.total / (1024**3), 1),
+            disk_cart_free_gb=cart_free_gb,
+            disk_cart_total_gb=cart_total_gb,
             disk_shuttle_free_gb=shuttle_free,
             disk_shuttle_total_gb=shuttle_total,
             audio_chimes=self.config.audio_chimes,
