@@ -223,6 +223,13 @@ async def test_ds_log_pusher_and_debrief_tablet_sync_end_to_end(tmp_path: Path) 
     bdir, manifest = await ctrl.state.set_manual_match(
         event_code="TXMAN", match_type="Q", match_number=42
     )
+    bdir, manifest = ctrl.store.ensure_bundle(
+        event_code="TXMAN",
+        season_year=manifest.season_year,
+        match_type="Q",
+        match_number=42,
+        display_name="Q42",
+    )
     wpilog_path = bdir / "robot" / "FRC_20260329_143001_TXMAN_Q42.wpilog"
     wpilog_path.parent.mkdir(parents=True, exist_ok=True)
     wpilog_bytes = b"WPILOG\x00\x01" + os.urandom(32_000)

@@ -8,30 +8,39 @@ import logging
 import platform
 import shutil
 import socket
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
+    BundleEditOp,
     BundleFileEntry,
+    BundleKind,
     BundleStore,
+    DriveApprovalState,
     MatchManifest,
     TransferLedger,
     cleanup_part_files,
+    compute_drive_approval,
     configure_logging,
+    parse_manual_match_label,
+    should_upload_to_drive,
     tail_log_file,
+    validate_event_code,
 )
 from frc_match_core.http_security import RequestGuardMiddleware
+from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, safe_join
 from pydantic import BaseModel
 
 from .cart_discovery import CartDiscoveryWatcher
-from .cloud_uploader import CloudUploadWorker, UploadExecutor
-from .config import PitConfig, load_pit_config
+from .cloud_uploader import CloudUploadWorker, DeleteExecutor, UploadExecutor
+from .config import PitConfig, load_pit_config, save_pit_config
 from .launcher import (
     find_advantagescope_executable,
     open_folder_in_explorer,
@@ -40,6 +49,7 @@ from .launcher import (
 from .postprocess import PostProcessWorker
 from .shuttle_watcher import ShuttleDriveWatcher
 from .sync_engine import PitLiveStatus, PitSyncEngine
+from .tba_client import TbaScheduleWorker
 from .updater import DeployExecutor, PackageDownloader, PitUpdateManager, ReleaseFetcher
 
 logger = logging.getLogger(__name__)
@@ -73,6 +83,38 @@ class ManualCartSyncRequest(BaseModel):
     cart_url: str | None = None
 
 
+class PitConfigUpdateRequest(BaseModel):
+    tba_api_key: str | None = None
+    tba_enabled: bool | None = None
+    active_event_code: str | None = None
+    active_event_year: int | None = None
+
+
+class SetPitEventRequest(BaseModel):
+    event_code: str | None = None
+    season_year: int | None = None
+    mode: Literal["auto", "manual"] = "manual"
+
+
+class PitReassignRequest(BaseModel):
+    match_label: str | None = None
+    event_code: str | None = None
+    bundle_kind: BundleKind | None = None
+    custom_label: str | None = None
+
+
+class PitMoveFileRequest(BaseModel):
+    relative_path: str
+    match_label: str | None = None
+    event_code: str | None = None
+    bundle_kind: BundleKind | None = None
+    target_bundle_id: str | None = None
+
+
+class PitApproveDriveRequest(BaseModel):
+    drive_approval: DriveApprovalState | None = "approved"
+
+
 class PitAgentController:
     """Orchestrates Cart mDNS/HTTP sync, Shuttle SSD watcher, FFmpeg, and rclone Priority Queue."""
 
@@ -80,12 +122,15 @@ class PitAgentController:
         self,
         config: PitConfig,
         *,
+        config_path: Path | None = None,
         upload_executor: UploadExecutor | None = None,
+        delete_executor: DeleteExecutor | None = None,
         release_fetcher: ReleaseFetcher | None = None,
         package_downloader: PackageDownloader | None = None,
         deploy_executor: DeployExecutor | None = None,
     ) -> None:
         self.config = config
+        self.config_path = config_path
         self.store = BundleStore(config.archive_path)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.status = PitLiveStatus(
@@ -108,6 +153,7 @@ class PitAgentController:
             self.ledger,
             self.status,
             upload_executor=upload_executor,
+            delete_executor=delete_executor,
             on_status_change=self.broadcast_status,
         )
         self.postprocess = PostProcessWorker(
@@ -115,6 +161,13 @@ class PitAgentController:
             self.store,
             self.status,
             on_mp4_ready=self._handle_mp4_ready,
+            on_status_change=self.broadcast_status,
+        )
+        self.tba_worker = TbaScheduleWorker(
+            config,
+            self.store,
+            self.status,
+            config_path=config_path,
             on_status_change=self.broadcast_status,
         )
         self.sync_engine = PitSyncEngine(
@@ -125,6 +178,8 @@ class PitAgentController:
             on_files_ingested=self._handle_files_ingested,
             on_status_change=self.broadcast_status,
             on_cart_connected=self._handle_cart_connected,
+            get_schedule=self.tba_worker.get_snapshot,
+            on_edit_op=self.apply_edit_op,
         )
         self.cart_discovery = CartDiscoveryWatcher(
             config,
@@ -139,8 +194,152 @@ class PitAgentController:
         await self.updater.sync_with_cart(cart_url, http_client=client)
 
     async def broadcast_status(self) -> None:
-        self.status.matches_total = len(self.store.list_bundles())
+        self.status.matches_total = sum(1 for m in self.store.list_bundles() if m.files)
+        self.cloud_uploader.refresh_review_counts()
         await self.ws_hub.broadcast(self.status.model_dump(mode="json"))
+
+    async def apply_edit_op(self, op: BundleEditOp, *, record: bool = True) -> bool:
+        """Apply a BundleEditOp idempotently on Pit, cleaning Drive & enqueueing targets."""
+        if await self.ledger.has_edit(op.op_id):
+            return False
+
+        if op.op_type == "move_file" and op.src_relative_path:
+            found = self.store.get_bundle(op.src_bundle_id)
+            if found is not None and op.target_event_code and op.target_display_name:
+                old_manifest = found[1]
+                yr = op.target_season_year or old_manifest.season_year
+                ev_dir = (
+                    "UNMATCHED"
+                    if op.target_event_code == "UNMATCHED"
+                    else f"{yr}_{op.target_event_code}"
+                )
+                m_dir = (
+                    f"{op.target_match_type}{op.target_match_number}"
+                    if op.target_match_type and op.target_match_number is not None
+                    else op.target_display_name
+                )
+                try:
+                    target_dir, target_manifest, moved_pairs = self.store.move_file(
+                        op.src_bundle_id,
+                        op.src_relative_path,
+                        target_event_code=op.target_event_code,
+                        target_season_year=yr,
+                        target_match_type=op.target_match_type,
+                        target_match_number=op.target_match_number,
+                        target_display_name=op.target_display_name,
+                        target_bundle_kind=op.target_bundle_kind or (
+                            "test" if op.target_event_code == "UNMATCHED" else "match"
+                        ),
+                        target_event_dir=ev_dir,
+                        target_match_dir=m_dir,
+                        sort_confidence="verified",
+                        sort_reason="Moved by operator",
+                    )
+                    moved_src_rels = [src_rel for src_rel, _ in moved_pairs]
+                    await self.cloud_uploader.cleanup_moved_or_deleted(
+                        old_manifest, moved_paths=moved_src_rels
+                    )
+                    for src_rel, dst_rel in moved_pairs:
+                        await self.ledger.move_file_records(
+                            op.src_bundle_id, src_rel, target_manifest.bundle_id, dst_rel
+                        )
+                    if self.store.get_bundle(op.src_bundle_id) is None:
+                        await self.cloud_uploader.cleanup_moved_or_deleted(
+                            old_manifest, deleted_bundle=True
+                        )
+                    if should_upload_to_drive(target_manifest):
+                        await self.cloud_uploader.enqueue_bundle(target_dir, target_manifest)
+                except FileNotFoundError:
+                    pass
+
+        elif op.op_type == "reassign_bundle":
+            found = self.store.get_bundle(op.src_bundle_id)
+            if found is not None and op.target_event_code and op.target_display_name:
+                old_manifest = found[1]
+                yr = op.target_season_year or old_manifest.season_year
+                ev_dir = (
+                    "UNMATCHED"
+                    if op.target_event_code == "UNMATCHED"
+                    else f"{yr}_{op.target_event_code}"
+                )
+                m_dir = (
+                    f"{op.target_match_type}{op.target_match_number}"
+                    if op.target_match_type and op.target_match_number is not None
+                    else op.target_display_name
+                )
+                t_kind = op.target_bundle_kind or (
+                    "test" if op.target_event_code == "UNMATCHED" else "match"
+                )
+                target_dir, target_manifest = self.store.merge_bundle(
+                    op.src_bundle_id,
+                    target_event_code=op.target_event_code,
+                    target_season_year=yr,
+                    target_match_type=op.target_match_type,
+                    target_match_number=op.target_match_number,
+                    target_display_name=op.target_display_name,
+                    target_event_dir=ev_dir,
+                    target_match_dir=m_dir,
+                    target_bundle_kind=t_kind,
+                    target_drive_approval=op.drive_approval,
+                    custom_label=op.custom_label,
+                    upgrade_confidence="verified",
+                )
+                await self.cloud_uploader.cleanup_moved_or_deleted(
+                    old_manifest, deleted_bundle=True
+                )
+                await self.ledger.reassign_bundle_records(
+                    op.src_bundle_id, target_manifest.bundle_id
+                )
+                if should_upload_to_drive(target_manifest):
+                    await self.cloud_uploader.enqueue_bundle(target_dir, target_manifest)
+
+        elif op.op_type == "delete_bundle":
+            found = self.store.get_bundle(op.src_bundle_id)
+            if found is not None:
+                old_manifest = found[1]
+                self.store.delete_bundle(op.src_bundle_id)
+                await self.cloud_uploader.cleanup_moved_or_deleted(
+                    old_manifest, deleted_bundle=True
+                )
+
+        elif op.op_type == "delete_file" and op.src_relative_path:
+            found = self.store.get_bundle(op.src_bundle_id)
+            if found is not None:
+                old_manifest = found[1]
+                self.store.delete_file(op.src_bundle_id, op.src_relative_path)
+                await self.cloud_uploader.cleanup_moved_or_deleted(
+                    old_manifest, moved_paths=[op.src_relative_path]
+                )
+                if self.store.get_bundle(op.src_bundle_id) is None:
+                    await self.cloud_uploader.cleanup_moved_or_deleted(
+                        old_manifest, deleted_bundle=True
+                    )
+
+        elif op.op_type == "set_drive_approval":
+            found = self.store.get_bundle(op.src_bundle_id)
+            if found is not None:
+                bdir, manifest = found
+                manifest.files = [
+                    f.model_copy(
+                        update={
+                            "sort_confidence": "verified",
+                            "suggested_match_label": None,
+                            "suggested_event_code": None,
+                        }
+                    )
+                    if f.sort_confidence == "needs_review"
+                    else f
+                    for f in manifest.files
+                ]
+                manifest.drive_approval = op.drive_approval or compute_drive_approval(manifest)
+                self.store.save_manifest(bdir, manifest)
+                if should_upload_to_drive(manifest):
+                    await self.cloud_uploader.enqueue_bundle(bdir, manifest)
+
+        if record:
+            await self.ledger.record_edit(op)
+        await self.broadcast_status()
+        return True
 
     async def _handle_files_ingested(
         self, bundle_dir: Path, manifest: MatchManifest, new_entries: list[BundleFileEntry]
@@ -157,8 +356,10 @@ class PitAgentController:
         if self._initialized:
             return
         cleanup_part_files(self.config.archive_path)
+        self.store.prune_empty_bundles()
         await self.ledger.init()
-        self.status.matches_total = len(self.store.list_bundles())
+        self.status.matches_total = sum(1 for m in self.store.list_bundles() if m.files)
+        self.cloud_uploader.refresh_review_counts()
         self._initialized = True
 
     async def start_background_workers(self) -> None:
@@ -170,6 +371,7 @@ class PitAgentController:
                 asyncio.create_task(self.postprocess.run(), name="postprocess"),
                 asyncio.create_task(self.cloud_uploader.run(), name="cloud_uploader"),
                 asyncio.create_task(self.updater.run(), name="updater"),
+                asyncio.create_task(self.tba_worker.run(), name="tba_worker"),
             ]
 
     async def stop_background_workers(self) -> None:
@@ -178,6 +380,7 @@ class PitAgentController:
         self.postprocess.stop()
         self.cloud_uploader.stop()
         self.updater.stop()
+        self.tba_worker.stop()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -288,7 +491,194 @@ def create_app(
 
     @app.get("/api/matches")
     async def list_matches() -> list[dict[str, Any]]:
-        return [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
+        return [m.model_dump(mode="json") for m in ctrl.store.list_bundles() if m.files]
+
+    @app.get("/api/config")
+    async def get_pit_config() -> dict[str, Any]:
+        return ctrl.config.to_public_dict()
+
+    @app.put("/api/config")
+    async def update_pit_config(body: PitConfigUpdateRequest) -> dict[str, Any]:
+        updates = body.model_dump(exclude_none=True)
+        for key, value in updates.items():
+            if key == "active_event_code" and isinstance(value, str):
+                value = validate_event_code(value.upper()) if value.strip() else None
+            setattr(ctrl.config, key, value)
+        if ctrl.config_path is not None:
+            save_pit_config(ctrl.config_path, ctrl.config)
+        if any(k in updates for k in ("tba_api_key", "tba_enabled", "active_event_code", "active_event_year")):
+            await ctrl.tba_worker.refresh_once()
+        await ctrl.broadcast_status()
+        return ctrl.config.to_public_dict()
+
+    @app.get("/api/schedule")
+    async def get_schedule() -> dict[str, Any]:
+        return ctrl.tba_worker.get_snapshot().model_dump(mode="json")
+
+    @app.post("/api/schedule/refresh")
+    async def refresh_schedule() -> dict[str, Any]:
+        snap = await ctrl.tba_worker.refresh_once()
+        return snap.model_dump(mode="json")
+
+    @app.post("/api/schedule/event")
+    async def set_schedule_event(body: SetPitEventRequest) -> dict[str, Any]:
+        ev = validate_event_code(body.event_code.upper()) if body.event_code else None
+        snap = await ctrl.tba_worker.set_active_event(
+            ev, season_year=body.season_year, mode=body.mode
+        )
+        return snap.model_dump(mode="json")
+
+    def _resolve_pit_target(
+        src_manifest: MatchManifest,
+        *,
+        match_label: str | None,
+        event_code: str | None,
+        bundle_kind: BundleKind | None,
+        custom_label: str | None = None,
+    ) -> tuple[str, int, Literal["P", "Q", "E"] | None, int | None, str, BundleKind]:
+        if bundle_kind == "test":
+            disp = (custom_label or "").strip() or f"Test {utc_now().strftime('%m-%d %H:%M')}"
+            return "UNMATCHED", src_manifest.season_year, None, None, disp, "test"
+        if not match_label:
+            raise HTTPException(
+                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+            )
+        parsed = parse_manual_match_label(match_label)
+        if parsed is None:
+            raise HTTPException(
+                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+            )
+        mtype, mnum = parsed
+        ev = validate_event_code(
+            (
+                event_code
+                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
+                or ctrl.status.active_event_code
+                or "TEST"
+            ).upper()
+        )
+        return ev, src_manifest.season_year, mtype, mnum, f"{mtype}{mnum}", "match"
+
+    @app.post("/api/matches/{bundle_id}/reassign")
+    async def reassign_match(bundle_id: str, body: PitReassignRequest) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        src_manifest = found[1]
+        ev, yr, mtype, mnum, display, t_kind = _resolve_pit_target(
+            src_manifest,
+            match_label=body.match_label,
+            event_code=body.event_code,
+            bundle_kind=body.bundle_kind,
+            custom_label=body.custom_label,
+        )
+        target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="pit",
+            op_type="reassign_bundle",
+            src_bundle_id=bundle_id,
+            target_bundle_id=target_id,
+            target_event_code=ev,
+            target_season_year=yr,
+            target_match_type=mtype,
+            target_match_number=mnum,
+            target_display_name=display,
+            target_bundle_kind=t_kind,
+            custom_label=body.custom_label,
+        )
+        await ctrl.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(target_id)
+        if refreshed is not None:
+            return refreshed[1].model_dump(mode="json")
+        return {"status": "reassigned", "target_bundle_id": target_id}
+
+    @app.post("/api/matches/{bundle_id}/move-file")
+    async def move_match_file(bundle_id: str, body: PitMoveFileRequest) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        src_manifest = found[1]
+        norm_rel = body.relative_path.replace("\\", "/")
+        entry = next((f for f in src_manifest.files if f.relative_path == norm_rel), None)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="File not found in bundle")
+        if body.target_bundle_id:
+            target_found = ctrl.store.get_bundle(body.target_bundle_id)
+            if target_found is None:
+                raise HTTPException(status_code=404, detail="Target bundle not found")
+            tm = target_found[1]
+            ev, yr, mtype, mnum, display, t_kind = (
+                tm.event_code,
+                tm.season_year,
+                tm.match_type,
+                tm.match_number,
+                tm.display_name,
+                tm.bundle_kind,
+            )
+            target_id = tm.bundle_id
+        else:
+            ev, yr, mtype, mnum, display, t_kind = _resolve_pit_target(
+                src_manifest,
+                match_label=body.match_label,
+                event_code=body.event_code,
+                bundle_kind=body.bundle_kind,
+            )
+            target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="pit",
+            op_type="move_file",
+            src_bundle_id=bundle_id,
+            src_relative_path=norm_rel,
+            file_sha256=entry.sha256,
+            target_bundle_id=target_id,
+            target_event_code=ev,
+            target_season_year=yr,
+            target_match_type=mtype,
+            target_match_number=mnum,
+            target_display_name=display,
+            target_bundle_kind=t_kind,
+        )
+        await ctrl.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(target_id)
+        if refreshed is not None:
+            return refreshed[1].model_dump(mode="json")
+        return {"status": "moved", "target_bundle_id": target_id}
+
+    @app.post("/api/matches/{bundle_id}/approve-drive")
+    async def approve_drive_upload(
+        bundle_id: str, body: PitApproveDriveRequest | None = None
+    ) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="pit",
+            op_type="set_drive_approval",
+            src_bundle_id=bundle_id,
+            drive_approval=body.drive_approval if body else "approved",
+        )
+        await ctrl.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(bundle_id)
+        assert refreshed is not None
+        return refreshed[1].model_dump(mode="json")
+
+    @app.delete("/api/matches/{bundle_id}")
+    async def delete_match_bundle(bundle_id: str) -> dict[str, str]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        op = BundleEditOp(
+            op_id=uuid.uuid4().hex,
+            origin="pit",
+            op_type="delete_bundle",
+            src_bundle_id=bundle_id,
+        )
+        await ctrl.apply_edit_op(op)
+        return {"status": "deleted", "bundle_id": bundle_id}
 
     @app.post("/api/sync/cart")
     async def sync_cart_now(body: ManualCartSyncRequest | None = None) -> dict[str, int]:

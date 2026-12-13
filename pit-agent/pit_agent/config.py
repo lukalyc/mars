@@ -53,6 +53,12 @@ class PitConfig(BaseModel):
     update_check_interval_seconds: float = 1800.0
     github_token_file: str | None = None
 
+    tba_api_key: str = ""
+    tba_enabled: bool = True
+    tba_poll_interval_seconds: float = 300.0
+    active_event_code: str | None = None
+    active_event_year: int | None = None
+
     @property
     def archive_path(self) -> Path:
         return Path(self.archive_root)
@@ -70,6 +76,8 @@ class PitConfig(BaseModel):
         payload = self.model_dump()
         payload.pop("pairing_token", None)
         payload.pop("release_signing_public_key", None)
+        payload.pop("tba_api_key", None)
+        payload["tba_configured"] = bool(self.tba_api_key.strip())
         return payload
 
 
