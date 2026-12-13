@@ -8,7 +8,7 @@ from typing import Any
 
 import aiosqlite
 
-from .models import MatchManifest, SyncStatus
+from .models import BundleEditOp, MatchManifest, SyncStatus
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ingested_files (
@@ -35,6 +35,18 @@ CREATE TABLE IF NOT EXISTS sync_records (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (bundle_id, relative_path, target)
 );
+
+CREATE TABLE IF NOT EXISTS edit_log (
+    op_id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    op_type TEXT NOT NULL,
+    src_bundle_id TEXT NOT NULL,
+    src_relative_path TEXT,
+    file_sha256 TEXT,
+    op_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_edit_log_src ON edit_log (src_bundle_id);
 """
 
 
@@ -194,6 +206,120 @@ class TransferLedger:
                 (new_bundle_id, old_bundle_id),
             )
             await db.commit()
+
+    async def move_file_records(
+        self,
+        src_bundle_id: str,
+        src_relative_path: str,
+        dst_bundle_id: str,
+        dst_relative_path: str,
+    ) -> None:
+        """Update ledger references when a single file is moved between bundles."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                UPDATE ingested_files
+                SET bundle_id = ?, relative_path = ?
+                WHERE bundle_id = ? AND relative_path = ?
+                """,
+                (dst_bundle_id, dst_relative_path, src_bundle_id, src_relative_path),
+            )
+            await db.execute(
+                """
+                DELETE FROM sync_records
+                WHERE bundle_id = ? AND relative_path = ?
+                """,
+                (src_bundle_id, src_relative_path),
+            )
+            await db.commit()
+
+    async def delete_bundle_records(self, bundle_id: str) -> None:
+        """Remove sync_records for a deleted bundle."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM sync_records WHERE bundle_id = ?", (bundle_id,))
+            await db.commit()
+
+    async def record_edit(self, op: BundleEditOp) -> bool:
+        """Insert a BundleEditOp into edit_log if not already present. Returns True if inserted."""
+        op_json = op.model_dump_json()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                INSERT OR IGNORE INTO edit_log (
+                    op_id, origin, created_at, op_type,
+                    src_bundle_id, src_relative_path, file_sha256, op_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    op.op_id,
+                    op.origin,
+                    op.created_at.isoformat(),
+                    op.op_type,
+                    op.src_bundle_id,
+                    op.src_relative_path,
+                    op.file_sha256,
+                    op_json,
+                ),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def has_edit(self, op_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT 1 FROM edit_log WHERE op_id = ? LIMIT 1", (op_id,)
+            ) as cursor:
+                return (await cursor.fetchone()) is not None
+
+    async def list_edits(self, limit: int = 500) -> list[BundleEditOp]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT op_json FROM edit_log ORDER BY created_at ASC LIMIT ?",
+                (limit,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        ops: list[BundleEditOp] = []
+        for (raw_json,) in rows:
+            try:
+                ops.append(BundleEditOp.model_validate_json(raw_json))
+            except Exception:
+                continue
+        return ops
+
+    async def is_bundle_superseded(self, bundle_id: str) -> bool:
+        """Return True if a bundle was reassigned or deleted in edit_log."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                """
+                SELECT 1 FROM edit_log
+                WHERE src_bundle_id = ? AND op_type IN ('reassign_bundle', 'delete_bundle')
+                LIMIT 1
+                """,
+                (bundle_id,),
+            ) as cursor:
+                return (await cursor.fetchone()) is not None
+
+    async def is_file_moved_or_deleted(
+        self, bundle_id: str, relative_path: str, sha256: str
+    ) -> bool:
+        """Return True if a specific file in a bundle was moved or deleted."""
+        norm_rel = relative_path.replace("\\", "/")
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                """
+                SELECT 1 FROM edit_log
+                WHERE src_bundle_id = ?
+                  AND op_type IN ('move_file', 'delete_file', 'reassign_bundle', 'delete_bundle')
+                  AND (
+                    op_type IN ('reassign_bundle', 'delete_bundle')
+                    OR src_relative_path = ?
+                    OR (file_sha256 IS NOT NULL AND file_sha256 = ?)
+                  )
+                LIMIT 1
+                """,
+                (bundle_id, norm_rel, sha256),
+            ) as cursor:
+                return (await cursor.fetchone()) is not None
 
     async def list_unsynced_for_target(
         self, target: str, manifests: list[MatchManifest]

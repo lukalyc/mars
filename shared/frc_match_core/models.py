@@ -19,6 +19,16 @@ FileCategory = Literal[
 ]
 
 SyncStatus = Literal["pending", "in_progress", "complete", "failed"]
+SortConfidence = Literal["verified", "auto", "needs_review"]
+BundleKind = Literal["match", "test", "pending"]
+DriveApprovalState = Literal["auto", "pending_review", "approved", "local_only"]
+EditOpType = Literal[
+    "move_file",
+    "reassign_bundle",
+    "delete_bundle",
+    "delete_file",
+    "set_drive_approval",
+]
 
 
 def utc_now() -> datetime:
@@ -36,6 +46,11 @@ class BundleFileEntry(BaseModel):
     size_bytes: int
     sha256: str
     ingested_at: datetime = Field(default_factory=utc_now)
+    captured_at: datetime | None = None
+    sort_confidence: SortConfidence = "verified"
+    sort_reason: str | None = None
+    suggested_match_label: str | None = None
+    suggested_event_code: str | None = None
 
 
 class SyncState(BaseModel):
@@ -64,6 +79,11 @@ class MatchManifest(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
     files: list[BundleFileEntry] = Field(default_factory=list)
     sync_state: SyncState = Field(default_factory=SyncState)
+    bundle_kind: BundleKind = "match"
+    drive_approval: DriveApprovalState = "auto"
+    match_started_at: datetime | None = None
+    match_ended_at: datetime | None = None
+    custom_label: str | None = None
 
 
 class ShuttleMarker(BaseModel):
@@ -86,3 +106,54 @@ class SyncRecord(BaseModel):
     attempts: int = 0
     last_error: str | None = None
     updated_at: datetime = Field(default_factory=utc_now)
+
+
+class BundleEditOp(BaseModel):
+    """Idempotent edit operation replicated between Cart Hub and Pit Agent."""
+
+    op_id: str
+    origin: Literal["cart", "pit"]
+    created_at: datetime = Field(default_factory=utc_now)
+    op_type: EditOpType
+    src_bundle_id: str
+    src_relative_path: str | None = None
+    file_sha256: str | None = None
+    target_bundle_id: str | None = None
+    target_event_code: str | None = None
+    target_season_year: int | None = None
+    target_match_type: Literal["P", "Q", "E"] | None = None
+    target_match_number: int | None = None
+    target_display_name: str | None = None
+    target_bundle_kind: BundleKind | None = None
+    drive_approval: DriveApprovalState | None = None
+    custom_label: str | None = None
+
+
+def compute_drive_approval(manifest: MatchManifest) -> DriveApprovalState:
+    """Compute the Drive upload approval state for a bundle manifest."""
+    has_review = any(f.sort_confidence == "needs_review" for f in manifest.files)
+    if manifest.drive_approval == "approved" and not has_review:
+        return "approved"
+    if manifest.bundle_kind == "test":
+        return "local_only"
+    if manifest.bundle_kind == "pending" or manifest.event_code == "UNMATCHED":
+        return "pending_review"
+    if has_review:
+        return "pending_review"
+    return "auto"
+
+
+def should_upload_to_drive(manifest: MatchManifest) -> bool:
+    """Return True if a bundle is cleared for automatic Google Drive upload (Option A)."""
+    if not manifest.files:
+        return False
+    if manifest.drive_approval in ("pending_review", "local_only"):
+        return False
+    if manifest.event_code == "UNMATCHED" and manifest.drive_approval != "approved":
+        return False
+    if (
+        any(f.sort_confidence == "needs_review" for f in manifest.files)
+        and manifest.drive_approval != "approved"
+    ):
+        return False
+    return True
