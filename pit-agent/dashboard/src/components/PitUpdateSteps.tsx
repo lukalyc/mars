@@ -18,9 +18,10 @@ const BUSY_CART_STATES: UpdateWorkflowState[] = [
   "restarting",
 ];
 
-function phaseFor(rank: number, activeAt: number): StepPhase {
-  if (rank > activeAt) return "completed";
-  if (rank === activeAt) return "active";
+// `progress` is how far the overall update has advanced; `stepRank` is this step's own rank.
+function phaseFor(progress: number, stepRank: number): StepPhase {
+  if (progress > stepRank) return "completed";
+  if (progress === stepRank) return "active";
   return "future";
 }
 

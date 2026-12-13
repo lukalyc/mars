@@ -33,6 +33,7 @@ TranscodeClassification = Literal[
     "already_queued",
     "not_convertible",
     "ffmpeg_unavailable",
+    "bundle_missing",
 ]
 
 
@@ -107,15 +108,17 @@ class CartTranscodeWorker:
         self, bundle_id: str, entry: BundleFileEntry
     ) -> tuple[TranscodeClassification, tuple[Path, MatchManifest] | None]:
         """Shared policy check returning the verdict plus the resolved bundle (if any)."""
-        if not self.is_ffmpeg_available():
-            return "ffmpeg_unavailable", None
+        # Convertibility is a property of the entry, so it is answered before the FFmpeg gate:
+        # a non-convertible entry must read as `not_convertible` even when FFmpeg is missing.
         if not self._is_convertible_entry(entry):
             return "not_convertible", None
+        if not self.is_ffmpeg_available():
+            return "ffmpeg_unavailable", None
 
         resolved = self._resolve_bundle(bundle_id, entry)
         if resolved is None:
-            # Bundle is gone (e.g. a provisional merge landed mid-call); nothing to convert.
-            return "not_convertible", None
+            # Bundle is gone (e.g. a provisional merge landed between render and tap).
+            return "bundle_missing", None
         _, manifest = resolved
 
         mp4_rel = self._mp4_relative_path(entry)

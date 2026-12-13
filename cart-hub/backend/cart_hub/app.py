@@ -682,6 +682,12 @@ def create_app(
             raise HTTPException(status_code=400, detail="Only Limelight .avi clips can be converted")
         if outcome == "ffmpeg_unavailable":
             raise HTTPException(status_code=503, detail="FFmpeg is not installed on the Cart.")
+        if outcome == "bundle_missing":
+            # e.g. a provisional bundle merged between the archive render and this tap.
+            raise HTTPException(
+                status_code=409,
+                detail="Could not queue the conversion. Retry from the archive.",
+            )
         if outcome == "already_converted":
             return {
                 "queued": False,

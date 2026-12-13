@@ -383,6 +383,47 @@ async def test_cart_transcode_endpoint_reports_missing_ffmpeg(tmp_path: Path) ->
         assert ctrl.transcode_worker.pending_bundle_ids() == []
 
 
+@pytest.mark.asyncio
+async def test_cart_transcode_endpoint_prefers_not_convertible_over_missing_ffmpeg(
+    tmp_path: Path,
+) -> None:
+    """A non-convertible entry is a client error even when FFmpeg is disabled."""
+    cfg, ctrl, bundle_id, _avi_rel, log_rel = await _make_transcode_bundle(
+        tmp_path, ffmpeg_enabled=False
+    )
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    url = f"/api/bundles/{bundle_id}/transcode"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        res = await api.post(url, json={"relative_path": log_rel})
+        assert res.status_code == 400
+        assert res.json()["detail"] == "Only Limelight .avi clips can be converted"
+        assert ctrl.transcode_worker.pending_bundle_ids() == []
+
+
+@pytest.mark.asyncio
+async def test_cart_transcode_endpoint_reports_bundle_missing_as_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundle that vanishes between render and tap must read as a retryable conflict."""
+    cfg, ctrl, bundle_id, avi_rel, _log_rel = await _make_transcode_bundle(tmp_path)
+
+    # The provisional bundle merged away after the archive rendered: the route still resolves
+    # the entry from its snapshot, but the worker can no longer find a bundle to write into.
+    monkeypatch.setattr(ctrl.transcode_worker, "_resolve_bundle", lambda _bid, _entry: None)
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    url = f"/api/bundles/{bundle_id}/transcode"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+        res = await api.post(url, json={"relative_path": avi_rel})
+        assert res.status_code == 409
+        assert res.json()["detail"] == "Could not queue the conversion. Retry from the archive."
+        assert ctrl.transcode_worker.pending_bundle_ids() == []
+        assert ctrl.state.ffmpeg_pending_count == 0
+
+
 def test_media_target_filename_sanitizes_display_name(tmp_path: Path) -> None:
     cfg = CartConfig(
         data_dir=str(tmp_path / "cart_data"),

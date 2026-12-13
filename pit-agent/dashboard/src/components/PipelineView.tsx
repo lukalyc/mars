@@ -59,6 +59,14 @@ export function PipelineView({
   const driveFault = (status?.upload_failed_count ?? 0) > 0;
   const driveUploading = Boolean(status?.upload_active_file);
   const rcloneAvailable = Boolean(status?.rclone_available);
+  // Mirrors the update overlay's guard so the in-page buttons cannot start a second run.
+  const updateBusy =
+    ["checking", "downloading", "transferring", "installing", "restarting"].includes(
+      updates?.state ?? ""
+    ) ||
+    ["requested", "transferring", "installing", "restarting"].includes(
+      updates?.cart_update_state ?? ""
+    );
 
   return (
     <div className="flex min-h-full w-full flex-col gap-5 p-6">
@@ -377,6 +385,7 @@ export function PipelineView({
               updates?.cart_connected && (
                 <PressableButton
                   onClick={onApplyAllUpdates}
+                  disabled={updateBusy}
                   className="flex h-11 items-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
                 >
                   <Download className="h-4 w-4" />
@@ -385,7 +394,7 @@ export function PipelineView({
               )}
             <PressableButton
               onClick={onCheckUpdates}
-              disabled={checkingUpdates}
+              disabled={checkingUpdates || updateBusy}
               className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
             >
               <RefreshCw className={`h-4 w-4 ${checkingUpdates ? "animate-spin" : ""}`} />
@@ -412,6 +421,7 @@ export function PipelineView({
             {updates?.pit_update_available ? (
               <PressableButton
                 onClick={onApplyPitUpdate}
+                disabled={updateBusy}
                 className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-active px-4 text-[13px] font-bold text-hig-ink-inverse"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -445,6 +455,7 @@ export function PipelineView({
             {updates?.cart_connected && updates.cart_update_available ? (
               <PressableButton
                 onClick={onApplyCartUpdate}
+                disabled={updateBusy}
                 className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
               >
                 <Download className="h-3.5 w-3.5" />

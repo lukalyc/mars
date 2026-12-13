@@ -7,7 +7,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import type { BundleFileEntry, MatchManifest } from "../types";
-import { formatBytes, formatTime } from "../utils";
+import { formatBytes, formatTime, needsLimelightConversion } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface ArchiveViewProps {
@@ -110,18 +110,6 @@ function formatManifestRows(files: BundleFileEntry[]) {
   return rows.slice(0, 6);
 }
 
-// Mirrors the backend convert rule: a Limelight `.avi` clip whose `.mp4` sibling is
-// missing can still be converted from the bundle file list.
-function hasUnconvertedAviClip(files: BundleFileEntry[]): boolean {
-  return files.some((f) => {
-    if (f.category !== "limelight_video") return false;
-    if (!f.original_filename.toLowerCase().endsWith(".avi")) return false;
-    if (!/\.avi$/i.test(f.relative_path)) return false;
-    const mp4Path = f.relative_path.replace(/\.avi$/i, ".mp4");
-    return !files.some((other) => other.relative_path === mp4Path);
-  });
-}
-
 export function ArchiveView({
   bundles,
   selectedBundleId,
@@ -137,7 +125,7 @@ export function ArchiveView({
     bundles.find((b) => b.bundle_id === selectedBundleId) ?? bundles[0] ?? null;
 
   const manifestRows = selected ? formatManifestRows(selected.files) : [];
-  const unconvertedAvi = selected ? hasUnconvertedAviClip(selected.files) : false;
+  const unconvertedAvi = selected ? needsLimelightConversion(selected.files) : false;
   const shuttleSynced = selected?.sync_state.shuttle_ssd === "complete";
   const pitSynced = selected?.sync_state.pit_pc === "complete";
   const selectedUnmatched = selected?.event_code === "UNMATCHED";

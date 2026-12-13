@@ -24,7 +24,7 @@ import type {
   DiagnosticsSnapshot,
   MatchManifest,
 } from "./types";
-import { formatBytes, playCompletionChime, readErrorDetail } from "./utils";
+import { formatBytes, limelightMp4Sibling, playCompletionChime, readErrorDetail } from "./utils";
 
 function mapShuttleVisualState(status: CartLiveStatus | null): UsbVisualState {
   if (!status) return "missing";
@@ -271,21 +271,11 @@ export function App() {
         }
       );
       if (!resp.ok) {
-        setConvertError((await readErrorDetail(resp)) ?? "Conversion request failed.");
+        setConvertError((await readErrorDetail(resp)) ?? "Could not start the conversion.");
         return;
       }
-      const body = (await resp.json().catch(() => ({}))) as {
-        queued?: boolean;
-        already_converted?: boolean;
-        already_queued?: boolean;
-      };
-      if (body.queued === false) {
-        // A no-op queue result only counts as success when the MP4 already exists.
-        if (body.already_converted !== true && body.already_queued !== true) {
-          setConvertError("Could not start the conversion. Retry from the archive.");
-          return;
-        }
-      }
+      // `already_converted` / `already_queued` are no-op successes, so every OK response
+      // closes the dialog and refreshes the archive.
       setSelectedBundleDetail(null);
       await refreshBundles();
     } catch {
@@ -491,12 +481,23 @@ export function App() {
               <div className="text-[13px] text-hig-ink-secondary">{copyError}</div>
             </div>
           </div>
-          <PressableButton
-            onClick={() => setCopyError(null)}
-            className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
-          >
-            Dismiss
-          </PressableButton>
+          <div className="flex shrink-0 items-center gap-2">
+            <PressableButton
+              onClick={() => {
+                setCopyError(null);
+                setShowBrowseLogs(true);
+              }}
+              className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+            >
+              Browse logs
+            </PressableButton>
+            <PressableButton
+              onClick={() => setCopyError(null)}
+              className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+            >
+              Dismiss
+            </PressableButton>
+          </div>
         </div>
       )}
 
@@ -642,17 +643,15 @@ export function App() {
               )}
               {selectedBundleDetail.files.map((f) => {
                 // Mirror the backend rule: only Limelight `.avi` clips convert, and the
-                // sibling path is the relative path with a `.mp4` suffix.
-                const convertible =
+                // `.mp4` sibling must be missing.
+                const mp4Path = limelightMp4Sibling(f.relative_path);
+                const showConvert =
                   f.category === "limelight_video" &&
                   f.original_filename.toLowerCase().endsWith(".avi") &&
-                  /\.avi$/i.test(f.relative_path);
-                const mp4Path = convertible
-                  ? f.relative_path.replace(/\.avi$/i, ".mp4")
-                  : null;
-                const showConvert =
                   mp4Path !== null &&
-                  !selectedBundleDetail.files.some((other) => other.relative_path === mp4Path);
+                  !selectedBundleDetail.files.some(
+                    (other) => other.relative_path === mp4Path
+                  );
                 return (
                   <div
                     key={f.relative_path}

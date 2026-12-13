@@ -15,7 +15,6 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
   const [showStubs, setShowStubs] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [downloading, setDownloading] = useState(false);
 
   const fetchLogs = async () => {
     setLoading(true);
@@ -53,7 +52,6 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
   const handleDownload = async () => {
     if (selected.size === 0) return;
     const paths = Array.from(selected);
-    setDownloading(true);
     // Close first so the operator can watch copy progress on the Live view.
     onClose();
     try {
@@ -221,13 +219,11 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
           </PressableButton>
 
           <PressableButton
-            disabled={selected.size === 0 || downloading}
+            disabled={selected.size === 0}
             onClick={handleDownload}
             className="hig-btn-primary h-[52px] rounded-hig-control px-6 text-[16px] hig-tabular"
           >
-            {downloading
-              ? "Copying…"
-              : `Copy selected (${selected.size}, ${formatBytes(totalSelectedBytes)})`}
+            {`Copy selected (${selected.size}, ${formatBytes(totalSelectedBytes)})`}
           </PressableButton>
         </div>
       </div>

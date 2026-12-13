@@ -1,3 +1,5 @@
+import type { BundleFileEntry } from "./types";
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -58,4 +60,20 @@ export function playCompletionChime(kind: "media" | "robot" | "debrief"): void {
   } catch {
     // Ignore audio context autoplay blocks
   }
+}
+
+/** Sibling `.mp4` path a convertible Limelight `.avi` clip would transcode into. */
+export function limelightMp4Sibling(relativePath: string): string | null {
+  return /\.avi$/i.test(relativePath) ? relativePath.replace(/\.avi$/i, ".mp4") : null;
+}
+
+/** Mirrors the backend convert rule: a Limelight `.avi` clip whose `.mp4` sibling is missing. */
+export function needsLimelightConversion(files: BundleFileEntry[]): boolean {
+  return files.some((f) => {
+    if (f.category !== "limelight_video") return false;
+    if (!f.original_filename.toLowerCase().endsWith(".avi")) return false;
+    const mp4Path = limelightMp4Sibling(f.relative_path);
+    if (mp4Path === null) return false;
+    return !files.some((other) => other.relative_path === mp4Path);
+  });
 }
