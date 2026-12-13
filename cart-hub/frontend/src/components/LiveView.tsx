@@ -10,8 +10,13 @@ import {
   Upload,
 } from "lucide-react";
 import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
-import type { CartLiveStatus, DebriefDeviceState, DeviceTransferState } from "../types";
-import { formatBytes } from "../utils";
+import type {
+  CartLiveStatus,
+  DebriefDeviceState,
+  DeviceTransferState,
+  RecentArrival,
+} from "../types";
+import { formatBytes, formatTime } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface LiveViewProps {
@@ -19,6 +24,10 @@ interface LiveViewProps {
   onOpenMatchKeypad: () => void;
   onOpenBrowseLogs: () => void;
   onOpenPickMedia: () => void;
+  onMoveArrival?: (arrival: RecentArrival) => void;
+  onQuickAssignArrival?: (arrival: RecentArrival) => void;
+  onDismissArrival?: (arrivalId: string) => void;
+  onClearOverride?: () => void;
 }
 
 function SpringProgressTrack({
@@ -242,6 +251,10 @@ export function LiveView({
   onOpenMatchKeypad,
   onOpenBrowseLogs,
   onOpenPickMedia,
+  onMoveArrival,
+  onQuickAssignArrival,
+  onDismissArrival,
+  onClearOverride,
 }: LiveViewProps) {
   const robotDevices = status?.robot_devices ?? [];
   const activeDevice =
@@ -303,9 +316,83 @@ export function LiveView({
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
 
   const matchLabel = status?.session.display_name || "READY";
+  const latestArrival = status?.recent_arrivals?.[0] ?? null;
+  const isManualOverride = Boolean(status?.session.manual_override);
 
   return (
-    <div className="flex min-h-full w-full gap-6 p-6">
+    <div className="flex min-h-full w-full flex-col gap-4 p-6">
+      {latestArrival && (
+        <div
+          data-testid="live-arrival-banner"
+          className={`flex shrink-0 items-center justify-between gap-4 rounded-hig-card border px-5 py-3 ${
+            latestArrival.sort_confidence === "needs_review"
+              ? "border-hig-warn-border bg-hig-warn-surface"
+              : "border-hig-sep-hairline hig-glass"
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <span
+              className={`inline-flex shrink-0 items-center rounded-full border px-2.5 py-1 text-[12px] font-bold ${
+                latestArrival.sort_confidence === "needs_review"
+                  ? "border-hig-warn-border bg-hig-inset text-hig-warn-text"
+                  : latestArrival.sort_confidence === "auto"
+                    ? "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+                    : "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+              }`}
+            >
+              {latestArrival.sort_confidence === "needs_review"
+                ? "Needs Review"
+                : latestArrival.sort_confidence === "auto"
+                  ? "Auto-matched"
+                  : "Verified"}
+            </span>
+            <div className="min-w-0">
+              <div className="truncate text-[15px] font-semibold text-hig-ink-primary">
+                {latestArrival.filename} →{" "}
+                <span className="font-mono text-hig-brand">
+                  {latestArrival.bundle_display_name}
+                </span>
+              </div>
+              <div className="truncate text-[12px] text-hig-ink-secondary">
+                {latestArrival.sort_reason || "Sorted"}
+                {latestArrival.captured_at ? ` · Filmed ${formatTime(latestArrival.captured_at)}` : ""}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {latestArrival.suggested_match_label &&
+              latestArrival.sort_confidence === "needs_review" &&
+              onQuickAssignArrival && (
+                <PressableButton
+                  onClick={() => onQuickAssignArrival(latestArrival)}
+                  className="hig-btn-primary h-10 rounded-hig-control px-4 text-[13px]"
+                >
+                  Assign {latestArrival.suggested_match_label}
+                </PressableButton>
+              )}
+            {onMoveArrival && (
+              <PressableButton
+                onClick={() => onMoveArrival(latestArrival)}
+                data-testid="arrival-move-btn"
+                className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+              >
+                Move
+              </PressableButton>
+            )}
+            {onDismissArrival && (
+              <PressableButton
+                onClick={() => onDismissArrival(latestArrival.id)}
+                className="h-10 rounded-hig-control bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
+              >
+                OK
+              </PressableButton>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="flex min-h-0 flex-1 gap-6">
       {/* Left Column: Match & Robot Verdict + Robot & Limelights (688px proportion) */}
       <div className="flex w-[56%] min-w-[540px] flex-col gap-5">
         {/* Match & Power Verdict Hero Card */}
@@ -325,13 +412,23 @@ export function LiveView({
                 {matchLabel}
               </span>
               <span className="flex flex-col text-left">
-                <span className="hig-eyebrow leading-tight">Active match</span>
+                <span className="hig-eyebrow leading-tight">
+                  {isManualOverride ? "Manual override" : "Active match · Auto"}
+                </span>
                 <span className="text-[15px] font-semibold leading-tight text-hig-brand">
                   Switch match
                 </span>
               </span>
               <Pencil className="h-[18px] w-[18px] shrink-0 text-hig-ink-secondary" />
             </PressableButton>
+            {isManualOverride && onClearOverride && (
+              <PressableButton
+                onClick={onClearOverride}
+                className="h-10 rounded-hig-control border border-hig-warn-border bg-hig-warn-surface px-3 text-[12px] font-semibold text-hig-warn-text"
+              >
+                Auto
+              </PressableButton>
+            )}
 
             <div className="flex min-w-[200px] flex-col items-end gap-1">
               <span
@@ -669,6 +766,7 @@ export function LiveView({
             )}
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

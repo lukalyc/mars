@@ -3,6 +3,7 @@ import { AlertTriangle, X } from "lucide-react";
 import { ArchiveView } from "./components/ArchiveView";
 import { BrowseLogsModal } from "./components/BrowseLogsModal";
 import { DriverStationView } from "./components/DriverStationView";
+import { EventPickerModal } from "./components/EventPickerModal";
 import { IconStatesPreview } from "./components/IconStatesPreview";
 import { LiveView } from "./components/LiveView";
 import { MatchKeypadModal } from "./components/MatchKeypadModal";
@@ -22,9 +23,17 @@ import type {
   CartConfig,
   CartLiveStatus,
   DiagnosticsSnapshot,
+  EventScheduleSnapshot,
   MatchManifest,
+  RecentArrival,
 } from "./types";
-import { formatBytes, limelightMp4Sibling, playCompletionChime, readErrorDetail } from "./utils";
+import {
+  formatBytes,
+  formatTime,
+  limelightMp4Sibling,
+  playCompletionChime,
+  readErrorDetail,
+} from "./utils";
 
 function mapShuttleVisualState(status: CartLiveStatus | null): UsbVisualState {
   if (!status) return "missing";
@@ -98,6 +107,15 @@ export function App() {
   const [selectedBundleDetail, setSelectedBundleDetail] = useState<MatchManifest | null>(null);
   const [convertingPath, setConvertingPath] = useState<string | null>(null);
   const [convertError, setConvertError] = useState<string | null>(null);
+  const [schedule, setSchedule] = useState<EventScheduleSnapshot | null>(null);
+  const [showEventPicker, setShowEventPicker] = useState(false);
+  const [moveFileTarget, setMoveFileTarget] = useState<{
+    bundleId: string;
+    relativePath: string;
+    eventCode: string;
+    displayName: string;
+    suggestedMatchLabel?: string | null;
+  } | null>(null);
 
   const prevSafeRobotRef = useRef(false);
   const prevSafeMediaRef = useRef(false);
@@ -111,13 +129,19 @@ export function App() {
     if (isDemo) return;
     setRefreshingBundles(true);
     try {
-      const resp = await fetch("/api/bundles");
+      const [resp, schedResp] = await Promise.all([
+        fetch("/api/bundles"),
+        fetch("/api/schedule"),
+      ]);
       if (resp.ok) {
         const list: MatchManifest[] = await resp.json();
         setBundles(list);
         setSelectedBundleId((prev) =>
           prev && list.some((b) => b.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
         );
+      }
+      if (schedResp.ok) {
+        setSchedule(await schedResp.json());
       }
     } catch {
       // ignore transient network errors
@@ -293,6 +317,110 @@ export function App() {
     await fetch("/api/shuttle/eject", { method: "POST" });
   };
 
+  const handleSelectEvent = async (eventCode: string, seasonYear?: number) => {
+    if (isDemo) return;
+    await fetch("/api/session/event", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_code: eventCode, season_year: seasonYear }),
+    });
+    await refreshConfigAndDiag();
+    await refreshBundles();
+  };
+
+  const handleClearOverride = async () => {
+    if (isDemo) return;
+    await fetch("/api/session/override/clear", { method: "POST" });
+  };
+
+  const handleDismissArrival = async (arrivalId: string) => {
+    if (isDemo) return;
+    await fetch(`/api/arrivals/${encodeURIComponent(arrivalId)}/dismiss`, {
+      method: "POST",
+    });
+  };
+
+  const handleMoveFile = async (matchLabel: string, eventCode: string) => {
+    if (!moveFileTarget || isDemo) return;
+    await fetch(
+      `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          relative_path: moveFileTarget.relativePath,
+          match_label: matchLabel,
+          event_code: eventCode,
+        }),
+      }
+    );
+    setMoveFileTarget(null);
+    setSelectedBundleDetail(null);
+    await refreshBundles();
+  };
+
+  const handleMoveFileToTestRun = async () => {
+    if (!moveFileTarget || isDemo) return;
+    await fetch(
+      `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          relative_path: moveFileTarget.relativePath,
+          bundle_kind: "test",
+        }),
+      }
+    );
+    setMoveFileTarget(null);
+    setSelectedBundleDetail(null);
+    await refreshBundles();
+  };
+
+  const handleQuickAssignArrival = async (arrival: RecentArrival) => {
+    if (!arrival.suggested_match_label || isDemo) return;
+    await fetch(
+      `/api/bundles/${encodeURIComponent(arrival.bundle_id)}/move-file`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          relative_path: arrival.relative_path,
+          match_label: arrival.suggested_match_label,
+          event_code: status?.event_code ?? config?.default_event_code ?? "TXMAN",
+        }),
+      }
+    );
+    await handleDismissArrival(arrival.id);
+    await refreshBundles();
+  };
+
+  const handleConfirmBundle = async (bundleId: string) => {
+    if (isDemo) return;
+    await fetch(`/api/bundles/${encodeURIComponent(bundleId)}/confirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    setSelectedBundleDetail(null);
+    await refreshBundles();
+  };
+
+  const handleReassignToTestRun = async () => {
+    if (!reassignBundle || isDemo) return;
+    await fetch(
+      `/api/bundles/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bundle_kind: "test" }),
+      }
+    );
+    setReassignBundle(null);
+    setSelectedBundleDetail(null);
+    await refreshBundles();
+  };
+
   const handleToggleSetting = async (field: keyof CartConfig, val: boolean) => {
     if (!config) return;
     // Optimistic update for zero-latency touchscreen switch response
@@ -409,6 +537,7 @@ export function App() {
         onSelectTab={handleSelectTab}
         teamNumber={status?.team_number ?? config?.team_number ?? 118}
         eventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+        onEventClick={() => setShowEventPicker(true)}
         matchCount={matchCount}
         usbState={usbVisualState}
         usbRemainingFiles={usbRemainingFiles}
@@ -520,6 +649,21 @@ export function App() {
               setShowBrowseLogs(true);
             }}
             onOpenPickMedia={() => setShowPickMedia(true)}
+            onMoveArrival={(arr) =>
+              setMoveFileTarget({
+                bundleId: arr.bundle_id,
+                relativePath: arr.relative_path,
+                eventCode:
+                  arr.event_code === "UNMATCHED"
+                    ? status?.event_code ?? "TXMAN"
+                    : arr.event_code,
+                displayName: arr.bundle_display_name,
+                suggestedMatchLabel: arr.suggested_match_label,
+              })
+            }
+            onQuickAssignArrival={handleQuickAssignArrival}
+            onDismissArrival={handleDismissArrival}
+            onClearOverride={handleClearOverride}
           />
         )}
 
@@ -552,17 +696,31 @@ export function App() {
             onSaveIdentity={saveTeamEventConfig}
             onRequestUpdate={handleRequestUpdate}
             onDismissUpdate={handleDismissUpdate}
+            onOpenEventPicker={() => setShowEventPicker(true)}
             checking={checkingDiag}
           />
         )}
       </main>
 
       {/* Modals */}
+      {showEventPicker && (
+        <EventPickerModal
+          activeEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          events={schedule?.events ?? []}
+          localEventCodes={Array.from(new Set(bundles.map((b) => b.event_code)))}
+          onClose={() => setShowEventPicker(false)}
+          onSelectEvent={handleSelectEvent}
+        />
+      )}
+
       {showMatchKeypad && (
         <MatchKeypadModal
           title="Switch active match"
           initialEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
           initialMatchLabel={status?.session.display_name ?? "Q1"}
+          scheduleMatches={schedule?.matches ?? []}
+          isManualOverride={Boolean(status?.session.manual_override)}
+          onClearOverride={handleClearOverride}
           onClose={() => setShowMatchKeypad(false)}
           onSubmit={handleSetMatch}
         />
@@ -577,8 +735,27 @@ export function App() {
               : reassignBundle.event_code
           }
           initialMatchLabel={reassignBundle.display_name}
+          scheduleMatches={schedule?.matches ?? []}
+          showTestRunOption
+          onSelectTestRun={handleReassignToTestRun}
           onClose={() => setReassignBundle(null)}
           onSubmit={handleReassignBundle}
+        />
+      )}
+
+      {moveFileTarget && (
+        <MatchKeypadModal
+          title={`Move file (${moveFileTarget.relativePath.split("/").pop()})`}
+          initialEventCode={moveFileTarget.eventCode}
+          initialMatchLabel={
+            moveFileTarget.suggestedMatchLabel || moveFileTarget.displayName
+          }
+          scheduleMatches={schedule?.matches ?? []}
+          suggestedMatchLabel={moveFileTarget.suggestedMatchLabel}
+          showTestRunOption
+          onSelectTestRun={handleMoveFileToTestRun}
+          onClose={() => setMoveFileTarget(null)}
+          onSubmit={handleMoveFile}
         />
       )}
 
@@ -663,12 +840,31 @@ export function App() {
                       </div>
                       <div className="text-[12px] text-hig-ink-tertiary">
                         {f.category} · {f.source_device}
+                        {f.captured_at ? ` · Filmed ${formatTime(f.captured_at)}` : ""}
+                        {f.sort_confidence ? ` · ${f.sort_confidence.replace("_", " ")}` : ""}
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-3">
+                    <div className="flex shrink-0 items-center gap-2.5">
                       <div className="font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
                         {formatBytes(f.size_bytes)}
                       </div>
+                      <PressableButton
+                        onClick={() =>
+                          setMoveFileTarget({
+                            bundleId: selectedBundleDetail.bundle_id,
+                            relativePath: f.relative_path,
+                            eventCode:
+                              selectedBundleDetail.event_code === "UNMATCHED"
+                                ? status?.event_code ?? "TXMAN"
+                                : selectedBundleDetail.event_code,
+                            displayName: selectedBundleDetail.display_name,
+                            suggestedMatchLabel: f.suggested_match_label,
+                          })
+                        }
+                        className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        Move
+                      </PressableButton>
                       {showConvert && (
                         <PressableButton
                           onClick={() => handleConvertAvi(f.relative_path)}
@@ -691,6 +887,18 @@ export function App() {
             )}
 
             <div className="mt-5 flex justify-end gap-3">
+              {(selectedBundleDetail.drive_approval === "pending_review" ||
+                selectedBundleDetail.files.some(
+                  (f) => f.sort_confidence === "needs_review"
+                )) &&
+                selectedBundleDetail.event_code !== "UNMATCHED" && (
+                  <PressableButton
+                    onClick={() => handleConfirmBundle(selectedBundleDetail.bundle_id)}
+                    className="flex h-[52px] items-center justify-center rounded-hig-control hig-btn-secondary px-5 text-[15px]"
+                  >
+                    Confirm Match
+                  </PressableButton>
+                )}
               <PressableButton
                 onClick={() => setReassignBundle(selectedBundleDetail)}
                 className="flex h-[52px] items-center justify-center rounded-hig-control hig-btn-tertiary px-5 text-[15px] hig-hover-surface"

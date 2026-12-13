@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Activity, FolderArchive } from "lucide-react";
+import { Activity, ChevronDown, FolderArchive } from "lucide-react";
 import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import { PressableButton } from "./PressableButton";
 import {
@@ -20,6 +20,7 @@ interface TopNavBarProps {
   onSelectTab: (tab: CartViewTab) => void;
   teamNumber: number;
   eventCode: string;
+  onEventClick?: () => void;
   matchCount: number;
   usbState: UsbVisualState;
   usbRemainingFiles: number;
@@ -43,6 +44,7 @@ export function TopNavBar({
   onSelectTab,
   teamNumber,
   eventCode,
+  onEventClick,
   matchCount,
   usbState,
   usbRemainingFiles,
@@ -129,9 +131,15 @@ export function TopNavBar({
           )}
         </div>
 
-        <span className="min-w-[56px] font-mono text-[16px] font-bold tracking-[0.025em] text-hig-ink-secondary hig-tabular">
-          {eventCode}
-        </span>
+        <PressableButton
+          onClick={onEventClick}
+          data-testid="top-event-btn"
+          aria-label={`Active event ${eventCode}. Tap to switch`}
+          className="flex h-[44px] items-center gap-1.5 rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised px-3.5 font-mono text-[15px] font-bold tracking-[0.025em] text-hig-ink-primary hig-hover-surface hig-tabular"
+        >
+          <span>{eventCode}</span>
+          <ChevronDown className="h-4 w-4 text-hig-ink-tertiary" />
+        </PressableButton>
 
         <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />
 
