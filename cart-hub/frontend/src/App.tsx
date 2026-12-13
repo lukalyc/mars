@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { ArchiveView } from "./components/ArchiveView";
 import { BrowseLogsModal } from "./components/BrowseLogsModal";
@@ -18,7 +18,6 @@ import {
 } from "./components/TopBarControls";
 import { TopNavBar, type CartViewTab } from "./components/TopNavBar";
 import { DEMO_BUNDLES, DEMO_CONFIG, DEMO_DIAG, DEMO_STATUS } from "./demoData";
-import { SPRING_PRESETS, useReducedMotion, useSpringValue } from "./motion/spring";
 import type {
   CartConfig,
   CartLiveStatus,
@@ -54,12 +53,6 @@ function mapPitVisualState(status: CartLiveStatus | null, pendingCount: number):
 function mapDsVisualState(status: CartLiveStatus | null): DsVisualState {
   if (status?.ds_connected) return "connected";
   return "none";
-}
-
-function tabIndex(tab: CartViewTab): number {
-  if (tab === "live") return 0;
-  if (tab === "archive") return 1;
-  return 2;
 }
 
 export function App() {
@@ -113,16 +106,19 @@ export function App() {
   const prevDebriefReadyRef = useRef(false);
   const prevShuttleStateRef = useRef<string | null>(null);
 
-  const reducedMotion = useReducedMotion();
-  const activeTabProgress = useSpringValue(tabIndex(tab), SPRING_PRESETS.view);
+  const lastBundlesRawRef = useRef<string>("");
+  const lastStatusKeyRef = useRef<string>("");
 
-  const refreshBundles = async () => {
+  const refreshBundles = useCallback(async (manual = false) => {
     if (isDemo) return;
-    setRefreshingBundles(true);
+    if (manual) setRefreshingBundles(true);
     try {
       const resp = await fetch("/api/bundles");
       if (resp.ok) {
-        const list: MatchManifest[] = await resp.json();
+        const text = await resp.text();
+        if (text === lastBundlesRawRef.current) return;
+        lastBundlesRawRef.current = text;
+        const list: MatchManifest[] = JSON.parse(text);
         setBundles(list);
         setSelectedBundleId((prev) =>
           prev && list.some((b) => b.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
@@ -131,9 +127,9 @@ export function App() {
     } catch {
       // ignore transient network errors
     } finally {
-      setRefreshingBundles(false);
+      if (manual) setRefreshingBundles(false);
     }
-  };
+  }, [isDemo]);
 
   const refreshConfigAndDiag = async () => {
     if (isDemo) return;
@@ -200,7 +196,11 @@ export function App() {
       prevSafeRobotRef.current = next.robot_safe_to_power_off;
       prevSafeMediaRef.current = next.media_safe_to_unplug;
       prevDebriefReadyRef.current = Boolean(next.debrief_any_ready);
-      setStatus(next);
+      const comparableKey = JSON.stringify({ ...next, updated_at: "" });
+      if (comparableKey !== lastStatusKeyRef.current) {
+        lastStatusKeyRef.current = comparableKey;
+        setStatus(next);
+      }
     };
 
     const connectWs = () => {
@@ -230,13 +230,20 @@ export function App() {
     connectWs();
     refreshBundles();
     refreshConfigAndDiag();
-    const archiveTimer = window.setInterval(refreshBundles, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) void refreshBundles();
+    };
+    const archiveTimer = window.setInterval(() => {
+      if (!document.hidden) void refreshBundles();
+    }, 5000);
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       active = false;
       ws?.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.clearInterval(archiveTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isDemo]);
 
@@ -425,10 +432,6 @@ export function App() {
     if (next === "system") refreshConfigAndDiag();
   };
 
-  const slideOffsetPx = reducedMotion
-    ? 0
-    : (tabIndex(tab) - activeTabProgress) * 28;
-
   return (
     <div className="stars flex h-screen w-screen flex-col overflow-hidden text-hig-ink-primary">
       <TopNavBar
@@ -556,16 +559,8 @@ export function App() {
         </div>
       )}
 
-      {/* Main Workspace with Interruptible Spring View Transition */}
-      <main
-        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
-        style={{
-          transform:
-            Math.abs(slideOffsetPx) < 0.2
-              ? undefined
-              : `translate3d(${slideOffsetPx.toFixed(1)}px, 0, 0)`,
-        }}
-      >
+      {/* Main Workspace */}
+      <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         {tab === "live" && (
           <LiveView
             status={status}
@@ -588,7 +583,7 @@ export function App() {
               setConvertingPath(null);
               setSelectedBundleDetail(b);
             }}
-            onRefresh={refreshBundles}
+            onRefresh={() => void refreshBundles(true)}
             onStartNewSession={handleStartNewSession}
             freeGb={status?.disk_cart_free_gb ?? 394}
             pendingPitCount={effectivePendingPit}

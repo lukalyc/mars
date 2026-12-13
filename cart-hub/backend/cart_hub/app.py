@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import mimetypes
 import platform
@@ -95,12 +96,17 @@ class WebSocketHub:
             clients = list(self._clients)
         if not clients:
             return
-        stale: list[WebSocket] = []
-        for ws in clients:
+        text = json.dumps(payload)
+
+        async def _send(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_text(text), timeout=1.0)
+                return None
             except Exception:
-                stale.append(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send(ws) for ws in clients))
+        stale = [ws for ws in results if ws is not None]
         if stale:
             async with self._lock:
                 for ws in stale:
@@ -620,8 +626,15 @@ def create_app(
             await ctrl.state.notify(force=not was_connected)
         elif client_role == "ds":
             host = request.client.host if request.client else "10.1.18.5"
+            now_mono = time.monotonic()
+            was_ds = (
+                (now_mono - ctrl.state.ds_last_seen_mono) < 20.0
+                if ctrl.state.ds_last_seen_mono
+                else False
+            )
             ctrl.state.mark_ds_seen(host)
-            await ctrl.state.notify(force=False)
+            if not was_ds:
+                await ctrl.state.notify(force=True)
         payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles()]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}

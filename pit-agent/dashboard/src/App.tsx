@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MatchesView } from "./components/MatchesView";
 import { PipelineView } from "./components/PipelineView";
 import { PitStatesPreview } from "./components/PitStatesPreview";
@@ -12,7 +12,6 @@ import {
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
 import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
-import { SPRING_PRESETS, useReducedMotion, useSpringValue } from "./motion/spring";
 import type { MatchManifest, PitLiveStatus, PitUpdateSnapshot } from "./types";
 
 function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
@@ -101,21 +100,24 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
 
-  const reducedMotion = useReducedMotion();
-  const tabIndex = tab === "matches" ? 0 : 1;
-  const springTabIndex = useSpringValue(tabIndex, SPRING_PRESETS.view);
+  const lastMatchesRawRef = useRef<string>("");
+  const lastUpdatesRawRef = useRef<string>("");
+  const lastStatusKeyRef = useRef<string>("");
 
   const showToast = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(null), 3500);
   };
 
-  const refreshMatches = async () => {
+  const refreshMatches = useCallback(async () => {
     if (isDemo) return;
     try {
       const resp = await fetch("/api/matches");
       if (resp.ok) {
-        const list: MatchManifest[] = await resp.json();
+        const text = await resp.text();
+        if (text === lastMatchesRawRef.current) return;
+        lastMatchesRawRef.current = text;
+        const list: MatchManifest[] = JSON.parse(text);
         setMatches(list);
         setSelectedBundleId((prev) =>
           prev && list.some((m) => m.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
@@ -124,17 +126,22 @@ export function App() {
     } catch {
       // ignore transient network errors
     }
-  };
+  }, [isDemo]);
 
-  const refreshUpdates = async () => {
+  const refreshUpdates = useCallback(async () => {
     if (isDemo) return;
     try {
       const resp = await fetch("/api/updates");
-      if (resp.ok) setUpdates(await resp.json());
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text === lastUpdatesRawRef.current) return;
+        lastUpdatesRawRef.current = text;
+        setUpdates(JSON.parse(text));
+      }
     } catch {
       // ignore transient network errors
     }
-  };
+  }, [isDemo]);
 
   useEffect(() => {
     if (isDemo) return;
@@ -148,7 +155,12 @@ export function App() {
       ws.onmessage = (ev) => {
         if (!active) return;
         try {
-          setStatus(JSON.parse(ev.data));
+          const next: PitLiveStatus = JSON.parse(ev.data);
+          const comparableKey = JSON.stringify({ ...next, updated_at: "" });
+          if (comparableKey !== lastStatusKeyRef.current) {
+            lastStatusKeyRef.current = comparableKey;
+            setStatus(next);
+          }
         } catch {
           // ignore malformed payload
         }
@@ -168,15 +180,25 @@ export function App() {
     connectWs();
     refreshMatches();
     refreshUpdates();
-    const timer = window.setInterval(() => {
-      refreshMatches();
-      refreshUpdates();
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refreshMatches();
+      }
+    };
+    const matchesTimer = window.setInterval(() => {
+      if (!document.hidden) void refreshMatches();
     }, 4000);
+    const updatesTimer = window.setInterval(() => {
+      if (!document.hidden) void refreshUpdates();
+    }, 15000);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
       ws?.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      window.clearInterval(timer);
+      window.clearInterval(matchesTimer);
+      window.clearInterval(updatesTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isDemo]);
 
@@ -447,8 +469,6 @@ export function App() {
   const updateUi = mapUpdateState(status, updates);
   const totalCount = Math.max(status?.matches_total ?? 0, matches.length);
 
-  const slideOffsetPx = reducedMotion ? 0 : (tabIndex - springTabIndex) * 28;
-
   return (
     <div className="stars flex h-screen w-screen flex-col overflow-hidden text-hig-ink-primary">
       <PitTopNavBar
@@ -540,15 +560,7 @@ export function App() {
       )}
 
       {/* Main Scroll-Safe Workspace */}
-      <main
-        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
-        style={{
-          transform:
-            Math.abs(slideOffsetPx) < 0.2
-              ? undefined
-              : `translate3d(${slideOffsetPx.toFixed(1)}px, 0, 0)`,
-        }}
-      >
+      <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         {tab === "matches" ? (
           <MatchesView
             matches={visibleMatches}

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-import aiosqlite
 
 from .models import MatchManifest, SyncStatus
 
@@ -42,30 +44,68 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _close_conn_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 class TransferLedger:
     """SQLite persistence preventing duplicate pulls and tracking per-target delivery."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._conn: sqlite3.Connection | None = None
+        self._lock = threading.Lock()
+        self._finalizer: weakref.finalize | None = None
+
+    def _get_conn_sync(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.executescript(_SCHEMA_SQL)
+            conn.commit()
+            self._conn = conn
+            self._finalizer = weakref.finalize(self, _close_conn_quietly, conn)
+        return self._conn
+
+    def _close_sync(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                if self._finalizer is not None:
+                    self._finalizer.detach()
+                    self._finalizer = None
+                _close_conn_quietly(self._conn)
+                self._conn = None
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._close_sync)
 
     async def init(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.executescript(_SCHEMA_SQL)
-            await db.commit()
+        def _init() -> None:
+            with self._lock:
+                self._get_conn_sync()
+
+        await asyncio.to_thread(_init)
 
     async def is_ingested(self, source_id: str, original_name: str, size_bytes: int) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute(
-                """
-                SELECT 1 FROM ingested_files
-                WHERE source_id = ? AND original_name = ? AND size_bytes = ?
-                LIMIT 1
-                """,
-                (source_id, original_name, size_bytes),
-            ) as cursor:
-                row = await cursor.fetchone()
+        def _query() -> bool:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT 1 FROM ingested_files
+                    WHERE source_id = ? AND original_name = ? AND size_bytes = ?
+                    LIMIT 1
+                    """,
+                    (source_id, original_name, size_bytes),
+                ).fetchone()
                 return row is not None
+
+        return await asyncio.to_thread(_query)
 
     async def mark_ingested(
         self,
@@ -78,32 +118,36 @@ class TransferLedger:
         bundle_id: str,
         relative_path: str,
     ) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                """
-                INSERT INTO ingested_files (
-                    source_id, original_name, size_bytes, mtime_epoch,
-                    sha256, bundle_id, relative_path, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_id, original_name, size_bytes) DO UPDATE SET
-                    mtime_epoch = excluded.mtime_epoch,
-                    sha256 = excluded.sha256,
-                    bundle_id = excluded.bundle_id,
-                    relative_path = excluded.relative_path,
-                    ingested_at = excluded.ingested_at
-                """,
-                (
-                    source_id,
-                    original_name,
-                    size_bytes,
-                    mtime_epoch,
-                    sha256,
-                    bundle_id,
-                    relative_path,
-                    _now_iso(),
-                ),
-            )
-            await db.commit()
+        def _write() -> None:
+            with self._lock:
+                db = self._get_conn_sync()
+                db.execute(
+                    """
+                    INSERT INTO ingested_files (
+                        source_id, original_name, size_bytes, mtime_epoch,
+                        sha256, bundle_id, relative_path, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_id, original_name, size_bytes) DO UPDATE SET
+                        mtime_epoch = excluded.mtime_epoch,
+                        sha256 = excluded.sha256,
+                        bundle_id = excluded.bundle_id,
+                        relative_path = excluded.relative_path,
+                        ingested_at = excluded.ingested_at
+                    """,
+                    (
+                        source_id,
+                        original_name,
+                        size_bytes,
+                        mtime_epoch,
+                        sha256,
+                        bundle_id,
+                        relative_path,
+                        _now_iso(),
+                    ),
+                )
+                db.commit()
+
+        await asyncio.to_thread(_write)
 
     async def is_synced(
         self,
@@ -112,20 +156,23 @@ class TransferLedger:
         target: str,
         sha256: str,
     ) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute(
-                """
-                SELECT status, sha256 FROM sync_records
-                WHERE bundle_id = ? AND relative_path = ? AND target = ?
-                LIMIT 1
-                """,
-                (bundle_id, relative_path, target),
-            ) as cursor:
-                row = await cursor.fetchone()
+        def _query() -> bool:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT status, sha256 FROM sync_records
+                    WHERE bundle_id = ? AND relative_path = ? AND target = ?
+                    LIMIT 1
+                    """,
+                    (bundle_id, relative_path, target),
+                ).fetchone()
                 if row is None:
                     return False
                 status, recorded_hash = row
                 return status == "complete" and recorded_hash == sha256
+
+        return await asyncio.to_thread(_query)
 
     async def mark_sync_status(
         self,
@@ -139,61 +186,74 @@ class TransferLedger:
         increment_attempts: bool = False,
     ) -> None:
         attempt_delta = 1 if increment_attempts else 0
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                """
-                INSERT INTO sync_records (
-                    bundle_id, relative_path, target, sha256, status,
-                    attempts, last_error, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bundle_id, relative_path, target) DO UPDATE SET
-                    sha256 = excluded.sha256,
-                    status = excluded.status,
-                    attempts = sync_records.attempts + ?,
-                    last_error = excluded.last_error,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    bundle_id,
-                    relative_path,
-                    target,
-                    sha256,
-                    status,
-                    attempt_delta,
-                    last_error,
-                    _now_iso(),
-                    attempt_delta,
-                ),
-            )
-            await db.commit()
+
+        def _write() -> None:
+            with self._lock:
+                db = self._get_conn_sync()
+                db.execute(
+                    """
+                    INSERT INTO sync_records (
+                        bundle_id, relative_path, target, sha256, status,
+                        attempts, last_error, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(bundle_id, relative_path, target) DO UPDATE SET
+                        sha256 = excluded.sha256,
+                        status = excluded.status,
+                        attempts = sync_records.attempts + ?,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        bundle_id,
+                        relative_path,
+                        target,
+                        sha256,
+                        status,
+                        attempt_delta,
+                        last_error,
+                        _now_iso(),
+                        attempt_delta,
+                    ),
+                )
+                db.commit()
+
+        await asyncio.to_thread(_write)
 
     async def get_sync_status(
         self, bundle_id: str, relative_path: str, target: str
     ) -> SyncStatus | None:
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute(
-                """
-                SELECT status FROM sync_records
-                WHERE bundle_id = ? AND relative_path = ? AND target = ?
-                LIMIT 1
-                """,
-                (bundle_id, relative_path, target),
-            ) as cursor:
-                row = await cursor.fetchone()
+        def _query() -> SyncStatus | None:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT status FROM sync_records
+                    WHERE bundle_id = ? AND relative_path = ? AND target = ?
+                    LIMIT 1
+                    """,
+                    (bundle_id, relative_path, target),
+                ).fetchone()
                 return row[0] if row else None
+
+        return await asyncio.to_thread(_query)
 
     async def reassign_bundle_records(self, old_bundle_id: str, new_bundle_id: str) -> None:
         """Update ledger references when a provisional bundle merges into an FMS match bundle."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE ingested_files SET bundle_id = ? WHERE bundle_id = ?",
-                (new_bundle_id, old_bundle_id),
-            )
-            await db.execute(
-                "UPDATE OR IGNORE sync_records SET bundle_id = ? WHERE bundle_id = ?",
-                (new_bundle_id, old_bundle_id),
-            )
-            await db.commit()
+
+        def _write() -> None:
+            with self._lock:
+                db = self._get_conn_sync()
+                db.execute(
+                    "UPDATE ingested_files SET bundle_id = ? WHERE bundle_id = ?",
+                    (new_bundle_id, old_bundle_id),
+                )
+                db.execute(
+                    "UPDATE OR IGNORE sync_records SET bundle_id = ? WHERE bundle_id = ?",
+                    (new_bundle_id, old_bundle_id),
+                )
+                db.commit()
+
+        await asyncio.to_thread(_write)
 
     async def list_unsynced_for_target(
         self, target: str, manifests: list[MatchManifest]
@@ -213,29 +273,29 @@ class TransferLedger:
         """Return counts and recent sync errors for diagnostics bundles."""
         if not self.db_path.is_file():
             return {"ingested_count": 0, "sync_counts": {}, "recent_errors": []}
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute("SELECT COUNT(*) FROM ingested_files") as cursor:
-                row = await cursor.fetchone()
+
+        def _query() -> dict[str, Any]:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute("SELECT COUNT(*) FROM ingested_files").fetchone()
                 ingested_count = int(row[0]) if row else 0
 
-            sync_counts: dict[str, dict[str, int]] = {}
-            async with db.execute(
-                "SELECT target, status, COUNT(*) FROM sync_records GROUP BY target, status"
-            ) as cursor:
-                async for target, status, count in cursor:
+                sync_counts: dict[str, dict[str, int]] = {}
+                for target, status, count in db.execute(
+                    "SELECT target, status, COUNT(*) FROM sync_records GROUP BY target, status"
+                ):
                     sync_counts.setdefault(str(target), {})[str(status)] = int(count)
 
-            recent_errors: list[dict[str, Any]] = []
-            async with db.execute(
-                """
-                SELECT bundle_id, relative_path, target, attempts, last_error, updated_at
-                FROM sync_records
-                WHERE status = 'failed'
-                ORDER BY updated_at DESC
-                LIMIT 20
-                """
-            ) as cursor:
-                async for bid, rel, target, attempts, last_err, updated_at in cursor:
+                recent_errors: list[dict[str, Any]] = []
+                for bid, rel, target, attempts, last_err, updated_at in db.execute(
+                    """
+                    SELECT bundle_id, relative_path, target, attempts, last_error, updated_at
+                    FROM sync_records
+                    WHERE status = 'failed'
+                    ORDER BY updated_at DESC
+                    LIMIT 20
+                    """
+                ):
                     recent_errors.append(
                         {
                             "bundle_id": bid,
@@ -247,8 +307,10 @@ class TransferLedger:
                         }
                     )
 
-        return {
-            "ingested_count": ingested_count,
-            "sync_counts": sync_counts,
-            "recent_errors": recent_errors,
-        }
+                return {
+                    "ingested_count": ingested_count,
+                    "sync_counts": sync_counts,
+                    "recent_errors": recent_errors,
+                }
+
+        return await asyncio.to_thread(_query)

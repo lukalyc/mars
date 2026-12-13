@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Activity, FolderArchive } from "lucide-react";
-import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import { PressableButton } from "./PressableButton";
 import {
   ChimeToggleButton,
@@ -38,7 +37,7 @@ interface TopNavBarProps {
   onSystemToggle: () => void;
 }
 
-export function TopNavBar({
+export const TopNavBar = memo(function TopNavBar({
   activeTab,
   onSelectTab,
   teamNumber,
@@ -63,8 +62,6 @@ export function TopNavBar({
   const liveRef = useRef<HTMLButtonElement>(null);
   const archiveRef = useRef<HTMLButtonElement>(null);
   const [pillRect, setPillRect] = useState<{ left: number; width: number } | null>(null);
-  const prevTabRef = useRef<CartViewTab>(activeTab);
-  const shouldAnimate = prevTabRef.current !== activeTab && pillRect !== null;
 
   const measureActivePill = useCallback(() => {
     const activeEl =
@@ -74,17 +71,19 @@ export function TopNavBar({
           ? archiveRef.current
           : null;
     if (activeEl) {
-      setPillRect({ left: activeEl.offsetLeft, width: activeEl.offsetWidth });
+      const nextLeft = activeEl.offsetLeft;
+      const nextWidth = activeEl.offsetWidth;
+      setPillRect((prev) =>
+        prev && prev.left === nextLeft && prev.width === nextWidth
+          ? prev
+          : { left: nextLeft, width: nextWidth }
+      );
     }
   }, [activeTab]);
 
   useLayoutEffect(() => {
     measureActivePill();
   }, [measureActivePill, matchCount]);
-
-  useEffect(() => {
-    prevTabRef.current = activeTab;
-  }, [activeTab]);
 
   useEffect(() => {
     const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
@@ -100,16 +99,6 @@ export function TopNavBar({
     return () => ro?.disconnect();
   }, [measureActivePill]);
 
-  const springLeft = useSpringValue(
-    pillRect?.left ?? 4,
-    SPRING_PRESETS.segment,
-    !shouldAnimate
-  );
-  const springWidth = useSpringValue(
-    pillRect?.width ?? 108,
-    SPRING_PRESETS.segment,
-    !shouldAnimate
-  );
   const pillVisible = (activeTab === "live" || activeTab === "archive") && pillRect !== null;
 
   return (
@@ -143,10 +132,10 @@ export function TopNavBar({
           {/* Interruptible spring-gliding active segment pill (concentric 16px well -> 12px pill) */}
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute top-1 bottom-1 rounded-hig-control bg-hig-brand transition-opacity duration-150"
+            className="pointer-events-none absolute top-1 bottom-1 rounded-hig-control bg-hig-brand transition-[transform,width,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
             style={{
-              transform: `translate3d(${springLeft.toFixed(1)}px, 0, 0)`,
-              width: `${springWidth.toFixed(1)}px`,
+              transform: `translate3d(${pillRect?.left ?? 4}px, 0, 0)`,
+              width: `${pillRect?.width ?? 108}px`,
               opacity: pillVisible ? 1 : 0,
               left: 0,
             }}
@@ -226,4 +215,4 @@ export function TopNavBar({
       </div>
     </header>
   );
-}
+});

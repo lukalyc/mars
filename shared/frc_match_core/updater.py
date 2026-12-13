@@ -368,6 +368,9 @@ def launch_detached_service_restart(role: Literal["Cart", "Pit"], install_root: 
     logger.info("Spawned detached service restart for %s (%s, install_root=%s)", role, target_name, install_root)
 
 
+_DPAPI_TOKEN_CACHE: dict[Path, tuple[int, int, str]] = {}
+
+
 def read_local_github_token(
     explicit_token_file: str | Path | None = None,
     *,
@@ -409,6 +412,10 @@ def read_local_github_token(
             dat_path = Path(local_app) / "Team118" / "github-token.dat"
             if dat_path.is_file():
                 try:
+                    st = dat_path.stat()
+                    cached = _DPAPI_TOKEN_CACHE.get(dat_path)
+                    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                        return cached[2]
                     ps_cmd = (
                         f"$enc = (Get-Content -Path '{str(dat_path)}' -Raw).Trim(); "
                         "$sec = ConvertTo-SecureString $enc; "
@@ -423,7 +430,9 @@ def read_local_github_token(
                         check=False,
                     )
                     if proc.returncode == 0 and proc.stdout.strip():
-                        return proc.stdout.strip()
+                        tok = proc.stdout.strip()
+                        _DPAPI_TOKEN_CACHE[dat_path] = (st.st_mtime_ns, st.st_size, tok)
+                        return tok
                 except Exception:
                     pass
 

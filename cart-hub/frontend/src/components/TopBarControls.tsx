@@ -11,7 +11,6 @@ import {
   X,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import { PressableButton } from "./PressableButton";
 import { UsbGlyph } from "./UsbGlyph";
 
@@ -34,10 +33,7 @@ export function UsbShuttleButton({
   onClick,
   ariaExpanded,
 }: UsbShuttleButtonProps) {
-  const animatedPct = useSpringValue(
-    Math.min(100, Math.max(4, progressPct)),
-    SPRING_PRESETS.meter
-  );
+  const clampedPct = Math.min(100, Math.max(4, progressPct));
 
   const styles: Record<
     UsbVisualState,
@@ -129,8 +125,8 @@ export function UsbShuttleButton({
           className="pointer-events-none absolute bottom-[5px] left-[10px] h-[3px] w-[52px] overflow-hidden rounded-full bg-hig-inset"
         >
           <span
-            className="block h-full rounded-full bg-hig-active"
-            style={{ width: `${animatedPct.toFixed(1)}%` }}
+            className="block h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+            style={{ transform: `scaleX(${(clampedPct / 100).toFixed(4)})` }}
           />
         </span>
       )}
@@ -364,10 +360,7 @@ export function UsbFeedbackOverlay({
   onRescan,
   onDismiss,
 }: UsbFeedbackOverlayProps) {
-  const animatedPct = useSpringValue(
-    Math.min(100, Math.max(0, progressPct)),
-    SPRING_PRESETS.meter
-  );
+  const clampedPct = Math.min(100, Math.max(0, progressPct));
 
   if (state === "ejected") {
     return (
@@ -427,8 +420,8 @@ export function UsbFeedbackOverlay({
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-hig-inset">
           <div
-            className="h-full rounded-full bg-hig-active"
-            style={{ width: `${animatedPct.toFixed(1)}%` }}
+            className="h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+            style={{ transform: `scaleX(${(clampedPct / 100).toFixed(4)})` }}
           />
         </div>
       </div>

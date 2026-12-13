@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -9,7 +10,6 @@ import {
   Tablet,
   Upload,
 } from "lucide-react";
-import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import type { CartLiveStatus, DebriefDeviceState, DeviceTransferState } from "../types";
 import { formatBytes } from "../utils";
 import { PressableButton } from "./PressableButton";
@@ -33,12 +33,11 @@ function SpringProgressTrack({
   trackClass?: string;
 }) {
   const clamped = Math.min(100, Math.max(0, pct));
-  const animated = useSpringValue(clamped, SPRING_PRESETS.meter);
   return (
     <div className={`w-full overflow-hidden rounded-full ${trackClass} ${heightClass}`}>
       <div
-        className={`h-full rounded-full ${colorClass}`}
-        style={{ width: `${animated.toFixed(1)}%` }}
+        className={`h-full w-full origin-left rounded-full transition-transform duration-200 ease-out motion-reduce:transition-none ${colorClass}`}
+        style={{ transform: `scaleX(${(clamped / 100).toFixed(4)})` }}
       />
     </div>
   );
@@ -237,7 +236,7 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
   );
 }
 
-export function LiveView({
+export const LiveView = memo(function LiveView({
   status,
   onOpenMatchKeypad,
   onOpenBrowseLogs,
@@ -672,4 +671,4 @@ export function LiveView({
       </div>
     </div>
   );
-}
+});
