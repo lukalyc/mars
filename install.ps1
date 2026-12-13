@@ -24,6 +24,7 @@ param(
     [switch]$NonInteractive,
     [switch]$ForceConfig,
     [switch]$SkipShortcuts,
+    [switch]$EnableBootKiosk,
     # Replace the chosen adapter's IP settings instead of adding the 10.TE.AM.x address as a
     # secondary alias. The default keeps DHCP/internet intact on single-NIC machines.
     [switch]$ReplaceAddress
@@ -441,12 +442,22 @@ function Get-ToolSearchDirs {
 
 function Resolve-ToolExe {
     param([string]$ExeName)
-    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
     $fileName = if ($ExeName -match "\.exe$") { $ExeName } else { "$ExeName.exe" }
     foreach ($dir in (Get-ToolSearchDirs)) {
         $candidate = Join-Path $dir $fileName
-        if (Test-Path $candidate) { return $candidate }
+        if (Test-Path $candidate) {
+            if ($fileName -ieq "adb.exe" -and -not (Test-Path (Join-Path $dir "AdbWinApi.dll"))) {
+                continue
+            }
+            return $candidate
+        }
+    }
+    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
+    if ($cmd) {
+        if ($fileName -ieq "adb.exe" -and -not (Test-Path (Join-Path (Split-Path -Parent $cmd.Source) "AdbWinApi.dll"))) {
+            return ""
+        }
+        return $cmd.Source
     }
     return ""
 }
@@ -610,6 +621,7 @@ else {
             if ($Version -and $Version -ne "latest") { $argList += @("-Version", $Version) }
             if ($Package) { $argList += @("-Package", "`"$Package`"") }
             if ($UpdateOnly) { $argList += "-UpdateOnly" }
+            if ($EnableBootKiosk) { $argList += "-EnableBootKiosk" }
             Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
             exit 0
         }
@@ -807,7 +819,17 @@ try {
         exit 0
     }
 
-    # Step 3: Interactive Configuration Wizard
+    # Step 3: Stage release & build isolated venv (before tool checks so bundled current\bin\ exists,
+    # and with -NoStart so config/service exist before boot!)
+    Write-Host "`nStep 3: Installing release package into $InstallRoot..." -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot -NoStart
+    if ($LASTEXITCODE -ne 0) { throw "Release extraction/install failed (exit $LASTEXITCODE)." }
+
+    # Save installation metadata for future 1-click updates (before provisioning, so a failed
+    # optional provisioning step can never leave the role unknown on the next run)
+    Write-InstallMeta -Version $ResolvedVersion
+
+    # Step 4: Interactive Configuration Wizard
     # Decide keep-vs-overwrite BEFORE asking, so nobody answers a page of questions that are
     # then discarded. This matters most for a fresh install after uninstall.ps1, which
     # deliberately leaves the config behind.
@@ -828,7 +850,7 @@ try {
             }
         }
     }
-    Write-Host "`nStep 3: Configure $Role Station" -ForegroundColor Cyan
+    Write-Host "`nStep 4: Configure $Role Station" -ForegroundColor Cyan
     $TeamNumber = [int](Read-Default -Prompt "FRC Team Number" -Default "118")
     $CreateDesktop = if ($SkipShortcuts) { $false } else { $true }
     $CreateStartMenu = if ($SkipShortcuts) { $false } else { $true }
@@ -936,15 +958,6 @@ try {
     $ProvisionArgs["CreateDesktopShortcuts"] = $CreateDesktop
     $ProvisionArgs["CreateStartMenuShortcuts"] = $CreateStartMenu
 
-    # Step 4: Stage release & build isolated venv (NoStart first so config/service exist before boot!)
-    Write-Host "`nStep 4: Installing release package into $InstallRoot..." -ForegroundColor Cyan
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot -NoStart
-    if ($LASTEXITCODE -ne 0) { throw "Release extraction/install failed (exit $LASTEXITCODE)." }
-
-    # Save installation metadata for future 1-click updates (before provisioning, so a failed
-    # optional provisioning step can never leave the role unknown on the next run)
-    Write-InstallMeta -Version $ResolvedVersion
-
     # Step 5: Provision config, networking, service, and shortcuts
     Write-Host "`nStep 5: Provisioning $Role station & creating shortcuts..." -ForegroundColor Cyan
     $ProvScript = if ($Role -eq "Cart") {
@@ -978,6 +991,19 @@ try {
     $VerifyScript = Join-Path (Join-Path $InstallRoot "current") "deploy\verify-node.ps1"
     & powershell -NoProfile -ExecutionPolicy Bypass -File $VerifyScript -Role $Role -Port $ServicePort -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot
     $verifyExit = $LASTEXITCODE
+
+    if ($Role -eq "Cart" -and $IsAdmin) {
+        $doBootKiosk = $EnableBootKiosk -or (-not $NonInteractive -and (Read-YesNo -Prompt "Configure full touchscreen kiosk boot (auto sign-in & hide taskbar)?" -Default $false))
+        if ($doBootKiosk) {
+            $EnableKioskScript = Join-Path (Join-Path $InstallRoot "current") "deploy\enable-cart-kiosk.ps1"
+            if (Test-Path $EnableKioskScript) {
+                & $EnableKioskScript -InstallRoot $InstallRoot -Port $ServicePort
+            }
+            else {
+                Write-Warning "Kiosk boot script not found at $EnableKioskScript"
+            }
+        }
+    }
 
     # Final Summary
     $DashUrl = "http://127.0.0.1:$ServicePort"

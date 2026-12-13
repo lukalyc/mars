@@ -87,65 +87,67 @@ Write-Host "Cart URL    : $CartUrl"
 Write-Host "Shell       : $(if ($ReplaceShell) { 'kiosk launcher (no Explorer, no taskbar)' } else { 'Explorer (taskbar present)' })"
 Write-Host "Privileges  : $(if ($IsAdmin) { 'Administrator' } else { 'standard user (cannot change auto-logon)' })"
 
-if (-not $IsAdmin -and -not $DryRun) {
+if (-not $IsAdmin -and -not $DryRun -and -not $WriteLauncherOnly) {
     throw "Run this in an elevated PowerShell (auto-logon lives under HKLM)."
 }
 
-# ------------------------------------------------------- resolve the account
-# The kiosk must run as the user that will be logged in, not necessarily the admin
-# running this script - default to whoever is signed in on the console.
-if (-not $UserName) {
-    $UserName = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-    if (-not $UserName) { $UserName = [Environment]::UserName }
-}
-if ($UserName -match '\\') {
-    $domain = ($UserName -split '\\')[0]
-    $account = ($UserName -split '\\')[1]
-}
-else {
-    $domain = $env:COMPUTERNAME
-    $account = $UserName
-}
-if ($domain -eq "MicrosoftAccount") {
-    throw "'$UserName' is a Microsoft account. Auto-logon for an MSA needs the Microsoft password and breaks when it changes - create a local account for the cart instead (e.g. CartKiosk) and re-run with -UserName $env:COMPUTERNAME\CartKiosk."
-}
+if (-not $WriteLauncherOnly) {
+    # ------------------------------------------------------- resolve the account
+    # The kiosk must run as the user that will be logged in, not necessarily the admin
+    # running this script - default to whoever is signed in on the console.
+    if (-not $UserName) {
+        $UserName = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+        if (-not $UserName) { $UserName = [Environment]::UserName }
+    }
+    if ($UserName -match '\\') {
+        $domain = ($UserName -split '\\')[0]
+        $account = ($UserName -split '\\')[1]
+    }
+    else {
+        $domain = $env:COMPUTERNAME
+        $account = $UserName
+    }
+    if ($domain -eq "MicrosoftAccount") {
+        throw "'$UserName' is a Microsoft account. Auto-logon for an MSA needs the Microsoft password and breaks when it changes - create a local account for the cart instead (e.g. CartKiosk) and re-run with -UserName $env:COMPUTERNAME\CartKiosk."
+    }
 
-$localUser = $null
-try { $localUser = Get-LocalUser -Name $account -ErrorAction Stop } catch { $localUser = $null }
-if ($null -eq $localUser) {
-    Write-Warning "'$account' is not a local account on this PC. Auto-logon stores a local password, so a domain/MSA account may not work."
-}
-elseif (-not $localUser.Enabled) {
-    throw "Local account '$account' is disabled - enable it before enabling auto-logon."
-}
+    $localUser = $null
+    try { $localUser = Get-LocalUser -Name $account -ErrorAction Stop } catch { $localUser = $null }
+    if ($null -eq $localUser) {
+        Write-Warning "'$account' is not a local account on this PC. Auto-logon stores a local password, so a domain/MSA account may not work."
+    }
+    elseif (-not $localUser.Enabled) {
+        throw "Local account '$account' is disabled - enable it before enabling auto-logon."
+    }
 
-# Per-user settings (shell, Explorer policies) live in that user's own hive.
-$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$targetIdentity = "$domain\$account"
-$userRoot = ""
-$loadedHive = $false
-if ($currentIdentity -ieq $targetIdentity) {
-    $userRoot = "Registry::HKEY_CURRENT_USER"
-}
-elseif ($null -ne $localUser -and -not $DryRun) {
-    $sid = $localUser.SID.Value
-    $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue
-    if ($profile -and $profile.LocalPath) {
-        $ntUser = Join-Path $profile.LocalPath "NTUSER.DAT"
-        if (Test-Path $ntUser) {
-            & reg load "HKU\Team118Kiosk" $ntUser 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                $loadedHive = $true
-                $userRoot = "Registry::HKEY_USERS\Team118Kiosk"
+    # Per-user settings (shell, Explorer policies) live in that user's own hive.
+    $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $targetIdentity = "$domain\$account"
+    $userRoot = ""
+    $loadedHive = $false
+    if ($currentIdentity -ieq $targetIdentity) {
+        $userRoot = "Registry::HKEY_CURRENT_USER"
+    }
+    elseif ($null -ne $localUser -and -not $DryRun) {
+        $sid = $localUser.SID.Value
+        $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue
+        if ($profile -and $profile.LocalPath) {
+            $ntUser = Join-Path $profile.LocalPath "NTUSER.DAT"
+            if (Test-Path $ntUser) {
+                & reg load "HKU\Team118Kiosk" $ntUser 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $loadedHive = $true
+                    $userRoot = "Registry::HKEY_USERS\Team118Kiosk"
+                }
             }
         }
+        if (-not $loadedHive) {
+            Write-Warning "Could not open $targetIdentity's registry hive (they may be signed in). Shell/taskbar settings need to be written as that user: sign in as $account and re-run."
+        }
     }
-    if (-not $loadedHive) {
-        Write-Warning "Could not open $targetIdentity's registry hive (they may be signed in). Shell/taskbar settings need to be written as that user: sign in as $account and re-run."
+    elseif ($null -eq $localUser) {
+        $userRoot = "Registry::HKEY_CURRENT_USER"
     }
-}
-elseif ($null -eq $localUser) {
-    $userRoot = "Registry::HKEY_CURRENT_USER"
 }
 
 function Set-UserValue {
@@ -240,7 +242,7 @@ if (`$null -eq `$browser) {
 # relaunch loop below add a new tab every couple of seconds.
 `$kioskProfile = Join-Path `$env:LOCALAPPDATA "Team118Kiosk"
 `$kioskArgs = @(
-    "--kiosk", "http://127.0.0.1:8080",
+    "--kiosk", "$CartUrl",
     "--user-data-dir=`$kioskProfile",
     "--no-first-run",
     "--no-default-browser-check",
@@ -261,7 +263,7 @@ while (`$true) {
     # Wait for the Cart Hub service before drawing a page nobody can refresh.
     for (`$i = 0; `$i -lt 30; `$i++) {
         try {
-            `$r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/api/health" -UseBasicParsing -TimeoutSec 2
+            `$r = Invoke-WebRequest -Uri "$CartUrl/api/health" -UseBasicParsing -TimeoutSec 2
             if (`$r.StatusCode -eq 200) { break }
         } catch {}
         Start-Sleep -Seconds 1
