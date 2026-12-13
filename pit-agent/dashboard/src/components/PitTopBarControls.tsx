@@ -276,8 +276,8 @@ export function PitDriveSyncButton({
         >
           {uploadPct != null ? (
             <span
-              className="block h-full rounded-full bg-hig-active transition-[width] duration-300"
-              style={{ width: `${Math.max(4, Math.min(100, uploadPct))}%` }}
+              className="block h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+              style={{ transform: `scaleX(${(Math.max(4, Math.min(100, uploadPct)) / 100).toFixed(4)})` }}
             />
           ) : (
             <span className="block h-full w-full animate-pulse rounded-full bg-hig-active" />

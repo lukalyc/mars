@@ -195,13 +195,43 @@ function createSpriteBank(dpr: number): SpriteBank {
   return { dots, sparkles, dotPad: 1 / 0.65, sparklePad: 1 / 0.72 };
 }
 
+type SatelliteEvent = {
+  startMs: number;
+  durationMs: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  peak: number;
+};
+
+type MeteorEvent = {
+  startMs: number;
+  durationMs: number;
+  x0: number;
+  y0: number;
+  cx: number;
+  cy: number;
+  x2: number;
+  y2: number;
+  length: number;
+  twinkled: boolean;
+};
+
+type TwinkleEvent = {
+  startMs: number;
+  durationMs: number;
+  x: number;
+  y: number;
+};
+
 function mountStarfieldCanvas() {
   const layers = buildLayers();
   const canvas = document.createElement("canvas");
   canvas.className = "sky-canvas";
   canvas.setAttribute("aria-hidden", "true");
-  const ctx = canvas.getContext("2d", { alpha: true });
-  if (!ctx) return;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) return null;
 
   const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   let reducedMotion = reduceMotionMq.matches;
@@ -219,7 +249,11 @@ function mountStarfieldCanvas() {
   let timerId = 0;
   let lastNow = performance.now();
   const startTime = lastNow;
-  const IDLE_FRAME_MS = 50; // ~20 FPS when idle (stars drift 2-4.5 px/s)
+  const IDLE_FRAME_MS = 100; // ~10 FPS when idle (stars drift 2-4.5 px/s)
+
+  const satellites: SatelliteEvent[] = [];
+  const meteors: MeteorEvent[] = [];
+  const twinkles: TwinkleEvent[] = [];
 
   const ensureAttached = (): boolean => {
     if (canvas.isConnected && canvas.parentElement?.classList.contains("stars")) {
@@ -234,7 +268,7 @@ function mountStarfieldCanvas() {
   const resize = () => {
     const nextW = window.innerWidth;
     const nextH = window.innerHeight;
-    const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const nextDpr = Math.min(window.devicePixelRatio || 1, 1.5);
     if (nextW === width && nextH === height && nextDpr === dpr && sprites) return;
     width = nextW;
     height = nextH;
@@ -243,6 +277,107 @@ function mountStarfieldCanvas() {
     canvas.height = Math.max(1, Math.round(height * dpr));
     sprites = createSpriteBank(dpr);
     drawFrame(performance.now(), 0);
+  };
+
+  const drawSkyEvents = (now: number) => {
+    if (reducedMotion) {
+      satellites.length = 0;
+      meteors.length = 0;
+      twinkles.length = 0;
+      return;
+    }
+
+    for (let i = satellites.length - 1; i >= 0; i--) {
+      const s = satellites[i];
+      const p = (now - s.startMs) / s.durationMs;
+      if (p >= 1) {
+        satellites.splice(i, 1);
+        continue;
+      }
+      if (p < 0) continue;
+      const x = s.x0 + (s.x1 - s.x0) * p;
+      const y = s.y0 + (s.y1 - s.y0) * p;
+      const alpha = p < 0.06 ? (p / 0.06) * s.peak : p > 0.94 ? ((1 - p) / 0.06) * s.peak : s.peak;
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (let i = meteors.length - 1; i >= 0; i--) {
+      const m = meteors[i];
+      const p = (now - m.startMs) / m.durationMs;
+      if (p >= 1) {
+        meteors.splice(i, 1);
+        continue;
+      }
+      if (p < 0) continue;
+      if (!m.twinkled && p >= 0.82) {
+        m.twinkled = true;
+        twinkles.push({ startMs: now, durationMs: 650, x: m.x2, y: m.y2 });
+      }
+      const u = 1 - p;
+      const x = u * u * m.x0 + 2 * u * p * m.cx + p * p * m.x2;
+      const y = u * u * m.y0 + 2 * u * p * m.cy + p * p * m.y2;
+      const tx = 2 * u * (m.cx - m.x0) + 2 * p * (m.x2 - m.cx);
+      const ty = 2 * u * (m.cy - m.y0) + 2 * p * (m.y2 - m.cy);
+      const lenInv = 1 / Math.max(1e-5, Math.hypot(tx, ty));
+      const dx = tx * lenInv;
+      const dy = ty * lenInv;
+      const scale = p < 0.3 ? 0.2 + (p / 0.3) * 0.8 : 1 - ((p - 0.3) / 0.7) * 0.75;
+      const alpha = p < 0.15 ? p / 0.15 : p > 0.8 ? (1 - p) / 0.2 : 1;
+      const tailLen = m.length * scale;
+      const tailX = x - dx * tailLen;
+      const tailY = y - dy * tailLen;
+
+      ctx.globalAlpha = Math.max(0, alpha);
+      const grad = ctx.createLinearGradient(tailX, tailY, x, y);
+      grad.addColorStop(0, "rgba(255, 255, 255, 0)");
+      grad.addColorStop(0.6, "rgba(255, 255, 255, 0.55)");
+      grad.addColorStop(1, "#ffffff");
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(tailX, tailY);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const sparkle = sprites?.sparkles[0];
+    for (let i = twinkles.length - 1; i >= 0; i--) {
+      const tw = twinkles[i];
+      const p = (now - tw.startMs) / tw.durationMs;
+      if (p >= 1) {
+        twinkles.splice(i, 1);
+        continue;
+      }
+      if (p < 0 || !sparkle) continue;
+      let scale = 0.2;
+      let alpha = 0;
+      if (p < 0.35) {
+        const k = p / 0.35;
+        scale = 0.2 + k * 0.95;
+        alpha = k;
+      } else if (p < 0.65) {
+        const k = (p - 0.35) / 0.3;
+        scale = 1.15 - k * 0.55;
+        alpha = 1 - k * 0.4;
+      } else {
+        const k = (p - 0.65) / 0.35;
+        scale = 0.6 - k * 0.5;
+        alpha = 0.6 * (1 - k);
+      }
+      const size = 18 * scale;
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.drawImage(sparkle, tw.x - size * 0.5, tw.y - size * 0.5, size, size);
+    }
+    ctx.globalAlpha = 1;
   };
 
   const drawFrame = (now: number, dtSec: number) => {
@@ -258,7 +393,9 @@ function mountStarfieldCanvas() {
 
     const t = reducedMotion ? 0 : (now - startTime) * 0.001;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#0a0a0a";
+    ctx.fillRect(0, 0, width, height);
 
     const { dots, sparkles, dotPad, sparklePad } = sprites;
 
@@ -300,7 +437,7 @@ function mountStarfieldCanvas() {
         }
       }
     }
-    ctx.globalAlpha = 1;
+    drawSkyEvents(now);
   };
 
   const stopLoop = () => {
@@ -318,7 +455,8 @@ function mountStarfieldCanvas() {
     if (reducedMotion || document.hidden) return;
     const parallaxActive =
       Math.abs(targetPx - curPx) > 0.002 || Math.abs(targetPy - curPy) > 0.002;
-    if (parallaxActive) {
+    const eventsActive = satellites.length > 0 || meteors.length > 0 || twinkles.length > 0;
+    if (parallaxActive || eventsActive) {
       if (!rafId) rafId = requestAnimationFrame(tick);
     } else if (!timerId && !rafId) {
       timerId = window.setTimeout(() => {
@@ -338,6 +476,15 @@ function mountStarfieldCanvas() {
     lastNow = now;
     drawFrame(now, dtSec);
     scheduleNext();
+  };
+
+  const wakeLoop = () => {
+    if (reducedMotion || document.hidden || rafId) return;
+    if (timerId) {
+      window.clearTimeout(timerId);
+      timerId = 0;
+    }
+    rafId = requestAnimationFrame(tick);
   };
 
   const startLoop = () => {
@@ -360,13 +507,7 @@ function mountStarfieldCanvas() {
       if (reducedMotion || e.pointerType !== "mouse") return;
       targetPx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
       targetPy = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
-      if (!document.hidden && !rafId) {
-        if (timerId) {
-          window.clearTimeout(timerId);
-          timerId = 0;
-        }
-        rafId = requestAnimationFrame(tick);
-      }
+      wakeLoop();
     },
     { passive: true }
   );
@@ -405,59 +546,57 @@ function mountStarfieldCanvas() {
   } else {
     startLoop();
   }
+
+  return {
+    addSatellite(ev: SatelliteEvent) {
+      if (reducedMotion || document.hidden) return;
+      satellites.push(ev);
+      wakeLoop();
+    },
+    addMeteor(ev: MeteorEvent) {
+      if (reducedMotion || document.hidden) return;
+      meteors.push(ev);
+      wakeLoop();
+    },
+  };
 }
 
-// ---- Random sky events: satellites & shooting stars ----
+// ---- Random sky events: satellites & shooting stars (rendered on canvas) ----
 
-function skyRoot(): HTMLElement | null {
-  return document.hidden ? null : document.querySelector<HTMLElement>(".stars");
-}
-
-function spawnSatellite() {
-  const root = skyRoot();
-  if (!root) return;
+function spawnSatellite(host: ReturnType<typeof mountStarfieldCanvas>) {
+  if (!host || document.hidden) return;
   const w = window.innerWidth;
   const h = window.innerHeight;
-  // Enter on one side, leave on the opposite side, on a shallow random line
   const leftToRight = Math.random() < 0.5;
   const y0 = rand(0.05, 0.75) * h;
   const y1 = Math.min(h * 0.95, Math.max(h * 0.05, y0 + rand(-0.35, 0.35) * h));
   const [x0, x1] = leftToRight ? [-12, w + 12] : [w + 12, -12];
-  const speed = rand(170, 260); // px/s
-  const duration = (Math.hypot(x1 - x0, y1 - y0) / speed) * 1000;
-
-  const el = document.createElement("span");
-  el.className = "sky-satellite";
-  root.appendChild(el);
-  const peak = rand(0.55, 0.85);
-  el.animate(
-    [
-      { transform: `translate(${x0}px, ${y0}px)`, opacity: 0 },
-      { opacity: peak, offset: 0.06 },
-      { opacity: peak, offset: 0.94 },
-      { transform: `translate(${x1}px, ${y1}px)`, opacity: 0 },
-    ],
-    { duration, easing: "linear" }
-  ).onfinish = () => el.remove();
+  const speed = rand(170, 260);
+  const durationMs = (Math.hypot(x1 - x0, y1 - y0) / speed) * 1000;
+  host.addSatellite({
+    startMs: performance.now(),
+    durationMs,
+    x0,
+    y0,
+    x1,
+    y1,
+    peak: rand(0.55, 0.85),
+  });
 }
 
-function spawnShootingStar() {
-  const root = skyRoot();
-  if (!root) return;
+function spawnShootingStar(host: ReturnType<typeof mountStarfieldCanvas>) {
+  if (!host || document.hidden) return;
   const w = window.innerWidth;
   const h = window.innerHeight;
-  const length = rand(80, 160); // tail length, px
-  const travel = rand(160, 340); // short flight, px
-  // Mostly downward diagonals, either direction
+  const length = rand(80, 160);
+  const travel = rand(160, 340);
   const goingRight = Math.random() < 0.5;
   const angle = (goingRight ? rand(18, 45) : rand(135, 162)) * (Math.PI / 180);
   const x0 = rand(0.1, 0.9) * w;
   const y0 = rand(0.05, 0.55) * h;
   const x2 = x0 + Math.cos(angle) * travel;
   const y2 = y0 + Math.sin(angle) * travel;
-  // Arc: bend the path downward (gravity-like) via a quadratic control point off the chord's midpoint
-  const bend = travel * rand(0.04, 0.08); // gentle: keeps the straight tail in line with the path
-  // Perpendicular to the chord, flipped so it points up the screen (path bulges up, then falls)
+  const bend = travel * rand(0.04, 0.08);
   let px = Math.sin(angle);
   let py = -Math.cos(angle);
   if (py > 0) {
@@ -466,57 +605,18 @@ function spawnShootingStar() {
   }
   const cx = (x0 + x2) / 2 + px * bend;
   const cy = (y0 + y2) / 2 + py * bend;
-
-  const el = document.createElement("span");
-  el.className = "sky-meteor";
-  el.style.width = `${length}px`;
-  root.appendChild(el);
-
-  // Sample the curve so the head follows the arc and the tail stays aimed along its tangent
-  const steps = 14;
-  const frames: Keyframe[] = [];
-  for (let k = 0; k <= steps; k++) {
-    const t = k / steps;
-    const u = 1 - t;
-    const x = u * u * x0 + 2 * u * t * cx + t * t * x2;
-    const y = u * u * y0 + 2 * u * t * cy + t * t * y2;
-    const tx = 2 * u * (cx - x0) + 2 * t * (x2 - cx);
-    const ty = 2 * u * (cy - y0) + 2 * t * (y2 - cy);
-    const deg = (Math.atan2(ty, tx) * 180) / Math.PI;
-    const scale = t < 0.3 ? 0.2 + (t / 0.3) * 0.8 : 1 - ((t - 0.3) / 0.7) * 0.75;
-    const opacity = t < 0.15 ? t / 0.15 : t > 0.8 ? (1 - t) / 0.2 : 1;
-    frames.push({
-      transform: `translate(${x - length}px, ${y}px) rotate(${deg}deg) scaleX(${scale.toFixed(3)})`,
-      opacity: Number(opacity.toFixed(3)),
-      offset: t,
-    });
-  }
-  const duration = rand(1000, 1500);
-  el.animate(frames, { duration, easing: "cubic-bezier(0.25, 0, 0.6, 1)" }).onfinish = () => el.remove();
-
-  // Burn out in a twinkle where the head stops
-  window.setTimeout(() => {
-    if (
-      document.hidden ||
-      !root.isConnected ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      return;
-    }
-    const spark = document.createElement("span");
-    spark.className = "sky-twinkle";
-    root.appendChild(spark);
-    const at = `translate(${x2 - 9}px, ${y2 - 9}px)`;
-    spark.animate(
-      [
-        { transform: `${at} scale(0.2) rotate(0deg)`, opacity: 0 },
-        { transform: `${at} scale(1.15) rotate(25deg)`, opacity: 1, offset: 0.35 },
-        { transform: `${at} scale(0.6) rotate(45deg)`, opacity: 0.6, offset: 0.65 },
-        { transform: `${at} scale(0.1) rotate(60deg)`, opacity: 0 },
-      ],
-      { duration: 650, easing: "ease-out" }
-    ).onfinish = () => spark.remove();
-  }, duration * 0.82);
+  host.addMeteor({
+    startMs: performance.now(),
+    durationMs: rand(1000, 1500),
+    x0,
+    y0,
+    cx,
+    cy,
+    x2,
+    y2,
+    length,
+    twinkled: false,
+  });
 }
 
 function every(minMs: number, maxMs: number, fn: () => void) {
@@ -532,13 +632,13 @@ let started = false;
 export function startSkyEvents() {
   if (started) return;
   started = true;
-  mountStarfieldCanvas();
+  const host = mountStarfieldCanvas();
   // Checked on every spawn, not once at startup, so turning reduced motion on or off
   // while the page is open stops or resumes satellites and shooting stars.
   const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   const unlessReducedMotion = (spawn: () => void) => () => {
     if (!reduceMotionMq.matches) spawn();
   };
-  every(9000, 22000, unlessReducedMotion(spawnSatellite));
-  every(3500, 9000, unlessReducedMotion(spawnShootingStar));
+  every(9000, 22000, unlessReducedMotion(() => spawnSatellite(host)));
+  every(3500, 9000, unlessReducedMotion(() => spawnShootingStar(host)));
 }

@@ -122,7 +122,7 @@ export function PickMediaModal({ onClose, onDone }: Props) {
                     className={`flex min-h-16 w-full items-center justify-between rounded-hig-control border px-4 py-3 text-left ${
                       isSel
                         ? "border-hig-active-border bg-hig-active-surface"
-                        : "border-hig-sep-hairline hig-glass hig-hover-row"
+                        : "border-hig-sep-hairline bg-white/[0.04] hig-hover-row"
                     }`}
                   >
                     <div className="flex items-center gap-3.5 overflow-hidden">

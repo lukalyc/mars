@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Activity, FolderArchive } from "lucide-react";
-import { SPRING_PRESETS, PressableButton, useSpringValue } from "../motion/spring";
+import { PressableButton } from "../motion/spring";
 import {
   PitCartLinkButton,
   PitDriveSyncButton,
@@ -34,7 +34,7 @@ interface PitTopNavBarProps {
   onUpdateClick?: () => void;
 }
 
-export function PitTopNavBar({
+export const PitTopNavBar = memo(function PitTopNavBar({
   activeTab,
   onSelectTab,
   teamNumber,
@@ -56,24 +56,24 @@ export function PitTopNavBar({
   const matchesRef = useRef<HTMLButtonElement>(null);
   const pipelineRef = useRef<HTMLButtonElement>(null);
   const [pillRect, setPillRect] = useState<{ left: number; width: number } | null>(null);
-  const prevTabRef = useRef<PitViewTab>(activeTab);
-  const shouldAnimate = prevTabRef.current !== activeTab && pillRect !== null;
 
   const measureActivePill = useCallback(() => {
     const activeEl =
       activeTab === "matches" ? matchesRef.current : pipelineRef.current;
     if (activeEl) {
-      setPillRect({ left: activeEl.offsetLeft, width: activeEl.offsetWidth });
+      const nextLeft = activeEl.offsetLeft;
+      const nextWidth = activeEl.offsetWidth;
+      setPillRect((prev) =>
+        prev && prev.left === nextLeft && prev.width === nextWidth
+          ? prev
+          : { left: nextLeft, width: nextWidth }
+      );
     }
   }, [activeTab]);
 
   useLayoutEffect(() => {
     measureActivePill();
   }, [measureActivePill, matchCount]);
-
-  useEffect(() => {
-    prevTabRef.current = activeTab;
-  }, [activeTab]);
 
   useEffect(() => {
     const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
@@ -86,17 +86,6 @@ export function PitTopNavBar({
     if (ro && pipelineRef.current) ro.observe(pipelineRef.current);
     return () => ro?.disconnect();
   }, [measureActivePill]);
-
-  const springLeft = useSpringValue(
-    pillRect?.left ?? 4,
-    SPRING_PRESETS.segment,
-    !shouldAnimate
-  );
-  const springWidth = useSpringValue(
-    pillRect?.width ?? 150,
-    SPRING_PRESETS.segment,
-    !shouldAnimate
-  );
 
   return (
     <header className="relative z-30 flex h-[80px] w-full shrink-0 items-center justify-between hig-header px-6">
@@ -128,10 +117,10 @@ export function PitTopNavBar({
           {pillRect && (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute top-1 bottom-1 left-0 rounded-hig-control bg-hig-brand"
+              className="pointer-events-none absolute top-1 bottom-1 left-0 rounded-hig-control bg-hig-brand transition-[transform,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
               style={{
-                transform: `translate3d(${springLeft.toFixed(1)}px, 0, 0)`,
-                width: `${springWidth.toFixed(1)}px`,
+                transform: `translate3d(${pillRect.left}px, 0, 0)`,
+                width: `${pillRect.width}px`,
               }}
             />
           )}
@@ -200,4 +189,4 @@ export function PitTopNavBar({
       </div>
     </header>
   );
-}
+});

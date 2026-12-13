@@ -21,10 +21,18 @@ export function DriverStationView() {
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const lastRawRef = useRef<string>("");
+
   const load = async () => {
     try {
       const resp = await fetch("/api/bundles?role=ds");
-      if (resp.ok) setBundles(await resp.json());
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text !== lastRawRef.current) {
+          lastRawRef.current = text;
+          setBundles(JSON.parse(text));
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -32,8 +40,17 @@ export function DriverStationView() {
 
   useEffect(() => {
     load();
-    const timer = window.setInterval(load, 4000);
-    return () => window.clearInterval(timer);
+    const onVis = () => {
+      if (!document.hidden) void load();
+    };
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 4000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   const handleUploadDsLogs = async (files: FileList | null) => {

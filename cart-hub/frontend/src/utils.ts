@@ -32,11 +32,19 @@ export async function readErrorDetail(resp: Response): Promise<string | null> {
   }
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+
 export function playCompletionChime(kind: "media" | "robot" | "debrief"): void {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
     const notes =
       kind === "media"
         ? [587.33, 880.0]
