@@ -406,7 +406,20 @@ try {
     }
     finally { $ZipStream.Dispose() }
 
-    $HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $HashStream = [System.IO.File]::OpenRead($ZipPath)
+        try {
+            $HashBytes = $Sha256.ComputeHash($HashStream)
+        }
+        finally {
+            $HashStream.Dispose()
+        }
+    }
+    finally {
+        $Sha256.Dispose()
+    }
+    $HashHex = ([System.BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
     $ShaPath = $ZipPath + ".sha256"
     Set-Content -Path $ShaPath -Value ($HashHex + "  " + $ZipName) -Encoding ASCII
 
