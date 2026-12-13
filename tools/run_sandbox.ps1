@@ -15,6 +15,19 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 
+# Ensure sandbox subprocesses resolve packages and frontend/dist from this checkout/worktree
+$RepoPyPaths = @(
+    (Join-Path $RepoRoot "shared"),
+    (Join-Path (Join-Path $RepoRoot "cart-hub") "backend"),
+    (Join-Path $RepoRoot "pit-agent"),
+    $RepoRoot
+) -join ";"
+if ($env:PYTHONPATH) {
+    $env:PYTHONPATH = "$RepoPyPaths;$($env:PYTHONPATH)"
+} else {
+    $env:PYTHONPATH = $RepoPyPaths
+}
+
 function Resolve-PythonExe {
     foreach ($envName in @("mars", "pit-advantagescope")) {
         $condaPython = Join-Path $env:USERPROFILE ".conda\envs\$envName\python.exe"

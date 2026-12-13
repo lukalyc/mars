@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 
 export interface SpringConfig {
@@ -23,22 +23,23 @@ export const SPRING_PRESETS = {
   meter: { dampingRatio: 1.0, response: 0.32, precision: 0.05 } satisfies SpringConfig,
 } as const;
 
+const reducedMotionMq =
+  typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
+
+function subscribeReducedMotion(callback: () => void): () => void {
+  if (!reducedMotionMq) return () => {};
+  reducedMotionMq.addEventListener("change", callback);
+  return () => reducedMotionMq.removeEventListener("change", callback);
+}
+
+function getReducedMotionSnapshot(): boolean {
+  return reducedMotionMq ? reducedMotionMq.matches : false;
+}
+
 export function useReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return false;
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return;
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onChange = (ev: MediaQueryListEvent) => setReduced(ev.matches);
-    setReduced(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  return reduced;
+  return useSyncExternalStore(subscribeReducedMotion, getReducedMotionSnapshot, () => false);
 }
 
 /**

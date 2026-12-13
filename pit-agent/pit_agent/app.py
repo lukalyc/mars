@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import platform
 import shutil
@@ -65,11 +66,23 @@ class WebSocketHub:
     async def broadcast(self, payload: dict[str, Any]) -> None:
         async with self._lock:
             clients = list(self._clients)
-        for ws in clients:
+        if not clients:
+            return
+        text = json.dumps(payload)
+
+        async def _send(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_text(text), timeout=1.0)
+                return None
             except Exception:
-                await self.disconnect(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send(ws) for ws in clients))
+        stale = [ws for ws in results if ws is not None]
+        if stale:
+            async with self._lock:
+                for ws in stale:
+                    self._clients.discard(ws)
 
 
 class ManualCartSyncRequest(BaseModel):
@@ -139,13 +152,19 @@ class PitAgentController:
         self.shuttle_watcher = ShuttleDriveWatcher(config, self.sync_engine)
         self._tasks: list[asyncio.Task[Any]] = []
         self._initialized = False
+        self._last_broadcast_payload: dict[str, Any] | None = None
 
     async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
         await self.updater.sync_with_cart(cart_url, http_client=client)
 
     async def broadcast_status(self) -> None:
         self.status.matches_total = len(self.store.list_bundles())
-        await self.ws_hub.broadcast(self.status.model_dump(mode="json"))
+        payload = self.status.model_dump(mode="json")
+        comparable = {k: v for k, v in payload.items() if k != "updated_at"}
+        if self._last_broadcast_payload == comparable:
+            return
+        self._last_broadcast_payload = comparable
+        await self.ws_hub.broadcast(payload)
 
     async def _handle_files_ingested(
         self, bundle_dir: Path, manifest: MatchManifest, new_entries: list[BundleFileEntry]

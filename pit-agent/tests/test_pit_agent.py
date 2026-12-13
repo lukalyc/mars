@@ -61,11 +61,11 @@ async def test_pit_agent_syncs_cart_and_shuttle_without_duplicates_and_prioritiz
 
             # Record simulated rclone upload sequence & test retry backoff
             uploaded_order: list[str] = []
-            fail_first = {"seen": False}
+            fail_first: dict[str, str | None] = {"dest": None}
 
             async def mock_rclone_executor(local_path: Path, remote_dest: str) -> None:
-                if not fail_first["seen"]:
-                    fail_first["seen"] = True
+                if fail_first["dest"] is None:
+                    fail_first["dest"] = remote_dest
                     raise RuntimeError("Simulated flaky pit Wi-Fi / uplink")
                 uploaded_order.append(remote_dest)
 
@@ -105,8 +105,13 @@ async def test_pit_agent_syncs_cart_and_shuttle_without_duplicates_and_prioritiz
 
             assert len(uploaded_order) >= 7
 
-            # Every robot_log (.wpilog) must precede field_video, and field_video must precede limelight_video
-            wpilog_indices = [i for i, p in enumerate(uploaded_order) if p.endswith(".wpilog")]
+            # Every initial-pass robot_log (.wpilog) must precede field_video, and field_video must precede limelight_video;
+            # the failed first .wpilog must also recover via retry backoff.
+            retried_dest = fail_first["dest"]
+            assert retried_dest is not None and retried_dest in uploaded_order
+            wpilog_indices = [
+                i for i, p in enumerate(uploaded_order) if p.endswith(".wpilog") and p != retried_dest
+            ]
             field_indices = [i for i, p in enumerate(uploaded_order) if "/video/" in p]
             ll_indices = [i for i, p in enumerate(uploaded_order) if "/limelight/" in p]
             assert wpilog_indices and field_indices and ll_indices

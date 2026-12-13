@@ -104,14 +104,13 @@ class PitSyncEngine:
         self._shuttle_sync_lock = asyncio.Lock()
 
     async def _notify(self) -> None:
-        self.status.matches_total = len(self.store.list_bundles())
         if self._on_status_change is not None:
             await self._on_status_change()
 
-    def _local_file_valid(self, local_path: Path, entry: BundleFileEntry) -> bool:
+    async def _local_file_valid(self, local_path: Path, entry: BundleFileEntry) -> bool:
         if not local_path.is_file() or local_path.stat().st_size != entry.size_bytes:
             return False
-        return compute_file_sha256(local_path) == entry.sha256
+        return (await asyncio.to_thread(compute_file_sha256, local_path)) == entry.sha256
 
     def cart_auth_headers(self) -> dict[str, str]:
         token = self.config.pairing_token.strip()
@@ -208,7 +207,7 @@ class PitSyncEngine:
                             rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
                         ) and dest.is_file():
                             continue
-                        if self._local_file_valid(dest, entry):
+                        if await self._local_file_valid(dest, entry):
                             await self.ledger.mark_sync_status(
                                 bundle_id=rmanifest.bundle_id,
                                 relative_path=entry.relative_path,
@@ -358,7 +357,7 @@ class PitSyncEngine:
                         smanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
                     ) and dest.is_file():
                         continue
-                    if self._local_file_valid(dest, entry):
+                    if await self._local_file_valid(dest, entry):
                         await self.ledger.mark_sync_status(
                             bundle_id=smanifest.bundle_id,
                             relative_path=entry.relative_path,

@@ -107,7 +107,7 @@ def init_sandbox(
             "enable_mdns": False,
             "poll_interval_seconds": 2.0,
             "rclone_enabled": False,
-            "ffmpeg_enabled": shutil.which("ffmpeg") is not None,
+            "ffmpeg_enabled": False,
             "scan_system_drives": False,
             "extra_shuttle_watch_dirs": [str(shuttle_dir)],
             "log_dir": str(logs_dir),
