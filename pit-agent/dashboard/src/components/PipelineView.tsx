@@ -265,7 +265,7 @@ export function PipelineView({
           </section>
         </div>
 
-        {/* Right Column: Transcode & Google Shared Drive */}
+        {/* Right Column: Google Shared Drive & Software Updates */}
         <div className="flex flex-col gap-5">
           {/* Google Shared Drive Sync Card */}
           <section
@@ -358,174 +358,174 @@ export function PipelineView({
               <span>Retry pending uploads</span>
             </PressableButton>
           </section>
-        </div>
-      </div>
 
-      {/* Software & OTA Updates Card (Pit + Connected Cart) */}
-      <section
-        aria-label="Software and OTA updates"
-        className="flex shrink-0 flex-col gap-4 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <ArrowUpCircle
-              className={`h-[22px] w-[22px] ${
-                updates?.pit_update_available || updates?.cart_update_available
-                  ? "text-hig-active"
-                  : "text-hig-ok"
-              }`}
-            />
-            <div>
-              <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
-                Software &amp; Cart updates
-              </h2>
-              <p className="text-[13px] text-hig-ink-secondary hig-tabular">
-                {updates?.latest_version
-                  ? `Latest GitHub Release: v${updates.latest_version}${
-                      updates.latest_asset_size_mb ? ` (${updates.latest_asset_size_mb} MB)` : ""
-                    }`
-                  : "Not checked yet"}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            {updates?.pit_update_available &&
-              updates?.cart_update_available &&
-              updates?.cart_connected && (
-                <PressableButton
-                  onClick={onApplyAllUpdates}
-                  disabled={updateBusy}
-                  className="flex h-11 items-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
-                >
-                  <Download className="h-4 w-4" />
-                  <span>Update Cart &amp; Pit</span>
-                </PressableButton>
-              )}
-            <PressableButton
-              onClick={onCheckUpdates}
-              disabled={checkingUpdates || updateBusy}
-              className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
-            >
-              <RefreshCw className={`h-4 w-4 ${checkingUpdates ? "animate-spin" : ""}`} />
-              <span>{checkingUpdates ? "Checking…" : "Check for updates"}</span>
-            </PressableButton>
-            {onRestartPitAgent && (
-              confirmRestart ? (
-                <div className="flex items-center gap-2">
-                  <PressableButton
-                    onClick={async () => {
-                      setRestarting(true);
-                      setConfirmRestart(false);
-                      try {
-                        await onRestartPitAgent();
-                      } finally {
-                        setRestarting(false);
-                      }
-                    }}
-                    disabled={restarting}
-                    data-testid="confirm-restart-pit"
-                    className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-err px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
-                  >
-                    <Power className="h-4 w-4" />
-                    <span>{restarting ? "Restarting…" : "Confirm restart"}</span>
-                  </PressableButton>
-                  <PressableButton
-                    onClick={() => setConfirmRestart(false)}
-                    disabled={restarting}
-                    className="flex h-11 items-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
-                  >
-                    Cancel
-                  </PressableButton>
+          {/* Software & OTA Updates Card (Pit + Connected Cart) */}
+          <section
+            aria-label="Software and OTA updates"
+            className="flex shrink-0 flex-col gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <ArrowUpCircle
+                  className={`h-[22px] w-[22px] ${
+                    updates?.pit_update_available || updates?.cart_update_available
+                      ? "text-hig-active"
+                      : "text-hig-ok"
+                  }`}
+                />
+                <div>
+                  <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
+                    Software &amp; Cart updates
+                  </h2>
+                  <p className="text-[13px] text-hig-ink-secondary hig-tabular">
+                    {updates?.latest_version
+                      ? `Latest GitHub Release: v${updates.latest_version}${
+                          updates.latest_asset_size_mb ? ` (${updates.latest_asset_size_mb} MB)` : ""
+                        }`
+                      : "Not checked yet"}
+                  </p>
                 </div>
-              ) : (
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {updates?.pit_update_available &&
+                  updates?.cart_update_available &&
+                  updates?.cart_connected && (
+                    <PressableButton
+                      onClick={onApplyAllUpdates}
+                      disabled={updateBusy}
+                      className="flex h-11 items-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>Update Cart &amp; Pit</span>
+                    </PressableButton>
+                  )}
                 <PressableButton
-                  onClick={() => setConfirmRestart(true)}
-                  disabled={restarting || updateBusy}
-                  data-testid="restart-pit-btn"
+                  onClick={onCheckUpdates}
+                  disabled={checkingUpdates || updateBusy}
                   className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
                 >
-                  <Power className="h-4 w-4 text-hig-ink-secondary" />
-                  <span>Restart Pit Agent</span>
+                  <RefreshCw className={`h-4 w-4 ${checkingUpdates ? "animate-spin" : ""}`} />
+                  <span>{checkingUpdates ? "Checking…" : "Check for updates"}</span>
                 </PressableButton>
-              )
-            )}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {/* Pit Station tile */}
-          <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <Laptop className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
-              <div className="min-w-0">
-                <div className="text-[15px] font-semibold text-hig-ink-primary">Pit Station</div>
-                <div className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
-                  Installed v{updates?.pit_version ?? status?.app_version ?? "0.0.0"}
-                  {updates?.pit_update_available && updates.latest_version
-                    ? ` → v${updates.latest_version}`
-                    : ""}
-                </div>
+                {onRestartPitAgent && (
+                  confirmRestart ? (
+                    <div className="flex items-center gap-2">
+                      <PressableButton
+                        onClick={async () => {
+                          setRestarting(true);
+                          setConfirmRestart(false);
+                          try {
+                            await onRestartPitAgent();
+                          } finally {
+                            setRestarting(false);
+                          }
+                        }}
+                        disabled={restarting}
+                        data-testid="confirm-restart-pit"
+                        className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-err px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
+                      >
+                        <Power className="h-4 w-4" />
+                        <span>{restarting ? "Restarting…" : "Confirm restart"}</span>
+                      </PressableButton>
+                      <PressableButton
+                        onClick={() => setConfirmRestart(false)}
+                        disabled={restarting}
+                        className="flex h-11 items-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                      >
+                        Cancel
+                      </PressableButton>
+                    </div>
+                  ) : (
+                    <PressableButton
+                      onClick={() => setConfirmRestart(true)}
+                      disabled={restarting || updateBusy}
+                      data-testid="restart-pit-btn"
+                      className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+                    >
+                      <Power className="h-4 w-4 text-hig-ink-secondary" />
+                      <span>Restart Pit Agent</span>
+                    </PressableButton>
+                  )
+                )}
               </div>
             </div>
-            {updates?.pit_update_available ? (
-              <PressableButton
-                onClick={onApplyPitUpdate}
-                disabled={updateBusy}
-                className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-active px-4 text-[13px] font-bold text-hig-ink-inverse"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>Update Pit</span>
-              </PressableButton>
-            ) : (
-              <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
-                <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
-                Up to date
-              </span>
-            )}
-          </div>
 
-          {/* Cart Hub tile */}
-          <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <Cpu className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
-              <div className="min-w-0">
-                <div className="text-[15px] font-semibold text-hig-ink-primary">Cart Hub</div>
-                <div className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
-                  {!updates?.cart_connected
-                    ? "Connect Cart Ethernet to check & update"
-                    : `Installed v${updates.cart_version ?? "0.0.0"}${
-                        updates.cart_update_available && updates.latest_version
-                          ? ` → v${updates.latest_version}`
-                          : ""
-                      }`}
+            <div className="grid grid-cols-1 gap-3 2xl:grid-cols-2">
+              {/* Pit Station tile */}
+              <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
+                <div className="flex min-w-0 items-center gap-3">
+                  <Laptop className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-semibold text-hig-ink-primary">Pit Station</div>
+                    <div className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                      Installed v{updates?.pit_version ?? status?.app_version ?? "0.0.0"}
+                      {updates?.pit_update_available && updates.latest_version
+                        ? ` → v${updates.latest_version}`
+                        : ""}
+                    </div>
+                  </div>
                 </div>
+                {updates?.pit_update_available ? (
+                  <PressableButton
+                    onClick={onApplyPitUpdate}
+                    disabled={updateBusy}
+                    className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-active px-4 text-[13px] font-bold text-hig-ink-inverse"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Update Pit</span>
+                  </PressableButton>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
+                    <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
+                    Up to date
+                  </span>
+                )}
+              </div>
+
+              {/* Cart Hub tile */}
+              <div className="flex items-center justify-between gap-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
+                <div className="flex min-w-0 items-center gap-3">
+                  <Cpu className="h-5 w-5 shrink-0 text-hig-ink-secondary" />
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-semibold text-hig-ink-primary">Cart Hub</div>
+                    <div className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                      {!updates?.cart_connected
+                        ? "Connect Cart Ethernet to check & update"
+                        : `Installed v${updates.cart_version ?? "0.0.0"}${
+                            updates.cart_update_available && updates.latest_version
+                              ? ` → v${updates.latest_version}`
+                              : ""
+                          }`}
+                    </div>
+                  </div>
+                </div>
+                {updates?.cart_connected && updates.cart_update_available ? (
+                  <PressableButton
+                    onClick={onApplyCartUpdate}
+                    disabled={updateBusy}
+                    className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Update Cart</span>
+                  </PressableButton>
+                ) : updates?.cart_connected ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
+                    <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
+                    Up to date
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-tertiary">
+                    Offline
+                  </span>
+                )}
               </div>
             </div>
-            {updates?.cart_connected && updates.cart_update_available ? (
-              <PressableButton
-                onClick={onApplyCartUpdate}
-                disabled={updateBusy}
-                className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>Update Cart</span>
-              </PressableButton>
-            ) : updates?.cart_connected ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
-                <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
-                Up to date
-              </span>
-            ) : (
-              <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-tertiary">
-                Offline
-              </span>
-            )}
-          </div>
-        </div>
 
-        {updates && <PitUpdateSteps updates={updates} />}
-      </section>
+            {updates && <PitUpdateSteps updates={updates} />}
+          </section>
+        </div>
+      </div>
     </div>
   );
 }
