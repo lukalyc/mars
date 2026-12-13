@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import re
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -56,6 +57,7 @@ class _QueuedUpload:
 
 
 UploadExecutor = Callable[[Path, str], Awaitable[None]]
+_RCLONE_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
 class CloudUploadWorker:
@@ -79,11 +81,14 @@ class CloudUploadWorker:
         self._on_status_change = on_status_change
         self._queue: asyncio.PriorityQueue[_QueuedUpload] = asyncio.PriorityQueue()
         self._enqueued_keys: set[tuple[str, str, str]] = set()
+        self._failed_keys: set[tuple[str, str]] = set()
         self._seq = itertools.count()
         self._stop_event = asyncio.Event()
         self.status.rclone_available = self.is_rclone_available()
 
     def is_rclone_available(self) -> bool:
+        if not self.config.rclone_enabled or not self.config.rclone_remote.strip():
+            return False
         return bool(self._upload_executor is not None or shutil.which(self.config.rclone_executable))
 
     def remote_dest_path(self, event_dir: str, match_dir: str, relative_path: str) -> str:
@@ -182,12 +187,35 @@ class CloudUploadWorker:
             remote_dest,
             "--transfers=2",
             "--retries=2",
+            "--stats=1s",
+            "--stats-one-line",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, err_b = await proc.communicate()
+        err_lines: list[str] = []
+        if proc.stderr is not None:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").strip()
+                if not line:
+                    continue
+                err_lines.append(line)
+                if len(err_lines) > 25:
+                    err_lines.pop(0)
+                match = _RCLONE_PCT_RE.search(line)
+                if match:
+                    pct = float(match.group(1))
+                    if self.status.upload_active_pct != pct:
+                        self.status.upload_active_pct = pct
+                        if self._on_status_change:
+                            await self._on_status_change()
+        if proc.stdout is not None:
+            await proc.stdout.read()
+        await proc.wait()
         if proc.returncode != 0:
-            raise RuntimeError(err_b.decode(errors="replace").strip() or f"rclone exit {proc.returncode}")
+            raise RuntimeError("\n".join(err_lines).strip() or f"rclone exit {proc.returncode}")
 
     async def process_next(self) -> bool:
         """Process a single highest-priority upload item. Returns False if queue is empty."""
@@ -197,7 +225,9 @@ class CloudUploadWorker:
             return False
 
         key = (task.bundle_id, task.relative_path, task.sha256)
+        fail_key = (task.bundle_id, task.relative_path)
         self.status.upload_active_file = f"{task.bundle_id}/{task.relative_path}"
+        self.status.upload_active_pct = None
         self.status.upload_pending_count = self._queue.qsize()
         if self._on_status_change:
             await self._on_status_change()
@@ -213,13 +243,17 @@ class CloudUploadWorker:
                 status="complete",
                 increment_attempts=True,
             )
+            self._failed_keys.discard(fail_key)
+            self.status.upload_failed_count = len(self._failed_keys)
+            self.status.upload_completed_count += 1
             self.status.upload_last_error = None
             await self._refresh_bundle_cloud_status(task.bundle_id)
         except Exception as exc:
             err_msg = str(exc)
             logger.warning("Upload failed (%s): %s", task.relative_path, err_msg)
             self.status.upload_last_error = err_msg
-            self.status.upload_failed_count += 1
+            self._failed_keys.add(fail_key)
+            self.status.upload_failed_count = len(self._failed_keys)
             await self.ledger.mark_sync_status(
                 bundle_id=task.bundle_id,
                 relative_path=task.relative_path,
@@ -241,6 +275,7 @@ class CloudUploadWorker:
             )
         finally:
             self.status.upload_active_file = None
+            self.status.upload_active_pct = None
             self.status.upload_pending_count = self._queue.qsize()
             self._queue.task_done()
             if self._on_status_change:
@@ -268,6 +303,8 @@ class CloudUploadWorker:
             )
         )
         self.status.upload_pending_count = self._queue.qsize()
+        if self._on_status_change:
+            await self._on_status_change()
 
     async def _refresh_bundle_cloud_status(self, bundle_id: str) -> None:
         found = self.store.get_bundle(bundle_id)

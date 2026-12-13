@@ -21,9 +21,11 @@ from frc_match_core import (
     BundleFileEntry,
     BundleStore,
     MatchManifest,
+    RestartExecutor,
     TransferLedger,
     cleanup_part_files,
     configure_logging,
+    launch_detached_service_restart,
     tail_log_file,
 )
 from frc_match_core.http_security import RequestGuardMiddleware
@@ -85,8 +87,10 @@ class PitAgentController:
         release_fetcher: ReleaseFetcher | None = None,
         package_downloader: PackageDownloader | None = None,
         deploy_executor: DeployExecutor | None = None,
+        restart_executor: RestartExecutor | None = None,
     ) -> None:
         self.config = config
+        self.restart_executor = restart_executor or launch_detached_service_restart
         self.store = BundleStore(config.archive_path)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.status = PitLiveStatus(
@@ -266,6 +270,14 @@ def create_app(
             return await ctrl.updater.apply_both_updates()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/system/restart", status_code=202)
+    async def restart_system() -> dict[str, str]:
+        try:
+            ctrl.restart_executor("Pit", ctrl.config.install_root)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "restarting", "role": "Pit"}
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:

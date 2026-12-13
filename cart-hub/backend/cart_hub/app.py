@@ -36,6 +36,7 @@ from frc_match_core import (
     BundleStore,
     LimelightConfig,
     NodeVersionResponse,
+    RestartExecutor,
     StreamingAtomicWriter,
     TransferLedger,
     UpdateOfferPayload,
@@ -43,6 +44,7 @@ from frc_match_core import (
     configure_logging,
     is_newer_version,
     launch_detached_deploy,
+    launch_detached_service_restart,
     normalize_version,
     parse_manual_match_label,
     parse_semver,
@@ -193,10 +195,12 @@ class CartHubController:
         media_adapters: list[MediaIngestAdapter] | None = None,
         deploy_executor: DeployExecutor | None = None,
         transcode_executor: TranscodeExecutor | None = None,
+        restart_executor: RestartExecutor | None = None,
     ) -> None:
         self.config = config
         self.config_path = config_path
         self.deploy_executor = deploy_executor
+        self.restart_executor = restart_executor or launch_detached_service_restart
         self.store = BundleStore(config.archive_dir)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.state = CartRuntimeState(config, self.store, self.ledger, config_path=config_path)
@@ -988,6 +992,14 @@ def create_app(
     @app.post("/api/shuttle/eject", dependencies=kiosk_only)
     async def eject_shuttle() -> dict[str, str]:
         return await ctrl.shuttle_worker.safe_eject()
+
+    @app.post("/api/system/restart", status_code=202, dependencies=kiosk_only)
+    async def restart_system() -> dict[str, str]:
+        try:
+            ctrl.restart_executor("Cart", ctrl.config.install_root)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "restarting", "role": "Cart"}
 
     @app.get("/api/config", dependencies=kiosk_only)
     async def get_config() -> dict[str, Any]:

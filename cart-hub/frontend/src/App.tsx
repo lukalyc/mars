@@ -101,6 +101,12 @@ export function App() {
   const [selectedBundleDetail, setSelectedBundleDetail] = useState<MatchManifest | null>(null);
   const [convertingPath, setConvertingPath] = useState<string | null>(null);
   const [convertError, setConvertError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
+
+  const showToast = (message: string, isError = false) => {
+    setToast({ message, isError });
+    window.setTimeout(() => setToast(null), 4000);
+  };
 
   const prevSafeRobotRef = useRef(false);
   const prevSafeMediaRef = useRef(false);
@@ -603,6 +609,23 @@ export function App() {
             onSaveIdentity={saveTeamEventConfig}
             onRequestUpdate={handleRequestUpdate}
             onDismissUpdate={handleDismissUpdate}
+            onRestartCartHub={async () => {
+              if (isDemo) {
+                showToast("Cart Hub is restarting…");
+                return;
+              }
+              try {
+                const resp = await fetch("/api/system/restart", { method: "POST" });
+                if (resp.ok) {
+                  showToast("Cart Hub is restarting…");
+                } else {
+                  const detail = await readErrorDetail(resp);
+                  showToast(detail ?? "Could not restart Cart Hub", true);
+                }
+              } catch {
+                showToast("Could not reach the cart backend.", true);
+              }
+            }}
             checking={checkingDiag}
           />
         )}
@@ -758,6 +781,19 @@ export function App() {
               </PressableButton>
             </div>
           </div>
+        </div>
+      )}
+      {toast && (
+        <div
+          role={toast.isError ? "alert" : "status"}
+          aria-live="polite"
+          className={`hig-popover-top-right fixed right-6 bottom-6 z-50 rounded-hig-control border px-4 py-3 text-[14px] font-semibold ${
+            toast.isError
+              ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
+              : "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+          }`}
+        >
+          {toast.message}
         </div>
       )}
     </div>

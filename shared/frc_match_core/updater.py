@@ -10,7 +10,9 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -188,6 +190,46 @@ class NodeVersionResponse(BaseModel):
     update_error: str | None = None
 
 
+def _spawn_detached_powershell(script_path: Path, cwd: Path) -> None:
+    """Launch a hidden, detached PowerShell runner that survives parent process exit."""
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path),
+    ]
+    detached_flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    )
+    breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    try:
+        subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=detached_flags | breakaway_flag,
+        )
+    except OSError:
+        # Fallback if current Windows Job Object does not allow JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=detached_flags,
+        )
+
+
 def launch_detached_deploy(
     *,
     role: Literal["Cart", "Pit"],
@@ -270,44 +312,60 @@ def launch_detached_deploy(
     if platform.system() != "Windows":
         raise RuntimeError("Detached Win11 OTA deploy is only supported on Windows.")
 
-    cmd = [
-        "powershell.exe",
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(runner_ps1),
-    ]
-    detached_flags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    )
-    breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-    try:
-        subprocess.Popen(
-            cmd,
-            cwd=str(staging_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=detached_flags | breakaway_flag,
-        )
-    except OSError:
-        # Fallback if current Windows Job Object does not allow JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        subprocess.Popen(
-            cmd,
-            cwd=str(staging_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=detached_flags,
-        )
+    _spawn_detached_powershell(runner_ps1, staging_dir)
     logger.info("Spawned detached OTA deploy runner for %s (log: %s)", role, log_file)
     return log_file
+
+
+RestartExecutor = Callable[[str, str], None]
+
+
+def launch_detached_service_restart(role: Literal["Cart", "Pit"], install_root: str) -> None:
+    """Spawn a detached hidden PowerShell runner to restart the Cart Hub or Pit Agent service."""
+    if role not in ("Cart", "Pit"):
+        raise ValueError(f"Unknown role: {role!r}")
+    if platform.system() != "Windows":
+        raise RuntimeError("Service restart is only supported on Windows.")
+
+    target_name = "Team118-CartHub" if role == "Cart" else "Team118-PitAgent"
+    probe_cmd = (
+        f"if (Get-Service -Name '{target_name}' -ErrorAction SilentlyContinue) {{ 'service' }} "
+        f"elseif (Get-ScheduledTask -TaskName '{target_name}' -ErrorAction SilentlyContinue) {{ 'task' }} "
+        f"else {{ 'none' }}"
+    )
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", probe_cmd],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+    kind = proc.stdout.strip().splitlines()[-1].strip() if proc.returncode == 0 and proc.stdout.strip() else "none"
+    if kind not in ("service", "task"):
+        raise RuntimeError(
+            f"Neither Windows service nor scheduled task '{target_name}' is installed."
+        )
+
+    runner_dir = Path(tempfile.gettempdir())
+    runner_ps1 = runner_dir / f"team118-restart-{role.lower()}.ps1"
+    runner_body = (
+        "$ErrorActionPreference = 'Continue'\n"
+        "Start-Sleep -Milliseconds 800\n"
+        f"$svc = Get-Service -Name '{target_name}' -ErrorAction SilentlyContinue\n"
+        "if ($svc) {\n"
+        f"    Restart-Service -Name '{target_name}' -Force\n"
+        "} else {\n"
+        f"    $task = Get-ScheduledTask -TaskName '{target_name}' -ErrorAction SilentlyContinue\n"
+        "    if ($task) {\n"
+        f"        Stop-ScheduledTask -TaskName '{target_name}' -ErrorAction SilentlyContinue\n"
+        "        Start-Sleep -Milliseconds 300\n"
+        f"        Start-ScheduledTask -TaskName '{target_name}'\n"
+        "    }\n"
+        "}\n"
+    )
+    runner_ps1.write_text(runner_body, encoding="utf-8")
+    _spawn_detached_powershell(runner_ps1, runner_dir)
+    logger.info("Spawned detached service restart for %s (%s, install_root=%s)", role, target_name, install_root)
 
 
 def read_local_github_token(

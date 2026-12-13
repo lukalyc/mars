@@ -24,6 +24,7 @@ interface PitTopNavBarProps {
   shuttleState: PitShuttleVisualState;
   driveState: PitDriveVisualState;
   drivePendingCount: number;
+  driveUploadPct?: number | null;
   updateState?: PitUpdateVisualState;
   updateCount?: number;
   updateDismissed?: boolean;
@@ -43,6 +44,7 @@ export function PitTopNavBar({
   shuttleState,
   driveState,
   drivePendingCount,
+  driveUploadPct = null,
   updateState = "up_to_date",
   updateCount = 0,
   updateDismissed = false,
@@ -186,6 +188,7 @@ export function PitTopNavBar({
         <PitDriveSyncButton
           state={driveState}
           pendingCount={drivePendingCount}
+          uploadPct={driveUploadPct}
           onClick={onDriveClick}
         />
         <PitUpdateButton

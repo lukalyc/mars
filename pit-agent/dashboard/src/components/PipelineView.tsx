@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
@@ -12,6 +13,7 @@ import {
   Laptop,
   Lock,
   Network,
+  Power,
   RefreshCw,
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
@@ -30,6 +32,7 @@ interface PipelineViewProps {
   onApplyPitUpdate: () => void;
   onApplyCartUpdate: () => void;
   onApplyAllUpdates: () => void;
+  onRestartPitAgent?: () => Promise<void> | void;
   onBackToMatches: () => void;
   syncingCart?: boolean;
   scanningShuttle?: boolean;
@@ -48,11 +51,14 @@ export function PipelineView({
   onApplyPitUpdate,
   onApplyCartUpdate,
   onApplyAllUpdates,
+  onRestartPitAgent,
   onBackToMatches,
   syncingCart = false,
   scanningShuttle = false,
   checkingUpdates = false,
 }: PipelineViewProps) {
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
   const shuttleSyncing = Boolean(status?.shuttle_syncing);
@@ -271,11 +277,13 @@ export function PipelineView({
                 <div className="flex items-center gap-2.5">
                   <CloudUpload
                     className={`h-[22px] w-[22px] ${
-                      driveFault
-                        ? "text-hig-err"
-                        : driveUploading
-                          ? "text-hig-active"
-                          : "text-hig-ok"
+                      !rcloneAvailable
+                        ? "text-hig-ink-tertiary"
+                        : driveFault
+                          ? "text-hig-err"
+                          : driveUploading
+                            ? "text-hig-active"
+                            : "text-hig-ok"
                     }`}
                   />
                   <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
@@ -285,7 +293,7 @@ export function PipelineView({
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[12px] font-bold ${
                     !rcloneAvailable
-                      ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                      ? "border-hig-sep-subtle bg-hig-control text-hig-ink-secondary"
                       : driveFault
                         ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
                         : driveUploading
@@ -293,14 +301,14 @@ export function PipelineView({
                           : "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                   }`}
                 >
-                  {driveFault && <CircleAlert className="h-3.5 w-3.5 text-hig-err" />}
+                  {driveFault && rcloneAvailable && <CircleAlert className="h-3.5 w-3.5 text-hig-err" />}
                   <span>
                     {!rcloneAvailable
-                      ? "NO RCLONE"
+                      ? "Disabled / Not configured"
                       : driveFault
                         ? "ATTENTION"
                         : driveUploading
-                          ? "SYNCING · rclone"
+                          ? `SYNCING · rclone${status?.upload_active_pct != null ? ` (${Math.round(status.upload_active_pct)}%)` : ""}`
                           : "SYNCED"}
                   </span>
                 </span>
@@ -309,9 +317,11 @@ export function PipelineView({
               <div className="flex flex-col gap-2.5 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono text-[15px] font-semibold text-hig-ink-primary">
-                    {status?.upload_active_file
-                      ? `Uploading ${status.upload_active_file}`
-                      : "All bundles uploaded"}
+                    {!rcloneAvailable
+                      ? "Google Shared Drive sync disabled"
+                      : status?.upload_active_file
+                        ? `Uploading ${status.upload_active_file}`
+                        : "All bundles uploaded"}
                   </span>
                   <span className="shrink-0 font-mono text-[13px] font-semibold text-hig-active-text hig-tabular">
                     {status?.upload_pending_count ?? 0} pending ·{" "}
@@ -400,6 +410,46 @@ export function PipelineView({
               <RefreshCw className={`h-4 w-4 ${checkingUpdates ? "animate-spin" : ""}`} />
               <span>{checkingUpdates ? "Checking…" : "Check for updates"}</span>
             </PressableButton>
+            {onRestartPitAgent && (
+              confirmRestart ? (
+                <div className="flex items-center gap-2">
+                  <PressableButton
+                    onClick={async () => {
+                      setRestarting(true);
+                      setConfirmRestart(false);
+                      try {
+                        await onRestartPitAgent();
+                      } finally {
+                        setRestarting(false);
+                      }
+                    }}
+                    disabled={restarting}
+                    data-testid="confirm-restart-pit"
+                    className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-err px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
+                  >
+                    <Power className="h-4 w-4" />
+                    <span>{restarting ? "Restarting…" : "Confirm restart"}</span>
+                  </PressableButton>
+                  <PressableButton
+                    onClick={() => setConfirmRestart(false)}
+                    disabled={restarting}
+                    className="flex h-11 items-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                  >
+                    Cancel
+                  </PressableButton>
+                </div>
+              ) : (
+                <PressableButton
+                  onClick={() => setConfirmRestart(true)}
+                  disabled={restarting || updateBusy}
+                  data-testid="restart-pit-btn"
+                  className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary shadow-hig-control hig-hover-surface"
+                >
+                  <Power className="h-4 w-4 text-hig-ink-secondary" />
+                  <span>Restart Pit Agent</span>
+                </PressableButton>
+              )
+            )}
           </div>
         </div>
 
