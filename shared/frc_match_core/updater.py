@@ -11,6 +11,7 @@ import platform
 import re
 import subprocess
 import tempfile
+import tomllib
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -118,11 +119,27 @@ def is_newer_version(candidate: str | None, current: str | None) -> bool:
     return cand_t > curr_t
 
 
+def _read_source_pyproject_version() -> str | None:
+    """Read the version from ``shared/pyproject.toml`` when running from a source checkout."""
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return None
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8-sig"))
+        ver = normalize_version(str(data.get("project", {}).get("version", "")))
+        if ver and ver != "0.0.0":
+            return ver
+    except Exception as exc:
+        logger.debug("Could not read %s: %s", pyproject_path, exc)
+    return None
+
+
 def get_installed_version(install_root: Path | str | None = None) -> str:
     """Determine the currently running release version.
 
     Prefers ``<install_root>/current/release-manifest.json`` written by
-    ``deploy/build-release.ps1``; falls back to installed package metadata.
+    ``deploy/build-release.ps1``; next checks ``shared/pyproject.toml`` when
+    running from a source checkout; falls back to installed package metadata.
     """
     if install_root:
         manifest_path = Path(install_root) / "current" / "release-manifest.json"
@@ -134,6 +151,10 @@ def get_installed_version(install_root: Path | str | None = None) -> str:
                     return ver
             except Exception as exc:
                 logger.debug("Could not read %s: %s", manifest_path, exc)
+
+    source_ver = _read_source_pyproject_version()
+    if source_ver:
+        return source_ver
 
     for pkg_name in ("frc-match-core", "pit-agent", "cart-hub"):
         try:
