@@ -7,7 +7,8 @@ param(
     [string]$SandboxDir = ".\data\sandbox",
     [string]$RealLogsDir = "..\match-logs",
     [double]$FlushSeconds = 6.0,
-    [switch]$Reset
+    [switch]$Reset,
+    [switch]$SkipFrontendBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +44,54 @@ function Resolve-PythonExe {
 }
 
 $PythonExe = Resolve-PythonExe
+
+function Ensure-FrontendDist {
+    param([string]$AppDir, [string]$Label)
+    $distIndex = Join-Path (Join-Path $AppDir "dist") "index.html"
+    $needsBuild = -not (Test-Path $distIndex)
+    if (-not $needsBuild) {
+        $distTime = (Get-Item $distIndex).LastWriteTimeUtc
+        $inputs = @()
+        foreach ($name in @("index.html", "package.json")) {
+            $p = Join-Path $AppDir $name
+            if (Test-Path $p) { $inputs += Get-Item $p }
+        }
+        $srcDir = Join-Path $AppDir "src"
+        if (Test-Path $srcDir) {
+            $inputs += Get-ChildItem -Path $srcDir -Recurse -File
+        }
+        foreach ($item in $inputs) {
+            if ($item.LastWriteTimeUtc -gt $distTime) {
+                $needsBuild = $true
+                break
+            }
+        }
+    }
+    if (-not $needsBuild) { return }
+
+    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+    if ($null -eq $npmCmd) {
+        Write-Warning "npm not found; skipping rebuild for $Label."
+        return
+    }
+    Write-Host "Rebuilding $Label frontend dist..." -ForegroundColor Cyan
+    Push-Location $AppDir
+    try {
+        if (-not (Test-Path "node_modules")) {
+            & npm ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed in $AppDir" }
+        }
+        & npm run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build failed in $AppDir" }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not $SkipFrontendBuild) {
+    Ensure-FrontendDist -AppDir (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend") -Label "Cart Hub"
+    Ensure-FrontendDist -AppDir (Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard") -Label "Pit Agent"
+}
 
 if ($Reset -and (Test-Path $SandboxDir)) {
     Write-Host "Resetting sandbox at $SandboxDir..."

@@ -182,3 +182,14 @@ def test_sky_renders_events_on_opaque_canvas_without_dom_spawning(sky_rel: str) 
     text = (REPO_ROOT / sky_rel).read_text(encoding="utf-8")
     assert 'alpha: false' in text
     assert 'createElement("span")' not in text
+
+
+def test_get_installed_version_prefers_source_pyproject_over_stale_metadata(tmp_path: Path) -> None:
+    """Source checkouts must report shared/pyproject.toml version even if editable metadata is stale."""
+    import tomllib
+
+    from frc_match_core.updater import get_installed_version
+
+    expected = tomllib.loads((REPO_ROOT / "shared" / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    with patch("frc_match_core.updater.importlib.metadata.version", return_value="1.1.0"):
+        assert get_installed_version(tmp_path / "nonexistent") == expected
