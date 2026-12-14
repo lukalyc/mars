@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { ArchiveView } from "./components/ArchiveView";
 import { BrowseLogsModal } from "./components/BrowseLogsModal";
@@ -11,6 +11,7 @@ import { PickMediaModal } from "./components/PickMediaModal";
 import { PressableButton } from "./components/PressableButton";
 import { SystemView } from "./components/SystemView";
 import {
+  PitFeedbackOverlay,
   UsbFeedbackOverlay,
   type DsVisualState,
   type PitVisualState,
@@ -18,7 +19,6 @@ import {
 } from "./components/TopBarControls";
 import { TopNavBar, type CartViewTab } from "./components/TopNavBar";
 import { DEMO_BUNDLES, DEMO_CONFIG, DEMO_DIAG, DEMO_STATUS } from "./demoData";
-import { SPRING_PRESETS, useReducedMotion, useSpringValue } from "./motion/spring";
 import type {
   CartConfig,
   CartLiveStatus,
@@ -64,12 +64,6 @@ function mapDsVisualState(status: CartLiveStatus | null): DsVisualState {
   return "none";
 }
 
-function tabIndex(tab: CartViewTab): number {
-  if (tab === "live") return 0;
-  if (tab === "archive") return 1;
-  return 2;
-}
-
 export function App() {
   const params = new URLSearchParams(window.location.search);
   const isDemo = params.get("demo") === "1";
@@ -99,6 +93,8 @@ export function App() {
   const [checkingDiag, setCheckingDiag] = useState(false);
 
   const [usbPopoverOpen, setUsbPopoverOpen] = useState(false);
+  const [pitPopoverOpen, setPitPopoverOpen] = useState(false);
+  const [recheckingPit, setRecheckingPit] = useState(false);
   const [showMatchKeypad, setShowMatchKeypad] = useState(false);
   const [reassignBundle, setReassignBundle] = useState<MatchManifest | null>(null);
   const [showBrowseLogs, setShowBrowseLogs] = useState(false);
@@ -116,25 +112,34 @@ export function App() {
     displayName: string;
     suggestedMatchLabel?: string | null;
   } | null>(null);
+  const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
+
+  const showToast = (message: string, isError = false) => {
+    setToast({ message, isError });
+    window.setTimeout(() => setToast(null), 4000);
+  };
 
   const prevSafeRobotRef = useRef(false);
   const prevSafeMediaRef = useRef(false);
   const prevDebriefReadyRef = useRef(false);
   const prevShuttleStateRef = useRef<string | null>(null);
 
-  const reducedMotion = useReducedMotion();
-  const activeTabProgress = useSpringValue(tabIndex(tab), SPRING_PRESETS.view);
+  const lastBundlesRawRef = useRef<string>("");
+  const lastStatusKeyRef = useRef<string>("");
 
-  const refreshBundles = async () => {
+  const refreshBundles = useCallback(async (manual = false) => {
     if (isDemo) return;
-    setRefreshingBundles(true);
+    if (manual) setRefreshingBundles(true);
     try {
       const [resp, schedResp] = await Promise.all([
         fetch("/api/bundles"),
         fetch("/api/schedule"),
       ]);
       if (resp.ok) {
-        const list: MatchManifest[] = await resp.json();
+        const text = await resp.text();
+        if (text === lastBundlesRawRef.current) return;
+        lastBundlesRawRef.current = text;
+        const list: MatchManifest[] = JSON.parse(text);
         setBundles(list);
         setSelectedBundleId((prev) =>
           prev && list.some((b) => b.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
@@ -146,24 +151,42 @@ export function App() {
     } catch {
       // ignore transient network errors
     } finally {
-      setRefreshingBundles(false);
+      if (manual) setRefreshingBundles(false);
     }
-  };
+  }, [isDemo]);
 
   const refreshConfigAndDiag = async () => {
     if (isDemo) return;
     setCheckingDiag(true);
     try {
-      const [cfgResp, diagResp] = await Promise.all([
+      const [cfgResp, diagResp, pitResp] = await Promise.all([
         fetch("/api/config"),
         fetch("/api/diagnostics"),
+        fetch("/api/pit/recheck", { method: "POST" }),
       ]);
       if (cfgResp.ok) setConfig(await cfgResp.json());
       if (diagResp.ok) setDiag(await diagResp.json());
+      if (pitResp.ok) setStatus(await pitResp.json());
     } catch {
       // ignore
     } finally {
       setCheckingDiag(false);
+    }
+  };
+
+  const handleRecheckPit = async () => {
+    if (isDemo) return;
+    setRecheckingPit(true);
+    try {
+      const resp = await fetch("/api/pit/recheck", { method: "POST" });
+      if (resp.ok) {
+        const next: CartLiveStatus = await resp.json();
+        setStatus(next);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setRecheckingPit(false);
     }
   };
 
@@ -197,7 +220,11 @@ export function App() {
       prevSafeRobotRef.current = next.robot_safe_to_power_off;
       prevSafeMediaRef.current = next.media_safe_to_unplug;
       prevDebriefReadyRef.current = Boolean(next.debrief_any_ready);
-      setStatus(next);
+      const comparableKey = JSON.stringify({ ...next, updated_at: "" });
+      if (comparableKey !== lastStatusKeyRef.current) {
+        lastStatusKeyRef.current = comparableKey;
+        setStatus(next);
+      }
     };
 
     const connectWs = () => {
@@ -227,13 +254,20 @@ export function App() {
     connectWs();
     refreshBundles();
     refreshConfigAndDiag();
-    const archiveTimer = window.setInterval(refreshBundles, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) void refreshBundles();
+    };
+    const archiveTimer = window.setInterval(() => {
+      if (!document.hidden) void refreshBundles();
+    }, 5000);
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       active = false;
       ws?.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.clearInterval(archiveTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isDemo]);
 
@@ -526,10 +560,6 @@ export function App() {
     if (next === "system") refreshConfigAndDiag();
   };
 
-  const slideOffsetPx = reducedMotion
-    ? 0
-    : (tabIndex(tab) - activeTabProgress) * 28;
-
   return (
     <div className="stars flex h-screen w-screen flex-col overflow-hidden text-hig-ink-primary">
       <TopNavBar
@@ -543,10 +573,16 @@ export function App() {
         usbRemainingFiles={usbRemainingFiles}
         usbProgressPct={usbProgressPct}
         usbPopoverOpen={usbPopoverOpen}
-        onUsbClick={() => setUsbPopoverOpen((v) => !v)}
+        onUsbClick={() => {
+          setPitPopoverOpen(false);
+          setUsbPopoverOpen((v) => !v);
+        }}
         pitState={pitVisualState}
         pitPendingCount={effectivePendingPit}
-        onPitClick={() => handleSelectTab("system")}
+        onPitClick={() => {
+          setUsbPopoverOpen(false);
+          setPitPopoverOpen((v) => !v);
+        }}
         dsState={dsVisualState}
         dsCount={status?.ds_logs_ingested || (status?.ds_connected ? 1 : 0)}
         onDsClick={() => handleSelectTab("system")}
@@ -595,6 +631,28 @@ export function App() {
         </>
       )}
 
+      {/* Contextual Pit PC Top-Right Popover */}
+      {pitPopoverOpen && (
+        <>
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-20"
+            onPointerDown={() => setPitPopoverOpen(false)}
+          />
+          <div className="fixed top-[88px] right-6 z-30">
+            <PitFeedbackOverlay
+              connected={Boolean(status?.pit_connected)}
+              statusText={status?.pit_status_text ?? "Plug into Pit Ethernet"}
+              pendingCount={effectivePendingPit}
+              lastSyncAt={status?.pit_last_sync_at}
+              rechecking={recheckingPit}
+              onRecheck={handleRecheckPit}
+              onDismiss={() => setPitPopoverOpen(false)}
+            />
+          </div>
+        </>
+      )}
+
       {/* Persistent copy failure banner (the log browser closes before the copy finishes) */}
       {copyError && (
         <div
@@ -630,16 +688,8 @@ export function App() {
         </div>
       )}
 
-      {/* Main Workspace with Interruptible Spring View Transition */}
-      <main
-        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
-        style={{
-          transform:
-            Math.abs(slideOffsetPx) < 0.2
-              ? undefined
-              : `translate3d(${slideOffsetPx.toFixed(1)}px, 0, 0)`,
-        }}
-      >
+      {/* Main Workspace */}
+      <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         {tab === "live" && (
           <LiveView
             status={status}
@@ -677,7 +727,7 @@ export function App() {
               setConvertingPath(null);
               setSelectedBundleDetail(b);
             }}
-            onRefresh={refreshBundles}
+            onRefresh={() => void refreshBundles(true)}
             onStartNewSession={handleStartNewSession}
             freeGb={status?.disk_cart_free_gb ?? 394}
             pendingPitCount={effectivePendingPit}
@@ -691,12 +741,31 @@ export function App() {
             config={config}
             diag={diag}
             onRunDiagnostics={refreshConfigAndDiag}
+            onRecheckPit={handleRecheckPit}
+            recheckingPit={recheckingPit}
             onBackToLive={() => handleSelectTab("live")}
             onToggleSetting={handleToggleSetting}
             onSaveIdentity={saveTeamEventConfig}
             onRequestUpdate={handleRequestUpdate}
             onDismissUpdate={handleDismissUpdate}
             onOpenEventPicker={() => setShowEventPicker(true)}
+            onRestartCartHub={async () => {
+              if (isDemo) {
+                showToast("Cart Hub is restarting…");
+                return;
+              }
+              try {
+                const resp = await fetch("/api/system/restart", { method: "POST" });
+                if (resp.ok) {
+                  showToast("Cart Hub is restarting…");
+                } else {
+                  const detail = await readErrorDetail(resp);
+                  showToast(detail ?? "Could not restart Cart Hub", true);
+                }
+              } catch {
+                showToast("Could not reach the cart backend.", true);
+              }
+            }}
             checking={checkingDiag}
           />
         )}
@@ -915,6 +984,19 @@ export function App() {
               </PressableButton>
             </div>
           </div>
+        </div>
+      )}
+      {toast && (
+        <div
+          role={toast.isError ? "alert" : "status"}
+          aria-live="polite"
+          className={`hig-popover-top-right fixed right-6 bottom-6 z-50 rounded-hig-control border px-4 py-3 text-[14px] font-semibold ${
+            toast.isError
+              ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
+              : "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+          }`}
+        >
+          {toast.message}
         </div>
       )}
     </div>

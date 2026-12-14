@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+WPILIB_PUBLIC_ROOT = Path(r"C:\Users\Public\wpilib")
+
 
 def find_advantagescope_executable(configured_path: str | None = None) -> Path | None:
     """Locate AdvantageScope Desktop executable on Windows 11 (or Linux/macOS)."""
@@ -19,10 +21,20 @@ def find_advantagescope_executable(configured_path: str | None = None) -> Path |
     if platform.system() == "Windows":
         local_app = os.environ.get("LOCALAPPDATA", "")
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         candidates = [
             Path(local_app) / "Programs" / "AdvantageScope" / "AdvantageScope.exe",
             Path(prog_files) / "AdvantageScope" / "AdvantageScope.exe",
+            Path(prog_files_x86) / "AdvantageScope" / "AdvantageScope.exe",
         ]
+        if WPILIB_PUBLIC_ROOT.is_dir():
+            year_dirs = sorted(
+                (p for p in WPILIB_PUBLIC_ROOT.iterdir() if p.is_dir()),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            for year_dir in year_dirs:
+                candidates.append(year_dir / "AdvantageScope" / "AdvantageScope.exe")
         for candidate in candidates:
             if candidate.is_file():
                 return candidate

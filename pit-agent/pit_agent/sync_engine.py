@@ -60,7 +60,9 @@ class PitLiveStatus(BaseModel):
 
     rclone_available: bool = False
     upload_active_file: str | None = None
+    upload_active_pct: float | None = None
     upload_pending_count: int = 0
+    upload_completed_count: int = 0
     upload_failed_count: int = 0
     upload_last_error: str | None = None
 
@@ -116,17 +118,17 @@ class PitSyncEngine:
         self._on_cart_connected = on_cart_connected
         self._get_schedule = get_schedule
         self._on_edit_op = on_edit_op
-        self._sync_lock = asyncio.Lock()
+        self._cart_sync_lock = asyncio.Lock()
+        self._shuttle_sync_lock = asyncio.Lock()
 
     async def _notify(self) -> None:
-        self.status.matches_total = sum(1 for m in self.store.list_bundles() if m.files)
         if self._on_status_change is not None:
             await self._on_status_change()
 
-    def _local_file_valid(self, local_path: Path, entry: BundleFileEntry) -> bool:
+    async def _local_file_valid(self, local_path: Path, entry: BundleFileEntry) -> bool:
         if not local_path.is_file() or local_path.stat().st_size != entry.size_bytes:
             return False
-        return compute_file_sha256(local_path) == entry.sha256
+        return (await asyncio.to_thread(compute_file_sha256, local_path)) == entry.sha256
 
     def cart_auth_headers(self) -> dict[str, str]:
         token = self.config.pairing_token.strip()
@@ -151,7 +153,9 @@ class PitSyncEngine:
         if not token:
             return
         expected_proof = compute_cart_identity_proof(token)
-        resp = await client.get(f"{base}/api/health", headers=self.cart_auth_headers())
+        resp = await client.get(
+            f"{base}/api/health", headers=self.cart_auth_headers(), timeout=2.5
+        )
         resp.raise_for_status()
         payload = resp.json()
         actual_proof = str(payload.get("pairing_proof") or "")
@@ -167,10 +171,12 @@ class PitSyncEngine:
         http_client: httpx.AsyncClient | None = None,
     ) -> int:
         """Query Cart Hub `/api/bundles` and pull any missing/changed files atomically."""
-        async with self._sync_lock:
+        async with self._cart_sync_lock:
             base = base_url.rstrip("/")
             own_client = http_client is None
-            client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0))
+            client = http_client or httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=2.5, read=15.0, write=10.0, pool=2.5)
+            )
             pulled_count = 0
             try:
                 await self.verify_cart_trust(base, client)
@@ -274,7 +280,7 @@ class PitSyncEngine:
                             rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
                         ) and dest.is_file():
                             continue
-                        if self._local_file_valid(dest, entry):
+                        if await self._local_file_valid(dest, entry):
                             await self.ledger.mark_sync_status(
                                 bundle_id=rmanifest.bundle_id,
                                 relative_path=entry.relative_path,
@@ -391,13 +397,15 @@ class PitSyncEngine:
         if marker is None:
             return 0
 
-        async with self._sync_lock:
+        async with self._shuttle_sync_lock:
+            mount_str = str(shuttle_root)
+            already_ready = (
+                self.status.shuttle_connected
+                and self.status.shuttle_safe_to_remove
+                and self.status.shuttle_mount == mount_str
+            )
             self.status.shuttle_connected = True
-            self.status.shuttle_mount = str(shuttle_root)
-            self.status.shuttle_syncing = True
-            self.status.shuttle_safe_to_remove = False
-            self.status.shuttle_detail = f"Scanning {shuttle_root}..."
-            await self._notify()
+            self.status.shuttle_mount = mount_str
 
             shuttle_store = BundleStore(shuttle_root)
             shuttle_manifests = shuttle_store.list_bundles()
@@ -430,7 +438,7 @@ class PitSyncEngine:
                     continue
                 try:
                     sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
-                    bdir, _ = self.store.ensure_bundle(
+                    bdir, existing_local = self.store.ensure_bundle(
                         event_code=smanifest.event_code,
                         season_year=smanifest.season_year,
                         match_type=smanifest.match_type,
@@ -461,7 +469,7 @@ class PitSyncEngine:
                         smanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
                     ) and dest.is_file():
                         continue
-                    if self._local_file_valid(dest, entry):
+                    if await self._local_file_valid(dest, entry):
                         await self.ledger.mark_sync_status(
                             bundle_id=smanifest.bundle_id,
                             relative_path=entry.relative_path,
@@ -473,6 +481,8 @@ class PitSyncEngine:
                         newly_added.append(entry)
                         continue
 
+                    self.status.shuttle_syncing = True
+                    self.status.shuttle_safe_to_remove = False
                     self.status.shuttle_detail = (
                         f"Copying {smanifest.display_name}: {entry.original_filename}"
                     )
@@ -490,14 +500,20 @@ class PitSyncEngine:
                     pulled_count += 1
                     newly_added.append(entry)
 
-                local_manifest = self.store.update_sync_state(
-                    smanifest.bundle_id, shuttle_ssd="complete", pit_pc="complete"
-                )
+                local_manifest = existing_local
+                if newly_added or existing_local.sync_state.shuttle_ssd != "complete":
+                    updated = self.store.update_sync_state(
+                        smanifest.bundle_id, shuttle_ssd="complete", pit_pc="complete"
+                    )
+                    if updated is not None:
+                        local_manifest = updated
                 if local_manifest and newly_added and self._on_files_ingested is not None:
                     await self._on_files_ingested(bdir, local_manifest, newly_added)
 
             self.status.shuttle_syncing = False
             self.status.shuttle_safe_to_remove = True
+            if already_ready and pulled_count == 0:
+                return pulled_count
             self.status.shuttle_detail = (
                 f"SAFE TO REMOVE SHUTTLE · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
             )

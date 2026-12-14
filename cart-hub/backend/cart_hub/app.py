@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import mimetypes
 import platform
@@ -41,6 +42,7 @@ from frc_match_core import (
     EventScheduleSnapshot,
     LimelightConfig,
     NodeVersionResponse,
+    RestartExecutor,
     StreamingAtomicWriter,
     TransferLedger,
     UpdateOfferPayload,
@@ -49,6 +51,7 @@ from frc_match_core import (
     extract_capture_timestamp,
     is_newer_version,
     launch_detached_deploy,
+    launch_detached_service_restart,
     normalize_version,
     parse_manual_match_label,
     parse_semver,
@@ -99,12 +102,17 @@ class WebSocketHub:
             clients = list(self._clients)
         if not clients:
             return
-        stale: list[WebSocket] = []
-        for ws in clients:
+        text = json.dumps(payload)
+
+        async def _send(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_text(text), timeout=1.0)
+                return None
             except Exception:
-                stale.append(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send(ws) for ws in clients))
+        stale = [ws for ws in results if ws is not None]
         if stale:
             async with self._lock:
                 for ws in stale:
@@ -229,10 +237,12 @@ class CartHubController:
         media_adapters: list[MediaIngestAdapter] | None = None,
         deploy_executor: DeployExecutor | None = None,
         transcode_executor: TranscodeExecutor | None = None,
+        restart_executor: RestartExecutor | None = None,
     ) -> None:
         self.config = config
         self.config_path = config_path
         self.deploy_executor = deploy_executor
+        self.restart_executor = restart_executor or launch_detached_service_restart
         self.store = BundleStore(config.archive_dir)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.state = CartRuntimeState(config, self.store, self.ledger, config_path=config_path)
@@ -280,11 +290,12 @@ class CartHubController:
             # for the whole session, so keep trying until it sticks.
             if not self.mdns.registered:
                 self._tasks.append(asyncio.create_task(self._mdns_watchdog(), name="mdns_watchdog"))
+        self._tasks.append(asyncio.create_task(self._status_expiry_loop(), name="status_expiry_loop"))
 
     async def _mdns_watchdog(self) -> None:
-        """Retry mDNS registration until it succeeds (checked every 60s)."""
+        """Retry mDNS registration until it succeeds (checked every 10s)."""
         while not self.mdns.registered:
-            await asyncio.sleep(60)
+            await asyncio.sleep(10)
             if self.mdns.registered:
                 return
             logger.info("Retrying mDNS registration (previous error: %s)", self.mdns.last_error or "none")
@@ -293,6 +304,30 @@ class CartHubController:
             except Exception:
                 pass
             await self.mdns.start()
+
+    async def _status_expiry_loop(self) -> None:
+        """Broadcast live status immediately when Pit, DS, or tablet TTLs expire."""
+        def _snapshot_online() -> tuple[bool, bool, dict[str, bool]]:
+            now_mono = time.monotonic()
+            pit_on = (now_mono - self.state.pit_last_seen_mono) < 20.0 if self.state.pit_last_seen_mono else False
+            ds_on = (now_mono - self.state.ds_last_seen_mono) < 20.0 if self.state.ds_last_seen_mono else False
+            debrief_on = {
+                dev_id: (
+                    (now_mono - self.state.debrief_last_seen_mono.get(dev_id, 0.0)) < 12.0
+                    if self.state.debrief_last_seen_mono.get(dev_id, 0.0)
+                    else False
+                )
+                for dev_id in self.state.debrief_devices
+            }
+            return pit_on, ds_on, debrief_on
+
+        prev = _snapshot_online()
+        while True:
+            await asyncio.sleep(2.5)
+            curr = _snapshot_online()
+            if curr != prev:
+                prev = curr
+                await self.state.notify(force=True)
 
     async def stop_background_workers(self) -> None:
         self.robot_worker.stop()
@@ -618,12 +653,25 @@ def create_app(
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             require_paired_pit(request)
+            now_mono = time.monotonic()
+            was_connected = (
+                (now_mono - ctrl.state.pit_last_seen_mono) < 20.0
+                if ctrl.state.pit_last_seen_mono
+                else False
+            )
             ctrl.state.mark_pit_seen(sync_completed=False)
-            await ctrl.state.notify(force=False)
+            await ctrl.state.notify(force=not was_connected)
         elif client_role == "ds":
             host = request.client.host if request.client else "10.1.18.5"
+            now_mono = time.monotonic()
+            was_ds = (
+                (now_mono - ctrl.state.ds_last_seen_mono) < 20.0
+                if ctrl.state.ds_last_seen_mono
+                else False
+            )
             ctrl.state.mark_ds_seen(host)
-            await ctrl.state.notify(force=False)
+            if not was_ds:
+                await ctrl.state.notify(force=True)
         payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles() if m.files]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
@@ -667,6 +715,26 @@ def create_app(
         mime = media_type or "application/octet-stream"
         range_hdr = request.headers.get("range")
 
+        def _iter_file(start_pos: int, total_length: int):
+            last_seen_tick = time.monotonic()
+            with open(target, "rb") as handle:
+                handle.seek(start_pos)
+                remaining = total_length
+                while remaining > 0:
+                    chunk = handle.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    now_tick = time.monotonic()
+                    if now_tick - last_seen_tick >= 5.0:
+                        if client_role == "pit":
+                            ctrl.state.mark_pit_seen(sync_completed=False)
+                        elif client_role == "ds":
+                            host = request.client.host if request.client else "10.1.18.5"
+                            ctrl.state.mark_ds_seen(host)
+                        last_seen_tick = now_tick
+                    yield chunk
+
         if range_hdr:
             try:
                 start, end = _parse_byte_range(range_hdr, file_size)
@@ -674,25 +742,26 @@ def create_app(
                 raise HTTPException(status_code=416, detail=str(exc)) from exc
             length = (end - start) + 1
 
-            def _iter_range():
-                with open(target, "rb") as handle:
-                    handle.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = handle.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                        yield chunk
-
             return StreamingResponse(
-                _iter_range(),
+                _iter_file(start, length),
                 status_code=206,
                 media_type=mime,
                 headers={
                     "Accept-Ranges": "bytes",
                     "Content-Range": f"bytes {start}-{end}/{file_size}",
                     "Content-Length": str(length),
+                    "Content-Disposition": f'attachment; filename="{target.name}"',
+                },
+            )
+
+        if client_role in ("pit", "ds"):
+            return StreamingResponse(
+                _iter_file(0, file_size),
+                status_code=200,
+                media_type=mime,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(file_size),
                     "Content-Disposition": f'attachment; filename="{target.name}"',
                 },
             )
@@ -1145,9 +1214,30 @@ def create_app(
         await ctrl.state.notify(force=True)
         return dev.model_dump(mode="json")
 
+    @app.post("/api/pit/recheck", dependencies=kiosk_only)
+    async def recheck_pit_connection() -> dict[str, Any]:
+        if ctrl.config.enable_mdns:
+            if ctrl.mdns.registered:
+                try:
+                    await ctrl.mdns.stop()
+                except Exception:
+                    pass
+            await ctrl.mdns.start()
+        live = await ctrl.state.build_live_status()
+        await ctrl.state.notify(force=True)
+        return live.model_dump(mode="json")
+
     @app.post("/api/shuttle/eject", dependencies=kiosk_only)
     async def eject_shuttle() -> dict[str, str]:
         return await ctrl.shuttle_worker.safe_eject()
+
+    @app.post("/api/system/restart", status_code=202, dependencies=kiosk_only)
+    async def restart_system() -> dict[str, str]:
+        try:
+            ctrl.restart_executor("Cart", ctrl.config.install_root)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "restarting", "role": "Cart"}
 
     @app.get("/api/config", dependencies=kiosk_only)
     async def get_config() -> dict[str, Any]:

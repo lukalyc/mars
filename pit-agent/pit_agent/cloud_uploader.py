@@ -6,7 +6,9 @@ import asyncio
 import itertools
 import logging
 import os
+import re
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +61,7 @@ class _QueuedUpload:
 
 UploadExecutor = Callable[[Path, str], Awaitable[None]]
 DeleteExecutor = Callable[[str, bool], Awaitable[None]]
+_RCLONE_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
 class CloudUploadWorker:
@@ -74,6 +77,7 @@ class CloudUploadWorker:
         upload_executor: UploadExecutor | None = None,
         delete_executor: DeleteExecutor | None = None,
         on_status_change: Callable[[], Awaitable[None]] | None = None,
+        reprobe_interval_seconds: float = 30.0,
     ) -> None:
         self.config = config
         self.store = store
@@ -82,8 +86,11 @@ class CloudUploadWorker:
         self._upload_executor = upload_executor
         self._delete_executor = delete_executor
         self._on_status_change = on_status_change
+        self._reprobe_interval_seconds = reprobe_interval_seconds
+        self._last_reprobe_mono = time.monotonic()
         self._queue: asyncio.PriorityQueue[_QueuedUpload] = asyncio.PriorityQueue()
         self._enqueued_keys: set[tuple[str, str, str]] = set()
+        self._failed_keys: set[tuple[str, str]] = set()
         self._seq = itertools.count()
         self._stop_event = asyncio.Event()
         self.status.rclone_available = self.is_rclone_available()
@@ -108,12 +115,34 @@ class CloudUploadWorker:
             return root
         return safe_join(root, rel)
 
+    def resolved_rclone_path(self) -> str | None:
+        return shutil.which(self.config.rclone_executable)
+
     def is_rclone_available(self) -> bool:
+        if not self.config.rclone_enabled or not self.config.rclone_remote.strip():
+            return False
         return bool(
             self._upload_executor is not None
             or self._local_remote_root() is not None
-            or shutil.which(self.config.rclone_executable)
+            or self.resolved_rclone_path()
         )
+
+    async def recheck_rclone(self, *, force_notify: bool = False) -> bool:
+        now_avail = self.is_rclone_available()
+        prev = self.status.rclone_available
+        self.status.rclone_available = now_avail
+        self._last_reprobe_mono = time.monotonic()
+        if not prev and now_avail:
+            queued = await self.enqueue_all_pending()
+            logger.info(
+                "rclone became available: rclone_path=%s queued=%d",
+                self.resolved_rclone_path(),
+                queued,
+            )
+        if now_avail != prev or force_notify:
+            if self._on_status_change:
+                await self._on_status_change()
+        return now_avail
 
     def remote_dest_path(self, event_dir: str, match_dir: str, relative_path: str) -> str:
         remote = self.config.rclone_remote.rstrip("/")
@@ -327,12 +356,35 @@ class CloudUploadWorker:
             remote_dest,
             "--transfers=2",
             "--retries=2",
+            "--stats=1s",
+            "--stats-one-line",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, err_b = await proc.communicate()
+        err_lines: list[str] = []
+        if proc.stderr is not None:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").strip()
+                if not line:
+                    continue
+                err_lines.append(line)
+                if len(err_lines) > 25:
+                    err_lines.pop(0)
+                match = _RCLONE_PCT_RE.search(line)
+                if match:
+                    pct = float(match.group(1))
+                    if self.status.upload_active_pct != pct:
+                        self.status.upload_active_pct = pct
+                        if self._on_status_change:
+                            await self._on_status_change()
+        if proc.stdout is not None:
+            await proc.stdout.read()
+        await proc.wait()
         if proc.returncode != 0:
-            raise RuntimeError(err_b.decode(errors="replace").strip() or f"rclone exit {proc.returncode}")
+            raise RuntimeError("\n".join(err_lines).strip() or f"rclone exit {proc.returncode}")
 
     async def process_next(self) -> bool:
         """Process a single highest-priority upload item. Returns False if queue is empty."""
@@ -342,7 +394,9 @@ class CloudUploadWorker:
             return False
 
         key = (task.bundle_id, task.relative_path, task.sha256)
+        fail_key = (task.bundle_id, task.relative_path)
         self.status.upload_active_file = f"{task.bundle_id}/{task.relative_path}"
+        self.status.upload_active_pct = None
         self.status.upload_pending_count = self._queue.qsize()
         if self._on_status_change:
             await self._on_status_change()
@@ -358,13 +412,17 @@ class CloudUploadWorker:
                 status="complete",
                 increment_attempts=True,
             )
+            self._failed_keys.discard(fail_key)
+            self.status.upload_failed_count = len(self._failed_keys)
+            self.status.upload_completed_count += 1
             self.status.upload_last_error = None
             await self._refresh_bundle_cloud_status(task.bundle_id)
         except Exception as exc:
             err_msg = str(exc)
             logger.warning("Upload failed (%s): %s", task.relative_path, err_msg)
             self.status.upload_last_error = err_msg
-            self.status.upload_failed_count += 1
+            self._failed_keys.add(fail_key)
+            self.status.upload_failed_count = len(self._failed_keys)
             await self.ledger.mark_sync_status(
                 bundle_id=task.bundle_id,
                 relative_path=task.relative_path,
@@ -386,6 +444,7 @@ class CloudUploadWorker:
             )
         finally:
             self.status.upload_active_file = None
+            self.status.upload_active_pct = None
             self.status.upload_pending_count = self._queue.qsize()
             self._queue.task_done()
             if self._on_status_change:
@@ -413,6 +472,8 @@ class CloudUploadWorker:
             )
         )
         self.status.upload_pending_count = self._queue.qsize()
+        if self._on_status_change:
+            await self._on_status_change()
 
     async def _refresh_bundle_cloud_status(self, bundle_id: str) -> None:
         found = self.store.get_bundle(bundle_id)
@@ -437,12 +498,31 @@ class CloudUploadWorker:
         return count
 
     async def run(self) -> None:
-        await self.enqueue_all_pending()
+        queued = await self.enqueue_all_pending()
+        self.status.rclone_available = self.is_rclone_available()
+        self._last_reprobe_mono = time.monotonic()
+        rclone_path = self.resolved_rclone_path()
+        log_fn = (
+            logger.warning
+            if self.config.rclone_enabled and not self.status.rclone_available
+            else logger.info
+        )
+        log_fn(
+            "CloudUploadWorker startup: rclone_enabled=%s rclone_available=%s rclone_path=%s remote=%s queued=%d",
+            self.config.rclone_enabled,
+            self.status.rclone_available,
+            rclone_path,
+            self.config.rclone_remote,
+            queued,
+        )
         while not self._stop_event.is_set():
-            did_work = await self.process_next()
+            if (time.monotonic() - self._last_reprobe_mono) >= self._reprobe_interval_seconds:
+                await self.recheck_rclone()
+            did_work = await self.process_next() if self.status.rclone_available else False
             if not did_work:
+                wait_timeout = min(1.0, max(0.01, self._reprobe_interval_seconds))
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=wait_timeout)
                 except asyncio.TimeoutError:
                     pass
 

@@ -12,6 +12,7 @@ import {
   HardDrive,
   Lock,
   Pencil,
+  Power,
   RefreshCw,
   Server,
   Tablet,
@@ -25,12 +26,15 @@ interface SystemViewProps {
   config: CartConfig | null;
   diag: DiagnosticsSnapshot | null;
   onRunDiagnostics: () => void;
+  onRecheckPit?: () => void;
+  recheckingPit?: boolean;
   onBackToLive: () => void;
   onToggleSetting: (field: keyof CartConfig, val: boolean) => void;
   onSaveIdentity: (teamNumber: number, defaultEventCode: string, roborioHost: string) => void;
   onRequestUpdate?: () => void;
   onDismissUpdate?: () => void;
   onOpenEventPicker?: () => void;
+  onRestartCartHub?: () => Promise<void> | void;
   checking?: boolean;
 }
 
@@ -187,14 +191,19 @@ export function SystemView({
   config,
   diag,
   onRunDiagnostics,
+  onRecheckPit,
+  recheckingPit = false,
   onBackToLive,
   onToggleSetting,
   onSaveIdentity,
   onRequestUpdate,
   onDismissUpdate,
   onOpenEventPicker,
+  onRestartCartHub,
   checking = false,
 }: SystemViewProps) {
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const cartIp = config?.cart_robot_ip ?? "10.1.18.250";
   const roborioHost = config?.roborio_host ?? "10.1.18.2";
   const roborioOk = Boolean(diag?.roborio_reachable);
@@ -426,26 +435,43 @@ export function SystemView({
                         </div>
                       </div>
 
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-[5px] text-[13px] font-semibold ${
-                          row.ok
-                            ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                            : isFault
-                              ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
-                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
-                        }`}
-                      >
-                        {row.ok ? (
-                          <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
-                        ) : (
-                          <CircleAlert
-                            className={`h-3.5 w-3.5 ${
-                              isFault ? "text-hig-err" : "text-hig-ink-tertiary"
-                            }`}
-                          />
+                      <div className="flex shrink-0 items-center gap-2">
+                        {row.name === "Pit PC" && onRecheckPit && (
+                          <PressableButton
+                            onClick={onRecheckPit}
+                            disabled={recheckingPit}
+                            data-testid="system-recheck-pit"
+                            className="flex h-8 items-center gap-1.5 rounded-hig-control border border-hig-sep-strong bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface disabled:opacity-60"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 text-hig-ink-secondary ${
+                                recheckingPit ? "animate-spin" : ""
+                              }`}
+                            />
+                            <span>Recheck</span>
+                          </PressableButton>
                         )}
-                        <span>{row.status}</span>
-                      </span>
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-[5px] text-[13px] font-semibold ${
+                            row.ok
+                              ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                              : isFault
+                                ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
+                                : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                          }`}
+                        >
+                          {row.ok ? (
+                            <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
+                          ) : (
+                            <CircleAlert
+                              className={`h-3.5 w-3.5 ${
+                                isFault ? "text-hig-err" : "text-hig-ink-tertiary"
+                              }`}
+                            />
+                          )}
+                          <span>{row.status}</span>
+                        </span>
+                      </div>
                     </div>
                   );
                 })}
@@ -662,6 +688,49 @@ export function SystemView({
                 </div>
               );
             })()}
+
+            {onRestartCartHub && (
+              <div className="pt-1">
+                {confirmRestart ? (
+                  <div className="flex items-center gap-2.5">
+                    <PressableButton
+                      onClick={async () => {
+                        setRestarting(true);
+                        setConfirmRestart(false);
+                        try {
+                          await onRestartCartHub();
+                        } finally {
+                          setRestarting(false);
+                        }
+                      }}
+                      disabled={restarting}
+                      data-testid="confirm-restart-cart"
+                      className="flex h-[52px] flex-1 items-center justify-center gap-2 rounded-hig-tile bg-hig-err px-4 text-[15px] font-bold text-hig-ink-primary shadow-hig-control"
+                    >
+                      <Power className="h-4 w-4" />
+                      <span>{restarting ? "Restarting…" : "Confirm restart"}</span>
+                    </PressableButton>
+                    <PressableButton
+                      onClick={() => setConfirmRestart(false)}
+                      disabled={restarting}
+                      className="flex h-[52px] shrink-0 items-center justify-center rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                    >
+                      Cancel
+                    </PressableButton>
+                  </div>
+                ) : (
+                  <PressableButton
+                    onClick={() => setConfirmRestart(true)}
+                    disabled={restarting}
+                    data-testid="restart-cart-btn"
+                    className="flex h-[52px] w-full items-center justify-center gap-2 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
+                  >
+                    <Power className="h-4 w-4 text-hig-ink-secondary" />
+                    <span>Restart Cart Hub</span>
+                  </PressableButton>
+                )}
+              </div>
+            )}
           </section>
         </div>
 

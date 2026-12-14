@@ -3,6 +3,7 @@ import {
   Check,
   Laptop,
   Minus,
+  RefreshCw,
   Server,
   Settings,
   Volume2,
@@ -10,7 +11,6 @@ import {
   X,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { SPRING_PRESETS, useSpringValue } from "../motion/spring";
 import { PressableButton } from "./PressableButton";
 import { UsbGlyph } from "./UsbGlyph";
 
@@ -33,10 +33,7 @@ export function UsbShuttleButton({
   onClick,
   ariaExpanded,
 }: UsbShuttleButtonProps) {
-  const animatedPct = useSpringValue(
-    Math.min(100, Math.max(4, progressPct)),
-    SPRING_PRESETS.meter
-  );
+  const clampedPct = Math.min(100, Math.max(4, progressPct));
 
   const styles: Record<
     UsbVisualState,
@@ -128,8 +125,8 @@ export function UsbShuttleButton({
           className="pointer-events-none absolute bottom-[5px] left-[10px] h-[3px] w-[52px] overflow-hidden rounded-full bg-hig-inset"
         >
           <span
-            className="block h-full rounded-full bg-hig-active"
-            style={{ width: `${animatedPct.toFixed(1)}%` }}
+            className="block h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+            style={{ transform: `scaleX(${(clampedPct / 100).toFixed(4)})` }}
           />
         </span>
       )}
@@ -363,10 +360,7 @@ export function UsbFeedbackOverlay({
   onRescan,
   onDismiss,
 }: UsbFeedbackOverlayProps) {
-  const animatedPct = useSpringValue(
-    Math.min(100, Math.max(0, progressPct)),
-    SPRING_PRESETS.meter
-  );
+  const clampedPct = Math.min(100, Math.max(0, progressPct));
 
   if (state === "ejected") {
     return (
@@ -426,8 +420,8 @@ export function UsbFeedbackOverlay({
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-hig-inset">
           <div
-            className="h-full rounded-full bg-hig-active"
-            style={{ width: `${animatedPct.toFixed(1)}%` }}
+            className="h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+            style={{ transform: `scaleX(${(clampedPct / 100).toFixed(4)})` }}
           />
         </div>
       </div>
@@ -487,6 +481,95 @@ export function UsbFeedbackOverlay({
           className="flex h-12 items-center justify-center rounded-hig-control bg-hig-ok px-[18px] text-[14px] font-bold text-hig-ok-ink"
         >
           Eject USB
+        </PressableButton>
+      </div>
+    </div>
+  );
+}
+
+interface PitFeedbackOverlayProps {
+  connected: boolean;
+  statusText: string;
+  pendingCount: number;
+  lastSyncAt?: string | null;
+  rechecking?: boolean;
+  onRecheck: () => void;
+  onDismiss: () => void;
+}
+
+/**
+ * Contextual Pit PC Ethernet popover anchored top-right beneath the Pit status button.
+ */
+export function PitFeedbackOverlay({
+  connected,
+  statusText,
+  pendingCount,
+  lastSyncAt,
+  rechecking = false,
+  onRecheck,
+  onDismiss,
+}: PitFeedbackOverlayProps) {
+  const visualState: PitVisualState = !connected
+    ? "offline"
+    : pendingCount > 0
+      ? "pending"
+      : "online";
+
+  const surfaceClass =
+    visualState === "online"
+      ? "border-hig-ok-border bg-hig-ok-surface"
+      : visualState === "pending"
+        ? "border-hig-warn-border bg-hig-warn-surface"
+        : "border-hig-err-border bg-hig-err-surface";
+
+  const subTextClass =
+    visualState === "online"
+      ? "text-hig-ok-text"
+      : visualState === "pending"
+        ? "text-hig-warn-text"
+        : "text-hig-err-text";
+
+  const formattedSync = lastSyncAt
+    ? new Date(lastSyncAt).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : "Never";
+
+  return (
+    <div
+      role="dialog"
+      aria-label="Pit PC connection status"
+      className={`hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border px-4 py-3 ${surfaceClass}`}
+    >
+      <div className="flex min-w-0 items-center gap-3.5">
+        <PitStatusButton
+          state={visualState}
+          pendingCount={pendingCount}
+          onClick={onDismiss}
+        />
+        <div className="min-w-0">
+          <div className="truncate text-[16px] font-bold leading-snug text-hig-ink-primary">
+            {statusText}
+          </div>
+          <div className={`text-[13px] hig-tabular ${subTextClass}`}>
+            {pendingCount} pending · Last sync: {formattedSync}
+          </div>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <PressableButton
+          onClick={onRecheck}
+          disabled={rechecking}
+          data-testid="toast-pit-recheck"
+          className="flex h-12 items-center gap-2 rounded-hig-control border border-hig-sep-strong bg-hig-surface-raised px-[16px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface disabled:opacity-60"
+        >
+          <RefreshCw
+            className={`h-4 w-4 text-hig-ink-secondary ${
+              rechecking ? "animate-spin" : ""
+            }`}
+          />
+          <span>Recheck Pit</span>
         </PressableButton>
       </div>
     </div>

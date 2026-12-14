@@ -218,7 +218,7 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                     f"expected >= {remote_file.size_bytes}"
                 )
 
-            sha256 = compute_file_sha256(part_path)
+            sha256 = await asyncio.to_thread(compute_file_sha256, part_path)
             part_path.replace(dest)
             return bytes_written, sha256
         except Exception:
@@ -300,7 +300,7 @@ class RobotLogWorker:
                 await self.state.notify(force=True)
             elif (
                 force_manual_paths is None
-                and rio.status == "complete"
+                and rio.status in ("complete", "attention")
                 and (time.monotonic() - self._last_sftp_scan_monotonic) < self._idle_rescan_interval
             ):
                 # Robot is still connected & already synced; avoid opening a fresh SSH/SFTP session every 1.5s

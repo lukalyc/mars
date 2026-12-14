@@ -36,6 +36,8 @@ class CartDiscoveryWatcher:
         self._on_cart_disconnected = on_cart_disconnected
         self._stop_event = asyncio.Event()
         self._discovered_urls: set[str] = set()
+        self._service_urls: dict[str, list[str]] = {}
+        self._url_failures: dict[str, int] = {}
         self._aiozc: AsyncZeroconf | None = None
         self._browser: AsyncServiceBrowser | None = None
 
@@ -57,6 +59,12 @@ class CartDiscoveryWatcher:
         state_change: ServiceStateChange,
     ) -> None:
         if state_change is ServiceStateChange.Removed:
+            removed_urls = self._service_urls.pop(name, [])
+            still_referenced = {u for urls in self._service_urls.values() for u in urls}
+            for u in removed_urls:
+                if u not in still_referenced:
+                    self._discovered_urls.discard(u)
+                    self._url_failures.pop(u, None)
             return
         if self._aiozc is None:
             return
@@ -79,39 +87,129 @@ class CartDiscoveryWatcher:
             if url not in candidate_urls:
                 candidate_urls.append(url)
                 self._discovered_urls.add(url)
+                self._url_failures.pop(url, None)
+
+        if candidate_urls:
+            self._service_urls[name] = list(candidate_urls)
 
         for url in candidate_urls:
             try:
                 await self.sync_engine.sync_from_cart_http(url)
+                self._url_failures.pop(url, None)
                 return
             except Exception as exc:
                 logger.debug("Cart sync after mDNS announcement failed (%s): %s", url, exc)
 
-    async def poll_once(self) -> int:
-        candidates = list(self._discovered_urls)
-        if self.config.cart_hub_url:
-            candidates.append(self.config.cart_hub_url.rstrip("/"))
+    def _record_failure(self, url: str) -> None:
+        if url not in self._discovered_urls:
+            return
+        count = self._url_failures.get(url, 0) + 1
+        if count >= 3:
+            self._discovered_urls.discard(url)
+            self._url_failures.pop(url, None)
+        else:
+            self._url_failures[url] = count
+
+    def _build_candidates(self) -> list[str]:
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw_url: str | None) -> None:
+            if not raw_url:
+                return
+            normalized = raw_url.rstrip("/")
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                candidates.append(normalized)
+
+        _add(self.sync_engine.status.cart_url)
+        _add(self.config.cart_hub_url)
+        for url in sorted(self._discovered_urls):
+            _add(url)
+
         # Last-resort conventional address. mDNS is multicast, and plenty of venue/lab
         # switches filter it; falling back to the cart's documented 10.TE.AM.250 keeps the
         # pair working on those networks without any manual configuration.
         team = self.config.team_number
         conventional = f"http://10.{team // 100}.{team % 100}.250:{CART_HUB_DEFAULT_PORT}"
-        if conventional not in candidates and self.sync_engine.is_cart_url_allowed(conventional):
-            candidates.append(conventional)
+        if self.sync_engine.is_cart_url_allowed(conventional):
+            _add(conventional)
+        return candidates
+
+    async def _probe_url(self, client: httpx.AsyncClient, url: str) -> bool:
+        try:
+            resp = await client.get(
+                f"{url}/api/health",
+                headers=self.sync_engine.cart_auth_headers(),
+            )
+            return resp.status_code == 200
+        except (httpx.HTTPError, OSError):
+            return False
+
+    async def poll_once(self) -> int:
+        candidates = self._build_candidates()
+        if not candidates:
+            return 0
+
+        reachable_urls: list[str] = []
+        async with httpx.AsyncClient(timeout=2.0) as probe_client:
+            # Fast path: probe primary candidate (known cart_url or configured cart_hub_url) first
+            primary = candidates[0]
+            if await self._probe_url(probe_client, primary):
+                reachable_urls.append(primary)
+            else:
+                self._record_failure(primary)
+                rest = candidates[1:]
+                if rest:
+                    tasks = {
+                        asyncio.create_task(self._probe_url(probe_client, url)): url
+                        for url in rest
+                    }
+                    pending = set(tasks.keys())
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
+                            url = tasks[task]
+                            ok = False
+                            try:
+                                ok = task.result() is True
+                            except Exception:
+                                ok = False
+                            if ok:
+                                reachable_urls.append(url)
+                            else:
+                                self._record_failure(url)
+                        if reachable_urls:
+                            for p in pending:
+                                p.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            break
+
         total_pulled = 0
         any_reachable = False
-        for url in candidates:
+        for url in reachable_urls:
             try:
                 pulled = await self.sync_engine.sync_from_cart_http(url)
+                self._url_failures.pop(url, None)
                 total_pulled += pulled
                 any_reachable = True
+                break
+            except PermissionError as exc:
+                logger.warning("Cart poll rejected untrusted host (%s): %s", url, exc)
             except (httpx.ConnectError, httpx.TimeoutException, OSError):
+                self._record_failure(url)
                 continue
             except Exception as exc:
                 logger.warning("Cart poll error (%s): %s", url, exc)
 
-        if not any_reachable and self.sync_engine.status.cart_connected:
+        if not any_reachable and (
+            self.sync_engine.status.cart_connected or self.sync_engine.status.cart_url is not None
+        ):
             self.sync_engine.status.cart_connected = False
+            self.sync_engine.status.cart_url = None
             self.sync_engine.status.cart_detail = "Waiting for Cart Ethernet"
             if self._on_cart_disconnected is not None:
                 await self._on_cart_disconnected()

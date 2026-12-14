@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MatchesView } from "./components/MatchesView";
 import { PipelineView } from "./components/PipelineView";
 import { PitEventPickerModal } from "./components/PitEventPickerModal";
@@ -14,7 +14,6 @@ import {
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
 import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
-import { SPRING_PRESETS, useReducedMotion, useSpringValue } from "./motion/spring";
 import type {
   BundleFileEntry,
   EventScheduleSnapshot,
@@ -106,6 +105,7 @@ export function App() {
     isDemo ? DEMO_PIT_UPDATES : null
   );
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [recheckingDrive, setRecheckingDrive] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
   const [schedule, setSchedule] = useState<EventScheduleSnapshot | null>(null);
@@ -117,16 +117,16 @@ export function App() {
     file: BundleFileEntry;
   } | null>(null);
 
-  const reducedMotion = useReducedMotion();
-  const tabIndex = tab === "matches" ? 0 : 1;
-  const springTabIndex = useSpringValue(tabIndex, SPRING_PRESETS.view);
+  const lastMatchesRawRef = useRef<string>("");
+  const lastUpdatesRawRef = useRef<string>("");
+  const lastStatusKeyRef = useRef<string>("");
 
   const showToast = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(null), 3500);
   };
 
-  const refreshMatches = async () => {
+  const refreshMatches = useCallback(async () => {
     if (isDemo) return;
     try {
       const [resp, schedResp, cfgResp] = await Promise.all([
@@ -135,7 +135,10 @@ export function App() {
         fetch("/api/config"),
       ]);
       if (resp.ok) {
-        const list: MatchManifest[] = await resp.json();
+        const text = await resp.text();
+        if (text === lastMatchesRawRef.current) return;
+        lastMatchesRawRef.current = text;
+        const list: MatchManifest[] = JSON.parse(text);
         setMatches(list);
         setSelectedBundleId((prev) =>
           prev && list.some((m) => m.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
@@ -146,17 +149,22 @@ export function App() {
     } catch {
       // ignore transient network errors
     }
-  };
+  }, [isDemo]);
 
-  const refreshUpdates = async () => {
+  const refreshUpdates = useCallback(async () => {
     if (isDemo) return;
     try {
       const resp = await fetch("/api/updates");
-      if (resp.ok) setUpdates(await resp.json());
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text === lastUpdatesRawRef.current) return;
+        lastUpdatesRawRef.current = text;
+        setUpdates(JSON.parse(text));
+      }
     } catch {
       // ignore transient network errors
     }
-  };
+  }, [isDemo]);
 
   useEffect(() => {
     if (isDemo) return;
@@ -170,7 +178,12 @@ export function App() {
       ws.onmessage = (ev) => {
         if (!active) return;
         try {
-          setStatus(JSON.parse(ev.data));
+          const next: PitLiveStatus = JSON.parse(ev.data);
+          const comparableKey = JSON.stringify({ ...next, updated_at: "" });
+          if (comparableKey !== lastStatusKeyRef.current) {
+            lastStatusKeyRef.current = comparableKey;
+            setStatus(next);
+          }
         } catch {
           // ignore malformed payload
         }
@@ -190,15 +203,25 @@ export function App() {
     connectWs();
     refreshMatches();
     refreshUpdates();
-    const timer = window.setInterval(() => {
-      refreshMatches();
-      refreshUpdates();
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refreshMatches();
+      }
+    };
+    const matchesTimer = window.setInterval(() => {
+      if (!document.hidden) void refreshMatches();
     }, 4000);
+    const updatesTimer = window.setInterval(() => {
+      if (!document.hidden) void refreshUpdates();
+    }, 15000);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
       ws?.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      window.clearInterval(timer);
+      window.clearInterval(matchesTimer);
+      window.clearInterval(updatesTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isDemo]);
 
@@ -238,6 +261,13 @@ export function App() {
         const res = await resp.json();
         showToast(`Cart sync complete (+${res.pulled} files)`);
         await refreshMatches();
+      } else {
+        const err = await resp.json().catch(() => null);
+        const detail =
+          err && typeof err.detail === "string" && err.detail.trim()
+            ? err.detail
+            : `Cart sync failed (${resp.status})`;
+        showToast(detail);
       }
     } catch {
       showToast("Could not reach Cart Hub");
@@ -275,6 +305,34 @@ export function App() {
       const res = await resp.json();
       showToast(`Queued ${res.queued} pending files for Google Shared Drive`);
       setActiveOverlay(null);
+    }
+  };
+
+  const recheckDrive = async () => {
+    setRecheckingDrive(true);
+    try {
+      if (isDemo) {
+        showToast("rclone still not found in PATH");
+        return;
+      }
+      const resp = await fetch("/api/diagnostics/recheck", { method: "POST" });
+      if (resp.ok) {
+        const res = await resp.json();
+        if (res.rclone_available) {
+          showToast(
+            res.upload_pending_count > 0
+              ? `Google Shared Drive online · ${res.upload_pending_count} pending`
+              : "Google Shared Drive online"
+          );
+          setActiveOverlay(null);
+        } else {
+          showToast("rclone still unavailable — check config or PATH");
+        }
+      }
+    } catch {
+      showToast("Failed to recheck rclone");
+    } finally {
+      setRecheckingDrive(false);
     }
   };
 
@@ -546,13 +604,28 @@ export function App() {
     await refreshMatches();
   };
 
+  const restartPitAgent = async () => {
+    if (isDemo) {
+      showToast("Restarting Pit Agent…");
+      return;
+    }
+    try {
+      const resp = await fetch("/api/system/restart", { method: "POST" });
+      if (resp.ok) {
+        showToast("Pit Agent is restarting…");
+      } else {
+        const err = await resp.json().catch(() => ({ detail: "Restart failed" }));
+        showToast(err.detail || "Could not restart Pit Agent");
+      }
+    } catch {
+      showToast("Could not reach Pit Agent");
+    }
+  };
   const cartState = mapCartState(status);
   const shuttleState = mapShuttleState(status);
   const driveState = mapDriveState(status);
   const updateUi = mapUpdateState(status, updates);
   const totalCount = Math.max(status?.matches_total ?? 0, matches.length);
-
-  const slideOffsetPx = reducedMotion ? 0 : (tabIndex - springTabIndex) * 28;
 
   return (
     <div className="stars flex h-screen w-screen flex-col overflow-hidden text-hig-ink-primary">
@@ -569,7 +642,8 @@ export function App() {
         cartState={cartState}
         shuttleState={shuttleState}
         driveState={driveState}
-        drivePendingCount={status?.upload_pending_count ?? 1}
+        drivePendingCount={status?.upload_pending_count ?? 0}
+        driveUploadPct={status?.upload_active_pct ?? null}
         updateState={updateUi.state}
         updateCount={updateUi.count}
         updateDismissed={updateUi.dismissed}
@@ -584,7 +658,13 @@ export function App() {
         }
         onDriveClick={() => {
           const target: PitOverlayKind =
-            driveState === "attention" ? "drive_fault" : "drive_uploading";
+            driveState === "attention"
+              ? "drive_fault"
+              : driveState === "uploading"
+                ? "drive_uploading"
+                : driveState === "disabled"
+                  ? "drive_disabled"
+                  : "drive_synced";
           setActiveOverlay((curr) => (curr === target ? null : target));
         }}
         onUpdateClick={() => {
@@ -607,10 +687,15 @@ export function App() {
               matchCount={totalCount}
               activeFile={status?.upload_active_file ?? ""}
               pendingCount={status?.upload_pending_count ?? 0}
+              completedCount={status?.upload_completed_count ?? 0}
               failedCount={status?.upload_failed_count ?? 0}
+              uploadPct={status?.upload_active_pct ?? null}
+              uploadLastError={status?.upload_last_error ?? null}
               updates={updates}
               checkingUpdates={checkingUpdates}
+              recheckingDrive={recheckingDrive}
               onCheckUpdates={checkUpdatesNow}
+              onRecheckDrive={recheckDrive}
               onApplyPitUpdate={applyPitUpdate}
               onApplyCartUpdate={applyCartUpdate}
               onApplyAllUpdates={applyAllUpdates}
@@ -634,15 +719,7 @@ export function App() {
       )}
 
       {/* Main Scroll-Safe Workspace */}
-      <main
-        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
-        style={{
-          transform:
-            Math.abs(slideOffsetPx) < 0.2
-              ? undefined
-              : `translate3d(${slideOffsetPx.toFixed(1)}px, 0, 0)`,
-        }}
-      >
+      <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         {tab === "matches" ? (
           <MatchesView
             matches={visibleMatches}
@@ -675,6 +752,7 @@ export function App() {
             onApplyPitUpdate={applyPitUpdate}
             onApplyCartUpdate={applyCartUpdate}
             onApplyAllUpdates={applyAllUpdates}
+            onRestartPitAgent={restartPitAgent}
             onBackToMatches={() => setTab("matches")}
             schedule={schedule}
             pitConfig={pitConfig}

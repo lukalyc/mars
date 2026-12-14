@@ -8,7 +8,7 @@ param(
     [string]$EventCode = "TXHOU",
     [string]$RobotNicName = "",
     [string]$PitNicName = "",
-    [string]$RobotIp = "10.1.18.250",
+    [string]$RobotIp = "",
     [int]$HttpPort = 8080,
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
@@ -38,6 +38,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $RobotIp) {
+    $RobotIp = "10.$([math]::Floor($TeamNumber / 100)).$($TeamNumber % 100).250"
+}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -77,7 +81,13 @@ $script:OptionalFailures = @()
 function Write-NetworkBackup {
     param([string]$AdapterName, [string]$StaticIp)
     $backupPath = Join-Path $DataRoot "network-backup.json"
-    if (Test-Path $backupPath) { return }
+    if (Test-Path $backupPath) {
+        try {
+            $existing = Get-Content -Path $backupPath -Raw | ConvertFrom-Json
+            if ($null -ne $existing -and [string]$existing.adapter -eq $AdapterName) { return }
+        }
+        catch {}
+    }
     $addresses = @(Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
         ForEach-Object { [ordered]@{ ip = $_.IPAddress; prefix_length = [int]$_.PrefixLength } })
@@ -306,22 +316,27 @@ if (-not $SkipFirewall -and $IsAdmin) {
         # stops matching, so the Pit can neither connect to :8080 nor discover the cart.
         # These rules therefore match every profile. When the adapter is known they are also
         # bound to it, so they do not widen exposure on any other interface.
+        $nicAliases = @($RobotNicName, $PitNicName | Where-Object { $_ } | Select-Object -Unique)
         foreach ($spec in @(
             @{ Name = "Team118-CartHub-HTTP"; Protocol = "TCP"; Port = $HttpPort },
             @{ Name = "Team118-CartHub-mDNS"; Protocol = "UDP"; Port = 5353 }
         )) {
+            $existing = @(Get-NetFirewallRule -DisplayName $spec.Name -ErrorAction SilentlyContinue)
+            if ($nicAliases.Count -eq 0 -and ($existing | Where-Object { [string]$_.Profile -match "Any" })) {
+                # Never downgrade an existing -Profile Any rule back to Private,Domain when NIC alias is omitted on reconfigure.
+                continue
+            }
             $ruleArgs = @{
                 DisplayName = $spec.Name
                 Direction   = "Inbound"
                 Protocol    = $spec.Protocol
                 LocalPort   = $spec.Port
                 Action      = "Allow"
-                Profile     = if ($RobotNicName) { @("Any") } else { @("Private", "Domain") }
+                Profile     = if ($nicAliases.Count -gt 0) { @("Any") } else { @("Private", "Domain") }
             }
-            if ($RobotNicName) { $ruleArgs["InterfaceAlias"] = $RobotNicName }
+            if ($nicAliases.Count -gt 0) { $ruleArgs["InterfaceAlias"] = [string[]]$nicAliases }
             # Recreate so an existing Private,Domain-only rule is upgraded rather than kept.
-            Get-NetFirewallRule -DisplayName $spec.Name -ErrorAction SilentlyContinue |
-                Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue
             New-NetFirewallRule @ruleArgs | Out-Null
         }
     }
@@ -376,73 +391,16 @@ if (-not $SkipSsh -and $IsAdmin) {
 # 6. Kiosk Browser Launcher
 $KioskLauncher = Join-Path $InstallRoot "launch-kiosk.ps1"
 $CartUrl = "http://127.0.0.1:$HttpPort"
-$KioskScriptBody = @"
-`$ErrorActionPreference = "SilentlyContinue"
-`$edge = "`${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-if (-not (Test-Path `$edge)) { `$edge = "`${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe" }
-`$chrome = "`${env:ProgramFiles}\Google\Chrome\Application\chrome.exe"
-`$browser = if (Test-Path `$edge) { `$edge } elseif (Test-Path `$chrome) { `$chrome } else { `$null }
-if (`$null -eq `$browser) {
-    # No browser: leave the cart usable instead of a black screen with no shell.
-    Start-Process "explorer.exe"
-    exit 1
+$EnableKioskScript = Join-Path (Join-Path $CurrentDir "deploy") "enable-cart-kiosk.ps1"
+if (-not (Test-Path $EnableKioskScript)) {
+    $EnableKioskScript = Join-Path $PSScriptRoot "enable-cart-kiosk.ps1"
 }
-
-# Launch kiosk Edge in its own profile. Without `$kioskProfile a running Edge instance would
-# just receive another normal tab and the launched process would exit at once - which made the
-# relaunch loop below add a new tab every couple of seconds.
-`$kioskProfile = Join-Path `$env:LOCALAPPDATA "Team118Kiosk"
-`$kioskArgs = @(
-    "--kiosk", "http://127.0.0.1:8080",
-    "--user-data-dir=`$kioskProfile",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--noerrdialogs",
-    "--disable-infobars",
-    "--disable-pinch",
-    "--overscroll-history-navigation=0"
-)
-
-function Test-KioskBrowserRunning {
-    `$procs = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue)
-    if (`$procs.Count -eq 0) { return `$false }
-    return (@(`$procs | Where-Object { `$_.CommandLine -and `$_.CommandLine -match '--kiosk' }).Count -gt 0)
-}
-
-`$failures = 0
-while (`$true) {
-    # Wait for the Cart Hub service before drawing a page nobody can refresh.
-    for (`$i = 0; `$i -lt 30; `$i++) {
-        try {
-            `$r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/api/health" -UseBasicParsing -TimeoutSec 2
-            if (`$r.StatusCode -eq 200) { break }
-        } catch {}
-        Start-Sleep -Seconds 1
-    }
-    # Launch only when no kiosk browser exists: relaunching into a live instance is what caused
-    # the tab-per-second flood. Detect by command line, not by process name, so a normal Edge
-    # window never counts as the kiosk.
-    if (-not (Test-KioskBrowserRunning)) {
-        Start-Process -FilePath `$browser -ArgumentList `$kioskArgs
-        Start-Sleep -Seconds 10
-        if (Test-KioskBrowserRunning) {
-            `$failures = 0
-        } else {
-            `$failures++
-            # Edge is dying on start (bad install, blocked by policy, corrupt profile): stop the
-            # loop and leave a usable desktop instead of flashing windows forever.
-            if (`$failures -ge 5) {
-                Start-Process "explorer.exe"
-                exit 1
-            }
-        }
-    }
-    Start-Sleep -Seconds 5
-}
-"@
 
 Invoke-Step "Write $KioskLauncher" {
-    [System.IO.File]::WriteAllText($KioskLauncher, $KioskScriptBody, (New-Object System.Text.UTF8Encoding($false)))
+    & $EnableKioskScript -WriteLauncherOnly -InstallRoot $InstallRoot -Port $HttpPort
+    if (-not (Test-Path $KioskLauncher)) {
+        throw "enable-cart-kiosk.ps1 -WriteLauncherOnly did not create $KioskLauncher"
+    }
 }
 
 # A cart that boots into a kiosk shell (deploy/enable-cart-kiosk.ps1) already runs the launcher
@@ -524,10 +482,30 @@ if (-not $SkipServiceRegistration) {
         else {
             $pyW = Join-Path (Join-Path $CurrentDir "venv") "Scripts\pythonw.exe"
             $pyExe = if (Test-Path $pyW) { $pyW } else { Join-Path (Join-Path $CurrentDir "venv") "Scripts\python.exe" }
-            $action = New-ScheduledTaskAction -Execute $pyExe -Argument "-m cart_hub.app --config `"$ConfigPath`"" -WorkingDirectory $CurrentDir
+            $taskPathPrefix = if ($AdbDir -and ($AdbDir -ne $CurrentBin)) { "$AdbDir;$CurrentBin" } else { $CurrentBin }
+            $wrapperPath = Join-Path $InstallRoot "run-carthub.ps1"
+            $wrapperBody = @"
+`$env:PYTHONUNBUFFERED = "1"
+`$env:PATH = "$taskPathPrefix;" + `$env:PATH
+& "$pyExe" -m cart_hub.app --config "$ConfigPath"
+exit `$LASTEXITCODE
+"@
+            [System.IO.File]::WriteAllText($wrapperPath, $wrapperBody, (New-Object System.Text.UTF8Encoding($false)))
+            $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapperPath`"" -WorkingDirectory $CurrentDir
             $trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
-            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
-            Register-ScheduledTask -TaskName "Team118-CartHub" -Action $action -Trigger $trigger -Settings $settings -Description "Team 118 Robot Cart Hub Daemon" -Force | Out-Null
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
+            $taskParams = @{
+                TaskName    = "Team118-CartHub"
+                Action      = $action
+                Trigger     = $trigger
+                Settings    = $settings
+                Description = "Team 118 Robot Cart Hub Daemon"
+                Force       = $true
+            }
+            if ($IsAdmin) {
+                $taskParams["Principal"] = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            }
+            Register-ScheduledTask @taskParams | Out-Null
         }
     }
 }
@@ -548,6 +526,10 @@ if ($CreateStartMenuShortcuts) {
         $MenuDir = Join-Path $StartPrograms "Team 118 MARS"
         New-AppUrlShortcut -Directory $MenuDir -Name "Cart Hub UI" -Url $CartUrl -Description "Open Team 118 MARS Cart Hub UI"
         New-PowerShellShortcut -Directory $MenuDir -Name "Launch Cart Kiosk (Fullscreen)" -ScriptPath $KioskLauncher -Description "Launch fullscreen Cart Hub touchscreen kiosk"
+        $kioskBootScript = Join-Path $DeployDir "enable-cart-kiosk.ps1"
+        if (Test-Path $kioskBootScript) {
+            New-PowerShellShortcut -Directory $MenuDir -Name "Configure Cart Kiosk" -ScriptPath $kioskBootScript -Arguments "-InstallRoot `"$InstallRoot`" -Port $HttpPort" -Description "Configure full touchscreen kiosk boot (auto sign-in & hide taskbar)"
+        }
 
         $updateScript = Join-Path $DeployDir "update.ps1"
         if (Test-Path $updateScript) {

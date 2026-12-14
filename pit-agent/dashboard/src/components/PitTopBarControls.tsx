@@ -30,7 +30,7 @@ interface PitCartLinkButtonProps {
 
 export function PitCartLinkButton({
   state,
-  count = 2,
+  count = 0,
   onClick,
 }: PitCartLinkButtonProps) {
   const styles: Record<
@@ -50,8 +50,8 @@ export function PitCartLinkButton({
       icon: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
-      badge: String(Math.max(1, count)),
-      label: `Cart Ethernet syncing ${count} bundles`,
+      badge: count > 0 ? String(count) : "…",
+      label: count > 0 ? `Cart Ethernet syncing ${count} bundles` : "Cart Ethernet syncing",
     },
     waiting: {
       frame: "border border-hig-warn-border bg-hig-warn-surface",
@@ -81,7 +81,6 @@ export function PitCartLinkButton({
   return (
     <PressableButton
       onClick={onClick}
-      disabled={state === "disabled"}
       aria-label={s.label}
       data-tip={tip}
       data-testid={`pit-cart-${state}`}
@@ -97,7 +96,7 @@ export function PitCartLinkButton({
           aria-hidden="true"
           className="pointer-events-none absolute bottom-[5px] left-[8px] h-[3px] w-[44px] overflow-hidden rounded-full bg-hig-inset"
         >
-          <span className="block h-full w-[64%] rounded-full bg-hig-active" />
+          <span className="block h-full w-full animate-pulse rounded-full bg-hig-active" />
         </span>
       )}
       <span
@@ -118,7 +117,7 @@ interface PitShuttleButtonProps {
 
 export function PitShuttleButton({
   state,
-  remainingCount = 3,
+  remainingCount = 0,
   onClick,
 }: PitShuttleButtonProps) {
   const styles: Record<
@@ -138,8 +137,8 @@ export function PitShuttleButton({
       glyph: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
-      badge: String(Math.max(1, remainingCount)),
-      label: `Copying ${remainingCount} bundles from USB shuttle`,
+      badge: remainingCount > 0 ? String(remainingCount) : "…",
+      label: remainingCount > 0 ? `Copying ${remainingCount} bundles from USB shuttle` : "Copying from USB shuttle",
     },
     missing: {
       frame: "border border-hig-err-border bg-hig-err-surface",
@@ -169,7 +168,6 @@ export function PitShuttleButton({
   return (
     <PressableButton
       onClick={onClick}
-      disabled={state === "disabled"}
       aria-label={s.label}
       data-tip={tip}
       data-testid={`pit-shuttle-${state}`}
@@ -187,7 +185,7 @@ export function PitShuttleButton({
           aria-hidden="true"
           className="pointer-events-none absolute bottom-[5px] left-[10px] h-[3px] w-[52px] overflow-hidden rounded-full bg-hig-inset"
         >
-          <span className="block h-full w-[66%] rounded-full bg-hig-active" />
+          <span className="block h-full w-full animate-pulse rounded-full bg-hig-active" />
         </span>
       )}
       <span
@@ -203,12 +201,14 @@ export function PitShuttleButton({
 interface PitDriveSyncButtonProps {
   state: PitDriveVisualState;
   pendingCount?: number;
+  uploadPct?: number | null;
   onClick?: () => void;
 }
 
 export function PitDriveSyncButton({
   state,
-  pendingCount = 1,
+  pendingCount = 0,
+  uploadPct = null,
   onClick,
 }: PitDriveSyncButtonProps) {
   const styles: Record<
@@ -228,7 +228,7 @@ export function PitDriveSyncButton({
       icon: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
-      badge: String(Math.max(1, pendingCount)),
+      badge: pendingCount > 0 ? String(pendingCount) : "…",
       label: `Uploading to Google Shared Drive (${pendingCount} pending)`,
     },
     attention: {
@@ -259,7 +259,6 @@ export function PitDriveSyncButton({
   return (
     <PressableButton
       onClick={onClick}
-      disabled={state === "disabled"}
       aria-label={s.label}
       data-tip={tip}
       data-testid={`pit-drive-${state}`}
@@ -275,7 +274,14 @@ export function PitDriveSyncButton({
           aria-hidden="true"
           className="pointer-events-none absolute bottom-[5px] left-[8px] h-[3px] w-[44px] overflow-hidden rounded-full bg-hig-inset"
         >
-          <span className="block h-full w-[70%] rounded-full bg-hig-active" />
+          {uploadPct != null ? (
+            <span
+              className="block h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+              style={{ transform: `scaleX(${(Math.max(4, Math.min(100, uploadPct)) / 100).toFixed(4)})` }}
+            />
+          ) : (
+            <span className="block h-full w-full animate-pulse rounded-full bg-hig-active" />
+          )}
         </span>
       )}
       <span
@@ -365,17 +371,28 @@ export function PitUpdateButton({
   );
 }
 
-export type PitOverlayKind = "shuttle_safe" | "drive_uploading" | "drive_fault" | "updates";
+export type PitOverlayKind =
+  | "shuttle_safe"
+  | "drive_synced"
+  | "drive_uploading"
+  | "drive_fault"
+  | "drive_disabled"
+  | "updates";
 
 interface PitFeedbackOverlayProps {
   kind: PitOverlayKind;
   matchCount?: number;
   activeFile?: string;
   pendingCount?: number;
+  completedCount?: number;
   failedCount?: number;
+  uploadPct?: number | null;
+  uploadLastError?: string | null;
   updates?: PitUpdateSnapshot | null;
   checkingUpdates?: boolean;
+  recheckingDrive?: boolean;
   onCheckUpdates?: () => void;
+  onRecheckDrive?: () => void;
   onApplyPitUpdate?: () => void;
   onApplyCartUpdate?: () => void;
   onApplyAllUpdates?: () => void;
@@ -389,10 +406,15 @@ export function PitFeedbackOverlay({
   matchCount = 0,
   activeFile = "",
   pendingCount = 0,
+  completedCount = 0,
   failedCount = 0,
+  uploadPct = null,
+  uploadLastError = null,
   updates,
   checkingUpdates = false,
+  recheckingDrive = false,
   onCheckUpdates,
+  onRecheckDrive,
   onApplyPitUpdate,
   onApplyCartUpdate,
   onApplyAllUpdates,
@@ -565,6 +587,76 @@ export function PitFeedbackOverlay({
     );
   }
 
+  if (kind === "drive_synced") {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-ok-border bg-hig-ok-surface px-4 py-3.5"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <PitDriveSyncButton state="synced" />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              Google Shared Drive synced
+            </div>
+            <div className="text-[13px] text-hig-ok-text hig-tabular">
+              {completedCount > 0
+                ? `${completedCount} files uploaded · All queued bundles up to date`
+                : "All queued bundles up to date"}
+            </div>
+          </div>
+        </div>
+        <PressableButton
+          onClick={onDismiss}
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control bg-hig-ok px-[18px] text-[14px] font-bold text-hig-ok-ink"
+        >
+          Dismiss
+        </PressableButton>
+      </div>
+    );
+  }
+
+  if (kind === "drive_disabled") {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface px-4 py-3.5"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <PitDriveSyncButton state="disabled" />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              Google Shared Drive offline
+            </div>
+            <div className="text-[13px] text-hig-ink-secondary">
+              rclone is disabled or not configured on this Pit Station
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {onRecheckDrive && (
+            <PressableButton
+              onClick={onRecheckDrive}
+              disabled={recheckingDrive}
+              className="flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-hig-control bg-hig-active px-[18px] text-[14px] font-bold text-hig-ink-inverse"
+            >
+              <RefreshCw className={`h-4 w-4 ${recheckingDrive ? "animate-spin" : ""}`} />
+              <span>Recheck rclone</span>
+            </PressableButton>
+          )}
+          <PressableButton
+            onClick={onDismiss}
+            className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            Dismiss
+          </PressableButton>
+        </div>
+      </div>
+    );
+  }
+
   if (kind === "drive_uploading") {
     return (
       <div
@@ -574,7 +666,7 @@ export function PitFeedbackOverlay({
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3.5">
-            <PitDriveSyncButton state="uploading" pendingCount={pendingCount} />
+            <PitDriveSyncButton state="uploading" pendingCount={pendingCount} uploadPct={uploadPct} />
             <div className="min-w-0">
               <div className="truncate text-[16px] font-bold leading-snug text-hig-ink-primary">
                 {activeFile
@@ -582,6 +674,7 @@ export function PitFeedbackOverlay({
                   : "Uploading to Shared Drive"}
               </div>
               <div className="text-[13px] text-hig-active-text hig-tabular">
+                {uploadPct != null ? `${Math.round(uploadPct)}% · ` : ""}
                 {pendingCount} pending · {failedCount} failed
               </div>
             </div>
@@ -600,7 +693,7 @@ export function PitFeedbackOverlay({
         <PitDriveSyncButton state="attention" />
         <div className="min-w-0">
           <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
-            Google Drive upload paused (offline)
+            {uploadLastError || "Google Drive upload paused"}
           </div>
           <div className="text-[13px] text-hig-err-text hig-tabular">
             {pendingCount + failedCount} files queued locally · Will retry automatically

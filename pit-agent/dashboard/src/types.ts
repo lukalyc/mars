@@ -76,7 +76,9 @@ export interface PitLiveStatus {
   shuttle_detail: string;
   rclone_available: boolean;
   upload_active_file: string | null;
+  upload_active_pct?: number | null;
   upload_pending_count: number;
+  upload_completed_count?: number;
   upload_failed_count: number;
   upload_last_error: string | null;
   // The Pit Agent still ships an opt-in FFmpeg fallback (config `ffmpeg_enabled`,

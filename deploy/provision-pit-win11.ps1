@@ -13,7 +13,7 @@ param(
     [int]$DashboardPort = 8090,
     [string]$CartHubUrl = "",
     [string]$PitNicName = "",
-    [string]$PitIp = "10.1.18.240",
+    [string]$PitIp = "",
     [bool]$EnableRclone = $true,
     [string]$RcloneRemote = "team118-gdrive:",
     [string]$RcloneRootFolder = "FRC_MatchData",
@@ -31,6 +31,7 @@ param(
     [switch]$SkipFirewall,
     [switch]$SkipSsh,
     [switch]$SkipServiceRegistration,
+    [switch]$SkipDashboardAutoLaunch,
     # Replace the adapter's IP settings instead of adding the 10.TE.AM.x address as an alias.
     [switch]$ReplaceAddress,
     # Only the install/reconfigure path wants a warning when no NIC was chosen; the update
@@ -40,6 +41,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $PitIp) {
+    $PitIp = "10.$([math]::Floor($TeamNumber / 100)).$($TeamNumber % 100).240"
+}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -79,7 +84,13 @@ $script:OptionalFailures = @()
 function Write-NetworkBackup {
     param([string]$AdapterName, [string]$StaticIp)
     $backupPath = Join-Path $DataRoot "network-backup.json"
-    if (Test-Path $backupPath) { return }
+    if (Test-Path $backupPath) {
+        try {
+            $existing = Get-Content -Path $backupPath -Raw | ConvertFrom-Json
+            if ($null -ne $existing -and [string]$existing.adapter -eq $AdapterName) { return }
+        }
+        catch {}
+    }
     $addresses = @(Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.PrefixOrigin -ne "WellKnown" } |
         ForEach-Object { [ordered]@{ ip = $_.IPAddress; prefix_length = [int]$_.PrefixLength } })
@@ -199,6 +210,20 @@ $PitDataDir = Join-Path $DataRoot "pit_agent"
 $ConfigPath = Join-Path $DataRoot "pit-config.yaml"
 $DashboardDist = Join-Path (Join-Path (Join-Path $InstallRoot "current") "frontend") "pit-agent"
 
+# Auto-resolve rclone.exe from standardized install paths so direct provisioner runs
+# and install.ps1's Update-Only fast path find it without needing -RcloneExe.
+if (-not $RcloneExe) {
+    foreach ($rcloneProbe in @(
+        (Join-Path $InstallRoot "current\bin\rclone.exe"),
+        (Join-Path $DataRoot "bin\rclone.exe")
+    )) {
+        if (Test-Path $rcloneProbe) {
+            $RcloneExe = $rcloneProbe
+            break
+        }
+    }
+}
+
 Invoke-Step "Create $InstallRoot, $DataRoot, $LogsDir, $PitDataDir, $ArchiveRoot" {
     foreach ($d in @($InstallRoot, $DataRoot, $LogsDir, $PitDataDir, $ArchiveRoot)) {
         if (-not (Test-Path $d)) {
@@ -251,13 +276,33 @@ else {
     # Still point the kept config at the binary the wizard resolved, otherwise the service
     # keeps looking for a bare "rclone" that is not on the LocalSystem PATH.
     if ($RcloneExe) {
-        Invoke-Step "Update rclone_executable in $ConfigPath" {
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        $needsRcloneMigration = $true
+        if ($cfgText -match '(?m)^\s*rclone_executable\s*:\s*"?([^"\r\n#]+)"?') {
+            $currentRclone = $Matches[1].Trim()
+            $needsRcloneMigration = (-not $currentRclone) -or ($currentRclone -eq "rclone") -or (-not (Test-Path $currentRclone))
+        }
+        if ($needsRcloneMigration) {
+            Invoke-Step "Update rclone_executable in $ConfigPath" {
+                if ($cfgText -match '(?m)^\s*rclone_executable\s*:') {
+                    $patched = [regex]::Replace($cfgText, '(?m)^\s*rclone_executable\s*:.*$', { param($m) "rclone_executable: $RcloneExe" })
+                }
+                else {
+                    $patched = $cfgText.TrimEnd() + "`nrclone_executable: $RcloneExe`n"
+                }
+                [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+    }
+    if ($AdvantageScopeExe) {
+        Invoke-Step "Update advantagescope_exe in $ConfigPath" {
+            $ascopeYamlVal = "`"$($AdvantageScopeExe -replace '\\', '\\')`""
             $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
-            if ($cfgText -match '(?m)^\s*rclone_executable\s*:') {
-                $patched = [regex]::Replace($cfgText, '(?m)^\s*rclone_executable\s*:.*$', "rclone_executable: $RcloneExe")
+            if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:') {
+                $patched = [regex]::Replace($cfgText, '(?m)^\s*advantagescope_exe\s*:.*$', { param($m) "advantagescope_exe: $ascopeYamlVal" })
             }
             else {
-                $patched = $cfgText.TrimEnd() + "`nrclone_executable: $RcloneExe`n"
+                $patched = $cfgText.TrimEnd() + "`nadvantagescope_exe: $ascopeYamlVal`n"
             }
             [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
         }
@@ -283,18 +328,23 @@ if (-not $SkipFirewall) {
             # A new/re-plugged LAN is classified Public by Windows, which would silently block
             # a Private,Domain-only rule and stop the Pit from seeing Cart Hub announcements.
             # Match every profile; bind to the pit adapter when one was chosen.
-            $ruleArgs = @{
-                DisplayName = "Team118-PitAgent-mDNS"
-                Direction   = "Inbound"
-                Protocol    = "UDP"
-                LocalPort   = 5353
-                Action      = "Allow"
-                Profile     = if ($PitNicName) { @("Any") } else { @("Private", "Domain") }
+            $existing = @(Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue)
+            if (-not $PitNicName -and ($existing | Where-Object { [string]$_.Profile -match "Any" })) {
+                # Never downgrade an existing -Profile Any rule back to Private,Domain when NIC alias is omitted on reconfigure.
             }
-            if ($PitNicName) { $ruleArgs["InterfaceAlias"] = $PitNicName }
-            Get-NetFirewallRule -DisplayName "Team118-PitAgent-mDNS" -ErrorAction SilentlyContinue |
-                Remove-NetFirewallRule -ErrorAction SilentlyContinue
-            New-NetFirewallRule @ruleArgs | Out-Null
+            else {
+                $ruleArgs = @{
+                    DisplayName = "Team118-PitAgent-mDNS"
+                    Direction   = "Inbound"
+                    Protocol    = "UDP"
+                    LocalPort   = 5353
+                    Action      = "Allow"
+                    Profile     = if ($PitNicName) { @("Any") } else { @("Private", "Domain") }
+                }
+                if ($PitNicName) { $ruleArgs["InterfaceAlias"] = $PitNicName }
+                $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+                New-NetFirewallRule @ruleArgs | Out-Null
+            }
         }
     }
     else {
@@ -376,16 +426,75 @@ if (-not $SkipServiceRegistration) {
         else {
             $pyW = Join-Path (Join-Path $CurrentDir "venv") "Scripts\pythonw.exe"
             $pyExe = if (Test-Path $pyW) { $pyW } else { Join-Path (Join-Path $CurrentDir "venv") "Scripts\python.exe" }
-            $action = New-ScheduledTaskAction -Execute $pyExe -Argument "-m pit_agent.app --config `"$ConfigPath`"" -WorkingDirectory $CurrentDir
+            $wrapperPath = Join-Path $InstallRoot "run-pitagent.ps1"
+            $wrapperBody = @"
+`$env:PYTHONUNBUFFERED = "1"
+`$env:PATH = "$CurrentBin;" + `$env:PATH
+& "$pyExe" -m pit_agent.app --config "$ConfigPath"
+exit `$LASTEXITCODE
+"@
+            [System.IO.File]::WriteAllText($wrapperPath, $wrapperBody, (New-Object System.Text.UTF8Encoding($false)))
+            $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapperPath`"" -WorkingDirectory $CurrentDir
             # A headless pit PC has to start uploading without anyone logging in.
             $trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
-            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
-            Register-ScheduledTask -TaskName "Team118-PitAgent" -Action $action -Trigger $trigger -Settings $settings -Description "Team 118 FRC Pit Sync & Google Shared Drive Uploader" -Force | Out-Null
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1)
+            $taskParams = @{
+                TaskName    = "Team118-PitAgent"
+                Action      = $action
+                Trigger     = $trigger
+                Settings    = $settings
+                Description = "Team 118 FRC Pit Sync & Google Shared Drive Uploader"
+                Force       = $true
+            }
+            if ($IsAdmin) {
+                $taskParams["Principal"] = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            }
+            Register-ScheduledTask @taskParams | Out-Null
         }
     }
 }
 
 $DashboardUrl = "http://127.0.0.1:$DashboardPort"
+$DashboardLauncher = Join-Path $DataRoot "launch-pit-dashboard.ps1"
+if (-not $SkipDashboardAutoLaunch) {
+    Invoke-Step "Register Pit Dashboard auto-launch task (Team118-PitDashboard)" {
+        $launcherBody = @"
+`$ErrorActionPreference = "SilentlyContinue"
+`$url = "http://127.0.0.1:$DashboardPort"
+`$healthUrl = "`$url/api/health"
+for (`$i = 0; `$i -lt 30; `$i++) {
+    try {
+        `$resp = Invoke-WebRequest -Uri `$healthUrl -UseBasicParsing -TimeoutSec 2
+        if (`$resp.StatusCode -eq 200) { break }
+    }
+    catch {}
+    Start-Sleep -Seconds 1
+}
+`$browserCandidates = @(
+    "`${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "`$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+    "`$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+    "`$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+)
+`$browser = `$browserCandidates | Where-Object { `$_ -and (Test-Path `$_) } | Select-Object -First 1
+if (-not `$browser) {
+    `$cmd = Get-Command msedge, chrome -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (`$cmd) { `$browser = `$cmd.Source }
+}
+if (`$browser) {
+    Start-Process -FilePath `$browser -ArgumentList "--app=`$url"
+}
+else {
+    Start-Process `$url
+}
+"@
+        [System.IO.File]::WriteAllText($DashboardLauncher, $launcherBody, (New-Object System.Text.UTF8Encoding($false)))
+        $dashAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$DashboardLauncher`""
+        $dashTrigger = New-ScheduledTaskTrigger -AtLogOn
+        $dashSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName "Team118-PitDashboard" -Action $dashAction -Trigger $dashTrigger -Settings $dashSettings -Description "Team 118 Pit Sync Dashboard Auto-Launch" -Force | Out-Null
+    }
+}
 $DeployDir = Join-Path $CurrentDir "deploy"
 
 if ($CreateDesktopShortcuts) {

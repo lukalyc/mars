@@ -480,8 +480,11 @@ class CompetitionSimulator:
                 "yuv420p",
                 str(out_path),
             ]
-            res = subprocess.run(cmd, capture_output=True, timeout=15)
-            created_via_ffmpeg = res.returncode == 0 and out_path.is_file()
+            try:
+                res = subprocess.run(cmd, capture_output=True, timeout=15)
+                created_via_ffmpeg = res.returncode == 0 and out_path.is_file()
+            except (OSError, subprocess.SubprocessError):
+                created_via_ffmpeg = False
 
         if not created_via_ffmpeg:
             create_mock_video(dcim, filename=fname, size_bytes=96_000)

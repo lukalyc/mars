@@ -24,6 +24,7 @@ param(
     [switch]$NonInteractive,
     [switch]$ForceConfig,
     [switch]$SkipShortcuts,
+    [switch]$EnableBootKiosk,
     # Replace the chosen adapter's IP settings instead of adding the 10.TE.AM.x address as a
     # secondary alias. The default keeps DHCP/internet intact on single-NIC machines.
     [switch]$ReplaceAddress
@@ -441,12 +442,22 @@ function Get-ToolSearchDirs {
 
 function Resolve-ToolExe {
     param([string]$ExeName)
-    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
     $fileName = if ($ExeName -match "\.exe$") { $ExeName } else { "$ExeName.exe" }
     foreach ($dir in (Get-ToolSearchDirs)) {
         $candidate = Join-Path $dir $fileName
-        if (Test-Path $candidate) { return $candidate }
+        if (Test-Path $candidate) {
+            if ($fileName -ieq "adb.exe" -and -not (Test-Path (Join-Path $dir "AdbWinApi.dll"))) {
+                continue
+            }
+            return $candidate
+        }
+    }
+    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
+    if ($cmd) {
+        if ($fileName -ieq "adb.exe" -and -not (Test-Path (Join-Path (Split-Path -Parent $cmd.Source) "AdbWinApi.dll"))) {
+            return ""
+        }
+        return $cmd.Source
     }
     return ""
 }
@@ -495,6 +506,57 @@ function Install-PlatformTools {
         Write-Host "  Manual: download platform-tools-latest-windows.zip from https://dl.google.com/android/repository/ and extract it to $DestRoot" -ForegroundColor DarkGray
         return ""
     }
+}
+
+function Install-RcloneTool {
+    param([string]$DestRoot = "C:\ProgramData\Team118")
+    $existing = Resolve-ToolExe -ExeName "rclone"
+    if ($existing) {
+        Write-Host "  [OK] rclone already installed -> $existing" -ForegroundColor Green
+        return $existing
+    }
+    $binDir = Join-Path $DestRoot "bin"
+    $target = Join-Path $binDir "rclone.exe"
+    if (Test-Path $target) {
+        Write-Host "  [OK] rclone already installed -> $target" -ForegroundColor Green
+        return $target
+    }
+    if (-not (Read-YesNo -Prompt "  rclone (Google Shared Drive uploads) is not installed. Download rclone (~20 MB) to $binDir?" -Default $true)) {
+        return ""
+    }
+    $zip = Join-Path ([IO.Path]::GetTempPath()) "rclone-current-windows-amd64.zip"
+    $extractDir = Join-Path ([IO.Path]::GetTempPath()) ("rclone-extract-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Write-Host "  Downloading rclone..." -ForegroundColor Cyan
+        $prevProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zip -UseBasicParsing
+        }
+        finally { $ProgressPreference = $prevProgress }
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+        $foundExe = Get-ChildItem -Path $extractDir -Filter "rclone.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $foundExe) {
+            if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
+            Copy-Item -Path $foundExe.FullName -Destination $target -Force
+        }
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $target) {
+            Write-Host "  [OK] rclone installed -> $target" -ForegroundColor Green
+            return $target
+        }
+        Write-Warning "  rclone archive did not contain rclone.exe"
+    }
+    catch {
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Warning "  Direct rclone download failed: $($_.Exception.Message). Falling back to winget..."
+    }
+    return (Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone" `
+        -ManualHint "download from https://rclone.org/downloads/ and copy rclone.exe to C:\ProgramData\Team118\bin")
 }
 
 function Try-InstallWingetTool {
@@ -547,8 +609,16 @@ function Try-InstallWingetTool {
 function Find-AdvantageScopeLocal {
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA "Programs\AdvantageScope\AdvantageScope.exe"),
-        (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe")
+        (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "AdvantageScope\AdvantageScope.exe")
     )
+    $wpilibRoot = "C:\Users\Public\wpilib"
+    if (Test-Path $wpilibRoot) {
+        $yearDirs = Get-ChildItem -Path $wpilibRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($yd in $yearDirs) {
+            $candidates += (Join-Path $yd.FullName "AdvantageScope\AdvantageScope.exe")
+        }
+    }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path $c)) { return $c }
     }
@@ -610,6 +680,7 @@ else {
             if ($Version -and $Version -ne "latest") { $argList += @("-Version", $Version) }
             if ($Package) { $argList += @("-Package", "`"$Package`"") }
             if ($UpdateOnly) { $argList += "-UpdateOnly" }
+            if ($EnableBootKiosk) { $argList += "-EnableBootKiosk" }
             Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
             exit 0
         }
@@ -807,7 +878,17 @@ try {
         exit 0
     }
 
-    # Step 3: Interactive Configuration Wizard
+    # Step 3: Stage release & build isolated venv (before tool checks so bundled current\bin\ exists,
+    # and with -NoStart so config/service exist before boot!)
+    Write-Host "`nStep 3: Installing release package into $InstallRoot..." -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot -NoStart
+    if ($LASTEXITCODE -ne 0) { throw "Release extraction/install failed (exit $LASTEXITCODE)." }
+
+    # Save installation metadata for future 1-click updates (before provisioning, so a failed
+    # optional provisioning step can never leave the role unknown on the next run)
+    Write-InstallMeta -Version $ResolvedVersion
+
+    # Step 4: Interactive Configuration Wizard
     # Decide keep-vs-overwrite BEFORE asking, so nobody answers a page of questions that are
     # then discarded. This matters most for a fresh install after uninstall.ps1, which
     # deliberately leaves the config behind.
@@ -828,8 +909,13 @@ try {
             }
         }
     }
-    Write-Host "`nStep 3: Configure $Role Station" -ForegroundColor Cyan
+    Write-Host "`nStep 4: Configure $Role Station" -ForegroundColor Cyan
     $TeamNumber = [int](Read-Default -Prompt "FRC Team Number" -Default "118")
+    $teamHigh = [math]::Floor($TeamNumber / 100)
+    $teamLow = $TeamNumber % 100
+    $defaultTeamSubnet = "10.$teamHigh.$teamLow"
+    $defaultPitIp = "$defaultTeamSubnet.240"
+    $defaultCartIp = "$defaultTeamSubnet.250"
     $CreateDesktop = if ($SkipShortcuts) { $false } else { $true }
     $CreateStartMenu = if ($SkipShortcuts) { $false } else { $true }
 
@@ -851,8 +937,9 @@ try {
         $cartUrl = Read-Default -Prompt "Static Cart Hub URL (leave blank for automatic mDNS discovery)" -Default ""
         if ($cartUrl) { $ProvisionArgs["CartHubUrl"] = $cartUrl }
 
+        $ProvisionArgs["PitIp"] = $defaultPitIp
         if ($IsAdmin -and -not $NonInteractive) {
-            $pitNic = Select-EthernetAdapter -PurposeLabel "Pit Ethernet LAN" -TargetIp "10.1.18.240"
+            $pitNic = Select-EthernetAdapter -PurposeLabel "Pit Ethernet LAN" -TargetIp $defaultPitIp
             if ($pitNic) {
                 $ProvisionArgs["PitNicName"] = $pitNic
                 if ($ReplaceAddress) { $ProvisionArgs["ReplaceAddress"] = $true }
@@ -869,21 +956,49 @@ try {
         $foundAscope = Find-AdvantageScopeLocal
         if ($foundAscope) {
             Write-Host "  [OK] Detected AdvantageScope Desktop: $foundAscope" -ForegroundColor Green
-            $ProvisionArgs["AdvantageScopeExe"] = $foundAscope
         }
         else {
-            Write-Host "  [INFO] AdvantageScope Desktop not auto-detected (you can install it anytime)." -ForegroundColor DarkGray
+            Write-Warning "  AdvantageScope Desktop was not auto-detected."
+            Write-Host "  Install WPILib (includes AdvantageScope) or AdvantageScope Desktop from https://docs.advantagescope.org/" -ForegroundColor Yellow
+        }
+        if (-not $NonInteractive) {
+            $ascopePrompt = if ($foundAscope) {
+                "  Press Enter to accept, or enter a custom AdvantageScope folder / .exe path"
+            }
+            else {
+                "  Enter AdvantageScope folder or AdvantageScope.exe path (or press Enter to skip)"
+            }
+            while ($true) {
+                $rawAscope = Read-Host $ascopePrompt
+                if ($null -eq $rawAscope) { $rawAscope = "" }
+                $cleanAscope = $rawAscope.Trim().Trim('"').Trim()
+                if (-not $cleanAscope) { break }
+                if (Test-Path $cleanAscope -PathType Container) {
+                    $cleanAscope = Join-Path $cleanAscope "AdvantageScope.exe"
+                }
+                if (Test-Path $cleanAscope -PathType Leaf) {
+                    $foundAscope = $cleanAscope
+                    Write-Host "  [OK] Using AdvantageScope Desktop: $foundAscope" -ForegroundColor Green
+                    break
+                }
+                Write-Warning "  AdvantageScope executable not found at: $cleanAscope"
+            }
+        }
+        if ($foundAscope) {
+            $ProvisionArgs["AdvantageScopeExe"] = $foundAscope
         }
 
         if (-not $NonInteractive -and $enableRclone) {
             Write-Host "`nOptional helper tool (rclone for Google Shared Drive uploads):" -ForegroundColor Cyan
-            Try-InstallWingetTool -ExeName "rclone" -WingetId "Rclone.Rclone" -FriendlyName "rclone" `
-                -ManualHint "download from https://rclone.org/downloads/ and copy rclone.exe to C:\ProgramData\Team118\bin" | Out-Null
+            Install-RcloneTool -DestRoot $DataRoot | Out-Null
         }
         # Point the config at the real binary: the service runs as LocalSystem and does not
         # inherit this user's PATH, so a bare "rclone" name would fail to resolve there.
         $resolvedRclone = Resolve-ToolExe -ExeName "rclone"
         if ($resolvedRclone) { $ProvisionArgs["RcloneExe"] = $resolvedRclone }
+
+        $autoDash = Read-YesNo -Prompt "Auto-launch Pit Dashboard window on Windows sign-in?" -Default $true
+        if (-not $autoDash) { $ProvisionArgs["SkipDashboardAutoLaunch"] = $true }
 
         if (-not $IsAdmin -or -not (Read-YesNo -Prompt "Enable OpenSSH Server for wired remote diagnostics?" -Default $false)) {
             $ProvisionArgs["SkipSsh"] = $true
@@ -891,7 +1006,7 @@ try {
     }
     else {
         $ProvisionArgs["EventCode"] = Read-EventCode -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
-        $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default "10.1.18.250"
+        $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default $defaultCartIp
 
         if ($IsAdmin -and -not $NonInteractive) {
             $robotNic = Select-EthernetAdapter -PurposeLabel "Cart Robot/Switch Ethernet" -TargetIp $ProvisionArgs["RobotIp"]
@@ -936,15 +1051,6 @@ try {
     $ProvisionArgs["CreateDesktopShortcuts"] = $CreateDesktop
     $ProvisionArgs["CreateStartMenuShortcuts"] = $CreateStartMenu
 
-    # Step 4: Stage release & build isolated venv (NoStart first so config/service exist before boot!)
-    Write-Host "`nStep 4: Installing release package into $InstallRoot..." -ForegroundColor Cyan
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot -NoStart
-    if ($LASTEXITCODE -ne 0) { throw "Release extraction/install failed (exit $LASTEXITCODE)." }
-
-    # Save installation metadata for future 1-click updates (before provisioning, so a failed
-    # optional provisioning step can never leave the role unknown on the next run)
-    Write-InstallMeta -Version $ResolvedVersion
-
     # Step 5: Provision config, networking, service, and shortcuts
     Write-Host "`nStep 5: Provisioning $Role station & creating shortcuts..." -ForegroundColor Cyan
     $ProvScript = if ($Role -eq "Cart") {
@@ -979,6 +1085,19 @@ try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File $VerifyScript -Role $Role -Port $ServicePort -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot
     $verifyExit = $LASTEXITCODE
 
+    if ($Role -eq "Cart" -and $IsAdmin) {
+        $doBootKiosk = $EnableBootKiosk -or (-not $NonInteractive -and (Read-YesNo -Prompt "Configure full touchscreen kiosk boot (auto sign-in & hide taskbar)?" -Default $false))
+        if ($doBootKiosk) {
+            $EnableKioskScript = Join-Path (Join-Path $InstallRoot "current") "deploy\enable-cart-kiosk.ps1"
+            if (Test-Path $EnableKioskScript) {
+                & $EnableKioskScript -InstallRoot $InstallRoot -Port $ServicePort
+            }
+            else {
+                Write-Warning "Kiosk boot script not found at $EnableKioskScript"
+            }
+        }
+    }
+
     # Final Summary
     $DashUrl = "http://127.0.0.1:$ServicePort"
     $CfgFile = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
@@ -999,7 +1118,7 @@ try {
     }
     # A skipped NIC step is easy to miss in the provisioning scroll, but it is the difference
     # between a working station and one that cannot see the robot at all. Re-check for real.
-    $roleSideIp = if ($Role -eq "Cart") { "10.1.18.250" } else { "10.1.18.240" }
+    $roleSideIp = if ($Role -eq "Cart") { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } } else { $defaultPitIp }
     $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -eq $roleSideIp }).Count -gt 0
     if (-not $hasRoleSideIp) {

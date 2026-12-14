@@ -149,13 +149,19 @@ class ShuttleMirrorWorker:
                     atomic_write_json(dest_manifest, updated.model_dump(mode="json"))
                     self.state.store.update_sync_state(manifest.bundle_id, shuttle_ssd="complete")
 
+            new_detail = f"Mirrored {len(manifests)}/{len(manifests)} match{'es' if len(manifests) != 1 else ''}"
+            changed = (
+                copied_files > 0
+                or self.state.shuttle_state_obj != "synced"
+                or self.state.shuttle_device.status != "complete"
+                or self.state.shuttle_device.detail != new_detail
+            )
             self.state.shuttle_state_obj = "synced"
             self.state.shuttle_device.status = "complete"
             self.state.shuttle_device.progress_pct = 100.0
-            self.state.shuttle_device.detail = (
-                f"Mirrored {len(manifests)}/{len(manifests)} match{'es' if len(manifests) != 1 else ''}"
-            )
-            await self.state.notify(force=True)
+            self.state.shuttle_device.detail = new_detail
+            if changed:
+                await self.state.notify(force=True)
             return copied_files
 
     async def _copy_file_atomic(

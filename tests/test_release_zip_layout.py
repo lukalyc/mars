@@ -9,6 +9,9 @@ OTA updater and for the zip-slip guard on extraction.
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -124,3 +127,106 @@ def test_ota_deploy_skips_zip_slip_members(tmp_path: Path, monkeypatch: pytest.M
     assert not (staging / "sub" / "evil.ps1").exists()
     assert not (tmp_path / "data" / "updates" / "evil.ps1").exists()
     assert not (tmp_path / "data" / "evil.ps1").exists()
+
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_BUILD_RELEASE_PS1 = _REPO_ROOT / "deploy" / "build-release.ps1"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell build-release.ps1 test")
+def test_build_release_copies_adb_dlls_from_bindir(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    expected = ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "ffmpeg.exe", "rclone.exe", "winsw.exe")
+    for name in expected:
+        (bin_dir / name).write_bytes(f"stub-{name}".encode("utf-8"))
+
+    out_dir = tmp_path / "releases"
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(_BUILD_RELEASE_PS1),
+            "-Version",
+            "0.0.0-test1",
+            "-OutputDir",
+            str(out_dir),
+            "-SkipFrontendBuild",
+            "-SkipWheelhouse",
+            "-SkipPythonBundle",
+            "-BinDir",
+            str(bin_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"build-release.ps1 failed:\n{proc.stdout}\n{proc.stderr}"
+
+    zip_path = out_dir / "team118-mars-0.0.0-test1.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        for name in expected:
+            assert f"bin/{name}" in names
+        manifest = json.loads(zf.read("release-manifest.json").decode("utf-8"))
+        assert set(manifest["bundled_bins"]) == set(expected)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell build-release.ps1 test")
+def test_build_release_download_tools_and_bindir_preserves_winsw(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_bin = cache_dir / "bin"
+    cache_bin.mkdir(parents=True)
+    cached_tools = ("winsw.exe", "ffmpeg.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "rclone.exe")
+    for name in cached_tools:
+        (cache_bin / name).write_bytes(f"cached-{name}".encode("utf-8"))
+
+    bin_dir = tmp_path / "custom-bin"
+    bin_dir.mkdir()
+    (bin_dir / "ffmpeg.exe").write_bytes(b"override-ffmpeg.exe")
+    (bin_dir / "adb.exe").write_bytes(b"override-adb.exe")
+
+    out_dir = tmp_path / "releases"
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(_BUILD_RELEASE_PS1),
+            "-Version",
+            "0.0.0-test2",
+            "-OutputDir",
+            str(out_dir),
+            "-SkipFrontendBuild",
+            "-SkipWheelhouse",
+            "-SkipPythonBundle",
+            "-DownloadTools",
+            "-ToolsCacheDir",
+            str(cache_dir),
+            "-BinDir",
+            str(bin_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"build-release.ps1 failed:\n{proc.stdout}\n{proc.stderr}"
+
+    zip_path = out_dir / "team118-mars-0.0.0-test2.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert zf.read("bin/winsw.exe") == b"cached-winsw.exe"
+        assert zf.read("bin/ffmpeg.exe") == b"override-ffmpeg.exe"
+        assert zf.read("bin/adb.exe") == b"override-adb.exe"
+        assert zf.read("bin/AdbWinApi.dll") == b"cached-AdbWinApi.dll"
+        assert zf.read("bin/AdbWinUsbApi.dll") == b"cached-AdbWinUsbApi.dll"
+        assert zf.read("bin/rclone.exe") == b"cached-rclone.exe"
+        manifest = json.loads(zf.read("release-manifest.json").decode("utf-8"))
+        assert len(manifest["bundled_bins"]) == len(set(manifest["bundled_bins"]))
+        assert set(manifest["bundled_bins"]) == set(cached_tools)

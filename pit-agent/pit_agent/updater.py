@@ -465,7 +465,9 @@ class PitUpdateManager:
         """Query connected Cart Hub version, advertise available updates, and fulfill Cart requests."""
         base = cart_url.rstrip("/")
         own_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0))
+        client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=2.5, read=10.0, write=10.0, pool=2.5)
+        )
         try:
             await self._verify_cart_trust(base, client)
             auth_headers = self._cart_auth_headers()

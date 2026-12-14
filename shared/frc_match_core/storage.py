@@ -240,6 +240,7 @@ class BundleStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        self._manifest_cache: dict[Path, tuple[int, int, MatchManifest]] = {}
 
     def bundle_path(self, event_dir: str, match_dir: str) -> Path:
         """Return ``<root>/<event_dir>/<match_dir>``, rejecting names that escape the archive."""
@@ -253,27 +254,66 @@ class BundleStore:
 
     def load_manifest(self, bundle_dir: Path) -> MatchManifest | None:
         manifest_path = bundle_dir / "manifest.json"
-        if not manifest_path.is_file():
+        try:
+            st = manifest_path.stat()
+        except OSError:
+            self._manifest_cache.pop(manifest_path, None)
             return None
+        cached = self._manifest_cache.get(manifest_path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2].model_copy(deep=True)
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            return MatchManifest.model_validate(raw)
+            manifest = MatchManifest.model_validate(raw)
         except Exception:
+            self._manifest_cache.pop(manifest_path, None)
             return None
+        self._manifest_cache[manifest_path] = (st.st_mtime_ns, st.st_size, manifest)
+        return manifest.model_copy(deep=True)
 
     def save_manifest(self, bundle_dir: Path, manifest: MatchManifest) -> None:
         manifest.updated_at = utc_now()
-        atomic_write_json(bundle_dir / "manifest.json", manifest.model_dump(mode="json"))
+        manifest_path = bundle_dir / "manifest.json"
+        atomic_write_json(manifest_path, manifest.model_dump(mode="json"))
+        try:
+            st = manifest_path.stat()
+            self._manifest_cache[manifest_path] = (
+                st.st_mtime_ns,
+                st.st_size,
+                manifest.model_copy(deep=True),
+            )
+        except OSError:
+            self._manifest_cache.pop(manifest_path, None)
+
+    def _iter_bundle_dirs(self) -> list[Path]:
+        if not self.root.exists():
+            return []
+        dirs: list[Path] = []
+        try:
+            with os.scandir(self.root) as event_it:
+                for event_entry in event_it:
+                    if not event_entry.is_dir():
+                        continue
+                    with os.scandir(event_entry.path) as match_it:
+                        for match_entry in match_it:
+                            if match_entry.is_dir():
+                                dirs.append(Path(match_entry.path))
+        except OSError:
+            return []
+        return dirs
 
     def list_bundles(self) -> list[MatchManifest]:
         """List all valid match bundles under root, sorted newest/numerically."""
         manifests: list[MatchManifest] = []
-        if not self.root.exists():
-            return manifests
-        for manifest_path in self.root.glob("*/*/manifest.json"):
-            manifest = self.load_manifest(manifest_path.parent)
+        seen: set[Path] = set()
+        for bdir in self._iter_bundle_dirs():
+            manifest = self.load_manifest(bdir)
             if manifest is not None:
                 manifests.append(manifest)
+                seen.add(bdir / "manifest.json")
+        if self._manifest_cache:
+            for stale in [p for p in self._manifest_cache if p not in seen]:
+                self._manifest_cache.pop(stale, None)
 
         manifests.sort(
             key=lambda m: (
@@ -288,10 +328,10 @@ class BundleStore:
 
     def get_bundle(self, bundle_id: str) -> tuple[Path, MatchManifest] | None:
         """Find a bundle by its bundle_id."""
-        for manifest_path in self.root.glob("*/*/manifest.json"):
-            manifest = self.load_manifest(manifest_path.parent)
+        for bdir in self._iter_bundle_dirs():
+            manifest = self.load_manifest(bdir)
             if manifest is not None and manifest.bundle_id == bundle_id:
-                return manifest_path.parent, manifest
+                return bdir, manifest
         return None
 
     def ensure_bundle(

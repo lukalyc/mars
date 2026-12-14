@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import platform
 import shutil
@@ -13,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -24,10 +26,12 @@ from frc_match_core import (
     BundleStore,
     DriveApprovalState,
     MatchManifest,
+    RestartExecutor,
     TransferLedger,
     cleanup_part_files,
     compute_drive_approval,
     configure_logging,
+    launch_detached_service_restart,
     parse_manual_match_label,
     should_upload_to_drive,
     tail_log_file,
@@ -72,11 +76,23 @@ class WebSocketHub:
     async def broadcast(self, payload: dict[str, Any]) -> None:
         async with self._lock:
             clients = list(self._clients)
-        for ws in clients:
+        if not clients:
+            return
+        text = json.dumps(payload)
+
+        async def _send(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_text(text), timeout=1.0)
+                return None
             except Exception:
-                await self.disconnect(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send(ws) for ws in clients))
+        stale = [ws for ws in results if ws is not None]
+        if stale:
+            async with self._lock:
+                for ws in stale:
+                    self._clients.discard(ws)
 
 
 class ManualCartSyncRequest(BaseModel):
@@ -129,9 +145,11 @@ class PitAgentController:
         release_fetcher: ReleaseFetcher | None = None,
         package_downloader: PackageDownloader | None = None,
         deploy_executor: DeployExecutor | None = None,
+        restart_executor: RestartExecutor | None = None,
     ) -> None:
         self.config = config
         self.config_path = config_path
+        self.restart_executor = restart_executor or launch_detached_service_restart
         self.store = BundleStore(config.archive_path)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.status = PitLiveStatus(
@@ -190,6 +208,7 @@ class PitAgentController:
         self.shuttle_watcher = ShuttleDriveWatcher(config, self.sync_engine)
         self._tasks: list[asyncio.Task[Any]] = []
         self._initialized = False
+        self._last_broadcast_payload: dict[str, Any] | None = None
 
     async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
         await self.updater.sync_with_cart(cart_url, http_client=client)
@@ -197,7 +216,12 @@ class PitAgentController:
     async def broadcast_status(self) -> None:
         self.status.matches_total = sum(1 for m in self.store.list_bundles() if m.files)
         self.cloud_uploader.refresh_review_counts()
-        await self.ws_hub.broadcast(self.status.model_dump(mode="json"))
+        payload = self.status.model_dump(mode="json")
+        comparable = {k: v for k, v in payload.items() if k != "updated_at"}
+        if self._last_broadcast_payload == comparable:
+            return
+        self._last_broadcast_payload = comparable
+        await self.ws_hub.broadcast(payload)
 
     async def apply_edit_op(self, op: BundleEditOp, *, record: bool = True) -> bool:
         """Apply a BundleEditOp idempotently on Pit, cleaning Drive & enqueueing targets."""
@@ -470,6 +494,14 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/system/restart", status_code=202)
+    async def restart_system() -> dict[str, str]:
+        try:
+            ctrl.restart_executor("Pit", ctrl.config.install_root)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "restarting", "role": "Pit"}
+
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
         ctrl.status.matches_total = len(ctrl.store.list_bundles())
@@ -686,14 +718,23 @@ def create_app(
 
     @app.post("/api/sync/cart")
     async def sync_cart_now(body: ManualCartSyncRequest | None = None) -> dict[str, int]:
-        url = (body.cart_url if body and body.cart_url else None) or ctrl.config.cart_hub_url or ctrl.status.cart_url
-        if not url:
+        explicit_url = body.cart_url.strip() if body and body.cart_url and body.cart_url.strip() else None
+        if not explicit_url:
             pulled = await ctrl.cart_discovery.poll_once()
             return {"pulled": pulled}
         try:
-            pulled = await ctrl.sync_engine.sync_from_cart_http(url)
+            pulled = await ctrl.sync_engine.sync_from_cart_http(explicit_url)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            ctrl.sync_engine.status.cart_connected = False
+            ctrl.sync_engine.status.cart_url = None
+            ctrl.sync_engine.status.cart_detail = "Waiting for Cart Ethernet"
+            await ctrl.sync_engine._notify()
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not reach Cart Hub at {explicit_url}: {exc}",
+            ) from exc
         return {"pulled": pulled}
 
     @app.post("/api/sync/shuttle")
@@ -743,6 +784,20 @@ def create_app(
             "ffmpeg_path": shutil.which(ctrl.config.ffmpeg_executable),
             "advantagescope_exe": str(ascope_exe) if ascope_exe else None,
             "archive_root": str(ctrl.config.archive_path.resolve()),
+        }
+
+    @app.post("/api/diagnostics/recheck")
+    async def recheck_diagnostics() -> dict[str, Any]:
+        await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
+        if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
+            ctrl.status.ffmpeg_available = ctrl.postprocess.is_ffmpeg_available()
+        await ctrl.broadcast_status()
+        diag = await diagnostics()
+        return {
+            **diag,
+            "rclone_path": ctrl.cloud_uploader.resolved_rclone_path(),
+            "rclone_available": ctrl.status.rclone_available,
+            "upload_pending_count": ctrl.status.upload_pending_count,
         }
 
     @app.get("/api/diagnostics/bundle")

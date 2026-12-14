@@ -44,12 +44,22 @@ foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub")) {
 }
 
 # 2. Stop and unregister Scheduled Tasks
-foreach ($taskName in @("Team118-PitAgent", "Team118-CartHub", "Team118-CartKiosk")) {
+foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk")) {
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Write-Host "Removing Scheduled Task $taskName..." -ForegroundColor Cyan
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
+foreach ($launcherPath in @(
+    (Join-Path $DataRoot "launch-pit-dashboard.ps1"),
+    (Join-Path $InstallRoot "launch-pit-dashboard.ps1")
+)) {
+    if (Test-Path $launcherPath) {
+        Write-Host "Removing launcher script $launcherPath..." -ForegroundColor DarkGray
+        Remove-Item -Path $launcherPath -Force -ErrorAction SilentlyContinue
     }
 }
 

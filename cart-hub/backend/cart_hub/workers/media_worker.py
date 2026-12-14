@@ -631,13 +631,23 @@ class MediaIngestWorker:
 
             if not to_pull:
                 if media.files_completed > 0:
-                    media.status = "complete"
-                    media.progress_pct = 100.0
-                    media.detail = "Safe to unplug media device"
+                    new_status = "complete"
+                    new_pct = 100.0
+                    new_detail = "Safe to unplug media device"
                 else:
-                    media.status = "idle"
-                    media.detail = f"Connected ({primary_dev.label}) · No new clips"
-                await self.state.notify(force=False)
+                    new_status = "idle"
+                    new_pct = media.progress_pct
+                    new_detail = f"Connected ({primary_dev.label}) · No new clips"
+                changed = (
+                    media.status != new_status
+                    or media.progress_pct != new_pct
+                    or media.detail != new_detail
+                )
+                media.status = new_status
+                media.progress_pct = new_pct
+                media.detail = new_detail
+                if changed:
+                    await self.state.notify(force=False)
                 return 0
 
             pulled = 0
