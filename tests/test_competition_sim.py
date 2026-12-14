@@ -222,6 +222,7 @@ async def test_competition_sim_drills_end_to_end_with_cart_and_pit(tmp_path: Pat
 
         # Drill 7: Non-FMS Test Run -> local_only (not uploaded to Drive)
         await sim.run_drill("non_fms_test_run", camera_target="staging")
+        cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
         assert await cart_ctrl.robot_worker.sync_once() >= 1
 
         # Sync Cart -> Pit and drain local mock Drive

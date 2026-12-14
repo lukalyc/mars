@@ -435,8 +435,11 @@ class CompetitionSimulator:
                 "5",
                 str(avi_path),
             ]
-            res = subprocess.run(cmd, capture_output=True, timeout=15)
-            created_via_ffmpeg = res.returncode == 0 and avi_path.is_file()
+            try:
+                res = subprocess.run(cmd, capture_output=True, timeout=15)
+                created_via_ffmpeg = res.returncode == 0 and avi_path.is_file()
+            except (OSError, subprocess.SubprocessError):
+                created_via_ffmpeg = False
 
         if not created_via_ffmpeg:
             avi_path.write_bytes(b"RIFF\x24\x00\x00\x00AVI " + os.urandom(120_000))
