@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -121,8 +122,31 @@ export function ArchiveView({
   pendingPitCount,
   refreshing = false,
 }: ArchiveViewProps) {
+  const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
+
+  const reviewCount = bundles.filter(
+    (b) =>
+      b.drive_approval === "pending_review" ||
+      b.bundle_kind === "pending" ||
+      b.files.some((f) => f.sort_confidence === "needs_review")
+  ).length;
+  const testCount = bundles.filter((b) => b.bundle_kind === "test").length;
+
+  const filteredBundles = bundles.filter((b) => {
+    if (filterMode === "matches") return b.bundle_kind !== "test" && b.event_code !== "UNMATCHED";
+    if (filterMode === "review") {
+      return (
+        b.drive_approval === "pending_review" ||
+        b.bundle_kind === "pending" ||
+        b.files.some((f) => f.sort_confidence === "needs_review")
+      );
+    }
+    if (filterMode === "test") return b.bundle_kind === "test";
+    return true;
+  });
+
   const selected =
-    bundles.find((b) => b.bundle_id === selectedBundleId) ?? bundles[0] ?? null;
+    filteredBundles.find((b) => b.bundle_id === selectedBundleId) ?? filteredBundles[0] ?? null;
 
   const manifestRows = selected ? formatManifestRows(selected.files) : [];
   const unconvertedAvi = selected ? needsLimelightConversion(selected.files) : false;
@@ -168,6 +192,30 @@ export function ArchiveView({
         </div>
       </div>
 
+      {/* Filter Pills */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {(
+          [
+            ["all", `All (${bundles.length})`],
+            ["matches", "Matches"],
+            ["review", `Needs Review (${reviewCount})`],
+            ["test", `Test Runs (${testCount})`],
+          ] as const
+        ).map(([key, label]) => (
+          <PressableButton
+            key={key}
+            onClick={() => setFilterMode(key)}
+            className={`h-10 rounded-full border px-4 text-[13px] font-semibold ${
+              filterMode === key
+                ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
+                : "border-hig-sep-hairline bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
+            }`}
+          >
+            {label}
+          </PressableButton>
+        ))}
+      </div>
+
       {/* Master-Detail Split (756px list / 452px manifest) */}
       <div className="flex min-h-0 flex-1 gap-6">
         {/* Left: Match List Card */}
@@ -180,18 +228,22 @@ export function ArchiveView({
             aria-label="Match archive list"
             className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
           >
-            {bundles.length === 0 ? (
+            {filteredBundles.length === 0 ? (
               <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-[15px] text-hig-ink-tertiary">
-                No match bundles recorded yet.
+                No match bundles in this filter.
               </div>
             ) : (
-              bundles.map((b, idx) => {
+              filteredBundles.map((b, idx) => {
                 const isSel = selected?.bundle_id === b.bundle_id;
                 const isAllSynced =
                   b.sync_state.pit_pc === "complete" &&
                   b.sync_state.shuttle_ssd === "complete";
                 const isPitPending = b.sync_state.pit_pc !== "complete";
                 const isUnmatched = b.event_code === "UNMATCHED";
+                const isNeedsReview =
+                  b.drive_approval === "pending_review" ||
+                  b.files.some((f) => f.sort_confidence === "needs_review");
+                const isTestRun = b.bundle_kind === "test";
 
                 return (
                   <PressableButton
@@ -252,17 +304,29 @@ export function ArchiveView({
                     <div className="ml-3 flex shrink-0 items-center gap-3">
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[13px] font-semibold ${
-                          isAllSynced
-                            ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                            : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                          isNeedsReview
+                            ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                            : isTestRun
+                              ? "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
+                              : isAllSynced
+                                ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                                : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
                         }`}
                       >
-                        {isAllSynced ? (
-                          <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
-                        ) : (
+                        {isNeedsReview || !isAllSynced ? (
                           <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
+                        ) : (
+                          <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
                         )}
-                        <span>{isAllSynced ? "All synced" : "Pit pending"}</span>
+                        <span>
+                          {isNeedsReview
+                            ? "Needs Review"
+                            : isTestRun
+                              ? "Test Run"
+                              : isAllSynced
+                                ? "All synced"
+                                : "Pit pending"}
+                        </span>
                       </span>
 
                       <ChevronRight
@@ -279,7 +343,7 @@ export function ArchiveView({
 
           <div className="flex shrink-0 items-center justify-between border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
             <span className="text-hig-ink-tertiary hig-tabular">
-              Showing {Math.min(bundles.length, 6)} latest of {bundles.length} matches
+              Showing {filteredBundles.length} of {bundles.length} bundles
             </span>
             <span className="text-hig-ink-secondary">Tap a match to inspect files</span>
           </div>

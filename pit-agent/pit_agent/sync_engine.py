@@ -6,18 +6,23 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import httpx
 from frc_match_core import (
+    BundleEditOp,
     BundleFileEntry,
     BundleStore,
+    EventScheduleSnapshot,
     MatchManifest,
     ShuttleMarker,
     StreamingAtomicWriter,
     TransferLedger,
     UpdateWorkflowState,
+    atomic_write_json,
+    compute_drive_approval,
     compute_file_sha256,
 )
 from frc_match_core.http_security import (
@@ -64,6 +69,15 @@ class PitLiveStatus(BaseModel):
     matches_total: int = 0
     archive_root: str = ""
 
+    active_event_code: str = "TEST"
+    active_event_name: str | None = None
+    tba_configured: bool = False
+    tba_fetched_at: datetime | None = None
+    tba_match_count: int = 0
+    tba_last_error: str | None = None
+    needs_review_count: int = 0
+    local_only_count: int = 0
+
     app_version: str = "0.0.0"
     latest_version: str | None = None
     pit_update_available: bool = False
@@ -92,6 +106,8 @@ class PitSyncEngine:
         on_files_ingested: OnBundleFilesCallback | None = None,
         on_status_change: Callable[[], Awaitable[None]] | None = None,
         on_cart_connected: OnCartConnectedCallback | None = None,
+        get_schedule: Callable[[], EventScheduleSnapshot | None] | None = None,
+        on_edit_op: Callable[[BundleEditOp], Awaitable[bool]] | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -100,6 +116,8 @@ class PitSyncEngine:
         self._on_files_ingested = on_files_ingested
         self._on_status_change = on_status_change
         self._on_cart_connected = on_cart_connected
+        self._get_schedule = get_schedule
+        self._on_edit_op = on_edit_op
         self._cart_sync_lock = asyncio.Lock()
         self._shuttle_sync_lock = asyncio.Lock()
 
@@ -163,6 +181,45 @@ class PitSyncEngine:
             try:
                 await self.verify_cart_trust(base, client)
                 auth_headers = self.cart_auth_headers()
+
+                # 1) Pull Cart-originated edit ops so Pit converges to Cart moves/deletes
+                if self._on_edit_op is not None:
+                    try:
+                        edits_resp = await client.get(
+                            f"{base}/api/edits", params={"role": "pit"}, headers=auth_headers
+                        )
+                        if edits_resp.status_code == 200:
+                            for raw_op in edits_resp.json():
+                                op = BundleEditOp.model_validate(raw_op)
+                                await self._on_edit_op(op)
+                    except Exception as exc:
+                        logger.debug("Pulling Cart edits skipped: %s", exc)
+
+                # 2) Push Pit-originated edit ops to Cart
+                try:
+                    local_edits = await self.ledger.list_edits()
+                    if local_edits:
+                        await client.post(
+                            f"{base}/api/edits",
+                            json=[op.model_dump(mode="json") for op in local_edits],
+                            headers=auth_headers,
+                        )
+                except Exception as exc:
+                    logger.debug("Pushing Pit edits skipped: %s", exc)
+
+                # 3) Push cached TBA schedule down to Cart
+                if self._get_schedule is not None:
+                    sched = self._get_schedule()
+                    if sched is not None:
+                        try:
+                            await client.post(
+                                f"{base}/api/schedule",
+                                json=sched.model_dump(mode="json"),
+                                headers=auth_headers,
+                            )
+                        except Exception as exc:
+                            logger.debug("Pushing TBA schedule to Cart skipped: %s", exc)
+
                 resp = await client.get(
                     f"{base}/api/bundles", params={"role": "pit"}, headers=auth_headers
                 )
@@ -180,6 +237,19 @@ class PitSyncEngine:
                     await self._notify()
 
                 for rmanifest in remote_manifests:
+                    if not rmanifest.files:
+                        continue
+                    if await self.ledger.is_bundle_superseded(rmanifest.bundle_id):
+                        continue
+                    active_remote_files = [
+                        e
+                        for e in rmanifest.files
+                        if not await self.ledger.is_file_moved_or_deleted(
+                            rmanifest.bundle_id, e.relative_path, e.sha256
+                        )
+                    ]
+                    if not active_remote_files:
+                        continue
                     # Manifests come over the network: reject names that would escape the archive
                     try:
                         bdir, existing_local = self.store.ensure_bundle(
@@ -191,13 +261,16 @@ class PitSyncEngine:
                             event_dir=rmanifest.event_dir,
                             match_dir=rmanifest.match_dir,
                             bundle_id=rmanifest.bundle_id,
+                            bundle_kind=rmanifest.bundle_kind,
+                            drive_approval=rmanifest.drive_approval,
+                            custom_label=rmanifest.custom_label,
                         )
                     except UnsafePathError as exc:
                         logger.warning("Skipping unsafe Cart bundle %r: %s", rmanifest.bundle_id, exc)
                         continue
 
                     newly_added: list[BundleFileEntry] = []
-                    for entry in rmanifest.files:
+                    for entry in active_remote_files:
                         try:
                             dest = safe_join(bdir, entry.relative_path)
                         except UnsafePathError as exc:
@@ -258,7 +331,19 @@ class PitSyncEngine:
                             entry.sha256[:12],
                         )
 
-                    local_manifest = existing_local
+                    local_manifest = self.store.load_manifest(bdir) or existing_local
+                    if local_manifest is not None:
+                        local_manifest.bundle_kind = rmanifest.bundle_kind
+                        local_manifest.match_started_at = rmanifest.match_started_at
+                        local_manifest.match_ended_at = rmanifest.match_ended_at
+                        local_manifest.custom_label = rmanifest.custom_label
+                        if local_manifest.drive_approval != "approved":
+                            local_manifest.drive_approval = (
+                                rmanifest.drive_approval
+                                if rmanifest.drive_approval == "approved"
+                                else compute_drive_approval(local_manifest)
+                            )
+                        self.store.save_manifest(bdir, local_manifest)
                     if newly_added or existing_local.sync_state.pit_pc != "complete":
                         updated = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
                         if updated is not None:
@@ -326,7 +411,31 @@ class PitSyncEngine:
             shuttle_manifests = shuttle_store.list_bundles()
             pulled_count = 0
 
+            # Write TBA schedule to shuttle SSD so offline Cart receives it on next plug-in
+            if self._get_schedule is not None:
+                sched = self._get_schedule()
+                if sched is not None:
+                    try:
+                        atomic_write_json(
+                            shuttle_root / ".frc-schedule.json", sched.model_dump(mode="json")
+                        )
+                    except Exception as exc:
+                        logger.debug("Writing shuttle schedule skipped: %s", exc)
+
             for smanifest in shuttle_manifests:
+                if not smanifest.files:
+                    continue
+                if await self.ledger.is_bundle_superseded(smanifest.bundle_id):
+                    continue
+                active_shuttle_files = [
+                    e
+                    for e in smanifest.files
+                    if not await self.ledger.is_file_moved_or_deleted(
+                        smanifest.bundle_id, e.relative_path, e.sha256
+                    )
+                ]
+                if not active_shuttle_files:
+                    continue
                 try:
                     sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
                     bdir, existing_local = self.store.ensure_bundle(
@@ -338,13 +447,16 @@ class PitSyncEngine:
                         event_dir=smanifest.event_dir,
                         match_dir=smanifest.match_dir,
                         bundle_id=smanifest.bundle_id,
+                        bundle_kind=smanifest.bundle_kind,
+                        drive_approval=smanifest.drive_approval,
+                        custom_label=smanifest.custom_label,
                     )
                 except UnsafePathError as exc:
                     logger.warning("Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc)
                     continue
 
                 newly_added: list[BundleFileEntry] = []
-                for entry in smanifest.files:
+                for entry in active_shuttle_files:
                     try:
                         src = safe_join(sdir, entry.relative_path)
                         dest = safe_join(bdir, entry.relative_path)

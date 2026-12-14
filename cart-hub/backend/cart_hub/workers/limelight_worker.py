@@ -6,10 +6,17 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
-from frc_match_core import BundleFileEntry, StreamingAtomicWriter
+from frc_match_core import (
+    BundleFileEntry,
+    MatchManifest,
+    SortDecision,
+    StreamingAtomicWriter,
+    extract_capture_timestamp,
+)
 from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
 from frc_match_core.storage import safe_join, safe_path_segment
@@ -107,12 +114,26 @@ class LimelightWorker:
         filename: str,
         category: FileCategory,
         expected_size: int | None = None,
-    ) -> None:
+        target_bundle: tuple[Path, MatchManifest, SortDecision] | None = None,
+    ) -> tuple[Path, MatchManifest, SortDecision]:
         ll_state = self.state.limelight_states[ll_cfg.name]
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
         source_id = f"limelight:{ll_cfg.name}"
 
-        bdir, manifest = await self.state.get_or_create_active_bundle()
+        captured_at, capture_source = extract_capture_timestamp(filename)
+        if captured_at is None:
+            captured_at = utc_now()
+            capture_source = "ingest_time"
+
+        if target_bundle is not None:
+            bdir, manifest, decision = target_bundle
+        else:
+            bdir, manifest, decision = await self.state.resolve_bundle_for_file(
+                category=category,
+                filename=filename,
+                captured_at=captured_at,
+                capture_source=capture_source,
+            )
         # Recording names come from the network device: never let them leave the bundle folder
         rel_path = f"limelight/{safe_path_segment(ll_cfg.name)}/{safe_path_segment(filename)}"
         dest = safe_join(bdir, rel_path)
@@ -154,19 +175,36 @@ class LimelightWorker:
             size_bytes=writer.bytes_written,
             sha256=writer.sha256,
             ingested_at=utc_now(),
+            captured_at=captured_at,
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            suggested_event_code=decision.suggested_event_code,
         )
-        self.state.store.record_file(bdir, entry)
+        updated_manifest = self.state.store.record_file(bdir, entry)
         await self.state.ledger.mark_ingested(
             source_id=source_id,
             original_name=filename,
             size_bytes=writer.bytes_written,
-            mtime_epoch=time.time(),
+            mtime_epoch=captured_at.timestamp(),
             sha256=writer.sha256,
-            bundle_id=manifest.bundle_id,
+            bundle_id=updated_manifest.bundle_id,
             relative_path=rel_path,
         )
-        if category == "limelight_video" and self._on_video_ingested is not None:
-            await self._on_video_ingested(manifest.bundle_id, entry)
+        if category == "limelight_video":
+            await self.state.record_arrival(
+                manifest=updated_manifest,
+                relative_path=rel_path,
+                filename=filename,
+                category=category,
+                sort_confidence=decision.confidence,
+                sort_reason=decision.reason,
+                suggested_match_label=decision.suggested_match_label,
+                captured_at=captured_at,
+            )
+            if self._on_video_ingested is not None:
+                await self._on_video_ingested(updated_manifest.bundle_id, entry)
+        return bdir, updated_manifest, decision
 
     async def sync_limelight(self, ll_cfg: LimelightConfig) -> int:
         if not self.state.config.auto_pull_limelights:
@@ -212,7 +250,7 @@ class LimelightWorker:
                     if await self.state.ledger.is_ingested(source_id, video_name, stable_size):
                         continue
 
-                    await self._download_limelight_file(
+                    parent_bundle = await self._download_limelight_file(
                         client, ll_cfg, video_name, "limelight_video", expected_size=stable_size
                     )
                     pulled += 1
@@ -221,7 +259,11 @@ class LimelightWorker:
                     if isinstance(manifest_name, str) and manifest_name:
                         try:
                             await self._download_limelight_file(
-                                client, ll_cfg, manifest_name, "limelight_manifest"
+                                client,
+                                ll_cfg,
+                                manifest_name,
+                                "limelight_manifest",
+                                target_bundle=parent_bundle,
                             )
                         except Exception as exc:
                             logger.debug("Optional manifest fetch skipped (%s): %s", manifest_name, exc)
@@ -230,7 +272,11 @@ class LimelightWorker:
                     if isinstance(bootlog_name, str) and bootlog_name:
                         try:
                             await self._download_limelight_file(
-                                client, ll_cfg, bootlog_name, "limelight_bootlog"
+                                client,
+                                ll_cfg,
+                                bootlog_name,
+                                "limelight_bootlog",
+                                target_bundle=parent_bundle,
                             )
                         except Exception as exc:
                             logger.debug("Optional bootlog fetch skipped (%s): %s", bootlog_name, exc)

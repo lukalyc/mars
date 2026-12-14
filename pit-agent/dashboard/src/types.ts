@@ -1,3 +1,56 @@
+export type SortConfidence = "verified" | "auto" | "needs_review";
+export type BundleKind = "match" | "test" | "pending";
+export type DriveApprovalState = "auto" | "pending_review" | "approved" | "local_only";
+
+export interface TbaEventSummary {
+  event_key: string;
+  event_code: string;
+  name: string;
+  short_name: string | null;
+  year: number;
+  start_date: string;
+  end_date: string;
+  timezone: string | null;
+}
+
+export interface TbaScheduledMatch {
+  match_key: string;
+  match_type: "P" | "Q" | "E";
+  match_number: number;
+  match_label: string;
+  display_label: string;
+  alliance: "red" | "blue" | null;
+  scheduled_time: string | null;
+  predicted_time: string | null;
+  actual_time: string | null;
+  played: boolean;
+}
+
+export interface EventScheduleSnapshot {
+  schema_version: number;
+  team_number: number;
+  season_year: number;
+  active_event_code: string;
+  active_event_key: string | null;
+  active_event_name: string | null;
+  active_event_source: "default" | "tba_auto" | "fms_auto" | "manual";
+  events: TbaEventSummary[];
+  matches: TbaScheduledMatch[];
+  fetched_at: string | null;
+  pushed_to_cart_at: string | null;
+  tba_configured: boolean;
+  last_error: string | null;
+}
+
+export interface PitPublicConfig {
+  team_number: number;
+  archive_root: string;
+  tba_enabled: boolean;
+  tba_configured: boolean;
+  active_event_code: string | null;
+  active_event_year: number | null;
+}
+
 export type UpdateWorkflowState =
   | "idle"
   | "checking"
@@ -37,6 +90,14 @@ export interface PitLiveStatus {
   ffmpeg_pending_count?: number;
   matches_total: number;
   archive_root: string;
+  active_event_code?: string;
+  active_event_name?: string | null;
+  tba_configured?: boolean;
+  tba_fetched_at?: string | null;
+  tba_match_count?: number;
+  tba_last_error?: string | null;
+  needs_review_count?: number;
+  local_only_count?: number;
   app_version?: string;
   latest_version?: string | null;
   pit_update_available?: boolean;
@@ -79,16 +140,27 @@ export interface BundleFileEntry {
   original_filename: string;
   size_bytes: number;
   source_device?: string;
+  captured_at?: string | null;
+  sort_confidence?: SortConfidence;
+  sort_reason?: string | null;
+  suggested_match_label?: string | null;
+  suggested_event_code?: string | null;
 }
 
 export interface MatchManifest {
   bundle_id: string;
   event_code: string;
   season_year: number;
+  match_type?: "P" | "Q" | "E" | null;
+  match_number?: number | null;
   display_name: string;
   event_dir: string;
+  match_dir?: string;
   updated_at: string;
   files: BundleFileEntry[];
+  bundle_kind?: BundleKind;
+  drive_approval?: DriveApprovalState;
+  custom_label?: string | null;
   sync_state: {
     cart_nvme: string;
     shuttle_ssd: string;

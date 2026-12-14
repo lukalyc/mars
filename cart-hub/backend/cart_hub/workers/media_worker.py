@@ -12,15 +12,22 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
 
 from frc_match_core import (
     BundleFileEntry,
+    MatchManifest,
+    SortDecision,
     StreamingAtomicWriter,
+    extract_anchor_windows,
+    extract_capture_timestamp,
+    is_plausible_capture_time,
     list_candidate_volume_roots,
     parse_video_match_label,
 )
+from frc_match_core.matcher import POST_MATCH_TOLERANCE_SECONDS, PRE_MATCH_TOLERANCE_SECONDS
 from frc_match_core.models import utc_now
 from frc_match_core.storage import safe_join
 
@@ -476,10 +483,18 @@ class MediaIngestWorker:
         self._sync_lock = asyncio.Lock()
         self._was_connected = False
 
-    def _build_target_filename(self, event_code: str, match_label: str, original_name: str) -> str:
+    def _build_target_filename(
+        self,
+        event_code: str,
+        match_label: str,
+        original_name: str,
+        captured_at: datetime | None = None,
+    ) -> str:
         raw_ext = Path(original_name).suffix.lower()
         ext = raw_ext if raw_ext in VIDEO_EXTENSIONS else ".mp4"
-        stamp = utc_now().strftime("%Y%m%d_%H%M%S")
+        ts = captured_at if is_plausible_capture_time(captured_at) else utc_now()
+        assert ts is not None
+        stamp = ts.strftime("%Y%m%d_%H%M%S")
         clean_match = match_label if match_label not in ("READY", "PENDING") else "UNMATCHED"
         stem = (
             f"field_{sanitize_filename_part(event_code)}_"
@@ -581,7 +596,9 @@ class MediaIngestWorker:
                     if not item[2].on_cart and item[2].mtime_epoch >= cutoff
                 ]
                 recent_unsynced.sort(key=lambda item: item[2].mtime_epoch, reverse=True)
+                anchors = extract_anchor_windows(self.state.store.list_bundles())
                 labeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
+                matched_unlabeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
                 unlabeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
                 for item in recent_unsynced:
                     adapter, _dev, clip = item
@@ -594,10 +611,21 @@ class MediaIngestWorker:
                     if parse_video_match_label(clip.filename, sidecar_path=sidecar) is not None:
                         labeled.append(item)
                     else:
-                        unlabeled.append(item)
-                # Pull all recent explicitly match-labeled clips (each routes to its own match),
-                # plus at most the single newest unlabeled clip for the active match.
-                to_pull = labeled + unlabeled[:1]
+                        cap_dt, _ = extract_capture_timestamp(
+                            clip.filename, fallback_mtime_epoch=clip.mtime_epoch
+                        )
+                        if cap_dt is not None and any(
+                            (w.start_utc.timestamp() - PRE_MATCH_TOLERANCE_SECONDS)
+                            <= cap_dt.timestamp()
+                            <= (w.end_utc.timestamp() + POST_MATCH_TOLERANCE_SECONDS)
+                            for w in anchors
+                        ):
+                            matched_unlabeled.append(item)
+                        else:
+                            unlabeled.append(item)
+                # Pull all recent labeled clips + all unlabeled clips matching an FMS window,
+                # plus at most 1 newest remaining unlabeled clip.
+                to_pull = labeled + matched_unlabeled + unlabeled[:1]
             else:
                 to_pull = []
 
@@ -640,36 +668,33 @@ class MediaIngestWorker:
             return pulled
 
     async def _resolve_bundle_for_video(
-        self, clip_filename: str, local_video_path: Path | None = None
-    ):
-        """If the video has an explicit `.match.json` sidecar or tagged match filename, file directly."""
+        self,
+        clip_filename: str,
+        local_video_path: Path | None = None,
+        mtime_epoch: float | None = None,
+    ) -> tuple[Path, MatchManifest, SortDecision, datetime | None]:
+        """Resolve bundle for a field video using sidecar/tag, manual override, or capture time."""
         sidecar = (
             local_video_path.with_name(f"{local_video_path.stem}.match.json")
             if local_video_path is not None
             else None
         )
         hint = parse_video_match_label(clip_filename, sidecar_path=sidecar)
-        if hint is not None:
-            event_code = hint.event_code or self.state.session.event_code or self.state.config.default_event_code
-            season_year = hint.season_year or self.state.session.season_year
-            logger.info(
-                "Matched labeled field video %s -> %s_%s %s",
-                clip_filename,
-                season_year,
-                event_code,
-                hint.match_id,
-            )
-            return self.state.store.ensure_bundle(
-                event_code=event_code,
-                season_year=season_year,
-                match_type=hint.match_type,
-                match_number=hint.match_number,
-                display_name=hint.match_id,
-                event_dir=f"{season_year}_{event_code}",
-                match_dir=hint.match_id,
-                bundle_id=f"{season_year}_{event_code}_{hint.match_id}",
-            )
-        return await self.state.get_or_create_active_bundle()
+        captured_at, capture_source = extract_capture_timestamp(
+            clip_filename,
+            fallback_mtime_epoch=mtime_epoch,
+        )
+        if captured_at is None and mtime_epoch is None:
+            captured_at = utc_now()
+            capture_source = "ingest_time"
+        bdir, manifest, decision = await self.state.resolve_bundle_for_file(
+            category="field_video",
+            filename=clip_filename,
+            captured_at=captured_at,
+            capture_source=capture_source,
+            explicit_hint=hint,
+        )
+        return bdir, manifest, decision, captured_at
 
     async def _pull_one(
         self, adapter: MediaIngestAdapter, dev: MediaDevice, clip: MediaClip
@@ -677,10 +702,14 @@ class MediaIngestWorker:
         cfg = self.state.config
         media = self.state.media_state
         local_src = Path(clip.remote_path) if adapter.name == "mass_storage" else None
-        bdir, manifest = await self._resolve_bundle_for_video(clip.filename, local_video_path=local_src)
+        bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(
+            clip.filename,
+            local_video_path=local_src,
+            mtime_epoch=clip.mtime_epoch,
+        )
 
         target_name = self._build_target_filename(
-            manifest.event_code, manifest.display_name, clip.filename
+            manifest.event_code, manifest.display_name, clip.filename, captured_at=captured_at
         )
         rel_path = f"video/{target_name}"
         dest = safe_join(bdir, rel_path)
@@ -718,16 +747,31 @@ class MediaIngestWorker:
             size_bytes=bytes_written,
             sha256=sha256,
             ingested_at=utc_now(),
+            captured_at=captured_at,
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            suggested_event_code=decision.suggested_event_code,
         )
-        self.state.store.record_file(bdir, entry)
+        updated_manifest = self.state.store.record_file(bdir, entry)
         await self.state.ledger.mark_ingested(
             source_id=dev.device_id,
             original_name=clip.filename,
             size_bytes=bytes_written,
             mtime_epoch=clip.mtime_epoch,
             sha256=sha256,
-            bundle_id=manifest.bundle_id,
+            bundle_id=updated_manifest.bundle_id,
             relative_path=rel_path,
+        )
+        await self.state.record_arrival(
+            manifest=updated_manifest,
+            relative_path=rel_path,
+            filename=clip.filename,
+            category="field_video",
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            captured_at=captured_at,
         )
         media.files_completed += 1
         media.bytes_done = bytes_written
@@ -738,8 +782,10 @@ class MediaIngestWorker:
     ) -> BundleFileEntry:
         """Fallback HTTP upload endpoint handler for field video."""
         media = self.state.media_state
-        bdir, manifest = await self._resolve_bundle_for_video(filename)
-        target_name = self._build_target_filename(manifest.event_code, manifest.display_name, filename)
+        bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(filename)
+        target_name = self._build_target_filename(
+            manifest.event_code, manifest.display_name, filename, captured_at=captured_at
+        )
         rel_path = f"video/{target_name}"
         dest = safe_join(bdir, rel_path)
 
@@ -764,8 +810,23 @@ class MediaIngestWorker:
             size_bytes=bytes_written,
             sha256=sha256,
             ingested_at=utc_now(),
+            captured_at=captured_at,
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            suggested_event_code=decision.suggested_event_code,
         )
-        self.state.store.record_file(bdir, entry)
+        updated_manifest = self.state.store.record_file(bdir, entry)
+        await self.state.record_arrival(
+            manifest=updated_manifest,
+            relative_path=rel_path,
+            filename=filename,
+            category="field_video",
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            captured_at=captured_at,
+        )
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.bytes_total = bytes_written

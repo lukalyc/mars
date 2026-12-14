@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -220,3 +220,117 @@ def parse_video_match_label(
             )
 
     return None
+
+
+_HOOT_TS_DASH_RE = re.compile(
+    r"(?P<y>20\d{2})-(?P<m>\d{2})-(?P<d>\d{2})[T_ ](?P<H>\d{2})[-_](?P<M>\d{2})[-_](?P<S>\d{2})"
+)
+_HOOT_TS_COMPACT_RE = re.compile(r"(?P<date>20\d{6})_(?P<time>\d{6})")
+_LIMELIGHT_REWIND_RE = re.compile(r"rewind_(?P<date>20\d{6})_(?P<time>\d{6})", re.IGNORECASE)
+_DS_TS_RE = re.compile(
+    r"(?P<y>20\d{2})_(?P<m>\d{2})_(?P<d>\d{2})\s+(?P<H>\d{2})_(?P<M>\d{2})_(?P<S>\d{2})"
+)
+_VIDEO_TS_RE = re.compile(
+    r"(?:PXL|VID|IMG|CLIP|MOV)?_?(?P<date>20\d{6})_(?P<time>\d{6})",
+    re.IGNORECASE,
+)
+
+
+def _parse_ymd_hms(date_str: str, time_str: str, *, local_tz: bool = False) -> datetime | None:
+    try:
+        naive = datetime.strptime(f"{date_str}{time_str}", "%Y%m%d%H%M%S")
+        if local_tz:
+            tz = datetime.now().astimezone().tzinfo or timezone.utc
+            return naive.replace(tzinfo=tz).astimezone(timezone.utc)
+        return naive.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def extract_capture_timestamp(
+    filename: str,
+    *,
+    fallback_mtime_epoch: float | None = None,
+) -> tuple[datetime | None, str]:
+    """Extract the real-world capture timestamp (UTC) and source tag for a file."""
+    lower = filename.lower()
+
+    if lower.endswith(".wpilog"):
+        parsed = parse_wpilog_filename(filename)
+        if parsed is not None:
+            return parsed.started_at_utc, "wpilog_filename"
+
+    if is_hoot_log(filename):
+        stem = Path(filename).stem
+        m_dash = _HOOT_TS_DASH_RE.search(stem)
+        if m_dash:
+            dt = _parse_ymd_hms(
+                f"{m_dash.group('y')}{m_dash.group('m')}{m_dash.group('d')}",
+                f"{m_dash.group('H')}{m_dash.group('M')}{m_dash.group('S')}",
+            )
+            if dt is not None:
+                return dt, "hoot_filename"
+        m_comp = _HOOT_TS_COMPACT_RE.search(stem)
+        if m_comp:
+            dt = _parse_ymd_hms(m_comp.group("date"), m_comp.group("time"))
+            if dt is not None:
+                return dt, "hoot_filename"
+        if fallback_mtime_epoch is not None and fallback_mtime_epoch > 0:
+            return datetime.fromtimestamp(fallback_mtime_epoch, tz=timezone.utc), "mtime"
+
+    if lower.endswith((".avi", ".mp4")) and "rewind" in lower:
+        m_ll = _LIMELIGHT_REWIND_RE.search(filename)
+        if m_ll:
+            dt = _parse_ymd_hms(m_ll.group("date"), m_ll.group("time"))
+            if dt is not None:
+                return dt, "limelight_filename"
+
+    if is_ds_log(filename):
+        m_ds = _DS_TS_RE.search(filename)
+        if m_ds:
+            dt = _parse_ymd_hms(
+                f"{m_ds.group('y')}{m_ds.group('m')}{m_ds.group('d')}",
+                f"{m_ds.group('H')}{m_ds.group('M')}{m_ds.group('S')}",
+                local_tz=True,
+            )
+            if dt is not None:
+                return dt, "ds_filename"
+
+    if fallback_mtime_epoch is not None and fallback_mtime_epoch > 0:
+        return datetime.fromtimestamp(fallback_mtime_epoch, tz=timezone.utc), "mtime"
+
+    m_vid = _VIDEO_TS_RE.search(Path(filename).stem)
+    if m_vid:
+        dt = _parse_ymd_hms(m_vid.group("date"), m_vid.group("time"))
+        if dt is not None:
+            return dt, "video_filename"
+
+    m_generic = _HOOT_TS_COMPACT_RE.search(Path(filename).stem)
+    if m_generic:
+        dt = _parse_ymd_hms(m_generic.group("date"), m_generic.group("time"))
+        if dt is not None:
+            return dt, "limelight_filename" if lower.endswith((".avi", ".mp4")) else "filename"
+
+    return None, "none"
+
+
+def is_plausible_capture_time(
+    captured_at: datetime | None,
+    *,
+    reference_now: datetime | None = None,
+    max_future_minutes: int = 10,
+    max_age_days: int = 7,
+) -> bool:
+    """Return True if a capture timestamp is plausible relative to reference_now."""
+    if captured_at is None:
+        return False
+    now = reference_now or datetime.now(timezone.utc)
+    if captured_at.tzinfo is None:
+        captured_at = captured_at.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if captured_at > now + timedelta(minutes=max_future_minutes):
+        return False
+    if captured_at < now - timedelta(days=max_age_days):
+        return False
+    return True

@@ -33,6 +33,7 @@ interface SystemViewProps {
   onSaveIdentity: (teamNumber: number, defaultEventCode: string, roborioHost: string) => void;
   onRequestUpdate?: () => void;
   onDismissUpdate?: () => void;
+  onOpenEventPicker?: () => void;
   onRestartCartHub?: () => Promise<void> | void;
   checking?: boolean;
 }
@@ -197,6 +198,7 @@ export function SystemView({
   onSaveIdentity,
   onRequestUpdate,
   onDismissUpdate,
+  onOpenEventPicker,
   onRestartCartHub,
   checking = false,
 }: SystemViewProps) {
@@ -276,6 +278,20 @@ export function SystemView({
         : ffmpegOk
           ? "Ready"
           : "Missing",
+    },
+    {
+      name: "TBA schedule",
+      sub: `${status?.active_event_name || status?.event_code || "TEST"} · ${
+        status?.schedule_match_count ?? 0
+      } matches`,
+      icon: Server,
+      ok: status?.schedule_status === "fresh",
+      status:
+        status?.schedule_status === "fresh"
+          ? "Fresh"
+          : status?.schedule_status === "stale"
+            ? "Stale"
+            : "Not synced",
     },
   ];
 
@@ -478,6 +494,14 @@ export function SystemView({
                   style={{ width: `${usedPct}%` }}
                 />
               </div>
+              {onOpenEventPicker && (
+                <PressableButton
+                  onClick={onOpenEventPicker}
+                  className="mt-1 flex h-10 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                >
+                  Switch Active Event ({status?.event_code ?? "TEST"})
+                </PressableButton>
+              )}
             </div>
           </section>
 

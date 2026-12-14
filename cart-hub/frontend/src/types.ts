@@ -33,6 +33,65 @@ export interface DeviceTransferState {
   extra: Record<string, unknown>;
 }
 
+export type SortConfidence = "verified" | "auto" | "needs_review";
+export type BundleKind = "match" | "test" | "pending";
+export type DriveApprovalState = "auto" | "pending_review" | "approved" | "local_only";
+
+export interface TbaEventSummary {
+  event_key: string;
+  event_code: string;
+  name: string;
+  short_name: string | null;
+  year: number;
+  start_date: string;
+  end_date: string;
+  timezone: string | null;
+}
+
+export interface TbaScheduledMatch {
+  match_key: string;
+  match_type: "P" | "Q" | "E";
+  match_number: number;
+  match_label: string;
+  display_label: string;
+  alliance: "red" | "blue" | null;
+  scheduled_time: string | null;
+  predicted_time: string | null;
+  actual_time: string | null;
+  played: boolean;
+}
+
+export interface EventScheduleSnapshot {
+  schema_version: number;
+  team_number: number;
+  season_year: number;
+  active_event_code: string;
+  active_event_key: string | null;
+  active_event_name: string | null;
+  active_event_source: "default" | "tba_auto" | "fms_auto" | "manual";
+  events: TbaEventSummary[];
+  matches: TbaScheduledMatch[];
+  fetched_at: string | null;
+  pushed_to_cart_at: string | null;
+  tba_configured: boolean;
+  last_error: string | null;
+}
+
+export interface RecentArrival {
+  id: string;
+  bundle_id: string;
+  bundle_display_name: string;
+  event_code: string;
+  relative_path: string;
+  filename: string;
+  category: BundleFileEntry["category"];
+  sort_confidence: SortConfidence;
+  sort_reason: string | null;
+  suggested_match_label: string | null;
+  captured_at: string | null;
+  arrived_at: string;
+}
+
 export interface ActiveMatchSession {
   mode: "idle" | "provisional" | "active";
   bundle_id: string | null;
@@ -42,6 +101,7 @@ export interface ActiveMatchSession {
   match_number: number | null;
   display_name: string;
   started_at: string | null;
+  manual_override?: boolean;
 }
 
 export interface DebriefDeviceState {
@@ -74,6 +134,13 @@ export type UpdateWorkflowState =
 export interface CartLiveStatus {
   team_number: number;
   event_code: string;
+  active_event_name?: string | null;
+  schedule_synced_at?: string | null;
+  schedule_status?: "fresh" | "stale" | "missing";
+  schedule_match_count?: number;
+  needs_review_count?: number;
+  test_run_count?: number;
+  recent_arrivals?: RecentArrival[];
   session: ActiveMatchSession;
   robot_card_status: CardStatus;
   robot_safe_to_power_off: boolean;
@@ -133,6 +200,11 @@ export interface BundleFileEntry {
   size_bytes: number;
   sha256: string;
   ingested_at: string;
+  captured_at?: string | null;
+  sort_confidence?: SortConfidence;
+  sort_reason?: string | null;
+  suggested_match_label?: string | null;
+  suggested_event_code?: string | null;
 }
 
 export interface MatchManifest {
@@ -147,6 +219,11 @@ export interface MatchManifest {
   created_at: string;
   updated_at: string;
   files: BundleFileEntry[];
+  bundle_kind?: BundleKind;
+  drive_approval?: DriveApprovalState;
+  match_started_at?: string | null;
+  match_ended_at?: string | null;
+  custom_label?: string | null;
   sync_state: {
     cart_nvme: string;
     shuttle_ssd: string;

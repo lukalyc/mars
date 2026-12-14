@@ -3,21 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from frc_match_core import (
+    BundleEditOp,
     BundleStore,
+    EventScheduleSnapshot,
+    FileCategory,
     MatchManifest,
+    ParsedMatchHint,
     ParsedWpilog,
+    SortConfidence,
+    SortDecision,
     TransferLedger,
     UpdateWorkflowState,
+    atomic_write_json,
+    compute_drive_approval,
+    decide_file_bundle,
+    extract_anchor_windows,
     get_installed_version,
     is_managed_install,
+    is_plausible_capture_time,
+    save_yaml_dict,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.parser import MatchType
@@ -75,6 +89,23 @@ class DebriefDeviceState(BaseModel):
     last_seen_at: datetime = Field(default_factory=utc_now)
 
 
+class RecentArrival(BaseModel):
+    """Recent file arrival shown on the Cart Live screen for glanceable confirmation."""
+
+    id: str
+    bundle_id: str
+    bundle_display_name: str
+    event_code: str
+    relative_path: str
+    filename: str
+    category: FileCategory
+    sort_confidence: SortConfidence
+    sort_reason: str | None = None
+    suggested_match_label: str | None = None
+    captured_at: datetime | None = None
+    arrived_at: datetime = Field(default_factory=utc_now)
+
+
 class ActiveMatchSession(BaseModel):
     """Tracks which match incoming Limelight and Field Video files belong to."""
 
@@ -87,6 +118,7 @@ class ActiveMatchSession(BaseModel):
     display_name: str = "READY"
     started_at: datetime | None = None
     provisional_timeout_minutes: int = 20
+    manual_override: bool = False
 
 
 class CartLiveStatus(BaseModel):
@@ -94,6 +126,13 @@ class CartLiveStatus(BaseModel):
 
     team_number: int = 118
     event_code: str = "TXHOU"
+    active_event_name: str | None = None
+    schedule_synced_at: datetime | None = None
+    schedule_status: Literal["fresh", "stale", "missing"] = "missing"
+    schedule_match_count: int = 0
+    needs_review_count: int = 0
+    test_run_count: int = 0
+    recent_arrivals: list[RecentArrival] = Field(default_factory=list)
     session: ActiveMatchSession = Field(default_factory=ActiveMatchSession)
 
     robot_card_status: CardStatus = "idle"
@@ -205,6 +244,17 @@ class CartRuntimeState:
         self.shuttle_mount_root: Path | None = None
 
         self.session = ActiveMatchSession(event_code=config.default_event_code)
+        self.schedule_path = Path(self.config.data_dir) / "tba_schedule.json"
+        self.schedule: EventScheduleSnapshot | None = self._load_schedule_from_disk()
+        if (
+            self.schedule is not None
+            and self.schedule.active_event_code
+            and self.schedule.active_event_source in ("tba_auto", "manual")
+        ):
+            self.session.event_code = self.schedule.active_event_code
+            self.session.season_year = self.schedule.season_year
+        self.recent_arrivals: list[RecentArrival] = []
+        self._event_manually_set: bool = False
         self.pit_last_sync_at: datetime | None = None
         self.pit_last_seen_mono: float = 0.0
         self.ds_last_seen_mono: float = 0.0
@@ -315,62 +365,447 @@ class CartRuntimeState:
         self._last_broadcast_payload = comparable
         await self._broadcast_cb(payload)
 
-    async def resolve_bundle_for_fms_log(
-        self, parsed: ParsedWpilog, *, activate_session: bool = True
-    ) -> tuple[Path, MatchManifest]:
-        """Find or create the bundle for an FMS log, promoting any recent provisional session."""
-        async with self.session_lock:
-            event_code = parsed.event_code or self.config.default_event_code
-            season_year = parsed.season_year
-            match_type = parsed.match_type
-            match_number = parsed.match_number
-            display_name = parsed.match_id or parsed.match_dir
+    def _load_schedule_from_disk(self) -> EventScheduleSnapshot | None:
+        if not self.schedule_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+            return EventScheduleSnapshot.model_validate(raw)
+        except Exception:
+            return None
 
+    async def set_schedule_snapshot(self, snapshot: EventScheduleSnapshot) -> None:
+        """Persist and apply a TBA event schedule pushed from Pit or Shuttle."""
+        snap = snapshot.model_copy(update={"pushed_to_cart_at": utc_now()})
+        self.schedule = snap
+        self.schedule_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(self.schedule_path, snap.model_dump(mode="json"))
+        if (
+            not self._event_manually_set
+            and not self.session.manual_override
+            and snap.active_event_code
+            and snap.active_event_code != "TEST"
+        ):
+            self.session.event_code = snap.active_event_code
+            self.session.season_year = snap.season_year
+        await self.notify(force=True)
+
+    async def set_active_event(
+        self,
+        event_code: str,
+        *,
+        season_year: int | None = None,
+        source: Literal["manual", "fms_auto", "tba_auto"] = "manual",
+    ) -> None:
+        clean = event_code.strip().upper()
+        async with self.session_lock:
+            self.session.event_code = clean
+            if season_year is not None:
+                self.session.season_year = season_year
+            if source == "manual":
+                self._event_manually_set = True
+                self.config.default_event_code = clean
+                if self.config_path is not None:
+                    save_yaml_dict(
+                        self.config_path,
+                        self.config.model_dump(mode="json"),
+                    )
+        await self.notify(force=True)
+
+    async def clear_manual_override(self) -> None:
+        async with self.session_lock:
+            self.session.manual_override = False
+            if self.session.mode == "active" and not self.session.bundle_id:
+                self.session.mode = "idle"
+                self.session.display_name = "READY"
+                self.session.match_type = None
+                self.session.match_number = None
+        await self.notify(force=True)
+
+    async def record_arrival(
+        self,
+        *,
+        manifest: MatchManifest,
+        relative_path: str,
+        filename: str,
+        category: FileCategory,
+        sort_confidence: SortConfidence,
+        sort_reason: str | None = None,
+        suggested_match_label: str | None = None,
+        captured_at: datetime | None = None,
+    ) -> None:
+        item = RecentArrival(
+            id=uuid.uuid4().hex[:12],
+            bundle_id=manifest.bundle_id,
+            bundle_display_name=manifest.display_name,
+            event_code=manifest.event_code,
+            relative_path=relative_path,
+            filename=filename,
+            category=category,
+            sort_confidence=sort_confidence,
+            sort_reason=sort_reason,
+            suggested_match_label=suggested_match_label,
+            captured_at=captured_at,
+        )
+        self.recent_arrivals = [
+            a
+            for a in self.recent_arrivals
+            if not (a.bundle_id == item.bundle_id and a.relative_path == item.relative_path)
+        ]
+        self.recent_arrivals.insert(0, item)
+        self.recent_arrivals = self.recent_arrivals[:10]
+        await self.notify(force=True)
+
+    async def dismiss_arrival(self, arrival_id: str) -> bool:
+        before = len(self.recent_arrivals)
+        self.recent_arrivals = [a for a in self.recent_arrivals if a.id != arrival_id]
+        if len(self.recent_arrivals) != before:
+            await self.notify(force=True)
+            return True
+        return False
+
+    async def _sweep_pending_into_match_locked(self, target_manifest: MatchManifest) -> None:
+        """Move any matching `pending` (PROV_*) files into a newly arrived FMS match bundle."""
+        windows = extract_anchor_windows([target_manifest])
+        if not windows:
+            return
+        win = windows[0]
+        lo = win.start_utc - timedelta(seconds=180)
+        hi = win.end_utc + timedelta(seconds=360)
+        now_utc = utc_now()
+
+        for m in self.store.list_bundles():
+            if m.bundle_kind != "pending" or not m.match_dir.startswith("PROV_"):
+                continue
+            for entry in list(m.files):
+                ts = entry.captured_at
+                in_window = False
+                if ts is not None:
+                    ts_utc = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+                    in_window = lo <= ts_utc <= hi
+                    if (
+                        not in_window
+                        and not is_plausible_capture_time(win.start_utc, reference_now=now_utc)
+                        and (now_utc - m.created_at)
+                        <= timedelta(minutes=self.session.provisional_timeout_minutes)
+                    ):
+                        in_window = True
+                elif (now_utc - m.created_at) <= timedelta(minutes=self.session.provisional_timeout_minutes):
+                    in_window = True
+                if not in_window:
+                    continue
+
+                _, updated_target, moved_pairs = self.store.move_file(
+                    m.bundle_id,
+                    entry.relative_path,
+                    target_event_code=target_manifest.event_code,
+                    target_season_year=target_manifest.season_year,
+                    target_match_type=target_manifest.match_type,
+                    target_match_number=target_manifest.match_number,
+                    target_display_name=target_manifest.display_name,
+                    target_bundle_kind="match",
+                    target_event_dir=target_manifest.event_dir,
+                    target_match_dir=target_manifest.match_dir,
+                    sort_confidence="auto",
+                    sort_reason=f"Matched {target_manifest.display_name} window",
+                    include_limelight_siblings=False,
+                )
+                for src_rel, dst_rel in moved_pairs:
+                    await self.ledger.move_file_records(
+                        m.bundle_id, src_rel, updated_target.bundle_id, dst_rel
+                    )
+                    for arr in self.recent_arrivals:
+                        if arr.bundle_id == m.bundle_id and arr.relative_path == src_rel:
+                            arr.bundle_id = updated_target.bundle_id
+                            arr.bundle_display_name = updated_target.display_name
+                            arr.event_code = updated_target.event_code
+                            arr.relative_path = dst_rel
+                            arr.sort_confidence = "auto"
+                            arr.sort_reason = f"Matched {updated_target.display_name} window"
+
+    async def resolve_bundle_for_file(
+        self,
+        *,
+        category: FileCategory,
+        filename: str,
+        captured_at: datetime | None,
+        capture_source: str = "mtime",
+        explicit_hint: ParsedMatchHint | None = None,
+        parsed_wpilog: ParsedWpilog | None = None,
+        activate_session: bool = True,
+    ) -> tuple[Path, MatchManifest, SortDecision]:
+        """Determine target bundle using FMS anchors, capture timestamp, schedule, and overrides."""
+        async with self.session_lock:
+            manifests = self.store.list_bundles()
+            manual_override: tuple[str, int, MatchType, int] | None = None
             if (
-                activate_session
-                and self.session.mode == "provisional"
+                self.session.manual_override
+                and self.session.match_type is not None
+                and self.session.match_number is not None
+            ):
+                manual_override = (
+                    self.session.event_code or self.config.default_event_code,
+                    self.session.season_year,
+                    self.session.match_type,
+                    self.session.match_number,
+                )
+
+            decision = decide_file_bundle(
+                category=category,
+                filename=filename,
+                captured_at=captured_at,
+                capture_source=capture_source,
+                manifests=manifests,
+                active_event_code=self.session.event_code or self.config.default_event_code,
+                season_year=self.session.season_year,
+                schedule=self.schedule,
+                manual_override=manual_override,
+                explicit_hint=explicit_hint,
+                parsed_wpilog=parsed_wpilog,
+            )
+
+            # Fallback for live ingest_time clips (e.g. Limelight without timestamp) or unsynced RIO clocks
+            if (
+                decision.target_kind == "pending"
+                and self.session.mode == "active"
                 and self.session.bundle_id is not None
                 and self.session.started_at is not None
                 and (utc_now() - self.session.started_at)
                 <= timedelta(minutes=self.session.provisional_timeout_minutes)
             ):
-                old_bundle_id = self.session.bundle_id
-                target_dir, manifest = self.store.merge_bundle(
-                    old_bundle_id,
-                    target_event_code=event_code,
-                    target_season_year=season_year,
-                    target_match_type=match_type,
-                    target_match_number=match_number,
-                    target_display_name=display_name,
-                    target_event_dir=parsed.event_dir,
-                    target_match_dir=parsed.match_dir,
-                )
-                await self.ledger.reassign_bundle_records(old_bundle_id, manifest.bundle_id)
-            else:
-                target_dir, manifest = self.store.ensure_bundle(
-                    event_code=event_code,
-                    season_year=season_year,
-                    match_type=match_type,
-                    match_number=match_number,
-                    display_name=display_name,
-                    event_dir=parsed.event_dir,
-                    match_dir=parsed.match_dir,
-                )
+                active_found = self.store.get_bundle(self.session.bundle_id)
+                if active_found is not None:
+                    active_m = active_found[1]
+                    active_wins = extract_anchor_windows([active_m])
+                    unsynced_rio = bool(
+                        active_wins and not is_plausible_capture_time(active_wins[0].start_utc)
+                    )
+                    if capture_source == "ingest_time" or unsynced_rio:
+                        decision = SortDecision(
+                            target_kind="match",
+                            event_code=active_m.event_code,
+                            season_year=active_m.season_year,
+                            match_type=active_m.match_type,
+                            match_number=active_m.match_number,
+                            display_name=active_m.display_name,
+                            event_dir=active_m.event_dir,
+                            match_dir=active_m.match_dir,
+                            bundle_id=active_m.bundle_id,
+                            confidence="auto",
+                            reason=f"Active session ({active_m.display_name})",
+                        )
 
-            if activate_session:
-                self.session = ActiveMatchSession(
-                    mode="active",
-                    bundle_id=manifest.bundle_id,
-                    event_code=manifest.event_code,
-                    season_year=manifest.season_year,
-                    match_type=manifest.match_type,
-                    match_number=manifest.match_number,
-                    display_name=manifest.display_name,
-                    started_at=utc_now(),
-                    provisional_timeout_minutes=self.session.provisional_timeout_minutes,
-                )
+            target_dir, manifest = self.store.ensure_bundle(
+                event_code=decision.event_code,
+                season_year=decision.season_year,
+                match_type=decision.match_type,
+                match_number=decision.match_number,
+                display_name=decision.display_name,
+                event_dir=decision.event_dir,
+                match_dir=decision.match_dir,
+                bundle_id=decision.bundle_id,
+                bundle_kind=decision.target_kind,
+            )
+
+            if parsed_wpilog is not None and parsed_wpilog.is_fms:
+                started = parsed_wpilog.started_at_utc
+                if manifest.match_started_at is None or started < manifest.match_started_at:
+                    manifest.match_started_at = started
+                ended = started + timedelta(seconds=180)
+                if manifest.match_ended_at is None or ended > manifest.match_ended_at:
+                    manifest.match_ended_at = ended
+                manifest.bundle_kind = "match"
+                manifest.drive_approval = compute_drive_approval(manifest)
+                self.store.save_manifest(target_dir, manifest)
+
+                if not self._event_manually_set and not self.session.manual_override:
+                    self.session.event_code = manifest.event_code
+                    self.session.season_year = manifest.season_year
+
+                if activate_session and not self.session.manual_override:
+                    self.session = ActiveMatchSession(
+                        mode="active",
+                        bundle_id=manifest.bundle_id,
+                        event_code=manifest.event_code,
+                        season_year=manifest.season_year,
+                        match_type=manifest.match_type,
+                        match_number=manifest.match_number,
+                        display_name=manifest.display_name,
+                        started_at=utc_now(),
+                        provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+                        manual_override=False,
+                    )
+                await self._sweep_pending_into_match_locked(manifest)
+            elif decision.target_kind == "pending" and decision.match_dir and decision.match_dir.startswith("PROV_"):
+                if not self.session.manual_override and self.session.mode == "idle":
+                    self.session = ActiveMatchSession(
+                        mode="provisional",
+                        bundle_id=manifest.bundle_id,
+                        event_code=self.session.event_code or self.config.default_event_code,
+                        season_year=manifest.season_year,
+                        match_type=None,
+                        match_number=None,
+                        display_name="PENDING",
+                        started_at=utc_now(),
+                        provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+                        manual_override=False,
+                    )
+
             self.shuttle_sync_event.set()
-            return target_dir, manifest
+            return target_dir, manifest, decision
+
+    async def apply_edit_op(self, op: BundleEditOp, *, record: bool = True) -> bool:
+        """Apply a BundleEditOp idempotently to Cart store + ledger."""
+        if await self.ledger.has_edit(op.op_id):
+            return False
+
+        async with self.session_lock:
+            if op.op_type == "move_file" and op.src_relative_path:
+                found = self.store.get_bundle(op.src_bundle_id)
+                if found is not None and op.target_event_code and op.target_display_name:
+                    yr = op.target_season_year or self.session.season_year
+                    ev_dir = (
+                        "UNMATCHED"
+                        if op.target_event_code == "UNMATCHED"
+                        else f"{yr}_{op.target_event_code}"
+                    )
+                    m_dir = (
+                        f"{op.target_match_type}{op.target_match_number}"
+                        if op.target_match_type and op.target_match_number is not None
+                        else op.target_display_name
+                    )
+                    try:
+                        _, target_manifest, moved_pairs = self.store.move_file(
+                            op.src_bundle_id,
+                            op.src_relative_path,
+                            target_event_code=op.target_event_code,
+                            target_season_year=yr,
+                            target_match_type=op.target_match_type,
+                            target_match_number=op.target_match_number,
+                            target_display_name=op.target_display_name,
+                            target_bundle_kind=op.target_bundle_kind or (
+                                "test" if op.target_event_code == "UNMATCHED" else "match"
+                            ),
+                            target_event_dir=ev_dir,
+                            target_match_dir=m_dir,
+                            sort_confidence="verified",
+                            sort_reason="Moved by operator",
+                        )
+                        for src_rel, dst_rel in moved_pairs:
+                            await self.ledger.move_file_records(
+                                op.src_bundle_id, src_rel, target_manifest.bundle_id, dst_rel
+                            )
+                            for arr in self.recent_arrivals:
+                                if arr.bundle_id == op.src_bundle_id and arr.relative_path == src_rel:
+                                    arr.bundle_id = target_manifest.bundle_id
+                                    arr.bundle_display_name = target_manifest.display_name
+                                    arr.event_code = target_manifest.event_code
+                                    arr.relative_path = dst_rel
+                                    arr.sort_confidence = "verified"
+                                    arr.sort_reason = "Moved by operator"
+                    except FileNotFoundError:
+                        pass
+
+            elif op.op_type == "reassign_bundle":
+                found = self.store.get_bundle(op.src_bundle_id)
+                if found is not None and op.target_event_code and op.target_display_name:
+                    yr = op.target_season_year or self.session.season_year
+                    ev_dir = (
+                        "UNMATCHED"
+                        if op.target_event_code == "UNMATCHED"
+                        else f"{yr}_{op.target_event_code}"
+                    )
+                    m_dir = (
+                        f"{op.target_match_type}{op.target_match_number}"
+                        if op.target_match_type and op.target_match_number is not None
+                        else op.target_display_name
+                    )
+                    t_kind = op.target_bundle_kind or (
+                        "test" if op.target_event_code == "UNMATCHED" else "match"
+                    )
+                    _, target_manifest = self.store.merge_bundle(
+                        op.src_bundle_id,
+                        target_event_code=op.target_event_code,
+                        target_season_year=yr,
+                        target_match_type=op.target_match_type,
+                        target_match_number=op.target_match_number,
+                        target_display_name=op.target_display_name,
+                        target_event_dir=ev_dir,
+                        target_match_dir=m_dir,
+                        target_bundle_kind=t_kind,
+                        target_drive_approval=op.drive_approval,
+                        custom_label=op.custom_label,
+                        upgrade_confidence="verified",
+                    )
+                    await self.ledger.reassign_bundle_records(
+                        op.src_bundle_id, target_manifest.bundle_id
+                    )
+                    for arr in self.recent_arrivals:
+                        if arr.bundle_id == op.src_bundle_id:
+                            arr.bundle_id = target_manifest.bundle_id
+                            arr.bundle_display_name = target_manifest.display_name
+                            arr.event_code = target_manifest.event_code
+                            arr.sort_confidence = "verified"
+
+            elif op.op_type == "delete_bundle":
+                self.store.delete_bundle(op.src_bundle_id)
+                await self.ledger.delete_bundle_records(op.src_bundle_id)
+                self.recent_arrivals = [
+                    a for a in self.recent_arrivals if a.bundle_id != op.src_bundle_id
+                ]
+
+            elif op.op_type == "delete_file" and op.src_relative_path:
+                self.store.delete_file(op.src_bundle_id, op.src_relative_path)
+                self.recent_arrivals = [
+                    a
+                    for a in self.recent_arrivals
+                    if not (
+                        a.bundle_id == op.src_bundle_id
+                        and a.relative_path == op.src_relative_path
+                    )
+                ]
+
+            elif op.op_type == "set_drive_approval":
+                found = self.store.get_bundle(op.src_bundle_id)
+                if found is not None:
+                    bdir, manifest = found
+                    manifest.files = [
+                        f.model_copy(
+                            update={
+                                "sort_confidence": "verified",
+                                "suggested_match_label": None,
+                                "suggested_event_code": None,
+                            }
+                        )
+                        if f.sort_confidence == "needs_review"
+                        else f
+                        for f in manifest.files
+                    ]
+                    if op.drive_approval is not None:
+                        manifest.drive_approval = op.drive_approval
+                    else:
+                        manifest.drive_approval = compute_drive_approval(manifest)
+                    self.store.save_manifest(bdir, manifest)
+
+            if record:
+                await self.ledger.record_edit(op)
+            self.shuttle_sync_event.set()
+        await self.notify(force=True)
+        return True
+
+    async def resolve_bundle_for_fms_log(
+        self, parsed: ParsedWpilog, *, activate_session: bool = True
+    ) -> tuple[Path, MatchManifest]:
+        """Find or create the bundle for an FMS log, promoting any recent provisional session."""
+        bdir, manifest, _ = await self.resolve_bundle_for_file(
+            category="robot_log",
+            filename=parsed.filename,
+            captured_at=parsed.started_at_utc,
+            capture_source="wpilog_filename",
+            parsed_wpilog=parsed,
+            activate_session=activate_session,
+        )
+        return bdir, manifest
 
     async def get_or_create_active_bundle(self) -> tuple[Path, MatchManifest]:
         """Return the active match bundle, creating a provisional session if idle."""
@@ -391,11 +826,12 @@ class CartRuntimeState:
                 event_dir="UNMATCHED",
                 match_dir=prov_tag,
                 bundle_id=f"UNMATCHED_{prov_tag}",
+                bundle_kind="pending",
             )
             self.session = ActiveMatchSession(
                 mode="provisional",
                 bundle_id=manifest.bundle_id,
-                event_code=self.config.default_event_code,
+                event_code=self.session.event_code or self.config.default_event_code,
                 season_year=now.year,
                 match_type=None,
                 match_number=None,
@@ -413,36 +849,52 @@ class CartRuntimeState:
         match_number: int,
         season_year: int | None = None,
     ) -> tuple[Path, MatchManifest]:
-        """Set or rename the active match session via the touchscreen keypad."""
+        """Set or rename the active match override without creating empty folders on disk."""
         async with self.session_lock:
             resolved_event = (event_code or self.session.event_code or self.config.default_event_code).upper()
-            resolved_year = season_year or datetime.now(timezone.utc).year
+            resolved_year = season_year or self.session.season_year or datetime.now(timezone.utc).year
             display = f"{match_type}{match_number}"
             event_dir = f"{resolved_year}_{resolved_event}"
+            target_bundle_id = f"{event_dir}_{display}"
 
+            bdir: Path
+            manifest: MatchManifest | None = None
             if self.session.mode == "provisional" and self.session.bundle_id:
-                old_id = self.session.bundle_id
-                bdir, manifest = self.store.merge_bundle(
-                    old_id,
-                    target_event_code=resolved_event,
-                    target_season_year=resolved_year,
-                    target_match_type=match_type,
-                    target_match_number=match_number,
-                    target_display_name=display,
-                    target_event_dir=event_dir,
-                    target_match_dir=display,
-                )
-                await self.ledger.reassign_bundle_records(old_id, manifest.bundle_id)
-            else:
-                bdir, manifest = self.store.ensure_bundle(
-                    event_code=resolved_event,
-                    season_year=resolved_year,
-                    match_type=match_type,
-                    match_number=match_number,
-                    display_name=display,
-                    event_dir=event_dir,
-                    match_dir=display,
-                )
+                prov = self.store.get_bundle(self.session.bundle_id)
+                if prov is not None and prov[1].files:
+                    old_id = self.session.bundle_id
+                    bdir, manifest = self.store.merge_bundle(
+                        old_id,
+                        target_event_code=resolved_event,
+                        target_season_year=resolved_year,
+                        target_match_type=match_type,
+                        target_match_number=match_number,
+                        target_display_name=display,
+                        target_event_dir=event_dir,
+                        target_match_dir=display,
+                        target_bundle_kind="match",
+                        upgrade_confidence="verified",
+                    )
+                    await self.ledger.reassign_bundle_records(old_id, manifest.bundle_id)
+                elif prov is not None:
+                    self.store.delete_bundle(self.session.bundle_id)
+
+            if manifest is None:
+                found = self.store.get_bundle(target_bundle_id)
+                if found is not None:
+                    bdir, manifest = found
+                else:
+                    bdir = self.store.bundle_path(event_dir, display)
+                    manifest = MatchManifest(
+                        bundle_id=target_bundle_id,
+                        event_code=resolved_event,
+                        season_year=resolved_year,
+                        match_type=match_type,
+                        match_number=match_number,
+                        display_name=display,
+                        event_dir=event_dir,
+                        match_dir=display,
+                    )
 
             self.session = ActiveMatchSession(
                 mode="active",
@@ -454,6 +906,7 @@ class CartRuntimeState:
                 display_name=display,
                 started_at=utc_now(),
                 provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+                manual_override=True,
             )
             self.shuttle_sync_event.set()
         await self.notify(force=True)
@@ -550,7 +1003,8 @@ class CartRuntimeState:
         return cart_free, cart_total, shuttle_free, shuttle_total
 
     async def build_live_status(self) -> CartLiveStatus:
-        manifests = self.store.list_bundles()
+        all_manifests = self.store.list_bundles()
+        manifests = [m for m in all_manifests if m.files]
         robot_card_status, safe_robot = self._compute_robot_card()
         media_card_status, safe_media = self._compute_media_card()
 
@@ -558,6 +1012,31 @@ class CartRuntimeState:
 
         unsynced_pit = sum(1 for m in manifests if m.sync_state.pit_pc != "complete")
         mirrored_count = sum(1 for m in manifests if m.sync_state.shuttle_ssd == "complete")
+        needs_review_count = sum(
+            1
+            for m in manifests
+            if m.drive_approval == "pending_review"
+            or any(f.sort_confidence == "needs_review" for f in m.files)
+        )
+        test_run_count = sum(1 for m in manifests if m.bundle_kind == "test")
+
+        schedule_status: Literal["fresh", "stale", "missing"] = "missing"
+        schedule_synced_at: datetime | None = None
+        schedule_match_count = 0
+        active_event_name: str | None = None
+        if self.schedule is not None:
+            schedule_synced_at = self.schedule.pushed_to_cart_at or self.schedule.fetched_at
+            schedule_match_count = len(self.schedule.matches)
+            active_event_name = self.schedule.active_event_name
+            if schedule_synced_at is not None:
+                age = utc_now() - (
+                    schedule_synced_at
+                    if schedule_synced_at.tzinfo
+                    else schedule_synced_at.replace(tzinfo=timezone.utc)
+                )
+                schedule_status = "fresh" if age <= timedelta(hours=24) else "stale"
+            elif schedule_match_count > 0:
+                schedule_status = "fresh"
         now_mono = time.monotonic()
         pit_connected = (now_mono - self.pit_last_seen_mono) < 20.0 if self.pit_last_seen_mono else False
         ds_connected = (now_mono - self.ds_last_seen_mono) < 20.0 if self.ds_last_seen_mono else False
@@ -603,6 +1082,13 @@ class CartRuntimeState:
         return CartLiveStatus(
             team_number=self.config.team_number,
             event_code=self.session.event_code or self.config.default_event_code,
+            active_event_name=active_event_name,
+            schedule_synced_at=schedule_synced_at,
+            schedule_status=schedule_status,
+            schedule_match_count=schedule_match_count,
+            needs_review_count=needs_review_count,
+            test_run_count=test_run_count,
+            recent_arrivals=list(self.recent_arrivals),
             session=self.session,
             robot_card_status=robot_card_status,
             robot_safe_to_power_off=safe_robot,

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MatchesView } from "./components/MatchesView";
 import { PipelineView } from "./components/PipelineView";
+import { PitEventPickerModal } from "./components/PitEventPickerModal";
+import { PitMatchPickerModal } from "./components/PitMatchPickerModal";
 import { PitStatesPreview } from "./components/PitStatesPreview";
 import {
   PitFeedbackOverlay,
@@ -12,7 +14,14 @@ import {
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
 import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
-import type { MatchManifest, PitLiveStatus, PitUpdateSnapshot } from "./types";
+import type {
+  BundleFileEntry,
+  EventScheduleSnapshot,
+  MatchManifest,
+  PitLiveStatus,
+  PitPublicConfig,
+  PitUpdateSnapshot,
+} from "./types";
 
 function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
   if (!status) return "waiting";
@@ -99,6 +108,14 @@ export function App() {
   const [recheckingDrive, setRecheckingDrive] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
+  const [schedule, setSchedule] = useState<EventScheduleSnapshot | null>(null);
+  const [pitConfig, setPitConfig] = useState<PitPublicConfig | null>(null);
+  const [showEventPicker, setShowEventPicker] = useState(false);
+  const [reassignBundle, setReassignBundle] = useState<MatchManifest | null>(null);
+  const [moveFileTarget, setMoveFileTarget] = useState<{
+    bundle: MatchManifest;
+    file: BundleFileEntry;
+  } | null>(null);
 
   const lastMatchesRawRef = useRef<string>("");
   const lastUpdatesRawRef = useRef<string>("");
@@ -112,7 +129,11 @@ export function App() {
   const refreshMatches = useCallback(async () => {
     if (isDemo) return;
     try {
-      const resp = await fetch("/api/matches");
+      const [resp, schedResp, cfgResp] = await Promise.all([
+        fetch("/api/matches"),
+        fetch("/api/schedule"),
+        fetch("/api/config"),
+      ]);
       if (resp.ok) {
         const text = await resp.text();
         if (text === lastMatchesRawRef.current) return;
@@ -123,6 +144,8 @@ export function App() {
           prev && list.some((m) => m.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
         );
       }
+      if (schedResp.ok) setSchedule(await schedResp.json());
+      if (cfgResp.ok) setPitConfig(await cfgResp.json());
     } catch {
       // ignore transient network errors
     }
@@ -445,6 +468,142 @@ export function App() {
     }
   };
 
+  const handleSelectEvent = async (
+    eventCode: string | null,
+    mode: "auto" | "manual",
+    seasonYear?: number
+  ) => {
+    if (isDemo) return;
+    const resp = await fetch("/api/schedule/event", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_code: eventCode, mode, season_year: seasonYear }),
+    });
+    if (resp.ok) {
+      const snap: EventScheduleSnapshot = await resp.json();
+      setSchedule(snap);
+      showToast(`Active event: ${snap.active_event_code}`);
+    }
+  };
+
+  const handleSaveTbaKey = async (apiKey: string) => {
+    if (isDemo) return;
+    const resp = await fetch("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tba_api_key: apiKey, tba_enabled: true }),
+    });
+    if (resp.ok) {
+      setPitConfig(await resp.json());
+      await refreshMatches();
+      showToast("Saved TBA API key & refreshed schedule");
+    }
+  };
+
+  const handleRefreshTba = async () => {
+    if (isDemo) return;
+    const resp = await fetch("/api/schedule/refresh", { method: "POST" });
+    if (resp.ok) {
+      const snap: EventScheduleSnapshot = await resp.json();
+      setSchedule(snap);
+      showToast(`TBA refreshed (${snap.matches.length} matches)`);
+    }
+  };
+
+  const handleApproveDrive = async (bundleId: string) => {
+    if (isDemo) return;
+    const resp = await fetch(
+      `/api/matches/${encodeURIComponent(bundleId)}/approve-drive`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ drive_approval: "approved" }),
+      }
+    );
+    if (resp.ok) {
+      showToast("Approved & queued for Google Drive");
+      await refreshMatches();
+    }
+  };
+
+  const handleDeleteBundle = async (bundleId: string) => {
+    if (isDemo) return;
+    const resp = await fetch(`/api/matches/${encodeURIComponent(bundleId)}`, {
+      method: "DELETE",
+    });
+    if (resp.ok) {
+      showToast("Bundle deleted");
+      await refreshMatches();
+    }
+  };
+
+  const handleReassignBundle = async (matchLabel: string, eventCode: string) => {
+    if (!reassignBundle || isDemo) return;
+    const resp = await fetch(
+      `/api/matches/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ match_label: matchLabel, event_code: eventCode }),
+      }
+    );
+    if (resp.ok) {
+      showToast(`Reassigned to ${matchLabel}`);
+      await refreshMatches();
+    }
+  };
+
+  const handleReassignToTestRun = async () => {
+    if (!reassignBundle || isDemo) return;
+    await fetch(
+      `/api/matches/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bundle_kind: "test" }),
+      }
+    );
+    showToast("Moved to Practice / Test Run");
+    await refreshMatches();
+  };
+
+  const handleMoveFile = async (matchLabel: string, eventCode: string) => {
+    if (!moveFileTarget || isDemo) return;
+    const resp = await fetch(
+      `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-file`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          relative_path: moveFileTarget.file.relative_path,
+          match_label: matchLabel,
+          event_code: eventCode,
+        }),
+      }
+    );
+    if (resp.ok) {
+      showToast(`Moved ${moveFileTarget.file.original_filename} to ${matchLabel}`);
+      await refreshMatches();
+    }
+  };
+
+  const handleMoveFileToTestRun = async () => {
+    if (!moveFileTarget || isDemo) return;
+    await fetch(
+      `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-file`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          relative_path: moveFileTarget.file.relative_path,
+          bundle_kind: "test",
+        }),
+      }
+    );
+    showToast(`Moved ${moveFileTarget.file.original_filename} to Test Run`);
+    await refreshMatches();
+  };
+
   const restartPitAgent = async () => {
     if (isDemo) {
       showToast("Restarting Pit Agent…");
@@ -462,7 +621,6 @@ export function App() {
       showToast("Could not reach Pit Agent");
     }
   };
-
   const cartState = mapCartState(status);
   const shuttleState = mapShuttleState(status);
   const driveState = mapDriveState(status);
@@ -478,7 +636,8 @@ export function App() {
           setTab(next);
         }}
         teamNumber={status?.team_number ?? 118}
-        eventCode={activeEventCode}
+        eventCode={status?.active_event_code || schedule?.active_event_code || activeEventCode}
+        onEventClick={() => setShowEventPicker(true)}
         matchCount={totalCount}
         cartState={cartState}
         shuttleState={shuttleState}
@@ -572,6 +731,10 @@ export function App() {
             onSyncCartNow={triggerCartSync}
             onOpenAdvantageScope={openAdvantageScope}
             onOpenFolder={openFolder}
+            onApproveDrive={handleApproveDrive}
+            onReassignBundle={(b) => setReassignBundle(b)}
+            onMoveFile={(bundle, file) => setMoveFileTarget({ bundle, file })}
+            onDeleteBundle={handleDeleteBundle}
             archiveRoot={status?.archive_root ?? "C:\\FRC_MatchData"}
             totalMatchesCount={totalCount}
             syncingCart={syncingCart}
@@ -591,12 +754,64 @@ export function App() {
             onApplyAllUpdates={applyAllUpdates}
             onRestartPitAgent={restartPitAgent}
             onBackToMatches={() => setTab("matches")}
+            schedule={schedule}
+            pitConfig={pitConfig}
+            onSaveTbaKey={handleSaveTbaKey}
+            onRefreshTba={handleRefreshTba}
+            onOpenEventPicker={() => setShowEventPicker(true)}
             syncingCart={syncingCart}
             scanningShuttle={scanningShuttle}
             checkingUpdates={checkingUpdates}
           />
         )}
       </main>
+
+      {showEventPicker && (
+        <PitEventPickerModal
+          activeEventCode={
+            status?.active_event_code || schedule?.active_event_code || activeEventCode
+          }
+          events={schedule?.events ?? []}
+          onClose={() => setShowEventPicker(false)}
+          onSelectEvent={handleSelectEvent}
+        />
+      )}
+
+      {reassignBundle && (
+        <PitMatchPickerModal
+          title={`Reassign bundle (${reassignBundle.display_name})`}
+          initialEventCode={
+            reassignBundle.event_code === "UNMATCHED"
+              ? status?.active_event_code || schedule?.active_event_code || "TXMAN"
+              : reassignBundle.event_code
+          }
+          initialMatchLabel={reassignBundle.display_name}
+          scheduleMatches={schedule?.matches ?? []}
+          onSelectTestRun={handleReassignToTestRun}
+          onClose={() => setReassignBundle(null)}
+          onSubmit={handleReassignBundle}
+        />
+      )}
+
+      {moveFileTarget && (
+        <PitMatchPickerModal
+          title={`Move ${moveFileTarget.file.original_filename}`}
+          initialEventCode={
+            moveFileTarget.bundle.event_code === "UNMATCHED"
+              ? status?.active_event_code || schedule?.active_event_code || "TXMAN"
+              : moveFileTarget.bundle.event_code
+          }
+          initialMatchLabel={
+            moveFileTarget.file.suggested_match_label ||
+            moveFileTarget.bundle.display_name
+          }
+          scheduleMatches={schedule?.matches ?? []}
+          suggestedMatchLabel={moveFileTarget.file.suggested_match_label}
+          onSelectTestRun={handleMoveFileToTestRun}
+          onClose={() => setMoveFileTarget(null)}
+          onSubmit={handleMoveFile}
+        />
+      )}
     </div>
   );
 }

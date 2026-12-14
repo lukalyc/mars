@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
+  Calendar,
   Check,
   ChevronRight,
   CircleAlert,
@@ -10,6 +11,7 @@ import {
   Cpu,
   Download,
   HardDrive,
+  KeyRound,
   Laptop,
   Lock,
   Network,
@@ -18,7 +20,12 @@ import {
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
 import { getParallaxEnabled, setParallaxEnabled } from "../sky";
-import type { PitLiveStatus, PitUpdateSnapshot } from "../types";
+import type {
+  EventScheduleSnapshot,
+  PitLiveStatus,
+  PitPublicConfig,
+  PitUpdateSnapshot,
+} from "../types";
 import { PitUpdateSteps } from "./PitUpdateSteps";
 
 interface PipelineViewProps {
@@ -35,6 +42,11 @@ interface PipelineViewProps {
   onApplyAllUpdates: () => void;
   onRestartPitAgent?: () => Promise<void> | void;
   onBackToMatches: () => void;
+  schedule?: EventScheduleSnapshot | null;
+  pitConfig?: PitPublicConfig | null;
+  onSaveTbaKey?: (apiKey: string) => Promise<void>;
+  onRefreshTba?: () => Promise<void>;
+  onOpenEventPicker?: () => void;
   syncingCart?: boolean;
   scanningShuttle?: boolean;
   checkingUpdates?: boolean;
@@ -54,10 +66,17 @@ export function PipelineView({
   onApplyAllUpdates,
   onRestartPitAgent,
   onBackToMatches,
+  schedule,
+  pitConfig,
+  onSaveTbaKey,
+  onRefreshTba,
+  onOpenEventPicker,
   syncingCart = false,
   scanningShuttle = false,
   checkingUpdates = false,
 }: PipelineViewProps) {
+  const [tbaKeyInput, setTbaKeyInput] = useState("");
+  const [savingTba, setSavingTba] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [parallaxEnabled, setParallaxState] = useState<boolean>(() => getParallaxEnabled());
@@ -596,6 +615,96 @@ export function PipelineView({
           </section>
         </div>
       </div>
+      {/* The Blue Alliance & Event Schedule Card */}
+      <section
+        aria-label="The Blue Alliance schedule"
+        className="flex shrink-0 flex-col gap-4 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Calendar className="h-[22px] w-[22px] text-hig-active" />
+            <div>
+              <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
+                The Blue Alliance &amp; Event Schedule
+              </h2>
+              <p className="text-[13px] text-hig-ink-secondary">
+                Active: {schedule?.active_event_name || status?.active_event_name || status?.active_event_code || "TEST"} (
+                <span className="font-mono">{status?.active_event_code ?? "TEST"}</span>) ·{" "}
+                {schedule?.matches?.length ?? status?.tba_match_count ?? 0} Team {status?.team_number ?? 118} matches
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {onOpenEventPicker && (
+              <PressableButton
+                onClick={onOpenEventPicker}
+                className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+              >
+                Switch Event
+              </PressableButton>
+            )}
+            {onRefreshTba && (
+              <PressableButton
+                onClick={() => onRefreshTba()}
+                className="flex h-11 items-center gap-2 rounded-hig-control hig-btn-secondary px-4 text-[14px]"
+              >
+                <RefreshCw className="h-4 w-4" />
+                <span>Refresh TBA now</span>
+              </PressableButton>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-1 min-w-[260px] items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3.5 py-2">
+            <KeyRound className="h-4 w-4 shrink-0 text-hig-ink-tertiary" />
+            <input
+              type="password"
+              value={tbaKeyInput}
+              onChange={(e) => setTbaKeyInput(e.target.value)}
+              placeholder={
+                pitConfig?.tba_configured || status?.tba_configured
+                  ? "TBA Read API Key configured (enter new key to replace)"
+                  : "Paste TBA Read API Key (X-TBA-Auth-Key)"
+              }
+              className="w-full bg-transparent font-mono text-[13px] text-hig-ink-primary outline-none"
+            />
+          </div>
+          {onSaveTbaKey && (
+            <PressableButton
+              disabled={!tbaKeyInput.trim() || savingTba}
+              onClick={async () => {
+                setSavingTba(true);
+                try {
+                  await onSaveTbaKey(tbaKeyInput.trim());
+                  setTbaKeyInput("");
+                } finally {
+                  setSavingTba(false);
+                }
+              }}
+              className="hig-btn-primary h-11 rounded-hig-control px-5 text-[14px]"
+            >
+              {savingTba ? "Saving…" : "Save Key"}
+            </PressableButton>
+          )}
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] font-semibold ${
+              pitConfig?.tba_configured || status?.tba_configured
+                ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+            }`}
+          >
+            {pitConfig?.tba_configured || status?.tba_configured ? "Key configured" : "No TBA key"}
+          </span>
+        </div>
+
+        {(schedule?.last_error || status?.tba_last_error) && (
+          <p className="text-[13px] text-hig-err-text">
+            TBA error: {schedule?.last_error || status?.tba_last_error}
+          </p>
+        )}
+      </section>
     </div>
   );
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import os
 import re
 import shutil
 import time
@@ -17,6 +18,7 @@ from frc_match_core import (
     MatchManifest,
     TransferLedger,
     compute_file_sha256,
+    should_upload_to_drive,
 )
 from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment
 
@@ -58,6 +60,7 @@ class _QueuedUpload:
 
 
 UploadExecutor = Callable[[Path, str], Awaitable[None]]
+DeleteExecutor = Callable[[str, bool], Awaitable[None]]
 _RCLONE_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
@@ -72,6 +75,7 @@ class CloudUploadWorker:
         status: PitLiveStatus,
         *,
         upload_executor: UploadExecutor | None = None,
+        delete_executor: DeleteExecutor | None = None,
         on_status_change: Callable[[], Awaitable[None]] | None = None,
         reprobe_interval_seconds: float = 30.0,
     ) -> None:
@@ -80,6 +84,7 @@ class CloudUploadWorker:
         self.ledger = ledger
         self.status = status
         self._upload_executor = upload_executor
+        self._delete_executor = delete_executor
         self._on_status_change = on_status_change
         self._reprobe_interval_seconds = reprobe_interval_seconds
         self._last_reprobe_mono = time.monotonic()
@@ -90,13 +95,37 @@ class CloudUploadWorker:
         self._stop_event = asyncio.Event()
         self.status.rclone_available = self.is_rclone_available()
 
+    def _local_remote_root(self) -> Path | None:
+        raw = self.config.rclone_remote.strip()
+        if raw.lower().startswith("local:"):
+            base = raw[len("local:") :].strip()
+            if base:
+                return Path(base)
+        return None
+
+    def _resolve_local_remote_target(self, remote_dest: str) -> Path | None:
+        root = self._local_remote_root()
+        if root is None:
+            return None
+        prefix = self.config.rclone_remote.rstrip("/")
+        if not remote_dest.startswith(prefix):
+            return None
+        rel = remote_dest[len(prefix) :].lstrip("/")
+        if not rel:
+            return root
+        return safe_join(root, rel)
+
     def resolved_rclone_path(self) -> str | None:
         return shutil.which(self.config.rclone_executable)
 
     def is_rclone_available(self) -> bool:
         if not self.config.rclone_enabled or not self.config.rclone_remote.strip():
             return False
-        return bool(self._upload_executor is not None or self.resolved_rclone_path())
+        return bool(
+            self._upload_executor is not None
+            or self._local_remote_root() is not None
+            or self.resolved_rclone_path()
+        )
 
     async def recheck_rclone(self, *, force_notify: bool = False) -> bool:
         now_avail = self.is_rclone_available()
@@ -126,8 +155,25 @@ class CloudUploadWorker:
             return f"{remote}/{root}/{event_dir}/{match_dir}/{rel}"
         return f"{remote}/{event_dir}/{match_dir}/{rel}"
 
+    def refresh_review_counts(self) -> None:
+        bundles = [m for m in self.store.list_bundles() if m.files]
+        self.status.needs_review_count = sum(
+            1
+            for m in bundles
+            if m.drive_approval == "pending_review"
+            or any(f.sort_confidence == "needs_review" for f in m.files)
+        )
+        self.status.local_only_count = sum(
+            1 for m in bundles if m.drive_approval == "local_only" or m.bundle_kind == "test"
+        )
+
     async def enqueue_bundle(self, bundle_dir: Path, manifest: MatchManifest) -> int:
+        self.refresh_review_counts()
         if not self.config.rclone_enabled:
+            return 0
+        if not should_upload_to_drive(manifest):
+            if self._on_status_change:
+                await self._on_status_change()
             return 0
         added = 0
         for entry in manifest.files:
@@ -195,9 +241,108 @@ class CloudUploadWorker:
             total += await self.enqueue_bundle(bdir, manifest)
         return total
 
+    async def _run_rclone_delete(self, remote_dest: str, *, is_dir: bool = False) -> None:
+        if self._delete_executor is not None:
+            await self._delete_executor(remote_dest, is_dir)
+            return
+        local_target = self._resolve_local_remote_target(remote_dest)
+        if local_target is not None:
+            def _local_del() -> None:
+                if is_dir:
+                    shutil.rmtree(local_target, ignore_errors=True)
+                else:
+                    local_target.unlink(missing_ok=True)
+                parent = local_target.parent
+                local_root = self._local_remote_root()
+                if (
+                    local_root is not None
+                    and parent.exists()
+                    and parent != local_root
+                    and not any(parent.iterdir())
+                ):
+                    parent.rmdir()
+
+            await asyncio.to_thread(_local_del)
+            return
+        if not self.config.rclone_enabled:
+            return
+        rclone_bin = shutil.which(self.config.rclone_executable)
+        if rclone_bin is None:
+            return
+        subcmd = "purge" if is_dir else "deletefile"
+        proc = await asyncio.create_subprocess_exec(
+            rclone_bin,
+            subcmd,
+            remote_dest,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err_b = await proc.communicate()
+        if proc.returncode != 0:
+            logger.debug("rclone %s %s skipped: %s", subcmd, remote_dest, err_b.decode(errors="replace").strip())
+
+    def remote_bundle_dir_path(self, event_dir: str, match_dir: str) -> str:
+        remote = self.config.rclone_remote.rstrip("/")
+        root = self.config.rclone_root_folder.strip("/")
+        safe_path_segment(event_dir)
+        safe_path_segment(match_dir)
+        if root:
+            return f"{remote}/{root}/{event_dir}/{match_dir}"
+        return f"{remote}/{event_dir}/{match_dir}"
+
+    async def cleanup_moved_or_deleted(
+        self,
+        old_manifest: MatchManifest,
+        *,
+        moved_paths: list[str] | None = None,
+        deleted_bundle: bool = False,
+    ) -> None:
+        """Delete old Google Drive copies when a file is moved or a bundle is reassigned/deleted."""
+        if deleted_bundle:
+            for entry in old_manifest.files:
+                if await self.ledger.is_synced(
+                    old_manifest.bundle_id, entry.relative_path, "google_drive", entry.sha256
+                ):
+                    try:
+                        remote_dir = self.remote_bundle_dir_path(
+                            old_manifest.event_dir, old_manifest.match_dir
+                        )
+                        await self._run_rclone_delete(remote_dir, is_dir=True)
+                    except Exception as exc:
+                        logger.debug("Remote bundle purge skipped: %s", exc)
+                    break
+            await self.ledger.delete_bundle_records(old_manifest.bundle_id)
+            return
+
+        for rel in moved_paths or []:
+            norm_rel = rel.replace("\\", "/")
+            entry = next((e for e in old_manifest.files if e.relative_path == norm_rel), None)
+            if entry is None:
+                continue
+            if await self.ledger.is_synced(
+                old_manifest.bundle_id, norm_rel, "google_drive", entry.sha256
+            ):
+                try:
+                    remote_file = self.remote_dest_path(
+                        old_manifest.event_dir, old_manifest.match_dir, norm_rel
+                    )
+                    await self._run_rclone_delete(remote_file, is_dir=False)
+                except Exception as exc:
+                    logger.debug("Remote file delete skipped: %s", exc)
+
     async def _run_rclone_copyto(self, local_path: Path, remote_dest: str) -> None:
         if self._upload_executor is not None:
             await self._upload_executor(local_path, remote_dest)
+            return
+        local_target = self._resolve_local_remote_target(remote_dest)
+        if local_target is not None:
+            def _local_copy() -> None:
+                local_target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = local_target.with_name(f".{local_target.name}.tmp")
+                shutil.copy2(local_path, tmp)
+                os.replace(tmp, local_target)
+
+            await asyncio.to_thread(_local_copy)
             return
 
         rclone_bin = shutil.which(self.config.rclone_executable)

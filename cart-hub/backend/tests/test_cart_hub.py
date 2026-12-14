@@ -266,6 +266,13 @@ async def _make_transcode_bundle(
     bdir, manifest = await ctrl.state.set_manual_match(
         event_code="TXHOU", match_type="Q", match_number=12
     )
+    bdir, manifest = ctrl.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=manifest.season_year,
+        match_type="Q",
+        match_number=12,
+        display_name="Q12",
+    )
     avi_rel = "limelight/limelight-front/q12.avi"
     avi_path = bdir / avi_rel
     avi_path.parent.mkdir(parents=True, exist_ok=True)
