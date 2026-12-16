@@ -20,7 +20,7 @@ FileCategory = Literal[
 
 SyncStatus = Literal["pending", "in_progress", "complete", "failed"]
 SortConfidence = Literal["verified", "auto", "needs_review"]
-BundleKind = Literal["match", "test", "pending"]
+BundleKind = Literal["match", "test", "pending", "staged", "unsorted"]
 DriveApprovalState = Literal["auto", "pending_review", "approved", "local_only"]
 EditOpType = Literal[
     "move_file",
@@ -51,6 +51,22 @@ class BundleFileEntry(BaseModel):
     sort_reason: str | None = None
     suggested_match_label: str | None = None
     suggested_event_code: str | None = None
+    wpilog_was_enabled: bool | None = None
+    wpilog_enabled_seconds: float | None = None
+    wpilog_had_auto: bool | None = None
+    wpilog_had_teleop: bool | None = None
+    fms_match_label: str | None = None
+    fms_event_code: str | None = None
+
+
+class ActiveEventState(BaseModel):
+    """Authoritative Active Event configured on the Pit PC and synced to Cart."""
+
+    schema_version: int = 1
+    event_code: str
+    season_year: int = Field(default_factory=lambda: datetime.now(timezone.utc).year)
+    updated_at: datetime = Field(default_factory=utc_now)
+    source: Literal["pit", "cart", "default"] = "default"
 
 
 class SyncState(BaseModel):
@@ -131,6 +147,10 @@ class BundleEditOp(BaseModel):
 
 def compute_drive_approval(manifest: MatchManifest) -> DriveApprovalState:
     """Compute the Drive upload approval state for a bundle manifest."""
+    if manifest.bundle_kind == "unsorted" or manifest.event_code == "_UNSORTED":
+        return "local_only"
+    if manifest.bundle_kind == "staged" or manifest.event_code == "_STAGING":
+        return "pending_review"
     has_review = any(f.sort_confidence == "needs_review" for f in manifest.files)
     if manifest.drive_approval == "approved" and not has_review:
         return "approved"
@@ -146,6 +166,11 @@ def compute_drive_approval(manifest: MatchManifest) -> DriveApprovalState:
 def should_upload_to_drive(manifest: MatchManifest) -> bool:
     """Return True if a bundle is cleared for automatic Google Drive upload (Option A)."""
     if not manifest.files:
+        return False
+    if manifest.bundle_kind in ("staged", "unsorted") or manifest.event_code in (
+        "_STAGING",
+        "_UNSORTED",
+    ):
         return False
     if manifest.drive_approval in ("pending_review", "local_only"):
         return False
