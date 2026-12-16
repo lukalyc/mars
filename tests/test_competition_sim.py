@@ -123,6 +123,7 @@ async def test_pit_tba_worker_against_competition_sim_fake_tba(tmp_path: Path) -
         data_dir=str(tmp_path / "pit_data"),
         tba_api_key="sim-drill-key",
         tba_base_url="http://sim/api/v3",
+        tba_enabled=True,
         active_event_year=datetime.now(timezone.utc).year,
         enable_mdns=False,
     )
@@ -196,14 +197,15 @@ async def test_competition_sim_drills_end_to_end_with_cart_and_pit(tmp_path: Pat
         pit_ctrl = PitAgentController(pit_cfg)
         await pit_ctrl.initialize()
 
-        # Drill 3a + 3b: Video before robot -> PENDING -> robot lands -> auto-merges into Q14
+        # Drill 3a + 3b: Video before robot -> staged -> robot lands -> assign to Q14
+        await cart_ctrl.state.set_active_event("TXSIM", season_year=datetime.now(timezone.utc).year, source="pit")
+        await cart_ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=14)
         await sim.run_drill("video_before_robot", camera_target="staging")
         assert await cart_ctrl.media_worker.sync_once() == 1
-        assert cart_ctrl.state.session.mode == "provisional"
 
         await sim.run_drill("video_before_robot_land_rio", camera_target="staging")
         assert await cart_ctrl.robot_worker.sync_once() >= 1
-        q14 = cart_ctrl.store.get_bundle("2026_TXSIM_Q14") or next(
+        q14 = cart_ctrl.store.get_bundle(f"{datetime.now(timezone.utc).year}_TXSIM_Q14") or next(
             (
                 (cart_ctrl.store.bundle_path(m.event_dir, m.match_dir), m)
                 for m in cart_ctrl.store.list_bundles()

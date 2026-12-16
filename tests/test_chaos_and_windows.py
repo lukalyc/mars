@@ -100,6 +100,8 @@ async def test_sftp_cable_yank_mid_transfer_leaves_no_corrupt_file_and_recovers(
     )
     ctrl = CartHubController(cfg, robot_adapter=adapter)
     await ctrl.initialize()
+    await ctrl.state.set_active_event("TXMAN", source="pit")
+    await ctrl.state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=77)
 
     # First attempt yanks cable halfway through
     with pytest.raises(ConnectionResetError):
@@ -151,6 +153,8 @@ async def test_multi_match_disconnect_resets_safe_to_power_off_and_unplug(tmp_pa
         )
         ctrl = CartHubController(cfg)
         await ctrl.initialize()
+        await ctrl.state.set_active_event("TXMAN", source="pit")
+        await ctrl.state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=42)
 
         # Match 1 completes -> green safe flags
         assert await ctrl.robot_worker.sync_once() == 1
@@ -177,6 +181,7 @@ async def test_multi_match_disconnect_resets_safe_to_power_off_and_unplug(tmp_pa
 
         async with MockRoboRioServer(logs_dir=rio_logs) as rio_srv2:
             ctrl.config.roborio_port = rio_srv2.port
+            await ctrl.state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=53)
             assert await ctrl.robot_worker.sync_once() == 1
             assert await ctrl.media_worker.sync_once() == 1
             s2 = await ctrl.state.build_live_status()
@@ -209,6 +214,8 @@ async def test_late_field_video_resets_pit_sync_and_syncs_incrementally(tmp_path
         )
         cart_ctrl = CartHubController(cart_cfg)
         await cart_ctrl.initialize()
+        await cart_ctrl.state.set_active_event("TXMAN", source="pit")
+        await cart_ctrl.state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=42)
         assert await cart_ctrl.robot_worker.sync_once() == 1
 
         pit_cfg = PitConfig(
@@ -271,12 +278,16 @@ async def test_newest_fms_log_pulled_first_and_sets_active_session(tmp_path: Pat
         )
         ctrl = CartHubController(cfg)
         await ctrl.initialize()
+        await ctrl.state.set_active_event("TXMAN", source="pit")
+        await ctrl.state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=42)
 
         pulled = await ctrl.robot_worker.sync_once()
         assert pulled == 2  # Q42 + Q12; 10-day-old Q1 skipped
         assert ctrl.state.session.bundle_id == "2026_TXMAN_Q42"
         assert ctrl.store.get_bundle("2026_OLD_Q1") is None
-        assert ctrl.store.get_bundle("2026_TXMAN_Q12") is not None
+        staged = ctrl.state.list_staged_runs()
+        assert len(staged) == 2
+        assert {c.suggested_match_label for c in staged} == {"Q42", "Q12"}
 
 
 @pytest.mark.asyncio

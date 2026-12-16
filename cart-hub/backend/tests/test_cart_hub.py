@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 from pathlib import Path
 
@@ -49,6 +48,7 @@ async def test_cart_hub_robot_limelight_media_shuttle_and_range(tmp_path: Path) 
                 limelight_flush_max_wait=2.0,
                 media_watch_dirs=[str(media_dir)],
                 shuttle_mount_paths=[str(shuttle_dir)],
+                auto_pull_non_fms_logs=False,
                 scan_system_drives=False,
                 enable_mdns=False,
                 enable_adb_adapter=False,
@@ -57,14 +57,26 @@ async def test_cart_hub_robot_limelight_media_shuttle_and_range(tmp_path: Path) 
 
             ctrl = CartHubController(cfg)
             await ctrl.initialize()
+            await ctrl.state.set_active_event("TXMAN", source="pit")
 
             # 1) Pull all unsynced FMS logs (TXMAN_Q42, TXHOU_E11, and BOTH TXHOU1_Q23 reboot logs), ignore 12KB boot stub
             pulled_logs = await ctrl.robot_worker.sync_once()
             assert pulled_logs == 4
-            assert ctrl.state.session.display_name in ("Q42", "E11", "Q23")
+            staged = ctrl.state.list_staged_runs()
+            assert len(staged) == 3
+            for card in staged:
+                label = card.suggested_match_label or "Q42"
+                await ctrl.state.assign_staged_files(
+                    [f.relative_path for f in card.files],
+                    target_mode="match",
+                    match_label=label,
+                    event_code="TXMAN",
+                    switch_active_match=(label == "Q42"),
+                )
+            assert ctrl.state.session.display_name == "Q42"
 
             bundles = ctrl.store.list_bundles()
-            q23 = next(b for b in bundles if b.bundle_id == "2026_TXHOU1_Q23")
+            q23 = next(b for b in bundles if b.display_name == "Q23")
             assert len(q23.files) == 2
 
             # Verify re-running robot sync pulls 0 duplicates
@@ -145,20 +157,28 @@ async def test_provisional_video_first_merges_into_fms_match(tmp_path: Path) -> 
         )
         ctrl = CartHubController(cfg)
         await ctrl.initialize()
+        await ctrl.state.set_active_event("TXMAN", source="pit")
 
         assert await ctrl.media_worker.sync_once() == 1
-        assert ctrl.state.session.mode == "provisional"
-        prov_id = ctrl.state.session.bundle_id
-        assert prov_id and prov_id.startswith("UNMATCHED_")
+        assert len(ctrl.state.list_staged_runs()) == 1
 
         # Now robot lands on cart with TXMAN_Q42
         (rio_logs / "FRC_20260329_143001_TXMAN_Q42.wpilog").write_bytes(b"WPILOG" + os.urandom(90_000))
         assert await ctrl.robot_worker.sync_once() == 1
+        staged = ctrl.state.list_staged_runs()
+        assert len(staged) >= 1
+        all_paths = [f.relative_path for card in staged for f in card.files]
+        await ctrl.state.assign_staged_files(
+            all_paths,
+            target_mode="match",
+            match_label="Q42",
+            event_code="TXMAN",
+            switch_active_match=True,
+        )
         assert ctrl.state.session.mode == "active"
         assert ctrl.state.session.bundle_id == "2026_TXMAN_Q42"
+        assert ctrl.state.list_staged_runs() == []
 
-        # Provisional bundle should have automatically merged into 2026_TXMAN_Q42!
-        assert ctrl.store.get_bundle(prov_id) is None
         found = ctrl.store.get_bundle("2026_TXMAN_Q42")
         assert found is not None
         categories = {f.category for f in found[1].files}
@@ -237,11 +257,10 @@ async def test_cart_non_fms_log_bundle_uses_short_display_name(tmp_path: Path) -
             assert dl_res.status_code == 200
             assert dl_res.json()["downloaded"] == 1
 
-        unmatched = next(b for b in ctrl.store.list_bundles() if b.event_code == "UNMATCHED")
-        # Non-FMS logs read as date + time ("MM-DD HH:MM") so they are not confused with
+        test_bundle = next(b for b in ctrl.store.list_bundles() if b.bundle_kind == "test")
+        # Non-FMS logs read with date + time ("MM-DD HH:MM") so they are not confused with
         # match labels ("Q42") and stay unique across a multi-day event.
-        assert re.fullmatch(r"\d{2}-\d{2} \d{2}:\d{2}", unmatched.display_name)
-        assert unmatched.display_name == "03-20 14:02"
+        assert "03-20 14:02" in test_bundle.display_name
 
 
 async def _make_transcode_bundle(

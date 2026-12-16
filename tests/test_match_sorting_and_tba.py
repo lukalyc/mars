@@ -159,6 +159,7 @@ async def test_tba_worker_fetches_and_selects_active_event(tmp_path: Path) -> No
         archive_root=str(tmp_path / "pit_archive"),
         data_dir=str(tmp_path / "pit_data"),
         tba_api_key="secret-tba-key",
+        tba_enabled=True,
         active_event_year=2026,
     )
     # Ensure to_public_dict never leaks tba_api_key

@@ -68,13 +68,24 @@ async def test_full_competition_match_pipeline_end_to_end(tmp_path: Path) -> Non
                 enable_mdns=False,
                 enable_adb_adapter=False,
                 enable_ifuse_adapter=False,
+                auto_pull_non_fms_logs=False,
             )
             cart_ctrl = CartHubController(cart_cfg)
             await cart_ctrl.initialize()
+            await cart_ctrl.state.set_active_event("TXMAN", source="pit")
 
-            # Stage 1: Cart ingests Robot logs, waits for Limelight flush, ingests Media clip
+            # Stage 1: Cart ingests Robot logs (staged because multiple FMS matches arrived with Active Match unset)
             pulled_rio = await cart_ctrl.robot_worker.sync_once()
             assert pulled_rio == 4  # 4 FMS logs pulled; boot stub & non-FMS skipped
+            for card in cart_ctrl.state.list_staged_runs():
+                label = card.suggested_match_label or "Q42"
+                await cart_ctrl.state.assign_staged_files(
+                    [f.relative_path for f in card.files],
+                    target_mode="match",
+                    match_label=label,
+                    event_code="TXMAN",
+                    switch_active_match=(label == "Q42"),
+                )
 
             pulled_ll = await cart_ctrl.limelight_worker.sync_once()
             assert pulled_ll == 1

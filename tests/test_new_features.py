@@ -117,6 +117,8 @@ async def test_ctre_hoot_ingested_from_nested_subdir_alongside_wpilog(tmp_path: 
         )
         ctrl = CartHubController(cfg)
         await ctrl.initialize()
+        await ctrl.state.set_active_event("TXMAN", season_year=2026, source="pit")
+        await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=42)
 
         # Verify /api/robot/logs exposes log_kind for both .wpilog and .hoot
         app = create_cart_app(cfg, start_workers=False, controller=ctrl)
@@ -182,6 +184,7 @@ async def test_match_labeled_video_sidecar_and_inline_auto_files_into_exact_matc
     )
     ctrl = CartHubController(cfg)
     await ctrl.initialize()
+    await ctrl.state.set_active_event("TXMAN", season_year=2026, source="pit")
 
     pulled = await ctrl.media_worker.sync_once()
     assert pulled == 2
@@ -191,7 +194,7 @@ async def test_match_labeled_video_sidecar_and_inline_auto_files_into_exact_matc
     assert q42 is not None and any(f.category == "field_video" for f in q42[1].files)
     assert q53 is not None and any(f.category == "field_video" for f in q53[1].files)
 
-    # Also test browser upload with inline match tag -> 2026_TXHOU/E4
+    # Also test browser upload with inline match tag -> uses Active Event (2026_TXMAN/E4)
     app = create_cart_app(cfg, start_workers=False, controller=ctrl)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cart-hub"
@@ -201,7 +204,7 @@ async def test_match_labeled_video_sidecar_and_inline_auto_files_into_exact_matc
             files={"file": ("TXHOU_E4_field.mp4", b"\x00\x00\x00\x18ftypmp42" + os.urandom(8192))},
         )
         assert resp.status_code == 200
-    e4 = ctrl.store.get_bundle("2026_TXHOU_E4")
+    e4 = ctrl.store.get_bundle("2026_TXMAN_E4")
     assert e4 is not None and any(f.category == "field_video" for f in e4[1].files)
 
 
@@ -219,7 +222,8 @@ async def test_ds_log_pusher_and_debrief_tablet_sync_end_to_end(tmp_path: Path) 
     ctrl = CartHubController(cfg)
     await ctrl.initialize()
 
-    # Set active match Q42 and seed a WPILib log so the bundle is realistic
+    # Set active event TXMAN and active match Q42
+    await ctrl.state.set_active_event("TXMAN", season_year=2026, source="pit")
     bdir, manifest = await ctrl.state.set_manual_match(
         event_code="TXMAN", match_type="Q", match_number=42
     )
