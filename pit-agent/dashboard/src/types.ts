@@ -1,5 +1,5 @@
 export type SortConfidence = "verified" | "auto" | "needs_review";
-export type BundleKind = "match" | "test" | "pending";
+export type BundleKind = "match" | "test" | "pending" | "staged" | "unsorted";
 export type DriveApprovalState = "auto" | "pending_review" | "approved" | "local_only";
 
 export interface TbaEventSummary {
@@ -98,6 +98,7 @@ export interface PitLiveStatus {
   tba_last_error?: string | null;
   needs_review_count?: number;
   local_only_count?: number;
+  unsorted_file_count?: number;
   app_version?: string;
   latest_version?: string | null;
   pit_update_available?: boolean;

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
   CircleCheck,
@@ -31,6 +32,7 @@ interface MatchesViewProps {
   onApproveDrive?: (bundleId: string) => void;
   onReassignBundle?: (bundle: MatchManifest) => void;
   onMoveFile?: (bundle: MatchManifest, file: BundleFileEntry) => void;
+  onMoveFilesBatch?: (bundle: MatchManifest, relativePaths: string[]) => void;
   onDeleteBundle?: (bundleId: string) => void;
   archiveRoot: string;
   totalMatchesCount: number;
@@ -76,6 +78,7 @@ export function MatchesView({
   onApproveDrive,
   onReassignBundle,
   onMoveFile,
+  onMoveFilesBatch,
   onDeleteBundle,
   archiveRoot,
   totalMatchesCount,
@@ -83,6 +86,11 @@ export function MatchesView({
 }: MatchesViewProps) {
   const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    setSelectedFiles(new Set());
+  }, [selectedBundleId]);
 
   const isBundleReview = (m: MatchManifest) =>
     m.drive_approval === "pending_review" ||
@@ -394,38 +402,90 @@ export function MatchesView({
                   </div>
                 </div>
 
-                {/* Full Scrollable File List with Per-File Move */}
-                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
-                  {selected.files.map((f) => (
-                    <div
-                      key={f.relative_path}
-                      className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-3.5 py-2.5"
+                {/* Full Scrollable File List with Multi-Select & Per-File Move */}
+                {selected.files.length > 1 && onMoveFilesBatch && (
+                  <div className="flex shrink-0 items-center justify-between gap-2">
+                    <PressableButton
+                      onClick={() => {
+                        const all = selected.files.map((f) => f.relative_path);
+                        const allSel = all.every((p) => selectedFiles.has(p));
+                        setSelectedFiles(allSel ? new Set() : new Set(all));
+                      }}
+                      className="h-8 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-3 text-[12px] font-semibold text-hig-ink-secondary hig-hover-surface"
                     >
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-[13px] font-semibold text-hig-ink-primary">
-                          {f.original_filename}
+                      {selected.files.every((f) => selectedFiles.has(f.relative_path))
+                        ? "Clear selection"
+                        : `Select all (${selected.files.length})`}
+                    </PressableButton>
+                    {selectedFiles.size > 0 && (
+                      <PressableButton
+                        onClick={() =>
+                          onMoveFilesBatch(selected, Array.from(selectedFiles))
+                        }
+                        className="hig-btn-primary h-8 rounded-hig-control px-3 text-[12px]"
+                      >
+                        Move selected ({selectedFiles.size})
+                      </PressableButton>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+                  {selected.files.map((f) => {
+                    const isFileChecked = selectedFiles.has(f.relative_path);
+                    return (
+                      <div
+                        key={f.relative_path}
+                        className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-3.5 py-2.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          {onMoveFilesBatch && (
+                            <PressableButton
+                              onClick={() => {
+                                setSelectedFiles((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(f.relative_path)) next.delete(f.relative_path);
+                                  else next.add(f.relative_path);
+                                  return next;
+                                });
+                              }}
+                              aria-label={`Select ${f.original_filename}`}
+                              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${
+                                isFileChecked
+                                  ? "border-hig-active bg-hig-active text-hig-ink-inverse"
+                                  : "border-hig-sep-strong bg-hig-surface-raised"
+                              }`}
+                            >
+                              {isFileChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                            </PressableButton>
+                          )}
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[13px] font-semibold text-hig-ink-primary">
+                              {f.original_filename}
+                            </div>
+                            <div className="truncate text-[12px] text-hig-ink-tertiary">
+                              {f.category}
+                              {f.captured_at ? ` · Filmed ${formatTime(f.captured_at)}` : ""}
+                              {f.sort_confidence ? ` · ${f.sort_confidence.replace("_", " ")}` : ""}
+                            </div>
+                          </div>
                         </div>
-                        <div className="truncate text-[12px] text-hig-ink-tertiary">
-                          {f.category}
-                          {f.captured_at ? ` · Filmed ${formatTime(f.captured_at)}` : ""}
-                          {f.sort_confidence ? ` · ${f.sort_confidence.replace("_", " ")}` : ""}
+                        <div className="flex shrink-0 items-center gap-2.5">
+                          <span className="font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
+                            {formatBytes(f.size_bytes)}
+                          </span>
+                          {onMoveFile && (
+                            <PressableButton
+                              onClick={() => onMoveFile(selected, f)}
+                              className="h-8 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                            >
+                              Move
+                            </PressableButton>
+                          )}
                         </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2.5">
-                        <span className="font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
-                          {formatBytes(f.size_bytes)}
-                        </span>
-                        {onMoveFile && (
-                          <PressableButton
-                            onClick={() => onMoveFile(selected, f)}
-                            className="h-8 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
-                          >
-                            Move
-                          </PressableButton>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 

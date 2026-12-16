@@ -1,0 +1,196 @@
+import { useEffect, useState } from "react";
+import { Check, ExternalLink, FolderOpen, RefreshCw, Trash2, X } from "lucide-react";
+import { PressableButton } from "../motion/spring";
+import { formatBytes, formatTime, type MatchManifest } from "../types";
+
+interface Props {
+  onClose: () => void;
+  onMoveFiles: (bundle: MatchManifest, relativePaths: string[]) => void;
+  onOpenAdvantageScope: (bundleId: string) => void;
+  onOpenFolder: (bundleId: string) => void;
+  onDeleteBundle: (bundleId: string) => Promise<void>;
+}
+
+export function PitUnsortedVaultModal({
+  onClose,
+  onMoveFiles,
+  onOpenAdvantageScope,
+  onOpenFolder,
+  onDeleteBundle,
+}: Props) {
+  const [bundles, setBundles] = useState<MatchManifest[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedByBundle, setSelectedByBundle] = useState<Record<string, Set<string>>>({});
+
+  const loadUnsorted = async () => {
+    setLoading(true);
+    try {
+      const resp = await fetch("/api/unsorted");
+      if (resp.ok) setBundles(await resp.json());
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadUnsorted();
+  }, []);
+
+  const toggleFile = (bundleId: string, rel: string) => {
+    setSelectedByBundle((prev) => {
+      const cur = new Set(prev[bundleId] ?? []);
+      if (cur.has(rel)) cur.delete(rel);
+      else cur.add(rel);
+      return { ...prev, [bundleId]: cur };
+    });
+  };
+
+  return (
+    <div
+      className="hig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-6"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-3xl flex-col rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">
+              Unsorted vault
+            </h2>
+            <p className="text-[13px] text-hig-ink-secondary">
+              Synced locally from Cart Hub. Never uploaded to Google Shared Drive unless assigned to a match.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <PressableButton
+              onClick={loadUnsorted}
+              aria-label="Refresh unsorted vault"
+              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+            >
+              <RefreshCw className={`h-5 w-5 ${loading ? "animate-spin" : ""}`} />
+            </PressableButton>
+            <PressableButton
+              onClick={onClose}
+              aria-label="Close unsorted vault"
+              className="flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+            >
+              <X className="h-5 w-5" />
+            </PressableButton>
+          </div>
+        </div>
+
+        <div className="flex-1 space-y-3 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
+          {bundles.length === 0 && !loading ? (
+            <div className="p-6 text-center text-[14px] text-hig-ink-tertiary">
+              Unsorted vault is empty.
+            </div>
+          ) : (
+            bundles.map((b) => {
+              const sel = selectedByBundle[b.bundle_id] ?? new Set<string>();
+              const hasLog = b.files.some(
+                (f) => f.category === "robot_log" || f.category === "hoot_log"
+              );
+              return (
+                <div
+                  key={b.bundle_id}
+                  className="rounded-hig-tile border border-hig-sep-hairline bg-hig-surface-raised p-4"
+                >
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[16px] font-bold text-hig-ink-primary">
+                        {b.display_name}
+                      </div>
+                      <div className="font-mono text-[12px] text-hig-ink-tertiary">
+                        {b.files.length} files · Updated {formatTime(b.updated_at)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {hasLog && (
+                        <PressableButton
+                          onClick={() => onOpenAdvantageScope(b.bundle_id)}
+                          className="flex h-9 items-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>AdvantageScope</span>
+                        </PressableButton>
+                      )}
+                      <PressableButton
+                        onClick={() => onOpenFolder(b.bundle_id)}
+                        className="flex h-9 items-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>Folder</span>
+                      </PressableButton>
+                      <PressableButton
+                        onClick={() =>
+                          onMoveFiles(
+                            b,
+                            sel.size > 0
+                              ? Array.from(sel)
+                              : b.files.map((f) => f.relative_path)
+                          )
+                        }
+                        className="hig-btn-primary h-9 rounded-hig-control px-3.5 text-[13px]"
+                      >
+                        {sel.size > 0 ? `Assign (${sel.size})` : "Assign all"}
+                      </PressableButton>
+                      <PressableButton
+                        onClick={async () => {
+                          await onDeleteBundle(b.bundle_id);
+                          await loadUnsorted();
+                        }}
+                        aria-label={`Delete ${b.display_name}`}
+                        className="flex h-9 w-9 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-hig-ink-tertiary hig-hover-surface"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </PressableButton>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    {b.files.map((f) => {
+                      const checked = sel.has(f.relative_path);
+                      return (
+                        <PressableButton
+                          key={f.relative_path}
+                          onClick={() => toggleFile(b.bundle_id, f.relative_path)}
+                          className="flex w-full items-center justify-between gap-2 rounded-hig-sm px-2.5 py-1.5 text-left hig-hover-row"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${
+                                checked
+                                  ? "border-hig-active bg-hig-active text-hig-ink-inverse"
+                                  : "border-hig-sep-strong"
+                              }`}
+                            >
+                              {checked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="truncate font-mono text-[13px] text-hig-ink-primary">
+                                {f.original_filename}
+                              </div>
+                              {f.sort_reason && (
+                                <div className="truncate text-[11px] text-hig-ink-tertiary">
+                                  {f.sort_reason}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <span className="shrink-0 font-mono text-[12px] text-hig-ink-tertiary hig-tabular">
+                            {formatBytes(f.size_bytes)}
+                          </span>
+                        </PressableButton>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

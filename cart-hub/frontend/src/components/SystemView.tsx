@@ -34,6 +34,7 @@ interface SystemViewProps {
   onRequestUpdate?: () => void;
   onDismissUpdate?: () => void;
   onOpenEventPicker?: () => void;
+  onOpenUnsortedVault?: () => void;
   onRestartCartHub?: () => Promise<void> | void;
   checking?: boolean;
 }
@@ -199,6 +200,7 @@ export function SystemView({
   onRequestUpdate,
   onDismissUpdate,
   onOpenEventPicker,
+  onOpenUnsortedVault,
   onRestartCartHub,
   checking = false,
 }: SystemViewProps) {
@@ -278,20 +280,6 @@ export function SystemView({
         : ffmpegOk
           ? "Ready"
           : "Missing",
-    },
-    {
-      name: "TBA schedule",
-      sub: `${status?.active_event_name || status?.event_code || "TEST"} · ${
-        status?.schedule_match_count ?? 0
-      } matches`,
-      icon: Server,
-      ok: status?.schedule_status === "fresh",
-      status:
-        status?.schedule_status === "fresh"
-          ? "Fresh"
-          : status?.schedule_status === "stale"
-            ? "Stale"
-            : "Not synced",
     },
   ];
 
@@ -500,6 +488,16 @@ export function SystemView({
                   className="mt-1 flex h-10 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                 >
                   Switch Active Event ({status?.event_code ?? "TEST"})
+                </PressableButton>
+              )}
+              {onOpenUnsortedVault && (
+                <PressableButton
+                  onClick={onOpenUnsortedVault}
+                  data-testid="system-open-unsorted"
+                  className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-[12px] font-medium text-hig-ink-tertiary hig-hover-surface"
+                >
+                  Unsorted vault ({status?.unsorted_file_count ?? 0} file
+                  {(status?.unsorted_file_count ?? 0) === 1 ? "" : "s"})
                 </PressableButton>
               )}
             </div>
