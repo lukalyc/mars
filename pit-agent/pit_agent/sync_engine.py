@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 from frc_match_core import (
+    ActiveEventState,
     BundleEditOp,
     BundleFileEntry,
     BundleStore,
@@ -77,6 +78,7 @@ class PitLiveStatus(BaseModel):
     tba_last_error: str | None = None
     needs_review_count: int = 0
     local_only_count: int = 0
+    unsorted_file_count: int = 0
 
     app_version: str = "0.0.0"
     latest_version: str | None = None
@@ -107,6 +109,7 @@ class PitSyncEngine:
         on_status_change: Callable[[], Awaitable[None]] | None = None,
         on_cart_connected: OnCartConnectedCallback | None = None,
         get_schedule: Callable[[], EventScheduleSnapshot | None] | None = None,
+        get_active_event: Callable[[], ActiveEventState | None] | None = None,
         on_edit_op: Callable[[BundleEditOp], Awaitable[bool]] | None = None,
     ) -> None:
         self.config = config
@@ -117,6 +120,7 @@ class PitSyncEngine:
         self._on_status_change = on_status_change
         self._on_cart_connected = on_cart_connected
         self._get_schedule = get_schedule
+        self._get_active_event = get_active_event
         self._on_edit_op = on_edit_op
         self._cart_sync_lock = asyncio.Lock()
         self._shuttle_sync_lock = asyncio.Lock()
@@ -207,8 +211,20 @@ class PitSyncEngine:
                 except Exception as exc:
                     logger.debug("Pushing Pit edits skipped: %s", exc)
 
-                # 3) Push cached TBA schedule down to Cart
-                if self._get_schedule is not None:
+                # 3) Push Pit's authoritative Active Event down to Cart (and dormant TBA schedule if enabled)
+                if self._get_active_event is not None:
+                    ev_state = self._get_active_event()
+                    if ev_state is not None:
+                        try:
+                            await client.post(
+                                f"{base}/api/event",
+                                json=ev_state.model_dump(mode="json"),
+                                headers=auth_headers,
+                            )
+                        except Exception as exc:
+                            logger.debug("Pushing Active Event to Cart skipped: %s", exc)
+
+                if self.config.tba_enabled and self._get_schedule is not None:
                     sched = self._get_schedule()
                     if sched is not None:
                         try:
@@ -333,17 +349,29 @@ class PitSyncEngine:
 
                     local_manifest = self.store.load_manifest(bdir) or existing_local
                     if local_manifest is not None:
-                        local_manifest.bundle_kind = rmanifest.bundle_kind
-                        local_manifest.match_started_at = rmanifest.match_started_at
-                        local_manifest.match_ended_at = rmanifest.match_ended_at
-                        local_manifest.custom_label = rmanifest.custom_label
-                        if local_manifest.drive_approval != "approved":
-                            local_manifest.drive_approval = (
+                        target_approval = (
+                            local_manifest.drive_approval
+                            if local_manifest.drive_approval == "approved"
+                            else (
                                 rmanifest.drive_approval
                                 if rmanifest.drive_approval == "approved"
                                 else compute_drive_approval(local_manifest)
                             )
-                        self.store.save_manifest(bdir, local_manifest)
+                        )
+                        meta_changed = (
+                            local_manifest.bundle_kind != rmanifest.bundle_kind
+                            or local_manifest.match_started_at != rmanifest.match_started_at
+                            or local_manifest.match_ended_at != rmanifest.match_ended_at
+                            or local_manifest.custom_label != rmanifest.custom_label
+                            or local_manifest.drive_approval != target_approval
+                        )
+                        if meta_changed:
+                            local_manifest.bundle_kind = rmanifest.bundle_kind
+                            local_manifest.match_started_at = rmanifest.match_started_at
+                            local_manifest.match_ended_at = rmanifest.match_ended_at
+                            local_manifest.custom_label = rmanifest.custom_label
+                            local_manifest.drive_approval = target_approval
+                            self.store.save_manifest(bdir, local_manifest)
                     if newly_added or existing_local.sync_state.pit_pc != "complete":
                         updated = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
                         if updated is not None:
@@ -411,8 +439,18 @@ class PitSyncEngine:
             shuttle_manifests = shuttle_store.list_bundles()
             pulled_count = 0
 
-            # Write TBA schedule to shuttle SSD so offline Cart receives it on next plug-in
-            if self._get_schedule is not None:
+            # Write Active Event (and optional dormant TBA schedule) to shuttle SSD for offline Cart
+            if self._get_active_event is not None:
+                ev_state = self._get_active_event()
+                if ev_state is not None:
+                    try:
+                        atomic_write_json(
+                            shuttle_root / ".frc-event.json", ev_state.model_dump(mode="json")
+                        )
+                    except Exception as exc:
+                        logger.debug("Writing shuttle event file skipped: %s", exc)
+
+            if self.config.tba_enabled and self._get_schedule is not None:
                 sched = self._get_schedule()
                 if sched is not None:
                     try:

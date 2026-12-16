@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO
 
@@ -21,13 +21,12 @@ from frc_match_core import (
     MatchManifest,
     SortDecision,
     StreamingAtomicWriter,
-    extract_anchor_windows,
     extract_capture_timestamp,
     is_plausible_capture_time,
     list_candidate_volume_roots,
+    normalize_event_name,
     parse_video_match_label,
 )
-from frc_match_core.matcher import POST_MATCH_TOLERANCE_SECONDS, PRE_MATCH_TOLERANCE_SECONDS
 from frc_match_core.models import utc_now
 from frc_match_core.storage import safe_join
 
@@ -585,6 +584,7 @@ class MediaIngestWorker:
                     )
                     available.append((adapter, dev, clip))
 
+            batch_stage_reason: str | None = None
             if force_clip_ids is not None:
                 wanted = set(force_clip_ids)
                 to_pull = [item for item in available if item[2].clip_id in wanted]
@@ -596,36 +596,23 @@ class MediaIngestWorker:
                     if not item[2].on_cart and item[2].mtime_epoch >= cutoff
                 ]
                 recent_unsynced.sort(key=lambda item: item[2].mtime_epoch, reverse=True)
-                anchors = extract_anchor_windows(self.state.store.list_bundles())
-                labeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
-                matched_unlabeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
-                unlabeled: list[tuple[MediaIngestAdapter, MediaDevice, MediaClip]] = []
-                for item in recent_unsynced:
-                    adapter, _dev, clip = item
+                to_pull = recent_unsynced
+
+                unlabeled_times: list[float] = []
+                for adapter, _dev, clip in recent_unsynced:
                     local_src = Path(clip.remote_path) if adapter.name == "mass_storage" else None
                     sidecar = (
                         local_src.with_name(f"{local_src.stem}.match.json")
                         if local_src is not None
                         else None
                     )
-                    if parse_video_match_label(clip.filename, sidecar_path=sidecar) is not None:
-                        labeled.append(item)
-                    else:
+                    if parse_video_match_label(clip.filename, sidecar_path=sidecar) is None:
                         cap_dt, _ = extract_capture_timestamp(
                             clip.filename, fallback_mtime_epoch=clip.mtime_epoch
                         )
-                        if cap_dt is not None and any(
-                            (w.start_utc.timestamp() - PRE_MATCH_TOLERANCE_SECONDS)
-                            <= cap_dt.timestamp()
-                            <= (w.end_utc.timestamp() + POST_MATCH_TOLERANCE_SECONDS)
-                            for w in anchors
-                        ):
-                            matched_unlabeled.append(item)
-                        else:
-                            unlabeled.append(item)
-                # Pull all recent labeled clips + all unlabeled clips matching an FMS window,
-                # plus at most 1 newest remaining unlabeled clip.
-                to_pull = labeled + matched_unlabeled + unlabeled[:1]
+                        unlabeled_times.append(cap_dt.timestamp() if cap_dt else clip.mtime_epoch)
+                if len(unlabeled_times) >= 2 and (max(unlabeled_times) - min(unlabeled_times)) > 180.0:
+                    batch_stage_reason = "Multiple clips detected — assign to matches"
             else:
                 to_pull = []
 
@@ -652,7 +639,7 @@ class MediaIngestWorker:
 
             pulled = 0
             for adapter, dev, clip in to_pull:
-                await self._pull_one(adapter, dev, clip)
+                await self._pull_one(adapter, dev, clip, force_stage_reason=batch_stage_reason)
                 pulled += 1
                 try:
                     await adapter.notify_offload_complete(dev, self.state.session.display_name)
@@ -672,32 +659,117 @@ class MediaIngestWorker:
         clip_filename: str,
         local_video_path: Path | None = None,
         mtime_epoch: float | None = None,
+        force_stage_reason: str | None = None,
     ) -> tuple[Path, MatchManifest, SortDecision, datetime | None]:
-        """Resolve bundle for a field video using sidecar/tag, manual override, or capture time."""
+        """Resolve bundle for a field video using sidecar/tag, Active Match, or staging."""
         sidecar = (
             local_video_path.with_name(f"{local_video_path.stem}.match.json")
             if local_video_path is not None
             else None
         )
         hint = parse_video_match_label(clip_filename, sidecar_path=sidecar)
-        captured_at, capture_source = extract_capture_timestamp(
+        captured_at, _ = extract_capture_timestamp(
             clip_filename,
             fallback_mtime_epoch=mtime_epoch,
         )
         if captured_at is None and mtime_epoch is None:
             captured_at = utc_now()
-            capture_source = "ingest_time"
-        bdir, manifest, decision = await self.state.resolve_bundle_for_file(
-            category="field_video",
-            filename=clip_filename,
-            captured_at=captured_at,
-            capture_source=capture_source,
-            explicit_hint=hint,
-        )
-        return bdir, manifest, decision, captured_at
+
+        async with self.state.session_lock:
+            active_ev = self.state.active_event.event_code
+            active_yr = self.state.active_event.season_year
+            active_lbl = self.state.active_match_label
+
+            if hint is not None:
+                ev = (
+                    normalize_event_name(hint.event_code, season_year=active_yr)
+                    if (hint.event_code and hint.source == "sidecar")
+                    else active_ev
+                )
+                yr = hint.season_year or active_yr
+                bdir, manifest = self.state.store.ensure_bundle(
+                    event_code=ev,
+                    season_year=yr,
+                    match_type=hint.match_type,
+                    match_number=hint.match_number,
+                    display_name=hint.match_id,
+                    bundle_kind="match",
+                )
+                decision = SortDecision(
+                    target_kind="match",
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    match_type=manifest.match_type,
+                    match_number=manifest.match_number,
+                    display_name=manifest.display_name,
+                    event_dir=manifest.event_dir,
+                    match_dir=manifest.match_dir,
+                    bundle_id=manifest.bundle_id,
+                    confidence="verified",
+                    reason=f"Tagged video ({hint.source})",
+                )
+                return bdir, manifest, decision, captured_at
+
+            if force_stage_reason is not None or active_lbl is None:
+                bdir, manifest = self.state.ensure_staging_bundle()
+                decision = SortDecision(
+                    target_kind="staged",
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    display_name=manifest.display_name,
+                    event_dir=manifest.event_dir,
+                    match_dir=manifest.match_dir,
+                    bundle_id=manifest.bundle_id,
+                    confidence="needs_review",
+                    reason=force_stage_reason or "No Active Match set",
+                )
+                return bdir, manifest, decision, captured_at
+
+            bdir, manifest = self.state.ensure_active_match_bundle()
+            now_utc = utc_now()
+            old_fv = any(
+                f.category == "field_video"
+                and (now_utc - (f.ingested_at if f.ingested_at.tzinfo else f.ingested_at.replace(tzinfo=timezone.utc)))
+                > timedelta(minutes=5)
+                for f in manifest.files
+            )
+            if old_fv:
+                bdir, manifest = self.state.ensure_staging_bundle()
+                decision = SortDecision(
+                    target_kind="staged",
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    display_name=manifest.display_name,
+                    event_dir=manifest.event_dir,
+                    match_dir=manifest.match_dir,
+                    bundle_id=manifest.bundle_id,
+                    confidence="needs_review",
+                    reason=f"{active_lbl} already has field video — verify match",
+                )
+                return bdir, manifest, decision, captured_at
+
+            decision = SortDecision(
+                target_kind="match",
+                event_code=manifest.event_code,
+                season_year=manifest.season_year,
+                match_type=manifest.match_type,
+                match_number=manifest.match_number,
+                display_name=manifest.display_name,
+                event_dir=manifest.event_dir,
+                match_dir=manifest.match_dir,
+                bundle_id=manifest.bundle_id,
+                confidence="verified",
+                reason=f"Active match ({active_lbl})",
+            )
+            return bdir, manifest, decision, captured_at
 
     async def _pull_one(
-        self, adapter: MediaIngestAdapter, dev: MediaDevice, clip: MediaClip
+        self,
+        adapter: MediaIngestAdapter,
+        dev: MediaDevice,
+        clip: MediaClip,
+        *,
+        force_stage_reason: str | None = None,
     ) -> None:
         cfg = self.state.config
         media = self.state.media_state
@@ -706,6 +778,7 @@ class MediaIngestWorker:
             clip.filename,
             local_video_path=local_src,
             mtime_epoch=clip.mtime_epoch,
+            force_stage_reason=force_stage_reason,
         )
 
         target_name = self._build_target_filename(
@@ -763,16 +836,17 @@ class MediaIngestWorker:
             bundle_id=updated_manifest.bundle_id,
             relative_path=rel_path,
         )
-        await self.state.record_arrival(
-            manifest=updated_manifest,
-            relative_path=rel_path,
-            filename=clip.filename,
-            category="field_video",
-            sort_confidence=decision.confidence,
-            sort_reason=decision.reason,
-            suggested_match_label=decision.suggested_match_label,
-            captured_at=captured_at,
-        )
+        if decision.target_kind != "staged":
+            await self.state.record_arrival(
+                manifest=updated_manifest,
+                relative_path=rel_path,
+                filename=clip.filename,
+                category="field_video",
+                sort_confidence=decision.confidence,
+                sort_reason=decision.reason,
+                suggested_match_label=decision.suggested_match_label,
+                captured_at=captured_at,
+            )
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.progress_pct = 100.0
@@ -817,16 +891,17 @@ class MediaIngestWorker:
             suggested_event_code=decision.suggested_event_code,
         )
         updated_manifest = self.state.store.record_file(bdir, entry)
-        await self.state.record_arrival(
-            manifest=updated_manifest,
-            relative_path=rel_path,
-            filename=filename,
-            category="field_video",
-            sort_confidence=decision.confidence,
-            sort_reason=decision.reason,
-            suggested_match_label=decision.suggested_match_label,
-            captured_at=captured_at,
-        )
+        if decision.target_kind != "staged":
+            await self.state.record_arrival(
+                manifest=updated_manifest,
+                relative_path=rel_path,
+                filename=filename,
+                category="field_video",
+                sort_confidence=decision.confidence,
+                sort_reason=decision.reason,
+                suggested_match_label=decision.suggested_match_label,
+                captured_at=captured_at,
+            )
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.bytes_total = bytes_written

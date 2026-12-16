@@ -14,8 +14,11 @@ from pathlib import Path
 import asyncssh
 from frc_match_core import (
     BundleFileEntry,
+    StagedFileItem,
     compute_file_sha256,
     extract_capture_timestamp,
+    group_staged_runs,
+    inspect_wpilog,
     is_boot_stub,
     is_hoot_log,
     parse_wpilog_filename,
@@ -24,7 +27,7 @@ from frc_match_core.models import utc_now
 from frc_match_core.storage import safe_join, safe_path_segment
 
 from ..config import CartConfig
-from ..state import CartRuntimeState
+from ..state import STAGING_BUNDLE_ID, CartRuntimeState
 
 logger = logging.getLogger(__name__)
 
@@ -343,25 +346,34 @@ class RobotLogWorker:
                     if cfg.auto_pull_fms_logs
                     else []
                 )
-                non_fms_recent = [
-                    item for item in unsynced if item.log_kind == "wpilog" and not item.is_fms and _within_age(item)
-                ]
+                non_fms_recent = (
+                    [item for item in unsynced if item.log_kind == "wpilog" and not item.is_fms and _within_age(item)]
+                    if cfg.auto_pull_non_fms_logs
+                    else []
+                )
                 hoot_recent = (
                     [item for item in unsynced if item.log_kind == "hoot" and _within_age(item)]
                     if cfg.auto_pull_hoot_logs
                     else []
                 )
 
-                if fms_unsynced:
-                    # Pull newest-first .wpilog (sets ActiveMatchSession) followed by recent .hoot logs in one batch
-                    to_pull = fms_unsynced + hoot_recent
-                elif cfg.auto_pull_non_fms_logs and (non_fms_recent or hoot_recent):
-                    # Pull ALL recent unsynced non-FMS + .hoot logs in one batch before signaling safe-to-power-off
-                    to_pull = non_fms_recent + hoot_recent
-                elif hoot_recent:
-                    to_pull = hoot_recent
+                if fms_unsynced or non_fms_recent or hoot_recent:
+                    to_pull = fms_unsynced + hoot_recent + non_fms_recent
                 else:
                     to_pull = []
+
+                active_lbl = self.state.active_match_label
+
+                def _pull_priority(item: RemoteLogFile) -> tuple[int, float]:
+                    if item.log_kind == "wpilog" and item.is_fms:
+                        tier = 0 if (active_lbl and item.match_id == active_lbl) else 1
+                    elif item.log_kind == "hoot":
+                        tier = 2
+                    else:
+                        tier = 3
+                    return (tier, -item.mtime_epoch)
+
+                to_pull.sort(key=_pull_priority)
 
                 non_fms_avail = [item for item in unsynced if item.log_kind == "wpilog" and not item.is_fms]
                 rio.extra["available_non_fms"] = [
@@ -390,15 +402,18 @@ class RobotLogWorker:
 
             downloaded_count = 0
             total_in_batch = len(to_pull)
+            batch_entries: list[BundleFileEntry] = []
             for idx, remote_file in enumerate(to_pull):
-                await self._download_one(
+                entry = await self._download_one(
                     remote_file,
-                    activate_session=(idx == 0),
                     batch_index=idx + 1,
                     batch_total=total_in_batch,
                 )
+                batch_entries.append(entry)
                 self._pulled_this_session.add(remote_file.filename)
                 downloaded_count += 1
+
+            await self._route_downloaded_batch(batch_entries)
 
             rio.status = "complete"
             rio.progress_pct = 100.0
@@ -412,14 +427,211 @@ class RobotLogWorker:
             await self.state.notify(force=True)
             return downloaded_count
 
+    async def _route_downloaded_batch(self, batch_entries: list[BundleFileEntry]) -> None:
+        """Route freshly downloaded robot logs from `_STAGING_INBOX` deterministically."""
+        if not batch_entries:
+            return
+
+        active_lbl = self.state.active_match_label
+        items = [
+            StagedFileItem(
+                relative_path=e.relative_path,
+                original_filename=e.original_filename,
+                category=e.category,
+                source_device=e.source_device,
+                size_bytes=e.size_bytes,
+                captured_at=e.captured_at,
+                ingested_at=e.ingested_at,
+                fms_match_label=e.fms_match_label,
+                fms_event_code=e.fms_event_code,
+                wpilog_was_enabled=e.wpilog_was_enabled,
+                wpilog_enabled_seconds=e.wpilog_enabled_seconds,
+                wpilog_had_auto=e.wpilog_had_auto,
+                wpilog_had_teleop=e.wpilog_had_teleop,
+                sort_reason=e.sort_reason,
+            )
+            for e in batch_entries
+        ]
+        groups = group_staged_runs(items, active_match_label=active_lbl)
+
+        # 1. Disabled-only runs -> auto-park in hidden _UNSORTED vault
+        remaining_groups = []
+        for g in groups:
+            if g.was_enabled is False:
+                rels = [f.relative_path for f in g.files]
+                async with self.state.session_lock:
+                    _, tm = self.state.ensure_unsorted_bundle()
+                    _, tm, moved = self.state.store.move_files_batch(
+                        STAGING_BUNDLE_ID,
+                        rels,
+                        target_event_code=tm.event_code,
+                        target_season_year=tm.season_year,
+                        target_match_type=None,
+                        target_match_number=None,
+                        target_display_name=tm.display_name,
+                        target_bundle_kind="unsorted",
+                        target_event_dir=tm.event_dir,
+                        target_match_dir=tm.match_dir,
+                        sort_confidence="auto",
+                        sort_reason="Disabled only (0s enabled) — parked in Unsorted",
+                    )
+                    for s_rel, d_rel in moved:
+                        await self.state.ledger.move_file_records(
+                            STAGING_BUNDLE_ID, s_rel, tm.bundle_id, d_rel
+                        )
+            else:
+                remaining_groups.append(g)
+
+        # 2. Enabled non-FMS runs (with .wpilog) -> auto-save to Local-Only Test Run
+        fms_groups = []
+        orphan_hoot_groups = []
+        for g in remaining_groups:
+            has_wpilog = any(f.category == "robot_log" for f in g.files)
+            if g.group_kind == "non_fms_run" and has_wpilog:
+                rels = [f.relative_path for f in g.files]
+                async with self.state.session_lock:
+                    _, tm = self.state.ensure_test_run_bundle(captured_at=g.timestamp_utc)
+                    _, tm, moved = self.state.store.move_files_batch(
+                        STAGING_BUNDLE_ID,
+                        rels,
+                        target_event_code=tm.event_code,
+                        target_season_year=tm.season_year,
+                        target_match_type=None,
+                        target_match_number=None,
+                        target_display_name=tm.display_name,
+                        target_bundle_kind="test",
+                        target_event_dir=tm.event_dir,
+                        target_match_dir=tm.match_dir,
+                        sort_confidence="auto",
+                        sort_reason="Non-FMS test run (local only)",
+                    )
+                    for s_rel, d_rel in moved:
+                        await self.state.ledger.move_file_records(
+                            STAGING_BUNDLE_ID, s_rel, tm.bundle_id, d_rel
+                        )
+                primary_log = next((f for f in g.files if f.category == "robot_log"), g.files[0])
+                dst_rel = next((d for s, d in moved if s == primary_log.relative_path), primary_log.relative_path)
+                await self.state.record_arrival(
+                    manifest=tm,
+                    relative_path=dst_rel,
+                    filename=primary_log.original_filename,
+                    category=primary_log.category,
+                    sort_confidence="auto",
+                    sort_reason="Non-FMS test run (local only)",
+                    suggested_match_label=active_lbl,
+                    captured_at=primary_log.captured_at,
+                )
+            elif g.group_kind == "fms_match":
+                fms_groups.append(g)
+            else:
+                orphan_hoot_groups.append(g)
+
+        # 3. Single FMS run matching Active Match -> route directly to Active Match
+        if len(fms_groups) == 1 and active_lbl is not None and fms_groups[0].suggested_match_label == active_lbl:
+            g = fms_groups[0]
+            rels = [f.relative_path for f in g.files]
+            async with self.state.session_lock:
+                _, tm = self.state.ensure_active_match_bundle()
+                _, tm, moved = self.state.store.move_files_batch(
+                    STAGING_BUNDLE_ID,
+                    rels,
+                    target_event_code=tm.event_code,
+                    target_season_year=tm.season_year,
+                    target_match_type=tm.match_type,
+                    target_match_number=tm.match_number,
+                    target_display_name=tm.display_name,
+                    target_bundle_kind="match",
+                    target_event_dir=tm.event_dir,
+                    target_match_dir=tm.match_dir,
+                    sort_confidence="verified",
+                    sort_reason=f"Active match ({active_lbl})",
+                )
+                for s_rel, d_rel in moved:
+                    await self.state.ledger.move_file_records(
+                        STAGING_BUNDLE_ID, s_rel, tm.bundle_id, d_rel
+                    )
+            primary_log = next((f for f in g.files if f.category == "robot_log"), g.files[0])
+            dst_rel = next((d for s, d in moved if s == primary_log.relative_path), primary_log.relative_path)
+            await self.state.record_arrival(
+                manifest=tm,
+                relative_path=dst_rel,
+                filename=primary_log.original_filename,
+                category=primary_log.category,
+                sort_confidence="verified",
+                sort_reason=f"Active match ({active_lbl})",
+                captured_at=primary_log.captured_at,
+            )
+            fms_groups = []
+
+        # 4. Orphan .hoot-only run with no staged FMS runs and Active Match set -> Active Match
+        if (
+            len(orphan_hoot_groups) == 1
+            and not fms_groups
+            and active_lbl is not None
+        ):
+            g = orphan_hoot_groups[0]
+            rels = [f.relative_path for f in g.files]
+            async with self.state.session_lock:
+                _, tm = self.state.ensure_active_match_bundle()
+                _, tm, moved = self.state.store.move_files_batch(
+                    STAGING_BUNDLE_ID,
+                    rels,
+                    target_event_code=tm.event_code,
+                    target_season_year=tm.season_year,
+                    target_match_type=tm.match_type,
+                    target_match_number=tm.match_number,
+                    target_display_name=tm.display_name,
+                    target_bundle_kind="match",
+                    target_event_dir=tm.event_dir,
+                    target_match_dir=tm.match_dir,
+                    sort_confidence="verified",
+                    sort_reason=f"Active match ({active_lbl})",
+                )
+                for s_rel, d_rel in moved:
+                    await self.state.ledger.move_file_records(
+                        STAGING_BUNDLE_ID, s_rel, tm.bundle_id, d_rel
+                    )
+            orphan_hoot_groups = []
+
+        # 5. Any remaining FMS or orphan runs stay in _STAGING_INBOX with clear reason
+        if fms_groups or orphan_hoot_groups:
+            async with self.state.session_lock:
+                found = self.state.store.get_bundle(STAGING_BUNDLE_ID)
+                if found is not None:
+                    bdir, st_manifest = found
+                    multi = len(fms_groups) > 1
+                    reason_by_rel: dict[str, str] = {}
+                    for g in fms_groups:
+                        if active_lbl is None:
+                            rsn = "No Active Match set"
+                        elif g.suggested_match_label and g.suggested_match_label != active_lbl:
+                            rsn = f"Robot log says {g.suggested_match_label}, Active Match is {active_lbl}"
+                        elif multi:
+                            rsn = "Multiple runs detected"
+                        else:
+                            rsn = "Review and assign to match"
+                        for f in g.files:
+                            reason_by_rel[f.relative_path] = rsn
+                    for g in orphan_hoot_groups:
+                        for f in g.files:
+                            reason_by_rel[f.relative_path] = (
+                                "No Active Match set" if active_lbl is None else "Multiple runs detected"
+                            )
+                    st_manifest.files = [
+                        f.model_copy(update={"sort_reason": reason_by_rel[f.relative_path]})
+                        if f.relative_path in reason_by_rel
+                        else f
+                        for f in st_manifest.files
+                    ]
+                    self.state.store.save_manifest(bdir, st_manifest)
+
     async def _download_one(
         self,
         remote_file: RemoteLogFile,
         *,
-        activate_session: bool = True,
         batch_index: int = 1,
         batch_total: int = 1,
-    ) -> None:
+    ) -> BundleFileEntry:
         cfg = self.state.config
         rio = self.state.roborio_state
         parsed = parse_wpilog_filename(remote_file.filename) if remote_file.log_kind == "wpilog" else None
@@ -428,14 +640,8 @@ class RobotLogWorker:
             remote_file.filename,
             fallback_mtime_epoch=remote_file.mtime_epoch,
         )
-        bdir, manifest, decision = await self.state.resolve_bundle_for_file(
-            category=category,
-            filename=remote_file.filename,
-            captured_at=captured_at,
-            capture_source=capture_source,
-            parsed_wpilog=parsed,
-            activate_session=activate_session,
-        )
+        async with self.state.session_lock:
+            bdir, manifest = self.state.ensure_staging_bundle()
 
         rel_path = f"robot/{safe_path_segment(remote_file.filename)}"
         dest = safe_join(bdir, rel_path)
@@ -489,6 +695,8 @@ class RobotLogWorker:
             sha256[:12],
         )
 
+        insp = await asyncio.to_thread(inspect_wpilog, dest) if category == "robot_log" else None
+
         entry = BundleFileEntry(
             relative_path=rel_path,
             category=category,
@@ -498,10 +706,14 @@ class RobotLogWorker:
             sha256=sha256,
             ingested_at=utc_now(),
             captured_at=captured_at,
-            sort_confidence=decision.confidence,
-            sort_reason=decision.reason,
-            suggested_match_label=decision.suggested_match_label,
-            suggested_event_code=decision.suggested_event_code,
+            sort_confidence="needs_review",
+            sort_reason="Staging for routing",
+            fms_match_label=parsed.match_id if (parsed and parsed.is_fms) else None,
+            fms_event_code=parsed.event_code if (parsed and parsed.is_fms) else None,
+            wpilog_was_enabled=insp.was_enabled if insp else None,
+            wpilog_enabled_seconds=insp.enabled_duration_seconds if insp else None,
+            wpilog_had_auto=insp.had_autonomous if insp else None,
+            wpilog_had_teleop=insp.had_teleop if insp else None,
         )
         self.state.store.record_file(bdir, entry)
         await self.state.ledger.mark_ingested(
@@ -516,6 +728,7 @@ class RobotLogWorker:
         rio.files_completed += 1
         rio.bytes_done = bytes_written
         rio.progress_pct = 100.0
+        return entry
 
     async def run(self) -> None:
         while not self._stop_event.is_set():

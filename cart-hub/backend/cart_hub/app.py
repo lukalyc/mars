@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +35,7 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
+    ActiveEventState,
     BundleEditOp,
     BundleFileEntry,
     BundleKind,
@@ -43,6 +45,7 @@ from frc_match_core import (
     LimelightConfig,
     NodeVersionResponse,
     RestartExecutor,
+    SortDecision,
     StreamingAtomicWriter,
     TransferLedger,
     UpdateOfferPayload,
@@ -52,6 +55,7 @@ from frc_match_core import (
     is_newer_version,
     launch_detached_deploy,
     launch_detached_service_restart,
+    normalize_event_name,
     normalize_version,
     parse_manual_match_label,
     parse_semver,
@@ -66,12 +70,12 @@ from frc_match_core.http_security import (
     verify_pairing_token,
 )
 from frc_match_core.models import utc_now
-from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment, validate_event_code
+from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment
 from pydantic import BaseModel, field_validator
 
 from .config import CartConfig, load_cart_config, save_cart_config
 from .mdns import CartMdnsAdvertiser
-from .state import CartRuntimeState
+from .state import STAGING_BUNDLE_ID, CartRuntimeState
 from .workers.limelight_worker import LimelightWorker
 from .workers.media_worker import MediaIngestAdapter, MediaIngestWorker
 from .workers.robot_worker import RobotLogAdapter, RobotLogWorker
@@ -123,9 +127,9 @@ def _check_event_code(value: str | None) -> str | None:
     if value is None:
         return None
     try:
-        return validate_event_code(value.strip().upper())
+        return normalize_event_name(value)
     except UnsafePathError as exc:
-        raise ValueError("Event code must be 1-24 letters or digits (e.g. TXHOU)") from exc
+        raise ValueError("Event name must be 1-24 letters, digits, hyphens, or underscores") from exc
 
 
 class SetMatchRequest(BaseModel):
@@ -157,6 +161,28 @@ class MoveFileRequest(BaseModel):
     event_code: str | None = None
     bundle_kind: BundleKind | None = None
     target_bundle_id: str | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
+
+
+class MoveFilesBatchRequest(BaseModel):
+    relative_paths: list[str]
+    match_label: str | None = None
+    event_code: str | None = None
+    bundle_kind: BundleKind | None = None
+    target_bundle_id: str | None = None
+
+    _event_code_ok = field_validator("event_code")(_check_event_code)
+
+
+class AssignStagedRequest(BaseModel):
+    relative_paths: list[str]
+    target_mode: Literal["active", "match", "test", "unsorted"]
+    match_label: str | None = None
+    event_code: str | None = None
+    switch_active_match: bool = False
+    also_move_recent_from_bundle_id: str | None = None
+    also_move_recent_paths: list[str] | None = None
 
     _event_code_ok = field_validator("event_code")(_check_event_code)
 
@@ -649,7 +675,9 @@ def create_app(
             await ctrl.ws_hub.disconnect(ws)
 
     @app.get("/api/bundles")
-    async def list_bundles(request: Request, role: str | None = None) -> Response:
+    async def list_bundles(
+        request: Request, role: str | None = None, include_unsorted: bool = False
+    ) -> Response:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             require_paired_pit(request)
@@ -672,7 +700,15 @@ def create_app(
             ctrl.state.mark_ds_seen(host)
             if not was_ds:
                 await ctrl.state.notify(force=True)
-        payload = [m.model_dump(mode="json") for m in ctrl.store.list_bundles() if m.files]
+        all_bundles = ctrl.store.list_bundles()
+        filtered = []
+        for m in all_bundles:
+            if not m.files or m.bundle_kind == "staged":
+                continue
+            if m.bundle_kind == "unsorted" and client_role != "pit" and not include_unsorted:
+                continue
+            filtered.append(m)
+        payload = [m.model_dump(mode="json") for m in filtered]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
         return JSONResponse(content=payload, headers=headers)
@@ -838,9 +874,18 @@ def create_app(
 
     @app.post("/api/session/event", dependencies=kiosk_only)
     async def set_active_event(body: SetEventRequest) -> dict[str, Any]:
-        ev = validate_event_code(body.event_code.upper())
-        await ctrl.state.set_active_event(ev, season_year=body.season_year, source="manual")
-        return {"event_code": ctrl.state.session.event_code}
+        ev = normalize_event_name(body.event_code, season_year=body.season_year)
+        await ctrl.state.set_active_event(ev, season_year=body.season_year, source="cart")
+        return ctrl.state.active_event.model_dump(mode="json")
+
+    @app.get("/api/event")
+    async def get_active_event() -> dict[str, Any]:
+        return ctrl.state.active_event.model_dump(mode="json")
+
+    @app.post("/api/event", dependencies=paired_pit_only)
+    async def push_active_event(body: ActiveEventState) -> dict[str, Any]:
+        await ctrl.state.apply_pit_active_event(body)
+        return ctrl.state.active_event.model_dump(mode="json")
 
     @app.post("/api/session/override/clear", dependencies=kiosk_only)
     async def clear_manual_override() -> dict[str, str]:
@@ -889,13 +934,12 @@ def create_app(
                 status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
             )
         mtype, mnum = parsed
-        ev = validate_event_code(
-            (
-                event_code
-                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
-                or ctrl.state.session.event_code
-                or ctrl.config.default_event_code
-            ).upper()
+        ev = normalize_event_name(
+            event_code
+            or (src_manifest.event_code if src_manifest.event_code not in ("UNMATCHED", "_UNSORTED", "_STAGING") else None)
+            or ctrl.state.active_event.event_code
+            or ctrl.config.default_event_code,
+            season_year=src_manifest.season_year,
         )
         return ev, src_manifest.season_year, mtype, mnum, f"{mtype}{mnum}", "match"
 
@@ -991,6 +1035,107 @@ def create_app(
         if refreshed is not None:
             return refreshed[1].model_dump(mode="json")
         return {"status": "moved", "target_bundle_id": target_id}
+
+    @app.post("/api/bundles/{bundle_id}/move-files", dependencies=kiosk_only)
+    async def move_bundle_files_batch(
+        bundle_id: str, body: MoveFilesBatchRequest
+    ) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Source bundle not found")
+        src_manifest = found[1]
+        if body.target_bundle_id:
+            target_found = ctrl.store.get_bundle(body.target_bundle_id)
+            if target_found is None:
+                raise HTTPException(status_code=404, detail="Target bundle not found")
+            tm = target_found[1]
+            ev, yr, mtype, mnum, display, t_kind = (
+                tm.event_code,
+                tm.season_year,
+                tm.match_type,
+                tm.match_number,
+                tm.display_name,
+                tm.bundle_kind,
+            )
+            target_id = tm.bundle_id
+        else:
+            ev, yr, mtype, mnum, display, t_kind = _resolve_target_fields(
+                src_manifest,
+                match_label=body.match_label,
+                event_code=body.event_code,
+                bundle_kind=body.bundle_kind,
+            )
+            target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+
+        for rel in body.relative_paths:
+            norm_rel = rel.replace("\\", "/")
+            cur_found = ctrl.store.get_bundle(bundle_id)
+            if cur_found is None:
+                break
+            file_entry = next((f for f in cur_found[1].files if f.relative_path == norm_rel), None)
+            if file_entry is None:
+                continue
+            op = BundleEditOp(
+                op_id=uuid.uuid4().hex,
+                origin="cart",
+                op_type="move_file",
+                src_bundle_id=bundle_id,
+                src_relative_path=norm_rel,
+                file_sha256=file_entry.sha256,
+                target_bundle_id=target_id,
+                target_event_code=ev,
+                target_season_year=yr,
+                target_match_type=mtype,
+                target_match_number=mnum,
+                target_display_name=display,
+                target_bundle_kind=t_kind,
+            )
+            await ctrl.state.apply_edit_op(op)
+
+        refreshed = ctrl.store.get_bundle(target_id)
+        if refreshed is not None:
+            return refreshed[1].model_dump(mode="json")
+        return {"status": "moved", "target_bundle_id": target_id}
+
+    @app.get("/api/staging", dependencies=kiosk_only)
+    async def get_staging() -> dict[str, Any]:
+        runs = ctrl.state.list_staged_runs()
+        return {
+            "runs": [r.model_dump(mode="json") for r in runs],
+            "file_count": sum(len(r.files) for r in runs),
+        }
+
+    @app.post("/api/staging/assign", dependencies=kiosk_only)
+    async def assign_staged(body: AssignStagedRequest) -> dict[str, Any]:
+        try:
+            manifest = await ctrl.state.assign_staged_files(
+                body.relative_paths,
+                target_mode=body.target_mode,
+                match_label=body.match_label,
+                event_code=body.event_code,
+                switch_active_match=body.switch_active_match,
+                also_move_recent_from_bundle_id=body.also_move_recent_from_bundle_id,
+                also_move_recent_paths=body.also_move_recent_paths,
+                on_limelight_moved=ctrl.transcode_worker.enqueue_bundle_entry,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if manifest is None:
+            raise HTTPException(status_code=400, detail="No staged files selected")
+        return manifest.model_dump(mode="json")
+
+    @app.post("/api/staging/park-remaining", dependencies=kiosk_only)
+    async def park_remaining_staged() -> dict[str, int]:
+        count = await ctrl.state.park_all_staged_to_unsorted()
+        return {"parked": count}
+
+    @app.get("/api/unsorted", dependencies=kiosk_only)
+    async def list_unsorted() -> list[dict[str, Any]]:
+        return [
+            m.model_dump(mode="json")
+            for m in ctrl.store.list_bundles()
+            if m.files and m.bundle_kind == "unsorted"
+        ]
 
     @app.post("/api/bundles/{bundle_id}/confirm", dependencies=kiosk_only)
     async def confirm_bundle(
@@ -1115,16 +1260,59 @@ def create_app(
         client_ip = request.client.host if request.client else "driver-station"
         ctrl.state.mark_ds_seen(client_ip)
         safe_name = safe_path_segment(Path((file.filename or "driverstation.dslog").replace("\\", "/")).name)
-        captured_at, capture_source = extract_capture_timestamp(safe_name)
+        captured_at, _ = extract_capture_timestamp(safe_name)
         if captured_at is None:
             captured_at = utc_now()
-            capture_source = "ingest_time"
-        bdir, manifest, decision = await ctrl.state.resolve_bundle_for_file(
-            category="ds_log",
-            filename=safe_name,
-            captured_at=captured_at,
-            capture_source=capture_source,
-        )
+
+        async with ctrl.state.session_lock:
+            active_lbl = ctrl.state.active_match_label
+            staged_found = ctrl.store.get_bundle(STAGING_BUNDLE_ID)
+            has_staged = bool(staged_found and staged_found[1].files)
+            stage_reason: str | None = None
+            if active_lbl is None:
+                stage_reason = "No Active Match set"
+            elif has_staged:
+                stage_reason = "Pending match triage"
+            else:
+                bdir, manifest = ctrl.state.ensure_active_match_bundle()
+                now_utc = utc_now()
+                old_ds = any(
+                    f.category == "ds_log"
+                    and (now_utc - (f.ingested_at if f.ingested_at.tzinfo else f.ingested_at.replace(tzinfo=timezone.utc)))
+                    > timedelta(minutes=5)
+                    for f in manifest.files
+                )
+                if old_ds:
+                    stage_reason = f"{active_lbl} already has DS log — verify match"
+
+            if stage_reason is not None:
+                bdir, manifest = ctrl.state.ensure_staging_bundle()
+                decision = SortDecision(
+                    target_kind="staged",
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    display_name=manifest.display_name,
+                    event_dir=manifest.event_dir,
+                    match_dir=manifest.match_dir,
+                    bundle_id=manifest.bundle_id,
+                    confidence="needs_review",
+                    reason=stage_reason,
+                )
+            else:
+                bdir, manifest = ctrl.state.ensure_active_match_bundle()
+                decision = SortDecision(
+                    target_kind="match",
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    match_type=manifest.match_type,
+                    match_number=manifest.match_number,
+                    display_name=manifest.display_name,
+                    event_dir=manifest.event_dir,
+                    match_dir=manifest.match_dir,
+                    bundle_id=manifest.bundle_id,
+                    confidence="verified",
+                    reason=f"Active match ({active_lbl})",
+                )
         rel_path = f"driverstation/{safe_name}"
         dest = safe_join(bdir, rel_path)
 

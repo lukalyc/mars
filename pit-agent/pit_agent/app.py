@@ -11,6 +11,7 @@ import shutil
 import socket
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
+    ActiveEventState,
     BundleEditOp,
     BundleFileEntry,
     BundleKind,
@@ -28,10 +30,12 @@ from frc_match_core import (
     MatchManifest,
     RestartExecutor,
     TransferLedger,
+    atomic_write_json,
     cleanup_part_files,
     compute_drive_approval,
     configure_logging,
     launch_detached_service_restart,
+    normalize_event_name,
     parse_manual_match_label,
     should_upload_to_drive,
     tail_log_file,
@@ -128,6 +132,19 @@ class PitMoveFileRequest(BaseModel):
     target_bundle_id: str | None = None
 
 
+class PitMoveFilesBatchRequest(BaseModel):
+    relative_paths: list[str]
+    match_label: str | None = None
+    event_code: str | None = None
+    bundle_kind: BundleKind | None = None
+    target_bundle_id: str | None = None
+
+
+class PitSetEventRequest(BaseModel):
+    event_code: str
+    season_year: int | None = None
+
+
 class PitApproveDriveRequest(BaseModel):
     drive_approval: DriveApprovalState | None = "approved"
 
@@ -198,8 +215,12 @@ class PitAgentController:
             on_status_change=self.broadcast_status,
             on_cart_connected=self._handle_cart_connected,
             get_schedule=self.tba_worker.get_snapshot,
+            get_active_event=self.get_active_event,
             on_edit_op=self.apply_edit_op,
         )
+        self._active_event_path = Path(config.data_dir) / "active_event.json"
+        self.active_event: ActiveEventState = self._load_active_event()
+        self.status.active_event_code = self.active_event.event_code
         self.cart_discovery = CartDiscoveryWatcher(
             config,
             self.sync_engine,
@@ -210,11 +231,70 @@ class PitAgentController:
         self._initialized = False
         self._last_broadcast_payload: dict[str, Any] | None = None
 
+    def _load_active_event(self) -> ActiveEventState:
+        if self._active_event_path.is_file():
+            try:
+                raw = json.loads(self._active_event_path.read_text(encoding="utf-8"))
+                return ActiveEventState.model_validate(raw)
+            except Exception:
+                pass
+        if self.config.active_event_code:
+            return ActiveEventState(
+                event_code=self.config.active_event_code,
+                season_year=self.config.active_event_year or datetime.now(timezone.utc).year,
+                source="pit",
+            )
+        return ActiveEventState(
+            event_code="TEST",
+            season_year=datetime.now(timezone.utc).year,
+            source="default",
+        )
+
+    def get_active_event(self) -> ActiveEventState:
+        return self.active_event
+
+    async def set_active_event(
+        self, event_code: str, *, season_year: int | None = None
+    ) -> ActiveEventState:
+        yr = season_year or self.active_event.season_year or datetime.now(timezone.utc).year
+        clean = normalize_event_name(event_code, season_year=yr)
+        self.active_event = ActiveEventState(
+            event_code=clean,
+            season_year=yr,
+            updated_at=utc_now(),
+            source="pit",
+        )
+        self._active_event_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(self._active_event_path, self.active_event.model_dump(mode="json"))
+        self.config.active_event_code = clean
+        self.config.active_event_year = yr
+        if self.config_path is not None:
+            save_pit_config(self.config_path, self.config)
+        self.status.active_event_code = clean
+        await self.broadcast_status()
+        if self.status.cart_connected and self.status.cart_url:
+            try:
+                async with httpx.AsyncClient(timeout=2.5) as client:
+                    await client.post(
+                        f"{self.status.cart_url.rstrip('/')}/api/event",
+                        json=self.active_event.model_dump(mode="json"),
+                        headers=self.sync_engine.cart_auth_headers(),
+                    )
+            except Exception as exc:
+                logger.debug("Immediate push of Active Event to Cart skipped: %s", exc)
+        return self.active_event
+
     async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
         await self.updater.sync_with_cart(cart_url, http_client=client)
 
     async def broadcast_status(self) -> None:
-        self.status.matches_total = sum(1 for m in self.store.list_bundles() if m.files)
+        all_bundles = [m for m in self.store.list_bundles() if m.files]
+        self.status.matches_total = sum(
+            1 for m in all_bundles if m.bundle_kind not in ("staged", "unsorted")
+        )
+        self.status.unsorted_file_count = sum(
+            len(m.files) for m in all_bundles if m.bundle_kind == "unsorted"
+        )
         self.cloud_uploader.refresh_review_counts()
         payload = self.status.model_dump(mode="json")
         comparable = {k: v for k, v in payload.items() if k != "updated_at"}
@@ -396,8 +476,9 @@ class PitAgentController:
                 asyncio.create_task(self.postprocess.run(), name="postprocess"),
                 asyncio.create_task(self.cloud_uploader.run(), name="cloud_uploader"),
                 asyncio.create_task(self.updater.run(), name="updater"),
-                asyncio.create_task(self.tba_worker.run(), name="tba_worker"),
             ]
+            if self.config.tba_enabled:
+                self._tasks.append(asyncio.create_task(self.tba_worker.run(), name="tba_worker"))
 
     async def stop_background_workers(self) -> None:
         self.cart_discovery.stop()
@@ -504,7 +585,13 @@ def create_app(
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
-        ctrl.status.matches_total = len(ctrl.store.list_bundles())
+        all_bundles = [m for m in ctrl.store.list_bundles() if m.files]
+        ctrl.status.matches_total = sum(
+            1 for m in all_bundles if m.bundle_kind not in ("staged", "unsorted")
+        )
+        ctrl.status.unsorted_file_count = sum(
+            len(m.files) for m in all_bundles if m.bundle_kind == "unsorted"
+        )
         return ctrl.status.model_dump(mode="json")
 
     @app.websocket("/ws/status")
@@ -523,8 +610,36 @@ def create_app(
             await ctrl.ws_hub.disconnect(ws)
 
     @app.get("/api/matches")
-    async def list_matches() -> list[dict[str, Any]]:
-        return [m.model_dump(mode="json") for m in ctrl.store.list_bundles() if m.files]
+    async def list_matches(include_unsorted: bool = False) -> list[dict[str, Any]]:
+        return [
+            m.model_dump(mode="json")
+            for m in ctrl.store.list_bundles()
+            if m.files
+            and m.bundle_kind != "staged"
+            and (include_unsorted or m.bundle_kind != "unsorted")
+        ]
+
+    @app.get("/api/unsorted")
+    async def list_unsorted() -> list[dict[str, Any]]:
+        return [
+            m.model_dump(mode="json")
+            for m in ctrl.store.list_bundles()
+            if m.files and m.bundle_kind == "unsorted"
+        ]
+
+    @app.get("/api/event")
+    async def get_pit_event() -> dict[str, Any]:
+        return ctrl.get_active_event().model_dump(mode="json")
+
+    @app.post("/api/event")
+    async def set_pit_event(body: PitSetEventRequest) -> dict[str, Any]:
+        try:
+            ev_state = await ctrl.set_active_event(
+                body.event_code, season_year=body.season_year
+            )
+        except UnsafePathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ev_state.model_dump(mode="json")
 
     @app.get("/api/config")
     async def get_pit_config() -> dict[str, Any]:
@@ -585,13 +700,17 @@ def create_app(
                 status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
             )
         mtype, mnum = parsed
-        ev = validate_event_code(
-            (
-                event_code
-                or (src_manifest.event_code if src_manifest.event_code != "UNMATCHED" else None)
-                or ctrl.status.active_event_code
-                or "TEST"
-            ).upper()
+        ev = normalize_event_name(
+            event_code
+            or (
+                src_manifest.event_code
+                if src_manifest.event_code not in ("UNMATCHED", "_UNSORTED", "_STAGING")
+                else None
+            )
+            or ctrl.get_active_event().event_code
+            or ctrl.status.active_event_code
+            or "TEST",
+            season_year=src_manifest.season_year,
         )
         return ev, src_manifest.season_year, mtype, mnum, f"{mtype}{mnum}", "match"
 
@@ -678,6 +797,67 @@ def create_app(
             target_bundle_kind=t_kind,
         )
         await ctrl.apply_edit_op(op)
+        refreshed = ctrl.store.get_bundle(target_id)
+        if refreshed is not None:
+            return refreshed[1].model_dump(mode="json")
+        return {"status": "moved", "target_bundle_id": target_id}
+
+    @app.post("/api/matches/{bundle_id}/move-files")
+    async def move_match_files_batch(
+        bundle_id: str, body: PitMoveFilesBatchRequest
+    ) -> dict[str, Any]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        src_manifest = found[1]
+        if body.target_bundle_id:
+            target_found = ctrl.store.get_bundle(body.target_bundle_id)
+            if target_found is None:
+                raise HTTPException(status_code=404, detail="Target bundle not found")
+            tm = target_found[1]
+            ev, yr, mtype, mnum, display, t_kind = (
+                tm.event_code,
+                tm.season_year,
+                tm.match_type,
+                tm.match_number,
+                tm.display_name,
+                tm.bundle_kind,
+            )
+            target_id = tm.bundle_id
+        else:
+            ev, yr, mtype, mnum, display, t_kind = _resolve_pit_target(
+                src_manifest,
+                match_label=body.match_label,
+                event_code=body.event_code,
+                bundle_kind=body.bundle_kind,
+            )
+            target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+
+        for rel in body.relative_paths:
+            norm_rel = rel.replace("\\", "/")
+            cur_found = ctrl.store.get_bundle(bundle_id)
+            if cur_found is None:
+                break
+            entry = next((f for f in cur_found[1].files if f.relative_path == norm_rel), None)
+            if entry is None:
+                continue
+            op = BundleEditOp(
+                op_id=uuid.uuid4().hex,
+                origin="pit",
+                op_type="move_file",
+                src_bundle_id=bundle_id,
+                src_relative_path=norm_rel,
+                file_sha256=entry.sha256,
+                target_bundle_id=target_id,
+                target_event_code=ev,
+                target_season_year=yr,
+                target_match_type=mtype,
+                target_match_number=mnum,
+                target_display_name=display,
+                target_bundle_kind=t_kind,
+            )
+            await ctrl.apply_edit_op(op)
+
         refreshed = ctrl.store.get_bundle(target_id)
         if refreshed is not None:
             return refreshed[1].model_dump(mode="json")
