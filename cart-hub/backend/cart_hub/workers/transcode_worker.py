@@ -10,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal
 
 from frc_match_core import BundleFileEntry, MatchManifest, compute_file_sha256
 from frc_match_core.models import utc_now
-from frc_match_core.storage import UnsafePathError, safe_join
+from frc_match_core.storage import UnsafePathError, _replace_with_retry, safe_join
 
 from ..state import CartRuntimeState
 
@@ -50,6 +51,7 @@ class CartTranscodeWorker:
         self._transcode_executor = transcode_executor
         self._queue: asyncio.Queue[tuple[str, BundleFileEntry]] = asyncio.Queue()
         self._queued_keys: set[tuple[str, str]] = set()
+        self._in_flight_keys: set[tuple[str, str]] = set()
         self._queued_bundle_ids: list[str] = []
         self._active_bundle_id: str | None = None
         self._stop_event = asyncio.Event()
@@ -124,7 +126,8 @@ class CartTranscodeWorker:
         mp4_rel = self._mp4_relative_path(entry)
         if any(f.relative_path == mp4_rel for f in manifest.files):
             return "already_converted", resolved
-        if (manifest.bundle_id, entry.relative_path) in self._queued_keys:
+        key = (manifest.bundle_id, entry.relative_path)
+        if key in self._queued_keys or key in self._in_flight_keys:
             return "already_queued", resolved
         return "convertible", resolved
 
@@ -161,6 +164,8 @@ class CartTranscodeWorker:
             return 0
         added = 0
         for manifest in self.state.store.list_bundles():
+            if manifest.bundle_kind in ("staged", "unsorted"):
+                continue
             for entry in manifest.files:
                 if await self.enqueue_bundle_entry(manifest.bundle_id, entry):
                     added += 1
@@ -189,10 +194,32 @@ class CartTranscodeWorker:
             "-f",
             "mp4",
             str(part_dest),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, err_b = await proc.communicate()
+        timeout = max(5.0, float(self.state.config.ffmpeg_timeout_seconds))
+        try:
+            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            part_dest.unlink(missing_ok=True)
+            self.state.ffmpeg_last_error = f"FFmpeg timed out on {src.name} after {int(timeout)}s"
+            logger.warning("Cart FFmpeg transcode timed out for %s after %ss", src.name, int(timeout))
+            return False
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            part_dest.unlink(missing_ok=True)
+            raise
+
         if proc.returncode != 0 or not part_dest.is_file():
             err_msg = err_b.decode(errors="replace").strip()
             self.state.ffmpeg_last_error = f"FFmpeg failed on {src.name}: {err_msg[-240:]}"
@@ -222,7 +249,9 @@ class CartTranscodeWorker:
         if not src.is_file():
             return None
 
-        part_dest = dest.parent / f".{dest.name}.part"
+        in_flight_key = (manifest.bundle_id, entry.relative_path)
+        self._in_flight_keys.add(in_flight_key)
+        part_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
         dest.parent.mkdir(parents=True, exist_ok=True)
         if part_dest.exists():
             part_dest.unlink(missing_ok=True)
@@ -245,15 +274,14 @@ class CartTranscodeWorker:
 
             # Re-resolve in case a provisional bundle was merged into a real match mid-transcode
             post_resolved = self._resolve_bundle(manifest.bundle_id, entry)
-            if post_resolved is not None:
-                final_dir, final_manifest = post_resolved
-                final_dest = safe_join(final_dir, dest_rel)
-                final_dest.parent.mkdir(parents=True, exist_ok=True)
-            else:
-                final_dir, final_manifest = bundle_dir, manifest
-                final_dest = dest
+            if post_resolved is None:
+                part_dest.unlink(missing_ok=True)
+                return None
+            final_dir, final_manifest = post_resolved
+            final_dest = safe_join(final_dir, dest_rel)
+            final_dest.parent.mkdir(parents=True, exist_ok=True)
 
-            part_dest.replace(final_dest)
+            await asyncio.to_thread(_replace_with_retry, part_dest, final_dest)
             sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
             mp4_entry = BundleFileEntry(
                 relative_path=dest_rel,
@@ -275,10 +303,15 @@ class CartTranscodeWorker:
             )
             return mp4_entry
         finally:
+            self._in_flight_keys.discard(in_flight_key)
+            part_dest.unlink(missing_ok=True)
             self._active_bundle_id = None
             self.state.ffmpeg_active_file = None
             self._sync_status_fields()
-            await self.state.notify(force=True)
+            try:
+                await self.state.notify(force=True)
+            except asyncio.CancelledError:
+                pass
 
     async def drain_once(self) -> int:
         """Process all currently queued transcode jobs synchronously (useful for tests)."""

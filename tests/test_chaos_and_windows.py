@@ -103,20 +103,20 @@ async def test_sftp_cable_yank_mid_transfer_leaves_no_corrupt_file_and_recovers(
     await ctrl.state.set_active_event("TXMAN", source="pit")
     await ctrl.state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=77)
 
-    # First attempt yanks cable halfway through
-    with pytest.raises(ConnectionResetError):
-        await ctrl.robot_worker.sync_once()
+    # First attempt yanks cable halfway through: per-file error isolation keeps error status without raising
+    pulled_first = await ctrl.robot_worker.sync_once()
+    assert pulled_first == 0
+    assert ctrl.state.roborio_state.status == "error"
 
     dest_file = cfg.archive_dir / "2026_TXMAN" / "Q77" / "robot" / filename
-    part_file = dest_file.parent / f".{filename}.part"
     assert not dest_file.exists()
-    assert not part_file.exists()
+    assert not list(dest_file.parent.glob(f".{filename}*.part"))
 
     # Second attempt succeeds and verifies exact SHA-256
     pulled = await ctrl.robot_worker.sync_once()
     assert pulled == 1
     assert dest_file.is_file()
-    assert not part_file.exists()
+    assert not list(dest_file.parent.glob(f".{filename}*.part"))
     assert compute_file_sha256(dest_file) == compute_file_sha256(
         _write_temp_bytes(tmp_path / "expected.wpilog", payload)
     )

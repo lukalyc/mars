@@ -6,7 +6,6 @@ import sqlite3
 import struct
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from cart_hub import mdns as mdns_mod

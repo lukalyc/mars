@@ -440,6 +440,8 @@ def create_app(
         finally:
             if start_workers:
                 await ctrl.stop_background_workers()
+            await ctrl.state.cancel_pending_notify()
+            await ctrl.ledger.close()
 
     app = FastAPI(title="Team 118 MARS Cart Hub API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
@@ -1384,7 +1386,8 @@ def create_app(
         )
         await ctrl.state.apply_edit_op(op)
         refreshed = ctrl.store.get_bundle(bundle_id)
-        assert refreshed is not None
+        if refreshed is None:
+            raise HTTPException(status_code=404, detail="Bundle not found")
         return refreshed[1].model_dump(mode="json")
 
     @app.delete("/api/bundles/{bundle_id}", dependencies=kiosk_only)
