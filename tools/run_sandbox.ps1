@@ -8,7 +8,11 @@ param(
     [string]$RealLogsDir = "..\match-logs",
     [double]$FlushSeconds = 6.0,
     [switch]$Reset,
-    [switch]$SkipFrontendBuild
+    [switch]$SkipFrontendBuild,
+    [string]$TbaKey = "",
+    [string]$TbaEvent = "",
+    [int]$TbaYear = 2026,
+    [switch]$AllEvents
 )
 
 $ErrorActionPreference = "Stop"
@@ -96,6 +100,24 @@ if (-not $SkipFrontendBuild) {
 if ($Reset -and (Test-Path $SandboxDir)) {
     Write-Host "Resetting sandbox at $SandboxDir..."
     & $PythonExe -m tools.sandbox_ctl reset --sandbox-dir $SandboxDir
+}
+
+if ($TbaKey -or $TbaEvent -or $AllEvents) {
+    Write-Host "[0/3] Seeding sandbox from The Blue Alliance ($TbaYear)..."
+    if ($TbaKey) {
+        $env:MARS_TBA_API_KEY = $TbaKey
+    }
+    $seedArgs = @("-m", "tools.sandbox_ctl", "seed-tba", "--sandbox-dir", $SandboxDir, "--year", "$TbaYear")
+    if ($TbaEvent) {
+        $seedArgs += @("--event", $TbaEvent)
+    }
+    if ($AllEvents) {
+        $seedArgs += "--all-events"
+    }
+    & $PythonExe @seedArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "sandbox_ctl seed-tba failed"
+    }
 }
 
 Write-Host "[1/3] Initializing sandbox at $SandboxDir..."
