@@ -43,29 +43,40 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $RepoRoot
 
 $ConfigPath = Join-Path $RepoRoot "mock-test\cart-mock-config.yaml"
-$PythonExe = Join-Path $env:USERPROFILE ".conda\envs\mars\python.exe"
-if (-not (Test-Path $PythonExe)) {
-    $PythonExe = Join-Path $env:USERPROFILE ".conda\envs\pit-advantagescope\python.exe"
+
+function Resolve-PythonExe {
+    $bundledPy = Join-Path (Join-Path $RepoRoot "python") "python.exe"
+    if (Test-Path $bundledPy) { return $bundledPy }
+    $venvPy = Join-Path (Join-Path (Join-Path $RepoRoot ".venv") "Scripts") "python.exe"
+    if (Test-Path $venvPy) { return $venvPy }
+    foreach ($envName in @("mars", "pit-advantagescope")) {
+        $condaPy = Join-Path $env:USERPROFILE ".conda\envs\$envName\python.exe"
+        if (Test-Path $condaPy) { return $condaPy }
+    }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) { return $cmd.Source }
+    throw "Python executable not found. Bundle python\, create .venv, or install the 'mars' conda env."
 }
-if (-not (Test-Path $PythonExe)) {
-    throw "Conda env python not found. Run 'conda env create -f environment.yml' (env 'mars') first."
+
+$PythonExe = Resolve-PythonExe
+
+if (Test-Path (Join-Path $RepoRoot "shared")) {
+    $env:PYTHONPATH = "$(Join-Path $RepoRoot 'shared');$(Join-Path $RepoRoot 'cart-hub\backend');$(Join-Path $RepoRoot 'pit-agent');$RepoRoot"
 }
 
 if ($ConfigureNic) {
-    Write-Host "Configuring wired adapter '$ConfigureNic' to static 10.1.18.250/24 (no gateway)..." -ForegroundColor Cyan
-    & netsh interface ipv4 set address name="$ConfigureNic" source=static address=10.1.18.250 mask=255.255.255.0 gateway=none | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Set-NetIPInterface -InterfaceAlias $ConfigureNic -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue
-        Get-NetIPAddress -InterfaceAlias $ConfigureNic -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue |
-            Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-        New-NetIPAddress -InterfaceAlias $ConfigureNic -IPAddress "10.1.18.250" -PrefixLength 24 -PolicyStore PersistentStore | Out-Null
+    Write-Host "Configuring wired adapter '$ConfigureNic' to 10.1.18.250/24 via lan-address policy..." -ForegroundColor Cyan
+    . (Join-Path (Join-Path $RepoRoot "deploy") "lan-address.ps1")
+    $lanResult = Set-TeamLanAddress -AdapterName $ConfigureNic -TeamIp "10.1.18.250" -PrefixLength 24
+    if (-not $lanResult.Ok) {
+        throw "Failed to configure adapter '$ConfigureNic' for 10.1.18.250/24: $($lanResult.Detail)"
     }
-    Set-NetConnectionProfile -InterfaceAlias $ConfigureNic -NetworkCategory Private -ErrorAction SilentlyContinue
+    Write-Host "  [OK] LAN mode=$($lanResult.Mode): $($lanResult.Detail)" -ForegroundColor Green
 
-    if (-not (Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP-8080" -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -DisplayName "Team118-CartHub-HTTP-8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow -Profile Any | Out-Null
-        Write-Host "Added Windows Firewall rule allowing TCP 8080 for Pit PC sync." -ForegroundColor Green
-    }
+    Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP-8080" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow -Profile Any -InterfaceAlias $ConfigureNic | Out-Null
+    Write-Host "Added Windows Firewall rule 'Team118-CartHub-HTTP' (TCP 8080) for Pit PC sync." -ForegroundColor Green
     Write-Host "Adapter '$ConfigureNic' configured successfully!" -ForegroundColor Green
 }
 
@@ -91,9 +102,9 @@ if ($hasCartIp) {
     Write-Host ""
 }
 
-$fw = Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP-8080" -ErrorAction SilentlyContinue
+$fw = Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -ErrorAction SilentlyContinue
 if (-not $fw) {
-    Write-Warning "Firewall rule 'Team118-CartHub-HTTP-8080' not found. If the Pit PC cannot reach http://10.1.18.250:8080, run once as Admin with -ConfigureNic or allow TCP 8080."
+    Write-Warning "Firewall rule 'Team118-CartHub-HTTP' not found. If the Pit PC cannot reach http://10.1.18.250:8080, run once as Admin with -ConfigureNic or allow TCP 8080."
 }
 
 $wifiConflict = Get-NetRoute -DestinationPrefix "10.1.18.0/24" -AddressFamily IPv4 -ErrorAction SilentlyContinue |

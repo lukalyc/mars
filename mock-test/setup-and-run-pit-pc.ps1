@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
 Zero-impact mock-test installer and runner for the existing Windows 11 Pit PC.
-Copy this script, pit-mock-config.yaml, and team118-mars-0.1.0-mocktest.zip
+Copy this script, pit-mock-config.yaml, and team118-mars-*.zip
 to a folder on the Pit PC, then run:
   powershell -ExecutionPolicy Bypass -File .\setup-and-run-pit-pc.ps1
 
 Optional flags:
-  -ConfigureNic "<AdapterName>"  (Run as Admin) Sets Pit wired Ethernet to 10.1.18.240/24 (no gateway).
+  -ConfigureNic "<AdapterName>"  (Run as Admin) Sets Pit wired Ethernet to 10.1.18.240/24 via lan-address policy.
   -ResetData                     Clears C:\FRC_MatchData_MockTest before starting.
 #>
 param(
@@ -65,19 +65,6 @@ if (-not $PackageZip) {
     $PackageZip = $foundZip.FullName
 }
 
-if ($ConfigureNic) {
-    Write-Host "Configuring Pit wired adapter '$ConfigureNic' to static 10.1.18.240/24 (no gateway)..." -ForegroundColor Cyan
-    & netsh interface ipv4 set address name="$ConfigureNic" source=static address=10.1.18.240 mask=255.255.255.0 gateway=none | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Set-NetIPInterface -InterfaceAlias $ConfigureNic -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue
-        Get-NetIPAddress -InterfaceAlias $ConfigureNic -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue |
-            Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-        New-NetIPAddress -InterfaceAlias $ConfigureNic -IPAddress "10.1.18.240" -PrefixLength 24 -PolicyStore PersistentStore | Out-Null
-    }
-    Set-NetConnectionProfile -InterfaceAlias $ConfigureNic -NetworkCategory Private -ErrorAction SilentlyContinue
-    Write-Host "Pit adapter '$ConfigureNic' set to 10.1.18.240/24 (no gateway)." -ForegroundColor Green
-}
-
 if ($ResetData -and (Test-Path "C:\FRC_MatchData_MockTest")) {
     Write-Host "Clearing C:\FRC_MatchData_MockTest..." -ForegroundColor Yellow
     Remove-Item -Path "C:\FRC_MatchData_MockTest" -Recurse -Force
@@ -96,12 +83,20 @@ if (-not (Test-Path $VenvPython) -or ($InstalledHash -ne $ZipHash)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Expand-Archive -Path $PackageZip -DestinationPath $InstallDir -Force
 
-    $basePy = (Get-Command python -ErrorAction SilentlyContinue)
-    if (-not $basePy) {
-        throw "Python 3.10+ is required on the Pit PC. Install Python 3.12 (e.g. 'winget install Python.Python.3.12') and re-run."
+    $BundledPy = Join-Path (Join-Path $InstallDir "python") "python.exe"
+    $BasePyExe = ""
+    if (Test-Path $BundledPy) {
+        $BasePyExe = $BundledPy
     }
-    Write-Host "Creating isolated venv at $InstallDir\venv using $($basePy.Source)..." -ForegroundColor Cyan
-    & $basePy.Source -m venv (Join-Path $InstallDir "venv")
+    else {
+        $basePy = (Get-Command python -ErrorAction SilentlyContinue)
+        if ($basePy) { $BasePyExe = $basePy.Source }
+    }
+    if (-not $BasePyExe) {
+        throw "Python 3.12+ is required on the Pit PC (no bundled python\python.exe in zip and python not on PATH)."
+    }
+    Write-Host "Creating isolated venv at $InstallDir\venv using $BasePyExe..." -ForegroundColor Cyan
+    & $BasePyExe -m venv (Join-Path $InstallDir "venv")
     if ($LASTEXITCODE -ne 0) { throw "Failed to create Python venv." }
 
     $WheelDir = Join-Path $InstallDir "wheelhouse"
@@ -113,6 +108,23 @@ if (-not (Test-Path $VenvPython) -or ($InstalledHash -ne $ZipHash)) {
         if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
     }
     Set-Content -Path $StampFile -Value $ZipHash -Encoding ASCII
+}
+
+if ($ConfigureNic) {
+    Write-Host "Configuring Pit wired adapter '$ConfigureNic' to 10.1.18.240/24 via lan-address policy..." -ForegroundColor Cyan
+    $lanScript = Join-Path (Join-Path $InstallDir "deploy") "lan-address.ps1"
+    if (-not (Test-Path $lanScript)) {
+        $lanScript = Join-Path (Join-Path (Split-Path -Parent $ScriptDir) "deploy") "lan-address.ps1"
+    }
+    if (-not (Test-Path $lanScript)) {
+        throw "lan-address.ps1 not found under '$InstallDir\deploy' or repo deploy\."
+    }
+    . $lanScript
+    $lanResult = Set-TeamLanAddress -AdapterName $ConfigureNic -TeamIp "10.1.18.240" -PrefixLength 24
+    if (-not $lanResult.Ok) {
+        throw "Failed to configure Pit adapter '$ConfigureNic': $($lanResult.Detail)"
+    }
+    Write-Host "  [OK] LAN mode=$($lanResult.Mode): $($lanResult.Detail)" -ForegroundColor Green
 }
 
 $ConfigSrc = Join-Path $ScriptDir "pit-mock-config.yaml"

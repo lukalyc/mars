@@ -23,25 +23,30 @@ class MockLimelightApp:
         self.recordings_dir = Path(recordings_dir)
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         self.simulate_flush_seconds = simulate_flush_seconds
-        self.started_at: float | None = None
+        self._first_seen: dict[str, float] = {}
         self.app = self._build_app()
 
     def _effective_size(self, file_path: Path) -> int:
         full_size = file_path.stat().st_size
         if self.simulate_flush_seconds <= 0:
             return full_size
-        if self.started_at is None:
-            # Start simulated flush clock on first observation so server startup time never races tests
-            self.started_at = time.monotonic()
-        elapsed = time.monotonic() - self.started_at
+        now = time.monotonic()
+        # Track simulated flush clock per filename so earlier clips don't fast-forward new ones
+        first_seen = self._first_seen.setdefault(file_path.name, now)
+        elapsed = now - first_seen
         if elapsed >= self.simulate_flush_seconds:
             return full_size
         fraction = max(0.25, min(0.95, elapsed / self.simulate_flush_seconds))
         return max(1024, int(full_size * fraction))
 
     def _collect_recordings(self) -> list[dict[str, Any]]:
+        avi_files = sorted(self.recordings_dir.glob("*.avi"))
+        current_names = {p.name for p in avi_files}
+        for stale_name in [k for k in self._first_seen if k not in current_names]:
+            self._first_seen.pop(stale_name, None)
+
         entries: list[dict[str, Any]] = []
-        for avi_path in sorted(self.recordings_dir.glob("*.avi")):
+        for avi_path in avi_files:
             stem = avi_path.stem
             manifest_name = f"{stem}_manifest.jsonl"
             bootlog_name = f"{stem}_bootlog.txt.gz"

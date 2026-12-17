@@ -123,4 +123,4 @@ if ($IncludeOldClip) {
     Write-MockMp4 -FilePath (Join-Path $TargetDir $oldName) -Megabytes ([Math]::Min($SizeMB, 10)) -Timestamp $oldTs
 }
 
-Write-Host "`nDone! Plug $DriveRoot into the Cart laptop (or wait ~2s if already plugged in) to watch Card 2 auto-pull." -ForegroundColor Cyan
+Write-Host "`nDone! Plug $DriveRoot into the Cart laptop (or wait ~2s if already plugged in) to watch Field Video ingest into Active Match or Staged Triage." -ForegroundColor Cyan
