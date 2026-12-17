@@ -96,6 +96,7 @@ from .workers.shuttle_worker import ShuttleMirrorWorker
 from .workers.transcode_worker import CartTranscodeWorker, TranscodeExecutor
 
 logger = logging.getLogger(__name__)
+MAX_OTA_PACKAGE_BYTES = 512 * 1024 * 1024
 
 
 class WebSocketHub:
@@ -282,7 +283,11 @@ class CartHubController:
         self.config = config
         self.config_path = config_path
         self.deploy_executor = deploy_executor
-        self.restart_executor = restart_executor or launch_detached_service_restart
+        self.restart_executor = restart_executor or (
+            lambda role, root: launch_detached_service_restart(
+                role, root, data_root=self.config.data_root_dir
+            )
+        )
         self.store = BundleStore(config.archive_dir)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.state = CartRuntimeState(config, self.store, self.ledger, config_path=config_path)
@@ -657,6 +662,23 @@ def create_app(
                 status_code=409,
                 detail="Confirm this update on the Cart touchscreen first.",
             )
+
+        validated_overrides: dict[str, Any] = {}
+        if config_overrides and config_overrides.strip():
+            try:
+                raw_ovr = json.loads(config_overrides)
+                if not isinstance(raw_ovr, dict):
+                    raise ValueError("config_overrides must be a JSON object")
+                validated_overrides = validate_cart_config_overrides(raw_ovr)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid config_overrides: {exc}") from exc
+
+        if ctrl.deploy_executor is None and not ctrl.state.install_managed:
+            raise HTTPException(
+                status_code=409,
+                detail="Cart Hub is not running from a managed C:\\Team118 install. Run install.ps1 first.",
+            )
+
         ctrl.state.mark_pit_seen(sync_completed=False)
         ctrl.state.update_state = "transferring"
         ctrl.state.update_detail = f"Receiving v{clean_ver} from Pit PC…"
@@ -667,15 +689,32 @@ def create_app(
         updates_dir.mkdir(parents=True, exist_ok=True)
         dest_zip = updates_dir / f"team118-mars-{clean_ver}.zip"
 
+        class _UploadTooLarge(Exception):
+            pass
+
+        total_written = 0
         try:
             with StreamingAtomicWriter(dest_zip) as writer:
                 while True:
                     chunk = await package.read(1024 * 1024)
                     if not chunk:
                         break
+                    total_written += len(chunk)
+                    if total_written > MAX_OTA_PACKAGE_BYTES:
+                        raise _UploadTooLarge(
+                            f"Release package exceeds maximum allowed size ({MAX_OTA_PACKAGE_BYTES // (1024 * 1024)} MB)."
+                        )
                     writer.write(chunk)
             actual_sha = writer.sha256.lower()
+        except _UploadTooLarge as exc:
+            dest_zip.unlink(missing_ok=True)
+            ctrl.state.update_state = "error"
+            ctrl.state.update_error = str(exc)
+            ctrl.state.update_detail = ctrl.state.update_error
+            await ctrl.state.notify(force=True)
+            raise HTTPException(status_code=413, detail=ctrl.state.update_error) from exc
         except Exception as exc:
+            dest_zip.unlink(missing_ok=True)
             ctrl.state.update_state = "error"
             ctrl.state.update_error = f"Failed receiving package: {exc}"
             ctrl.state.update_detail = ctrl.state.update_error
@@ -689,25 +728,6 @@ def create_app(
             ctrl.state.update_detail = ctrl.state.update_error
             await ctrl.state.notify(force=True)
             raise HTTPException(status_code=400, detail=ctrl.state.update_error)
-
-        if ctrl.deploy_executor is None and not ctrl.state.install_managed:
-            ctrl.state.update_state = "error"
-            ctrl.state.update_error = (
-                "Cart Hub is not running from a managed C:\\Team118 install. Run install.ps1 first."
-            )
-            ctrl.state.update_detail = ctrl.state.update_error
-            await ctrl.state.notify(force=True)
-            raise HTTPException(status_code=409, detail=ctrl.state.update_error)
-
-        validated_overrides: dict[str, Any] = {}
-        if config_overrides and config_overrides.strip():
-            try:
-                raw_ovr = json.loads(config_overrides)
-                if not isinstance(raw_ovr, dict):
-                    raise ValueError("config_overrides must be a JSON object")
-                validated_overrides = validate_cart_config_overrides(raw_ovr)
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid config_overrides: {exc}") from exc
 
         ctrl.state.update_state = "installing"
         ctrl.state.update_detail = f"Installing v{clean_ver} & restarting Cart Hub…"

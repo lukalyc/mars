@@ -190,7 +190,11 @@ class PitAgentController:
     ) -> None:
         self.config = config
         self.config_path = config_path
-        self.restart_executor = restart_executor or launch_detached_service_restart
+        self.restart_executor = restart_executor or (
+            lambda role, root: launch_detached_service_restart(
+                role, root, data_root=self.config.data_root_dir
+            )
+        )
         self.store = BundleStore(config.archive_path)
         self.ledger = TransferLedger(config.ledger_db_path)
         self.status = PitLiveStatus(
@@ -624,8 +628,6 @@ def create_app(
                 status_code=400,
                 detail="Pit Agent is not running from a managed C:\\Team118 install. Run install.ps1 first.",
             )
-        if ctrl.updater._op_lock.locked():
-            return {"status": "already_running", "version": ctrl.updater.latest.version}
 
         async def _run() -> None:
             try:
@@ -633,7 +635,8 @@ def create_app(
             except Exception as exc:
                 logger.warning("Background Pit update failed: %s", exc)
 
-        asyncio.create_task(_run())
+        if not ctrl.updater.start_background_operation(_run):
+            return {"status": "already_running", "version": ctrl.updater.latest.version}
         return {"status": "started", "version": ctrl.updater.latest.version}
 
     @app.post("/api/updates/apply-cart", status_code=202, dependencies=local_pit_only)
@@ -655,8 +658,6 @@ def create_app(
                 "status": "awaiting_cart_confirmation",
                 "version": ctrl.updater.latest.version,
             }
-        if ctrl.updater._op_lock.locked():
-            return {"status": "already_running", "version": ctrl.updater.latest.version}
 
         async def _run() -> None:
             try:
@@ -664,7 +665,8 @@ def create_app(
             except Exception as exc:
                 logger.warning("Background Cart update failed: %s", exc)
 
-        asyncio.create_task(_run())
+        if not ctrl.updater.start_background_operation(_run):
+            return {"status": "already_running", "version": ctrl.updater.latest.version}
         return {"status": "started", "version": ctrl.updater.latest.version}
 
     @app.post("/api/updates/apply-all", status_code=202, dependencies=local_pit_only)
@@ -681,8 +683,6 @@ def create_app(
                 status_code=400,
                 detail="Pit Agent is not running from a managed C:\\Team118 install. Run install.ps1 first.",
             )
-        if ctrl.updater._op_lock.locked():
-            return {"status": "already_running", "version": ctrl.updater.latest.version}
 
         async def _run() -> None:
             try:
@@ -690,8 +690,19 @@ def create_app(
             except Exception as exc:
                 logger.warning("Background combined update failed: %s", exc)
 
-        asyncio.create_task(_run())
-        return {"status": "started", "version": ctrl.updater.latest.version}
+        if not ctrl.updater.start_background_operation(_run):
+            return {"status": "already_running", "version": ctrl.updater.latest.version}
+        resp: dict[str, Any] = {"status": "started", "version": ctrl.updater.latest.version}
+        if (
+            ctrl.status.cart_connected
+            and ctrl.updater.cart_update_available
+            and ctrl.updater.cart_update_state != "requested"
+        ):
+            resp["cart"] = {
+                "status": "awaiting_cart_confirmation",
+                "version": ctrl.updater.latest.version,
+            }
+        return resp
 
     @app.get("/api/updates/log", dependencies=local_pit_only)
     async def get_update_log() -> dict[str, Any]:

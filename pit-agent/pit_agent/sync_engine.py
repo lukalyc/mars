@@ -157,6 +157,90 @@ async def send_signed_cart_request(
     return response
 
 
+async def send_signed_multipart_file_upload(
+    client: httpx.AsyncClient,
+    base_url: str,
+    pairing_token: str,
+    url: str,
+    *,
+    data: dict[str, str],
+    file_field: str,
+    file_path: Path,
+    filename: str | None = None,
+    content_type: str = "application/zip",
+) -> httpx.Response:
+    """Stream a signed multipart/form-data file upload using constant memory.
+
+    Pass 1 hashes the multipart preamble, file chunks (256 KB), and epilogue to obtain
+    the SHA-256 over the exact wire payload for pairing signature computation; pass 2
+    streams the identical bytes to Cart Hub.
+    """
+    import uuid
+
+    boundary = f"team118ota{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for k, v in data.items():
+        safe_k = str(k).replace("\r", "").replace("\n", "").replace('"', "")
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{safe_k}"\r\n\r\n'
+            f"{v}\r\n".encode("utf-8")
+        )
+    safe_field = str(file_field).replace("\r", "").replace("\n", "").replace('"', "")
+    safe_name = Path(filename or file_path.name).name.replace("\r", "").replace("\n", "").replace('"', "")
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    preamble = b"".join(parts)
+    epilogue = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    file_size = file_path.stat().st_size
+    total_length = len(preamble) + file_size + len(epilogue)
+
+    def _compute_sha() -> str:
+        digest = hashlib.sha256()
+        digest.update(preamble)
+        with open(file_path, "rb") as handle:
+            while True:
+                chunk = handle.read(256 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        digest.update(epilogue)
+        return digest.hexdigest()
+
+    headers: dict[str, str] = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(total_length),
+    }
+    if (pairing_token or "").strip():
+        body_sha = await asyncio.to_thread(_compute_sha)
+        sig_headers, _ = await signed_cart_headers(
+            client,
+            base_url,
+            pairing_token,
+            "POST",
+            url,
+            body_sha256=body_sha,
+        )
+        headers.update(sig_headers)
+
+    async def _stream_body():
+        yield preamble
+        with open(file_path, "rb") as handle:
+            while True:
+                chunk = await asyncio.to_thread(handle.read, 256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        yield epilogue
+
+    return await client.post(url, headers=headers, content=_stream_body())
+
+
 class PitLiveStatus(BaseModel):
     """Snapshot exposed over `/api/status` and `/ws/status` on the Pit Dashboard."""
 
@@ -303,13 +387,14 @@ class PitSyncEngine:
         http_client: httpx.AsyncClient | None = None,
     ) -> int:
         """Query Cart Hub `/api/bundles` and pull any missing/changed files atomically."""
+        connected_callback_args: tuple[str, httpx.AsyncClient | None] | None = None
+        pulled_count = 0
         async with self._cart_sync_lock:
             base = base_url.rstrip("/")
             own_client = http_client is None
             client = http_client or httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=2.5, read=15.0, write=10.0, pool=2.5)
             )
-            pulled_count = 0
             try:
                 await self.verify_cart_trust(base, client)
 
@@ -544,12 +629,15 @@ class PitSyncEngine:
                 if not was_connected or pulled_count > 0 or prev_detail != new_detail:
                     await self._notify()
                 if self._on_cart_connected is not None:
-                    await self._on_cart_connected(base, client)
-                return pulled_count
+                    connected_callback_args = (base, None if own_client else client)
             finally:
                 self.status.cart_syncing = False
                 if own_client:
                     await client.aclose()
+
+        if connected_callback_args is not None and self._on_cart_connected is not None:
+            await self._on_cart_connected(*connected_callback_args)
+        return pulled_count
 
     def validate_shuttle_marker(self, shuttle_root: Path) -> ShuttleMarker | None:
         marker_file = shuttle_root / ".frc-shuttle.json"

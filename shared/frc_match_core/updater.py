@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import importlib.metadata
+import ipaddress
 import json
 import logging
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -21,9 +23,17 @@ from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    field_validator,
+)
 
-from .storage import UnsafePathError, compute_file_sha256, safe_join
+from .storage import UnsafePathError, compute_file_sha256, safe_join, validate_event_code
 
 SAFE_REMOTE_CART_CONFIG_KEYS: frozenset[str] = frozenset({
     "default_event_code",
@@ -39,17 +49,71 @@ SAFE_REMOTE_CART_CONFIG_KEYS: frozenset[str] = frozenset({
     "media_recency_minutes",
 })
 
+_HOST_LABEL_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+class _CartConfigOverridesModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    default_event_code: str | None = None
+    roborio_host: str | None = None
+    auto_pull_fms_logs: StrictBool | None = None
+    auto_pull_non_fms_logs: StrictBool | None = None
+    auto_pull_hoot_logs: StrictBool | None = None
+    auto_pull_limelights: StrictBool | None = None
+    auto_pull_media: StrictBool | None = None
+    ffmpeg_enabled: StrictBool | None = None
+    audio_chimes: StrictBool | None = None
+    fms_log_max_age_days: StrictInt | None = Field(default=None, ge=1, le=365)
+    media_recency_minutes: StrictInt | None = Field(default=None, ge=1, le=1440)
+
+    @field_validator("default_event_code")
+    @classmethod
+    def _check_event_code(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if "\r" in v or "\n" in v or "\x00" in v:
+            raise ValueError("default_event_code must not contain control or newline characters.")
+        try:
+            return validate_event_code(v.strip().upper())
+        except UnsafePathError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("roborio_host")
+    @classmethod
+    def _check_roborio_host(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if "\r" in v or "\n" in v or "\x00" in v or any(ch.isspace() for ch in v.strip()):
+            raise ValueError("roborio_host must be a valid IP or hostname without whitespace or newlines.")
+        cleaned = v.strip()
+        if not cleaned or len(cleaned) > 253:
+            raise ValueError("roborio_host must be non-empty (<= 253 chars).")
+        try:
+            ipaddress.ip_address(cleaned)
+            return cleaned
+        except ValueError:
+            pass
+        if not _HOST_LABEL_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid roborio_host {cleaned!r}.")
+        return cleaned
+
 
 def validate_cart_config_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     """Validate and filter Pit-prepped Cart config overrides against the safe allowlist."""
-    cleaned: dict[str, Any] = {}
-    for k, v in raw.items():
+    if not isinstance(raw, dict):
+        raise ValueError("Cart config overrides must be a JSON object.")
+    for k in raw:
         if k not in SAFE_REMOTE_CART_CONFIG_KEYS:
             raise ValueError(f"Cart config key {k!r} cannot be set remotely.")
-        if v is None:
-            continue
-        cleaned[k] = v
-    return cleaned
+    filtered = {k: v for k, v in raw.items() if v is not None}
+    try:
+        parsed = _CartConfigOverridesModel.model_validate(filtered)
+    except ValidationError as exc:
+        raise ValueError(str(exc)) from exc
+    return parsed.model_dump(exclude_none=True)
 
 
 def load_cart_config_migrations(
@@ -348,6 +412,10 @@ def _spawn_detached_powershell(script_path: Path, cwd: Path) -> str:
         # 2) One-shot Scheduled Task runs in the Task Scheduler service's job, not WinSW's.
         task_name = f"Team118-OTA-{uuid.uuid4().hex[:8]}"
         try:
+            task_tr = (
+                f"cmd /c powershell.exe {ps_args} "
+                f"& schtasks.exe /Delete /TN {task_name} /F >NUL 2>&1"
+            )
             create_proc = subprocess.run(
                 [
                     "schtasks.exe",
@@ -362,7 +430,7 @@ def _spawn_detached_powershell(script_path: Path, cwd: Path) -> str:
                     "/RL",
                     "HIGHEST",
                     "/TR",
-                    f"powershell.exe {ps_args}",
+                    task_tr,
                 ],
                 capture_output=True,
                 text=True,
@@ -379,6 +447,12 @@ def _spawn_detached_powershell(script_path: Path, cwd: Path) -> str:
                 )
                 if run_proc.returncode == 0:
                     return "schtasks"
+                subprocess.run(
+                    ["schtasks.exe", "/Delete", "/TN", task_name, "/F"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
         except Exception as exc:
             logger.debug("schtasks fallback failed: %s", exc)
 
@@ -482,9 +556,12 @@ def launch_detached_deploy(
             overrides_path = staging_dir / f"config-overrides-{role.lower()}.json"
             overrides_path.write_text(json.dumps(validated, indent=2), encoding="utf-8")
 
-    # Extract deploy/* from the release zip
-    extracted_deploy = staging_dir / "deploy" / "deploy.ps1"
-    extracted_install = staging_dir / "deploy" / "install.ps1"
+    # Clean stale staged deploy scripts before extracting deploy/* from the target zip
+    staged_deploy_dir = staging_dir / "deploy"
+    if staged_deploy_dir.exists():
+        shutil.rmtree(staged_deploy_dir, ignore_errors=True)
+    extracted_deploy = staged_deploy_dir / "deploy.ps1"
+    extracted_install = staged_deploy_dir / "install.ps1"
     with zipfile.ZipFile(pkg, "r") as zf:
         deploy_members = [(m, m.replace("\\", "/")) for m in zf.namelist()]
         deploy_members = [(m, n) for m, n in deploy_members if n.startswith("deploy/") and not n.endswith("/")]
@@ -524,17 +601,17 @@ def launch_detached_deploy(
     runner_body = (
         "$ErrorActionPreference = 'Continue'\n"
         "Start-Sleep -Seconds 2\n"
+        "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)\n"
         f"$logFile = {_ps_single_quote(log_file)}\n"
         f"$pkgPath = {_ps_single_quote(pkg)}\n"
         f"$progressFile = {_ps_single_quote(progress_file)}\n"
-        f"('[' + (Get-Date).ToString('s') + '] Starting OTA update for {role} from ' + $pkgPath)"
-        " | Out-File -FilePath $logFile -Encoding utf8\n"
+        f"[System.IO.File]::WriteAllText($logFile, ('[' + (Get-Date).ToString('s') + '] Starting OTA update for {role} from ' + $pkgPath + [Environment]::NewLine), $utf8NoBom)\n"
         + invoke_line
         + "$code = $LASTEXITCODE\n"
-        "'[' + (Get-Date).ToString('s') + '] OTA updater exited with code ' + $code | Out-File -FilePath $logFile -Append -Encoding utf8\n"
+        "[System.IO.File]::AppendAllText($logFile, ('[' + (Get-Date).ToString('s') + '] OTA updater exited with code ' + $code + [Environment]::NewLine), $utf8NoBom)\n"
         "if ($code -ne 0) {\n"
         "    $errObj = [ordered]@{ stage = 'error'; progress_pct = $null; detail = ('Updater exited with code ' + $code); completed = $false; error = ('Installer exited with code ' + $code); updated_at = (Get-Date).ToUniversalTime().ToString('o') }\n"
-        "    [System.IO.File]::WriteAllText($progressFile, ($errObj | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))\n"
+        "    [System.IO.File]::WriteAllText($progressFile, ($errObj | ConvertTo-Json -Depth 3), $utf8NoBom)\n"
         "}\n"
     )
     runner_ps1.write_text(runner_body, encoding="utf-8")
@@ -550,7 +627,12 @@ def launch_detached_deploy(
 RestartExecutor = Callable[[str, str], None]
 
 
-def launch_detached_service_restart(role: Literal["Cart", "Pit"], install_root: str) -> None:
+def launch_detached_service_restart(
+    role: Literal["Cart", "Pit"],
+    install_root: str,
+    *,
+    data_root: Path | None = None,
+) -> None:
     """Spawn a detached hidden PowerShell runner to restart the Cart Hub or Pit Agent service."""
     if role not in ("Cart", "Pit"):
         raise ValueError(f"Unknown role: {role!r}")
@@ -576,7 +658,13 @@ def launch_detached_service_restart(role: Literal["Cart", "Pit"], install_root: 
             f"Neither Windows service nor scheduled task '{target_name}' is installed."
         )
 
-    runner_dir = Path(tempfile.gettempdir())
+    if data_root is not None:
+        runner_dir = data_root / "updates" / "staging"
+    elif Path(r"C:\ProgramData\Team118").exists():
+        runner_dir = Path(r"C:\ProgramData\Team118\updates\staging")
+    else:
+        runner_dir = Path(tempfile.gettempdir())
+    runner_dir.mkdir(parents=True, exist_ok=True)
     runner_ps1 = runner_dir / f"team118-restart-{role.lower()}.ps1"
     runner_body = (
         "$ErrorActionPreference = 'Continue'\n"
@@ -647,7 +735,7 @@ def read_local_github_token(
                     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
                         return cached[2]
                     ps_cmd = (
-                        f"$enc = (Get-Content -Path '{str(dat_path)}' -Raw).Trim(); "
+                        f"$enc = (Get-Content -Path {_ps_single_quote(dat_path)} -Raw).Trim(); "
                         "$sec = ConvertTo-SecureString $enc; "
                         "$b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); "
                         "[Runtime.InteropServices.Marshal]::PtrToStringAuto($b)"
