@@ -206,6 +206,40 @@ export function SystemView({
 }: SystemViewProps) {
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [updateLogLines, setUpdateLogLines] = useState<string[]>([]);
+
+  const cartUpdateState = status?.update_state ?? "idle";
+  const cartUpdateActive =
+    cartUpdateState === "requested" ||
+    cartUpdateState === "transferring" ||
+    cartUpdateState === "installing" ||
+    cartUpdateState === "restarting" ||
+    cartUpdateState === "error";
+
+  useEffect(() => {
+    if (!cartUpdateActive) {
+      setUpdateLogLines([]);
+      return;
+    }
+    let alive = true;
+    const fetchLog = async () => {
+      try {
+        const resp = await fetch("/api/update/log");
+        if (resp.ok && alive) {
+          const data = await resp.json();
+          if (Array.isArray(data.lines)) setUpdateLogLines(data.lines);
+        }
+      } catch {
+        // Ignore transient disconnect while Cart Hub restarts
+      }
+    };
+    void fetchLog();
+    const timer = window.setInterval(() => void fetchLog(), 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [cartUpdateActive]);
   const cartIp = config?.cart_robot_ip ?? "10.1.18.250";
   const roborioHost = config?.roborio_host ?? "10.1.18.2";
   const roborioOk = Boolean(diag?.roborio_reachable);
@@ -588,8 +622,29 @@ export function SystemView({
                     break;
                 }
 
+                const pct =
+                  status?.update_progress_pct != null
+                    ? Math.max(4, Math.min(100, Math.round(status.update_progress_pct)))
+                    : Math.round(((stepIndex + 1) / steps.length) * 85);
+
                 return (
                   <div className="flex flex-col gap-2.5 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5">
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between gap-2 text-[12px]">
+                        <span className="truncate font-medium text-hig-active-text">
+                          {status?.update_detail || "Installing update…"}
+                        </span>
+                        <span className="shrink-0 font-mono font-bold text-hig-ink-primary hig-tabular">
+                          {pct}%
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-hig-inset">
+                        <div
+                          className="h-full rounded-full bg-hig-brand transition-[width] duration-300 ease-out"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
                     {steps.map((label, idx) => {
                       const done = idx < stepIndex;
                       const active = idx === stepIndex;
@@ -614,27 +669,32 @@ export function SystemView({
                             >
                               {label}
                             </div>
-                            {active && status?.update_detail && (
-                              <div className="text-[12px] text-hig-active-text">
-                                {status.update_detail}
-                              </div>
-                            )}
                           </div>
                         </div>
                       );
                     })}
+                    {updateLogLines.length > 0 && (
+                      <pre className="hig-scroll-clean max-h-28 overflow-y-auto rounded-hig-sm border border-hig-sep-hairline bg-ink p-2 font-mono text-[11px] leading-relaxed text-hig-ink-secondary">
+                        {updateLogLines.join("\n")}
+                      </pre>
+                    )}
                   </div>
                 );
               }
 
               if (uState === "error") {
                 return (
-                  <div className="rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5">
+                  <div className="flex flex-col gap-2 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5">
                     <div className="text-[13px] text-hig-err-text">
                       {status?.update_error ||
                         status?.update_detail ||
                         "Update did not finish. Retry from Pit Station."}
                     </div>
+                    {updateLogLines.length > 0 && (
+                      <pre className="hig-scroll-clean max-h-28 overflow-y-auto rounded-hig-sm border border-hig-err-border bg-ink p-2 font-mono text-[11px] leading-relaxed text-hig-ink-secondary">
+                        {updateLogLines.join("\n")}
+                      </pre>
+                    )}
                   </div>
                 );
               }

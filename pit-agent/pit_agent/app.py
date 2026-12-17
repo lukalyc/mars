@@ -37,6 +37,8 @@ from frc_match_core import (
     launch_detached_service_restart,
     normalize_event_name,
     parse_manual_match_label,
+    read_ota_log_tail,
+    read_ota_progress,
     should_upload_to_drive,
     tail_log_file,
     validate_event_code,
@@ -44,7 +46,7 @@ from frc_match_core import (
 from frc_match_core.http_security import RequestGuardMiddleware
 from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, safe_join
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .cart_discovery import CartDiscoveryWatcher
 from .cloud_uploader import CloudUploadWorker, DeleteExecutor, UploadExecutor
@@ -109,6 +111,15 @@ class PitConfigUpdateRequest(BaseModel):
     tba_enabled: bool | None = None
     active_event_code: str | None = None
     active_event_year: int | None = None
+    advantagescope_exe: str | None = None
+    cart_hub_url: str | None = None
+    rclone_enabled: bool | None = None
+    rclone_remote: str | None = None
+    rclone_root_folder: str | None = None
+
+
+class OpenAdvantageScopeRequest(BaseModel):
+    relative_path: str | None = None
 
 
 class SetPitEventRequest(BaseModel):
@@ -149,6 +160,10 @@ class PitApproveDriveRequest(BaseModel):
     drive_approval: DriveApprovalState | None = "approved"
 
 
+class CartConfigOverridesRequest(BaseModel):
+    overrides: dict[str, Any] = Field(default_factory=dict)
+
+
 class PitAgentController:
     """Orchestrates Cart mDNS/HTTP sync, Shuttle SSD watcher, FFmpeg, and rclone Priority Queue."""
 
@@ -172,6 +187,7 @@ class PitAgentController:
         self.status = PitLiveStatus(
             team_number=config.team_number,
             archive_root=str(config.archive_path.resolve()),
+            advantagescope_available=find_advantagescope_executable(config.advantagescope_exe) is not None,
         )
         self.ws_hub = WebSocketHub()
 
@@ -286,6 +302,11 @@ class PitAgentController:
 
     async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
         await self.updater.sync_with_cart(cart_url, http_client=client)
+
+    def refresh_advantagescope_available(self) -> bool:
+        available = find_advantagescope_executable(self.config.advantagescope_exe) is not None
+        self.status.advantagescope_available = available
+        return available
 
     async def broadcast_status(self) -> None:
         all_bundles = [m for m in self.store.list_bundles() if m.files]
@@ -556,24 +577,108 @@ def create_app(
 
     @app.post("/api/updates/apply-pit", status_code=202)
     async def apply_pit_update() -> dict[str, Any]:
-        try:
-            return await ctrl.updater.apply_pit_update()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if ctrl.updater.latest is None:
+            await ctrl.updater.check_for_updates()
+        if ctrl.updater.latest is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No official release metadata available. Check Pit internet access.",
+            )
+        if ctrl.updater._deploy_executor is None and not ctrl.updater.pit_install_managed:
+            raise HTTPException(
+                status_code=400,
+                detail="Pit Agent is not running from a managed C:\\Team118 install. Run install.ps1 first.",
+            )
+        if ctrl.updater._op_lock.locked():
+            return {"status": "already_running", "version": ctrl.updater.latest.version}
+
+        async def _run() -> None:
+            try:
+                await ctrl.updater.apply_pit_update()
+            except Exception as exc:
+                logger.warning("Background Pit update failed: %s", exc)
+
+        asyncio.create_task(_run())
+        return {"status": "started", "version": ctrl.updater.latest.version}
 
     @app.post("/api/updates/apply-cart", status_code=202)
     async def apply_cart_update() -> dict[str, Any]:
-        try:
-            return await ctrl.updater.push_update_to_cart()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not ctrl.status.cart_connected:
+            raise HTTPException(
+                status_code=400,
+                detail="Cart Hub is not connected. Plug Cart into Pit Ethernet first.",
+            )
+        if ctrl.updater.latest is None:
+            await ctrl.updater.check_for_updates()
+        if ctrl.updater.latest is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No official release metadata available. Check Pit internet access.",
+            )
+        if ctrl.updater.cart_update_state != "requested":
+            return {
+                "status": "awaiting_cart_confirmation",
+                "version": ctrl.updater.latest.version,
+            }
+        if ctrl.updater._op_lock.locked():
+            return {"status": "already_running", "version": ctrl.updater.latest.version}
+
+        async def _run() -> None:
+            try:
+                await ctrl.updater.push_update_to_cart()
+            except Exception as exc:
+                logger.warning("Background Cart update failed: %s", exc)
+
+        asyncio.create_task(_run())
+        return {"status": "started", "version": ctrl.updater.latest.version}
 
     @app.post("/api/updates/apply-all", status_code=202)
     async def apply_all_updates() -> dict[str, Any]:
+        if ctrl.updater.latest is None:
+            await ctrl.updater.check_for_updates()
+        if ctrl.updater.latest is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No official release metadata available. Check Pit internet access.",
+            )
+        if ctrl.updater._deploy_executor is None and not ctrl.updater.pit_install_managed:
+            raise HTTPException(
+                status_code=400,
+                detail="Pit Agent is not running from a managed C:\\Team118 install. Run install.ps1 first.",
+            )
+        if ctrl.updater._op_lock.locked():
+            return {"status": "already_running", "version": ctrl.updater.latest.version}
+
+        async def _run() -> None:
+            try:
+                await ctrl.updater.apply_both_updates()
+            except Exception as exc:
+                logger.warning("Background combined update failed: %s", exc)
+
+        asyncio.create_task(_run())
+        return {"status": "started", "version": ctrl.updater.latest.version}
+
+    @app.get("/api/updates/log")
+    async def get_update_log() -> dict[str, Any]:
+        prog = read_ota_progress(ctrl.config.data_root_dir, "Pit")
+        lines = read_ota_log_tail(ctrl.config.data_root_dir, "Pit", max_lines=120)
+        snap = ctrl.updater.build_snapshot()
+        return {
+            "state": snap.state,
+            "progress_pct": snap.progress_pct,
+            "stage": prog.stage if prog else snap.state,
+            "detail": snap.detail,
+            "error": snap.error,
+            "lines": lines or snap.log_tail,
+        }
+
+    @app.post("/api/updates/cart-config-overrides")
+    async def set_cart_config_overrides(body: CartConfigOverridesRequest) -> dict[str, Any]:
         try:
-            return await ctrl.updater.apply_both_updates()
-        except Exception as exc:
+            ctrl.updater.set_cart_config_overrides(body.overrides)
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ctrl.updater.build_snapshot().model_dump(mode="json")
 
     @app.post("/api/system/restart", status_code=202)
     async def restart_system() -> dict[str, str]:
@@ -592,6 +697,7 @@ def create_app(
         ctrl.status.unsorted_file_count = sum(
             len(m.files) for m in all_bundles if m.bundle_kind == "unsorted"
         )
+        ctrl.refresh_advantagescope_available()
         return ctrl.status.model_dump(mode="json")
 
     @app.websocket("/ws/status")
@@ -643,7 +749,11 @@ def create_app(
 
     @app.get("/api/config")
     async def get_pit_config() -> dict[str, Any]:
-        return ctrl.config.to_public_dict()
+        ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
+        return {
+            **ctrl.config.to_public_dict(),
+            "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
+        }
 
     @app.put("/api/config")
     async def update_pit_config(body: PitConfigUpdateRequest) -> dict[str, Any]:
@@ -651,6 +761,20 @@ def create_app(
         for key, value in updates.items():
             if key == "active_event_code" and isinstance(value, str):
                 value = validate_event_code(value.upper()) if value.strip() else None
+            elif key == "advantagescope_exe" and isinstance(value, str):
+                cleaned = value.strip().strip('"').strip("'").strip()
+                if not cleaned:
+                    value = None
+                else:
+                    cand = Path(cleaned)
+                    if cand.is_dir() and (cand / "AdvantageScope.exe").is_file():
+                        value = str(cand / "AdvantageScope.exe")
+                    else:
+                        value = str(cand)
+            elif key == "cart_hub_url" and isinstance(value, str):
+                value = value.strip().rstrip("/") or None
+            elif key in ("rclone_remote", "rclone_root_folder") and isinstance(value, str):
+                value = value.strip()
             setattr(ctrl.config, key, value)
         if ctrl.config_path is not None:
             save_pit_config(ctrl.config_path, ctrl.config)
@@ -659,8 +783,15 @@ def create_app(
             for k in ("tba_api_key", "tba_base_url", "tba_enabled", "active_event_code", "active_event_year")
         ):
             await ctrl.tba_worker.refresh_once()
+        if any(k in updates for k in ("rclone_enabled", "rclone_remote", "rclone_root_folder")):
+            await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
+        ctrl.refresh_advantagescope_available()
         await ctrl.broadcast_status()
-        return ctrl.config.to_public_dict()
+        ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
+        return {
+            **ctrl.config.to_public_dict(),
+            "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
+        }
 
     @app.get("/api/schedule")
     async def get_schedule() -> dict[str, Any]:
@@ -936,24 +1067,40 @@ def create_app(
         return {"status": "opened", "path": str(found[0])}
 
     @app.post("/api/matches/{bundle_id}/open-advantagescope")
-    async def open_advantagescope(bundle_id: str) -> dict[str, str]:
+    async def open_advantagescope(
+        bundle_id: str,
+        body: OpenAdvantageScopeRequest | None = None,
+    ) -> dict[str, str]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
             raise HTTPException(status_code=404, detail="Match bundle not found")
         bdir, manifest = found
-        logs = [f for f in manifest.files if f.category == "robot_log"]
-        if not logs:
-            logs = [f for f in manifest.files if f.category == "hoot_log"]
-        if not logs:
-            raise HTTPException(status_code=404, detail="No .wpilog or .hoot file in this bundle")
+        chosen_entry = None
+        if body and body.relative_path:
+            norm_rel = body.relative_path.replace("\\", "/")
+            chosen_entry = next((f for f in manifest.files if f.relative_path == norm_rel), None)
+            if chosen_entry is None:
+                raise HTTPException(status_code=404, detail="Requested log file not found in bundle")
+        else:
+            candidates = [f for f in manifest.files if f.category == "robot_log"]
+            if not candidates:
+                candidates = [f for f in manifest.files if f.category == "hoot_log"]
+            if not candidates:
+                raise HTTPException(status_code=404, detail="No .wpilog or .hoot file in this bundle")
+            chosen_entry = max(candidates, key=lambda f: (f.size_bytes, f.relative_path))
         try:
-            target_log = safe_join(bdir, logs[-1].relative_path)
+            target_log = safe_join(bdir, chosen_entry.relative_path)
         except UnsafePathError as exc:
             raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
+        if not target_log.is_file():
+            raise HTTPException(status_code=404, detail=f"Log file missing on disk: {target_log.name}")
         launched = open_wpilog_in_advantagescope(target_log, ctrl.config.advantagescope_exe)
         if not launched:
-            raise HTTPException(status_code=500, detail="AdvantageScope executable not found")
-        return {"status": "launched", "file": str(target_log)}
+            raise HTTPException(
+                status_code=500,
+                detail="AdvantageScope executable not found. Configure the path in Pit Settings.",
+            )
+        return {"status": "launched", "file": str(target_log), "filename": target_log.name}
 
     @app.get("/api/diagnostics")
     async def diagnostics() -> dict[str, Any]:
@@ -971,6 +1118,7 @@ def create_app(
         await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
         if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
             ctrl.status.ffmpeg_available = ctrl.postprocess.is_ffmpeg_available()
+        ctrl.refresh_advantagescope_available()
         await ctrl.broadcast_status()
         diag = await diagnostics()
         return {

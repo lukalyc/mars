@@ -3,6 +3,7 @@ import { MatchesView } from "./components/MatchesView";
 import { PipelineView } from "./components/PipelineView";
 import { PitEventPickerModal } from "./components/PitEventPickerModal";
 import { PitMatchPickerModal } from "./components/PitMatchPickerModal";
+import { PitSettingsModal } from "./components/PitSettingsModal";
 import { PitStatesPreview } from "./components/PitStatesPreview";
 import { PitUnsortedVaultModal } from "./components/PitUnsortedVaultModal";
 import {
@@ -108,6 +109,7 @@ export function App() {
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
   const [showEventPicker, setShowEventPicker] = useState(false);
   const [showUnsortedVault, setShowUnsortedVault] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [reassignBundle, setReassignBundle] = useState<MatchManifest | null>(null);
   const [moveFileTarget, setMoveFileTarget] = useState<{
     bundle: MatchManifest;
@@ -216,6 +218,19 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isDemo]);
+
+  useEffect(() => {
+    if (isDemo) return;
+    const busyStates = ["downloading", "transferring", "installing", "restarting", "requested"];
+    const isUpdateBusy =
+      busyStates.includes(updates?.state ?? "") ||
+      busyStates.includes(updates?.cart_update_state ?? "");
+    if (!isUpdateBusy) return;
+    const timer = window.setInterval(() => {
+      void refreshUpdates();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [isDemo, updates?.state, updates?.cart_update_state]);
 
   useEffect(() => {
     if (!activeOverlay) return;
@@ -338,18 +353,26 @@ export function App() {
     });
   };
 
-  const openAdvantageScope = async (bundleId: string) => {
+  const openAdvantageScope = async (bundleId: string, relativePath?: string) => {
     if (isDemo) {
       showToast(`Launching AdvantageScope for ${bundleId}`);
       return;
     }
     const resp = await fetch(
       `/api/matches/${encodeURIComponent(bundleId)}/open-advantagescope`,
-      { method: "POST" }
+      {
+        method: "POST",
+        headers: relativePath ? { "Content-Type": "application/json" } : undefined,
+        body: relativePath ? JSON.stringify({ relative_path: relativePath }) : undefined,
+      }
     );
     if (!resp.ok) {
-      showToast("AdvantageScope.exe not found — opening folder or configure executable path");
+      const err = await resp.json().catch(() => ({ detail: "Failed to launch AdvantageScope" }));
+      showToast(err.detail || "AdvantageScope executable not found — configure path in Settings");
+      return;
     }
+    const data = await resp.json().catch(() => ({}));
+    showToast(`Opened ${data.filename || bundleId} in AdvantageScope`);
   };
 
   const checkUpdatesNow = async () => {
@@ -443,6 +466,26 @@ export function App() {
       }
     } catch {
       showToast("Could not start combined update");
+    }
+  };
+
+  const saveCartConfigOverrides = async (overrides: Record<string, unknown>) => {
+    if (isDemo) {
+      showToast("Saved Cart settings for next update");
+      return;
+    }
+    const resp = await fetch("/api/updates/cart-config-overrides", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ overrides }),
+    });
+    if (resp.ok) {
+      const snap: PitUpdateSnapshot = await resp.json();
+      setUpdates(snap);
+      showToast("Saved Cart settings for next update");
+    } else {
+      const err = await resp.json().catch(() => ({ detail: "Failed to save Cart overrides" }));
+      showToast(err.detail || "Failed to save Cart overrides");
     }
   };
 
@@ -668,6 +711,10 @@ export function App() {
           refreshUpdates();
           setActiveOverlay((curr) => (curr === "updates" ? null : "updates"));
         }}
+        onSettingsClick={() => {
+          setActiveOverlay(null);
+          setShowSettings(true);
+        }}
       />
 
       {/* Contextual Top-Right Pipeline Feedback Popover */}
@@ -716,7 +763,11 @@ export function App() {
       )}
 
       {/* Main Scroll-Safe Workspace */}
-      <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+      <main
+        className={`min-h-0 flex-1 overflow-x-hidden ${
+          tab === "matches" ? "overflow-hidden" : "overflow-y-auto"
+        }`}
+      >
         {tab === "matches" ? (
           <MatchesView
             matches={visibleMatches}
@@ -744,6 +795,9 @@ export function App() {
             archiveRoot={status?.archive_root ?? "C:\\FRC_MatchData"}
             totalMatchesCount={totalCount}
             syncingCart={syncingCart}
+            advantagescopeAvailable={
+              isDemo ? true : Boolean(status?.advantagescope_available)
+            }
           />
         ) : (
           <PipelineView
@@ -758,6 +812,7 @@ export function App() {
             onApplyPitUpdate={applyPitUpdate}
             onApplyCartUpdate={applyCartUpdate}
             onApplyAllUpdates={applyAllUpdates}
+            onSaveCartConfigOverrides={saveCartConfigOverrides}
             onRestartPitAgent={restartPitAgent}
             onBackToMatches={() => setTab("matches")}
             onSetActiveEvent={(ev) => handleSetActiveEvent(ev)}
@@ -789,6 +844,19 @@ export function App() {
           onOpenAdvantageScope={openAdvantageScope}
           onOpenFolder={openFolder}
           onDeleteBundle={handleDeleteBundle}
+          advantagescopeAvailable={
+            isDemo ? true : Boolean(status?.advantagescope_available)
+          }
+        />
+      )}
+
+      {showSettings && (
+        <PitSettingsModal
+          unsortedFileCount={status?.unsorted_file_count ?? 0}
+          onClose={() => setShowSettings(false)}
+          onOpenUnsortedVault={() => setShowUnsortedVault(true)}
+          onRestartPitAgent={restartPitAgent}
+          onConfigSaved={(msg) => showToast(msg)}
         />
       )}
 

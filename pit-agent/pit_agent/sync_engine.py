@@ -60,6 +60,7 @@ class PitLiveStatus(BaseModel):
     ffmpeg_pending_count: int = 0
 
     rclone_available: bool = False
+    advantagescope_available: bool = False
     upload_active_file: str | None = None
     upload_active_pct: float | None = None
     upload_pending_count: int = 0
@@ -89,6 +90,7 @@ class PitLiveStatus(BaseModel):
     update_detail: str = ""
     update_error: str | None = None
     update_dismissed: bool = False
+    update_progress_pct: float | None = None
 
 
 OnBundleFilesCallback = Callable[[Path, MatchManifest, list[BundleFileEntry]], Awaitable[None]]

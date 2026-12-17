@@ -197,6 +197,8 @@ function createSpriteBank(dpr: number): SpriteBank {
 
 const PARALLAX_STORAGE_KEY = "team118.sky.parallax";
 const PARALLAX_EVENT = "team118:parallax-change";
+const SKY_EVENTS_STORAGE_KEY = "team118.sky.events";
+const SKY_EVENTS_EVENT = "team118:sky-events-change";
 
 export function getParallaxEnabled(): boolean {
   try {
@@ -214,6 +216,24 @@ export function setParallaxEnabled(enabled: boolean): void {
     // Ignore storage quota / privacy mode errors
   }
   window.dispatchEvent(new CustomEvent<boolean>(PARALLAX_EVENT, { detail: enabled }));
+}
+
+export function getSkyEventsEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SKY_EVENTS_STORAGE_KEY);
+    return raw !== "false" && raw !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setSkyEventsEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(SKY_EVENTS_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+  window.dispatchEvent(new CustomEvent<boolean>(SKY_EVENTS_EVENT, { detail: enabled }));
 }
 
 type SatelliteEvent = {
@@ -257,6 +277,7 @@ function mountStarfieldCanvas() {
   const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   let reducedMotion = reduceMotionMq.matches;
   let parallaxEnabled = getParallaxEnabled();
+  let skyEventsEnabled = getSkyEventsEnabled();
   let width = 0;
   let height = 0;
   let dpr = 1;
@@ -302,7 +323,7 @@ function mountStarfieldCanvas() {
   };
 
   const drawSkyEvents = (now: number) => {
-    if (reducedMotion) {
+    if (reducedMotion || !skyEventsEnabled) {
       satellites.length = 0;
       meteors.length = 0;
       twinkles.length = 0;
@@ -551,6 +572,25 @@ function mountStarfieldCanvas() {
   window.addEventListener("storage", (e) => {
     if (e.key === PARALLAX_STORAGE_KEY) {
       applyParallaxPref(getParallaxEnabled());
+    } else if (e.key === SKY_EVENTS_STORAGE_KEY) {
+      skyEventsEnabled = getSkyEventsEnabled();
+      if (!skyEventsEnabled) {
+        satellites.length = 0;
+        meteors.length = 0;
+        twinkles.length = 0;
+        wakeLoop();
+      }
+    }
+  });
+
+  window.addEventListener(SKY_EVENTS_EVENT, (e) => {
+    const detail = (e as CustomEvent<boolean>).detail;
+    skyEventsEnabled = typeof detail === "boolean" ? detail : getSkyEventsEnabled();
+    if (!skyEventsEnabled) {
+      satellites.length = 0;
+      meteors.length = 0;
+      twinkles.length = 0;
+      wakeLoop();
     }
   });
 
@@ -591,12 +631,12 @@ function mountStarfieldCanvas() {
 
   return {
     addSatellite(ev: SatelliteEvent) {
-      if (reducedMotion || document.hidden) return;
+      if (reducedMotion || !skyEventsEnabled || document.hidden) return;
       satellites.push(ev);
       wakeLoop();
     },
     addMeteor(ev: MeteorEvent) {
-      if (reducedMotion || document.hidden) return;
+      if (reducedMotion || !skyEventsEnabled || document.hidden) return;
       meteors.push(ev);
       wakeLoop();
     },
@@ -679,7 +719,7 @@ export function startSkyEvents() {
   // while the page is open stops or resumes satellites and shooting stars.
   const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   const unlessReducedMotion = (spawn: () => void) => () => {
-    if (!reduceMotionMq.matches) spawn();
+    if (!reduceMotionMq.matches && getSkyEventsEnabled()) spawn();
   };
   every(9000, 22000, unlessReducedMotion(() => spawnSatellite(host)));
   every(3500, 9000, unlessReducedMotion(() => spawnShootingStar(host)));

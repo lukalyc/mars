@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -6,6 +6,7 @@ import {
   FolderOpen,
   RefreshCw,
 } from "lucide-react";
+import { useHasOverflow, useRubberBand } from "../hooks/useSmartScroll";
 import type { BundleFileEntry, MatchManifest } from "../types";
 import { formatBytes, formatTime, needsLimelightConversion } from "../utils";
 import { PressableButton } from "./PressableButton";
@@ -120,6 +121,10 @@ export function ArchiveView({
   refreshing = false,
 }: ArchiveViewProps) {
   const [filterMode, setFilterMode] = useState<"all" | "matches" | "test">("all");
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const listContentRef = useRef<HTMLDivElement>(null);
+  const detailScrollRef = useRef<HTMLDivElement>(null);
+  const detailContentRef = useRef<HTMLDivElement>(null);
   const testCount = bundles.filter((b) => b.bundle_kind === "test").length;
 
   const filteredBundles = bundles.filter((b) => {
@@ -137,8 +142,20 @@ export function ArchiveView({
   const pitSynced = selected?.sync_state.pit_pc === "complete";
   const selectedUnmatched = selected?.event_code === "UNMATCHED";
 
+  const listHasOverflow = useHasOverflow(listScrollRef, listContentRef, [
+    filteredBundles.length,
+    filterMode,
+  ]);
+  useRubberBand(listScrollRef, listContentRef, listHasOverflow);
+
+  const detailHasOverflow = useHasOverflow(detailScrollRef, detailContentRef, [
+    selected?.bundle_id,
+    manifestRows.length,
+  ]);
+  useRubberBand(detailScrollRef, detailContentRef, detailHasOverflow);
+
   return (
-    <div className="flex min-h-full w-full flex-col gap-5 p-6">
+    <div className="flex h-full min-h-0 w-full flex-col gap-4 overflow-hidden p-6">
       {/* Header Row */}
       <div className="flex shrink-0 items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
@@ -189,18 +206,22 @@ export function ArchiveView({
         ))}
       </div>
 
-      {/* Master-Detail Split (756px list / 452px manifest) */}
-      <div className="flex min-h-0 flex-1 gap-6">
+      {/* Master-Detail Split (viewport-locked: each pane scrolls independently only on overflow) */}
+      <div className="flex min-h-0 flex-1 items-stretch gap-6 overflow-hidden">
         {/* Left: Match List Card */}
         <section
           aria-label="Recorded matches"
-          className="flex min-h-[480px] w-[61.4%] min-w-[540px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
+          className="flex min-h-0 w-[61.4%] min-w-[520px] flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           <div
+            ref={listScrollRef}
             role="listbox"
             aria-label="Match archive list"
-            className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
+            className={`min-h-0 flex-1 ${
+              listHasOverflow ? "hig-scroll-clean pr-1" : "hig-scroll-locked"
+            }`}
           >
+            <div ref={listContentRef} className="flex flex-col gap-1.5">
             {filteredBundles.length === 0 ? (
               <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-[15px] text-hig-ink-tertiary">
                 No match bundles in this filter.
@@ -312,6 +333,7 @@ export function ArchiveView({
                 );
               })
             )}
+            </div>
           </div>
 
           <div className="flex shrink-0 items-center justify-between border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
@@ -325,7 +347,7 @@ export function ArchiveView({
         {/* Right: Selected Match Manifest Card */}
         <section
           aria-label="Selected match manifest"
-          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
         >
           {selected ? (
             <>
@@ -384,7 +406,13 @@ export function ArchiveView({
                 </div>
 
                 {/* Files Manifest List */}
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+                <div
+                  ref={detailScrollRef}
+                  className={`min-h-0 flex-1 ${
+                    detailHasOverflow ? "hig-scroll-clean pr-1" : "hig-scroll-locked"
+                  }`}
+                >
+                  <div ref={detailContentRef} className="flex flex-col">
                   {manifestRows.map((row, idx) => (
                     <div
                       key={row.key}
@@ -407,6 +435,7 @@ export function ArchiveView({
                       </span>
                     </div>
                   ))}
+                  </div>
                 </div>
               </div>
 

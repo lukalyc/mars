@@ -9,6 +9,7 @@ interface Props {
   onOpenAdvantageScope: (bundleId: string) => void;
   onOpenFolder: (bundleId: string) => void;
   onDeleteBundle: (bundleId: string) => Promise<void>;
+  advantagescopeAvailable?: boolean;
 }
 
 export function PitUnsortedVaultModal({
@@ -17,6 +18,7 @@ export function PitUnsortedVaultModal({
   onOpenAdvantageScope,
   onOpenFolder,
   onDeleteBundle,
+  advantagescopeAvailable = true,
 }: Props) {
   const [bundles, setBundles] = useState<MatchManifest[]>([]);
   const [loading, setLoading] = useState(true);
@@ -108,8 +110,18 @@ export function PitUnsortedVaultModal({
                     <div className="flex items-center gap-2">
                       {hasLog && (
                         <PressableButton
+                          disabled={!advantagescopeAvailable}
                           onClick={() => onOpenAdvantageScope(b.bundle_id)}
-                          className="flex h-9 items-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                          title={
+                            !advantagescopeAvailable
+                              ? "AdvantageScope not found — configure path in Pit Settings"
+                              : "Open in AdvantageScope"
+                          }
+                          className={`flex h-9 items-center gap-1.5 rounded-hig-control border px-3 text-[12px] font-semibold ${
+                            !advantagescopeAvailable
+                              ? "cursor-not-allowed border-hig-sep-hairline bg-disabled-bg text-disabled-fg"
+                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-primary hig-hover-surface"
+                          }`}
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           <span>AdvantageScope</span>

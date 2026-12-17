@@ -34,6 +34,7 @@ param(
     # Only the install/reconfigure path wants a warning when no NIC was chosen; the update
     # fast path leaves the machine's networking alone and must stay quiet.
     [switch]$WarnMissingNic,
+    [string]$ConfigOverridesJson = "",
     [switch]$DryRun
 )
 
@@ -265,6 +266,27 @@ else {
                 $patched = $cfgText.TrimEnd() + "`nffmpeg_executable: $FFmpegExe`n"
             }
             [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
+    if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
+        Invoke-Step "Apply Pit-prepped Cart config overrides from $ConfigOverridesJson" {
+            $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
+            $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+            foreach ($prop in $overrides.PSObject.Properties) {
+                $k = $prop.Name
+                $v = $prop.Value
+                $yamlVal = if ($v -is [bool]) { if ($v) { "true" } else { "false" } }
+                    elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { "$v" }
+                    else { "`"$([string]$v -replace '\\', '\\' -replace '"', '\"')`"" }
+                $pat = "(?m)^\s*" + [regex]::Escape($k) + "\s*:.*$"
+                if ($cfgText -match $pat) {
+                    $cfgText = [regex]::Replace($cfgText, $pat, { param($m) "${k}: $yamlVal" })
+                }
+                else {
+                    $cfgText = $cfgText.TrimEnd() + "`n${k}: $yamlVal`n"
+                }
+            }
+            [System.IO.File]::WriteAllText($ConfigPath, $cfgText, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
 }

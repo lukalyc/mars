@@ -228,6 +228,7 @@ async def test_late_field_video_resets_pit_sync_and_syncs_incrementally(tmp_path
         )
         pit_ctrl = PitAgentController(pit_cfg)
         await pit_ctrl.initialize()
+        await pit_ctrl.set_active_event("TXMAN")
 
         cart_app = create_cart_app(cart_cfg, start_workers=False, controller=cart_ctrl)
         transport = httpx.ASGITransport(app=cart_app)

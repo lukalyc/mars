@@ -4,6 +4,7 @@ import { PressableButton } from "../motion/spring";
 import {
   PitCartLinkButton,
   PitDriveSyncButton,
+  PitSettingsButton,
   PitShuttleButton,
   PitUpdateButton,
   type PitCartVisualState,
@@ -33,6 +34,7 @@ interface PitTopNavBarProps {
   onShuttleClick: () => void;
   onDriveClick: () => void;
   onUpdateClick?: () => void;
+  onSettingsClick?: () => void;
 }
 
 export const PitTopNavBar = memo(function PitTopNavBar({
@@ -54,6 +56,7 @@ export const PitTopNavBar = memo(function PitTopNavBar({
   onShuttleClick,
   onDriveClick,
   onUpdateClick,
+  onSettingsClick,
 }: PitTopNavBarProps) {
   const matchesRef = useRef<HTMLButtonElement>(null);
   const pipelineRef = useRef<HTMLButtonElement>(null);
@@ -194,6 +197,7 @@ export const PitTopNavBar = memo(function PitTopNavBar({
           dismissed={updateDismissed}
           onClick={onUpdateClick}
         />
+        {onSettingsClick && <PitSettingsButton onClick={onSettingsClick} />}
       </div>
     </header>
   );

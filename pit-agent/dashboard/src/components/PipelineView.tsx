@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
@@ -18,7 +18,6 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
-import { getParallaxEnabled, setParallaxEnabled } from "../sky";
 import type {
   PitLiveStatus,
   PitUpdateSnapshot,
@@ -37,6 +36,7 @@ interface PipelineViewProps {
   onApplyPitUpdate: () => void;
   onApplyCartUpdate: () => void;
   onApplyAllUpdates: () => void;
+  onSaveCartConfigOverrides?: (overrides: Record<string, unknown>) => Promise<void>;
   onRestartPitAgent?: () => Promise<void> | void;
   onBackToMatches: () => void;
   onSetActiveEvent?: (eventCode: string) => Promise<void>;
@@ -59,6 +59,7 @@ export function PipelineView({
   onApplyPitUpdate,
   onApplyCartUpdate,
   onApplyAllUpdates,
+  onSaveCartConfigOverrides,
   onRestartPitAgent,
   onBackToMatches,
   onSetActiveEvent,
@@ -72,23 +73,9 @@ export function PipelineView({
   const [savingEvent, setSavingEvent] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
-  const [parallaxEnabled, setParallaxState] = useState<boolean>(() => getParallaxEnabled());
-
-  useEffect(() => {
-    const syncParallax = () => setParallaxState(getParallaxEnabled());
-    window.addEventListener("team118:parallax-change", syncParallax);
-    window.addEventListener("storage", syncParallax);
-    return () => {
-      window.removeEventListener("team118:parallax-change", syncParallax);
-      window.removeEventListener("storage", syncParallax);
-    };
-  }, []);
-
-  const toggleParallax = () => {
-    const next = !parallaxEnabled;
-    setParallaxEnabled(next);
-    setParallaxState(next);
-  };
+  const [showCartConfigPrep, setShowCartConfigPrep] = useState(false);
+  const [cartOverridesDraft, setCartOverridesDraft] = useState<Record<string, unknown>>({});
+  const [savingOverrides, setSavingOverrides] = useState(false);
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
   const shuttleSyncing = Boolean(status?.shuttle_syncing);
@@ -554,57 +541,118 @@ export function PipelineView({
 
             {updates && <PitUpdateSteps updates={updates} />}
 
-            {/* Display preference: Starfield parallax */}
-            <PressableButton
-              role="switch"
-              aria-checked={parallaxEnabled}
-              aria-label={`Starfield parallax, ${parallaxEnabled ? "on" : "off"}`}
-              data-testid="pit-toggle-parallax"
-              pressedScale={0.99}
-              onClick={toggleParallax}
-              className="flex items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-3.5 text-left hig-hover-row"
-            >
-              <div className="min-w-0">
-                <div className="text-[15px] font-semibold text-hig-ink-primary">
-                  Starfield parallax
+            {updates?.cart_connected &&
+              updates.cart_update_available &&
+              (updates.cart_config_schema?.length ?? 0) > 0 &&
+              onSaveCartConfigOverrides && (
+                <div className="rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowCartConfigPrep((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 text-left text-[13px] font-semibold text-hig-ink-primary"
+                  >
+                    <span>
+                      Pre-configure Cart settings for update
+                      {(updates.cart_config_missing_keys?.length ?? 0) > 0 && (
+                        <span className="ml-2 rounded-full bg-hig-warn-surface px-2 py-0.5 font-mono text-[11px] text-hig-warn-text">
+                          {updates.cart_config_missing_keys?.length} new
+                        </span>
+                      )}
+                    </span>
+                    <ChevronRight
+                      className={`h-4 w-4 text-hig-ink-tertiary transition-transform ${
+                        showCartConfigPrep || (updates.cart_config_missing_keys?.length ?? 0) > 0
+                          ? "rotate-90"
+                          : ""
+                      }`}
+                    />
+                  </button>
+
+                  {(showCartConfigPrep || (updates.cart_config_missing_keys?.length ?? 0) > 0) && (
+                    <div className="mt-3 space-y-2.5 border-t border-hig-sep-hairline pt-3">
+                      <p className="text-[12px] text-hig-ink-tertiary">
+                        Cart has no keyboard. Set any new or updated Cart settings here — Pit sends them automatically when Cart confirms the update.
+                      </p>
+                      {(updates.cart_config_schema ?? []).map((field) => {
+                        const currentVal =
+                          cartOverridesDraft[field.key] ??
+                          updates.cart_config_overrides?.[field.key] ??
+                          updates.cart_config?.[field.key] ??
+                          field.default;
+                        const isMissing = updates.cart_config_missing_keys?.includes(field.key);
+                        return (
+                          <div
+                            key={field.key}
+                            className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline bg-hig-surface px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[13px] font-semibold text-hig-ink-primary">
+                                {field.label}
+                                {isMissing && (
+                                  <span className="ml-1.5 font-mono text-[11px] text-hig-warn-text">
+                                    (new)
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate text-[11px] text-hig-ink-tertiary">
+                                {field.description}
+                              </div>
+                            </div>
+                            {field.type === "boolean" ? (
+                              <PressableButton
+                                onClick={() =>
+                                  setCartOverridesDraft((prev) => ({
+                                    ...prev,
+                                    [field.key]: !Boolean(currentVal),
+                                  }))
+                                }
+                                className={`h-8 shrink-0 rounded-hig-control border px-3 font-mono text-[12px] font-bold ${
+                                  Boolean(currentVal)
+                                    ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                                    : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                                }`}
+                              >
+                                {Boolean(currentVal) ? "ON" : "OFF"}
+                              </PressableButton>
+                            ) : (
+                              <input
+                                type="text"
+                                value={String(currentVal ?? "")}
+                                onChange={(e) =>
+                                  setCartOverridesDraft((prev) => ({
+                                    ...prev,
+                                    [field.key]: e.target.value,
+                                  }))
+                                }
+                                className="h-8 w-36 shrink-0 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 font-mono text-[12px] text-hig-ink-primary outline-none focus:border-hig-active"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                      <div className="flex justify-end pt-1">
+                        <PressableButton
+                          disabled={savingOverrides}
+                          onClick={async () => {
+                            setSavingOverrides(true);
+                            try {
+                              await onSaveCartConfigOverrides({
+                                ...(updates.cart_config_overrides ?? {}),
+                                ...cartOverridesDraft,
+                              });
+                            } finally {
+                              setSavingOverrides(false);
+                            }
+                          }}
+                          className="hig-btn-primary h-9 rounded-hig-control px-4 text-[13px]"
+                        >
+                          {savingOverrides ? "Saving…" : "Save Cart settings for update"}
+                        </PressableButton>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="text-[13px] text-hig-ink-tertiary">
-                  Subtle mouse-tracking depth on the background starfield (saved per browser).
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-3">
-                <span
-                  className={`min-w-[26px] text-right text-[14px] font-semibold ${
-                    parallaxEnabled ? "text-hig-ok-text" : "text-hig-ink-tertiary"
-                  }`}
-                >
-                  {parallaxEnabled ? "On" : "Off"}
-                </span>
-                <span
-                  aria-hidden="true"
-                  className={`relative inline-flex h-8 w-14 items-center rounded-full border transition-colors duration-150 ${
-                    parallaxEnabled
-                      ? "border-hig-ok bg-hig-ok"
-                      : "border-hig-sep-strong bg-hig-control"
-                  }`}
-                >
-                  <span
-                    className="pointer-events-none absolute left-3 h-2.5 w-[2px] rounded-full bg-hig-ok-ink transition-opacity duration-150"
-                    style={{ opacity: parallaxEnabled ? 1 : 0 }}
-                  />
-                  <span
-                    className="pointer-events-none absolute right-2.5 h-2.5 w-2.5 rounded-full border-[1.5px] border-hig-ink-tertiary transition-opacity duration-150"
-                    style={{ opacity: parallaxEnabled ? 0 : 1 }}
-                  />
-                  <span
-                    className="inline-block h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150"
-                    style={{
-                      transform: `translate3d(${parallaxEnabled ? 26 : 3}px, 0, 0)`,
-                    }}
-                  />
-                </span>
-              </div>
-            </PressableButton>
+              )}
           </section>
         </div>
       </div>

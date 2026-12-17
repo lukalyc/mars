@@ -39,6 +39,7 @@ from frc_match_core import (
     is_plausible_capture_time,
     normalize_event_name,
     parse_manual_match_label,
+    read_ota_progress,
     save_yaml_dict,
 )
 from frc_match_core.models import utc_now
@@ -203,6 +204,7 @@ class CartLiveStatus(BaseModel):
     update_detail: str = ""
     update_error: str | None = None
     update_dismissed: bool = False
+    update_progress_pct: float | None = None
     updated_at: datetime = Field(default_factory=utc_now)
 
 
@@ -465,26 +467,17 @@ class CartRuntimeState:
         await self.notify(force=True)
 
     async def apply_pit_active_event(self, ev_state: ActiveEventState) -> bool:
-        """Adopt Pit's authoritative Active Event when newer or when Cart is still on default."""
+        """Unconditionally inherit Pit's authoritative Active Event when connected."""
         async with self.session_lock:
-            cur_ts = (
-                self.active_event.updated_at
-                if self.active_event.updated_at.tzinfo
-                else self.active_event.updated_at.replace(tzinfo=timezone.utc)
-            )
+            raw_code = (ev_state.event_code or "").strip()
+            if not raw_code:
+                return False
             inc_ts = (
                 ev_state.updated_at
                 if ev_state.updated_at.tzinfo
                 else ev_state.updated_at.replace(tzinfo=timezone.utc)
             )
-            should_adopt = (
-                self.active_event.source == "default"
-                or ev_state.source == "pit"
-                and (inc_ts >= cur_ts or self.active_event.source != "cart")
-            )
-            if not should_adopt:
-                return False
-            clean = normalize_event_name(ev_state.event_code, season_year=ev_state.season_year)
+            clean = normalize_event_name(raw_code, season_year=ev_state.season_year)
             changed = (
                 clean != self.active_event.event_code
                 or ev_state.season_year != self.active_event.season_year
@@ -1495,6 +1488,18 @@ class CartRuntimeState:
             and self.update_dismissed_version == effective_available_version
         )
 
+        effective_progress_pct: float | None = None
+        effective_update_error = self.update_error
+        if effective_update_state in ("installing", "restarting", "error"):
+            disk_prog = read_ota_progress(self.config.data_root_dir, "Cart")
+            if disk_prog is not None:
+                effective_progress_pct = disk_prog.progress_pct
+                if disk_prog.detail:
+                    effective_update_detail = disk_prog.detail
+                if disk_prog.error:
+                    effective_update_error = disk_prog.error
+                    effective_update_state = "error"
+
         return CartLiveStatus(
             team_number=self.config.team_number,
             event_code=self.active_event.event_code,
@@ -1547,7 +1552,8 @@ class CartRuntimeState:
             update_release_notes=self.update_release_notes if effective_available_version else "",
             update_asset_size_mb=self.update_asset_size_mb if effective_available_version else None,
             update_detail=effective_update_detail,
-            update_error=self.update_error,
+            update_error=effective_update_error,
             update_dismissed=update_dismissed,
+            update_progress_pct=effective_progress_pct,
             updated_at=utc_now(),
         )

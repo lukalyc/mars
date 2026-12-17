@@ -25,6 +25,8 @@ param(
     [switch]$ForceConfig,
     [switch]$SkipShortcuts,
     [switch]$EnableBootKiosk,
+    [string]$ProgressFile = "",
+    [string]$ConfigOverridesJson = "",
     # Replace the chosen adapter's IP settings instead of adding the 10.TE.AM.x address as a
     # secondary alias. The default keeps DHCP/internet intact on single-NIC machines.
     [switch]$ReplaceAddress
@@ -32,6 +34,33 @@ param(
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Write-OtaProgress {
+    param(
+        [string]$Stage,
+        [double]$Percent = -1,
+        [string]$Detail = "",
+        [bool]$Completed = $false,
+        [string]$ErrorText = ""
+    )
+    if (-not $ProgressFile) { return }
+    try {
+        $parent = Split-Path -Parent $ProgressFile
+        if ($parent -and -not (Test-Path $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        $obj = [ordered]@{
+            stage        = $Stage
+            progress_pct = if ($Percent -ge 0) { [math]::Round($Percent, 1) } else { $null }
+            detail       = $Detail
+            completed    = $Completed
+            error        = if ($ErrorText) { $ErrorText } else { $null }
+            updated_at   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        }
+        [System.IO.File]::WriteAllText($ProgressFile, ($obj | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch {}
+}
 
 $TokenStoreDir = Join-Path $env:LOCALAPPDATA "Team118"
 $TokenStorePath = Join-Path $TokenStoreDir "github-token.dat"
@@ -607,16 +636,29 @@ function Try-InstallWingetTool {
 }
 
 function Find-AdvantageScopeLocal {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\AdvantageScope\AdvantageScope.exe"),
-        (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe"),
-        (Join-Path ${env:ProgramFiles(x86)} "AdvantageScope\AdvantageScope.exe")
-    )
+    $candidates = @()
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Programs\AdvantageScope\AdvantageScope.exe")
+    }
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} "AdvantageScope\AdvantageScope.exe")
+    }
     $wpilibRoot = "C:\Users\Public\wpilib"
     if (Test-Path $wpilibRoot) {
         $yearDirs = Get-ChildItem -Path $wpilibRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
         foreach ($yd in $yearDirs) {
             $candidates += (Join-Path $yd.FullName "AdvantageScope\AdvantageScope.exe")
+        }
+    }
+    if (Test-Path "C:\Users") {
+        $skip = @("Public", "Default", "Default User", "All Users")
+        $userDirs = Get-ChildItem -Path "C:\Users" -Directory -ErrorAction SilentlyContinue | Where-Object { $skip -notcontains $_.Name }
+        foreach ($ud in $userDirs) {
+            $candidates += (Join-Path $ud.FullName "AppData\Local\Programs\AdvantageScope\AdvantageScope.exe")
+            $candidates += (Join-Path $ud.FullName "AppData\Local\AdvantageScope\AdvantageScope.exe")
         }
     }
     foreach ($c in $candidates) {
@@ -850,29 +892,81 @@ try {
         throw "Release archive is missing deploy/deploy.ps1."
     }
 
-    # Fast path: Update-Only preserves existing config & service registration!
+    # Fast path: Update-Only preserves existing config & service registration, applies
+    # tool/config migrations (including AdvantageScope auto-detection & Pit-prepped Cart overrides)
+    # BEFORE restarting the service.
     if ($Mode -eq "Update" -and (Test-Path (Join-Path $InstallRoot "current"))) {
-        Write-Host "`nStep 3: Applying atomic update for $Role..." -ForegroundColor Cyan
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Package $ResolvedPackage -InstallRoot $InstallRoot -DataRoot $DataRoot
-        if ($LASTEXITCODE -ne 0) { throw "Update failed (exit $LASTEXITCODE)." }
+        $ServiceName = if ($Role -eq "Cart") { "Team118-CartHub" } else { "Team118-PitAgent" }
+        $ServicePort = if ($Role -eq "Cart") { 8080 } else { 8090 }
+        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if ($null -ne $svc -and $svc.Status -ne "Stopped") {
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+        $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+        if ($null -ne $task) {
+            Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+        }
 
-        # Refresh shortcuts so Start Menu / Desktop point to latest scripts
+        Write-Host "`nStep 3: Applying atomic update for $Role..." -ForegroundColor Cyan
+        $deployArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $DeployScript, "-Role", $Role, "-Package", $ResolvedPackage, "-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot, "-NoStart")
+        if ($ProgressFile) { $deployArgs += @("-ProgressFile", $ProgressFile) }
+        & powershell @deployArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-OtaProgress -Stage "error" -Detail "Deployment failed (exit $LASTEXITCODE)" -ErrorText "Deployment failed (exit $LASTEXITCODE)."
+            throw "Update failed (exit $LASTEXITCODE)."
+        }
+
+        Write-OtaProgress -Stage "configuring" -Percent 86 -Detail "Applying config migrations..."
         $provScript = if ($Role -eq "Cart") {
             Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1"
         }
         else {
             Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
         }
-        if (-not $SkipShortcuts -and (Test-Path $provScript)) {
+        if (Test-Path $provScript) {
+            $provArgs = @{
+                InstallRoot             = $InstallRoot
+                DataRoot                = $DataRoot
+                SkipPower               = $true
+                SkipFirewall            = $true
+                SkipSsh                 = $true
+                SkipServiceRegistration = $true
+            }
+            if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
+                $provArgs["ConfigOverridesJson"] = $ConfigOverridesJson
+            }
             if ($Role -eq "Pit") {
-                & powershell -NoProfile -ExecutionPolicy Bypass -File $provScript -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot -SkipPower -SkipFirewall -SkipSsh -SkipServiceRegistration
+                $provArgs["ArchiveRoot"] = $ArchiveRoot
+                if ($SkipShortcuts -or $NonInteractive) {
+                    $provArgs["CreateDesktopShortcuts"] = $false
+                    $provArgs["CreateStartMenuShortcuts"] = $false
+                }
+                if ($NonInteractive) { $provArgs["SkipDashboardAutoLaunch"] = $true }
+                $detectedAscope = Find-AdvantageScopeLocal
+                if ($detectedAscope) { $provArgs["AdvantageScopeExe"] = $detectedAscope }
             }
             else {
-                & powershell -NoProfile -ExecutionPolicy Bypass -File $provScript -InstallRoot $InstallRoot -DataRoot $DataRoot -SkipWirelessDisable -SkipPower -SkipFirewall -SkipSsh -SkipKiosk -SkipServiceRegistration
+                $provArgs["SkipWirelessDisable"] = $true
+                $provArgs["SkipKiosk"] = $true
+                if ($SkipShortcuts -or $NonInteractive) {
+                    $provArgs["CreateDesktopShortcuts"] = $false
+                    $provArgs["CreateStartMenuShortcuts"] = $false
+                }
             }
+            & $provScript @provArgs
+        }
+
+        Write-OtaProgress -Stage "restarting" -Percent 92 -Detail "Starting $ServiceName and verifying health..."
+        Start-And-WaitService -ServiceName $ServiceName -Port $ServicePort | Out-Null
+        $verifyScript = Join-Path (Join-Path $InstallRoot "current") "deploy\verify-node.ps1"
+        if (Test-Path $verifyScript) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $ServicePort -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot
         }
 
         Write-InstallMeta -Version $ResolvedVersion
+        Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update to $ResolvedVersion complete" -Completed $true
 
         Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
         exit 0
