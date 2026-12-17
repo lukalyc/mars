@@ -388,6 +388,8 @@ export function PitSettingsButton({ onClick }: { onClick?: () => void }) {
 
 export type PitOverlayKind =
   | "shuttle_safe"
+  | "shuttle_syncing"
+  | "shuttle_idle"
   | "drive_synced"
   | "drive_uploading"
   | "drive_fault"
@@ -397,6 +399,9 @@ export type PitOverlayKind =
 interface PitFeedbackOverlayProps {
   kind: PitOverlayKind;
   matchCount?: number;
+  shuttleDetail?: string;
+  scanningShuttle?: boolean;
+  onScanShuttle?: () => void;
   activeFile?: string;
   pendingCount?: number;
   completedCount?: number;
@@ -419,6 +424,9 @@ interface PitFeedbackOverlayProps {
 export function PitFeedbackOverlay({
   kind,
   matchCount = 0,
+  shuttleDetail = "",
+  scanningShuttle = false,
+  onScanShuttle,
   activeFile = "",
   pendingCount = 0,
   completedCount = 0,
@@ -598,6 +606,74 @@ export function PitFeedbackOverlay({
         >
           Dismiss
         </PressableButton>
+      </div>
+    );
+  }
+
+  if (kind === "shuttle_syncing") {
+    return (
+      <div
+        role="alert"
+        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-warn-border bg-hig-warn-surface px-4 py-3.5"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <PitShuttleButton state="syncing" />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              Do not remove FRC_SHUTTLE
+            </div>
+            <div className="text-[13px] text-hig-warn-text">
+              {shuttleDetail || "Copying and verifying match bundles on Pit NVMe…"}
+            </div>
+          </div>
+        </div>
+        <PressableButton
+          onClick={onDismiss}
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-warn-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+        >
+          Dismiss
+        </PressableButton>
+      </div>
+    );
+  }
+
+  if (kind === "shuttle_idle") {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface px-4 py-3.5"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <PitShuttleButton state="disabled" />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              No FRC_SHUTTLE inserted
+            </div>
+            <div className="text-[13px] text-hig-ink-secondary">
+              {shuttleDetail ||
+                "Insert the detachable exFAT shuttle drive to import bundles offline."}
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {onScanShuttle && (
+            <PressableButton
+              onClick={onScanShuttle}
+              disabled={scanningShuttle}
+              className="flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-hig-control bg-hig-active px-[18px] text-[14px] font-bold text-hig-ink-inverse"
+            >
+              <RefreshCw className={`h-4 w-4 ${scanningShuttle ? "animate-spin" : ""}`} />
+              <span>{scanningShuttle ? "Scanning…" : "Scan shuttle"}</span>
+            </PressableButton>
+          )}
+          <PressableButton
+            onClick={onDismiss}
+            className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            Dismiss
+          </PressableButton>
+        </div>
       </div>
     );
   }

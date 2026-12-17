@@ -332,7 +332,12 @@ export const LiveView = memo(function LiveView({
             <div className="min-w-0">
               <div className="truncate text-[15px] font-bold text-hig-ink-primary">
                 {stagedRuns.length} run{stagedRuns.length === 1 ? "" : "s"} ({stagedFileCount} file
-                {stagedFileCount === 1 ? "" : "s"}) ready to sort — Robot safe to power off
+                {stagedFileCount === 1 ? "" : "s"}) ready to sort —{" "}
+                {robotSafe
+                  ? "Robot safe to power off"
+                  : robotError
+                    ? "Channel error — verify before powering off"
+                    : "Transfers still in progress — do not power off yet"}
               </div>
               <div className="truncate text-[13px] text-hig-ink-secondary">
                 {stagedRuns[0]?.reason || "Assign staged runs to matches"}

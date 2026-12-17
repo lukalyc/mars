@@ -32,8 +32,8 @@ function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
 function mapShuttleState(status: PitLiveStatus | null): PitShuttleVisualState {
   if (!status) return "disabled";
   if (status.shuttle_syncing) return "syncing";
-  if (status.shuttle_safe_to_remove) return "safe_to_remove";
-  if (status.shuttle_connected) return "safe_to_remove";
+  if (status.shuttle_connected && status.shuttle_safe_to_remove) return "safe_to_remove";
+  if (status.shuttle_connected) return "syncing";
   return "disabled";
 }
 
@@ -691,11 +691,21 @@ export function App() {
           setActiveOverlay(null);
           setTab("pipeline");
         }}
-        onShuttleClick={() =>
+        onShuttleClick={() => {
+          const target: PitOverlayKind =
+            shuttleState === "syncing"
+              ? "shuttle_syncing"
+              : shuttleState === "safe_to_remove"
+                ? "shuttle_safe"
+                : "shuttle_idle";
           setActiveOverlay((curr) =>
-            curr === "shuttle_safe" ? null : "shuttle_safe"
-          )
-        }
+            curr === "shuttle_safe" ||
+            curr === "shuttle_syncing" ||
+            curr === "shuttle_idle"
+              ? null
+              : target
+          );
+        }}
         onDriveClick={() => {
           const target: PitOverlayKind =
             driveState === "attention"
@@ -727,8 +737,21 @@ export function App() {
           />
           <div className="fixed top-[88px] right-6 z-30 w-[520px] max-w-[calc(100vw-32px)]">
             <PitFeedbackOverlay
-              kind={activeOverlay}
+              kind={
+                activeOverlay === "shuttle_safe" ||
+                activeOverlay === "shuttle_syncing" ||
+                activeOverlay === "shuttle_idle"
+                  ? shuttleState === "syncing"
+                    ? "shuttle_syncing"
+                    : shuttleState === "safe_to_remove"
+                      ? "shuttle_safe"
+                      : "shuttle_idle"
+                  : activeOverlay
+              }
               matchCount={totalCount}
+              shuttleDetail={status?.shuttle_detail}
+              scanningShuttle={scanningShuttle}
+              onScanShuttle={triggerShuttleScan}
               activeFile={status?.upload_active_file ?? ""}
               pendingCount={status?.upload_pending_count ?? 0}
               completedCount={status?.upload_completed_count ?? 0}

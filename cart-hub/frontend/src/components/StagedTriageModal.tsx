@@ -6,6 +6,7 @@ import { PressableButton } from "./PressableButton";
 
 interface Props {
   runs: StagedRunGroup[];
+  robotSafeToPowerOff: boolean;
   activeMatchLabel: string | null;
   activeEventCode: string;
   onAssignPaths: (
@@ -26,6 +27,7 @@ interface Props {
 
 export function StagedTriageModal({
   runs,
+  robotSafeToPowerOff,
   activeMatchLabel,
   activeEventCode,
   onAssignPaths,
@@ -103,9 +105,15 @@ export function StagedTriageModal({
               Sort downloaded runs ({runs.length})
             </h2>
             <p className="text-[13px] text-hig-ink-secondary">
-              All files are safely on Cart NVMe — robot is safe to power off.
+              {robotSafeToPowerOff ? (
+                "All files are safely on Cart NVMe — robot is safe to power off."
+              ) : (
+                <span className="font-semibold text-hig-warn-text">
+                  Transfers still in progress — do not power off the robot yet.
+                </span>
+              )}
               {activeMatchLabel
-                ? ` Active Match: ${activeMatchLabel} (${activeEventCode})`
+                ? ` Active Match: ${activeMatchLabel}${activeEventCode ? ` (${activeEventCode})` : ""}`
                 : " Active Match: Unset"}
             </p>
           </div>

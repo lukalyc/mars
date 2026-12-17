@@ -18,9 +18,12 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
   const [bundles, setBundles] = useState<MatchManifest[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedByBundle, setSelectedByBundle] = useState<Record<string, Set<string>>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const loadUnsorted = async () => {
     setLoading(true);
+    setConfirmDeleteId(null);
     try {
       const resp = await fetch("/api/unsorted");
       if (resp.ok) {
@@ -87,12 +90,14 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
           ) : (
             bundles.map((b) => {
               const sel = selectedByBundle[b.bundle_id] ?? new Set<string>();
+              const confirmingDelete = confirmDeleteId === b.bundle_id;
+              const isDeleting = deletingId === b.bundle_id;
               return (
                 <div
                   key={b.bundle_id}
                   className="rounded-hig-tile border border-hig-sep-hairline bg-hig-surface-raised p-4"
                 >
-                  <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="text-[16px] font-bold text-hig-ink-primary">
                         {b.display_name}
@@ -101,8 +106,9 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
                         {b.files.length} files · Updated {formatTime(b.updated_at)}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-3">
                       <PressableButton
+                        disabled={isDeleting}
                         onClick={() =>
                           onMoveFiles(
                             b.bundle_id,
@@ -111,20 +117,54 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
                               : b.files.map((f) => f.relative_path)
                           )
                         }
-                        className="hig-btn-primary h-9 rounded-hig-control px-3.5 text-[13px]"
+                        className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                       >
                         {sel.size > 0 ? `Assign (${sel.size})` : "Assign all"}
                       </PressableButton>
-                      <PressableButton
-                        onClick={async () => {
-                          await onDeleteBundle(b.bundle_id);
-                          await loadUnsorted();
-                        }}
-                        aria-label={`Delete ${b.display_name}`}
-                        className="flex h-9 w-9 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-hig-ink-tertiary hig-hover-surface"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </PressableButton>
+                      <div className="ml-2 flex items-center gap-2 border-l border-hig-sep-hairline pl-4">
+                        {confirmingDelete ? (
+                          <div
+                            data-testid={`confirm-delete-row-${b.bundle_id}`}
+                            className="flex flex-wrap items-center gap-2 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-3 py-1.5"
+                          >
+                            <span className="text-[13px] font-semibold text-hig-err-text">
+                              Delete permanently?
+                            </span>
+                            <PressableButton
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                            >
+                              Cancel
+                            </PressableButton>
+                            <PressableButton
+                              disabled={isDeleting}
+                              onClick={async () => {
+                                setDeletingId(b.bundle_id);
+                                try {
+                                  await onDeleteBundle(b.bundle_id);
+                                  setConfirmDeleteId(null);
+                                  await loadUnsorted();
+                                } finally {
+                                  setDeletingId(null);
+                                }
+                              }}
+                              className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control bg-hig-alert px-4 text-[13px] font-bold text-hig-ink-primary"
+                            >
+                              {isDeleting ? "Deleting…" : "Confirm Delete"}
+                            </PressableButton>
+                          </div>
+                        ) : (
+                          <PressableButton
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteId(b.bundle_id)}
+                            aria-label={`Delete ${b.display_name}`}
+                            className="flex h-12 w-12 min-h-[48px] min-w-[48px] items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-hig-ink-tertiary hig-hover-surface"
+                          >
+                            <Trash2 className="h-5 w-5" />
+                          </PressableButton>
+                        )}
+                      </div>
                     </div>
                   </div>
 

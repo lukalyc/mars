@@ -77,8 +77,12 @@ export function PipelineView({
   const [cartOverridesDraft, setCartOverridesDraft] = useState<Record<string, unknown>>({});
   const [savingOverrides, setSavingOverrides] = useState(false);
   const cartOnline = Boolean(status?.cart_connected);
-  const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
-  const shuttleSyncing = Boolean(status?.shuttle_syncing);
+  const shuttleSyncing = Boolean(
+    status?.shuttle_syncing || (status?.shuttle_connected && !status?.shuttle_safe_to_remove)
+  );
+  const shuttleSafe = Boolean(
+    status?.shuttle_connected && status?.shuttle_safe_to_remove && !status?.shuttle_syncing
+  );
   const driveFault = (status?.upload_failed_count ?? 0) > 0;
   const driveUploading = Boolean(status?.upload_active_file);
   const rcloneAvailable = Boolean(status?.rclone_available);
@@ -201,10 +205,10 @@ export function PipelineView({
           >
             <div
               className={`flex flex-1 flex-col justify-between gap-4 rounded-hig-tile p-6 ${
-                shuttleSafe
-                  ? "hig-verdict-ok"
-                  : shuttleSyncing
-                    ? "hig-verdict-active"
+                shuttleSyncing
+                  ? "hig-verdict-active"
+                  : shuttleSafe
+                    ? "hig-verdict-ok"
                     : " bg-hig-inset"
               }`}
             >
@@ -218,15 +222,15 @@ export function PipelineView({
                 </span>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[13px] font-bold hig-tabular ${
-                    shuttleSafe
-                      ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
-                      : shuttleSyncing
-                        ? "bg-hig-active text-hig-ink-inverse"
+                    shuttleSyncing
+                      ? "bg-hig-active text-hig-ink-inverse"
+                      : shuttleSafe
+                        ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
                         : "bg-hig-control text-hig-ink-secondary"
                   }`}
                 >
-                  {(shuttleSafe || shuttleSyncing) && (
-                    <span className="hig-lamp" data-state={shuttleSafe ? "safe" : "hold"} aria-hidden />
+                  {(shuttleSyncing || shuttleSafe) && (
+                    <span className="hig-lamp" data-state={shuttleSyncing ? "hold" : "safe"} aria-hidden />
                   )}
                   {status?.shuttle_mount
                     ? `${status.shuttle_mount} · ${status.matches_total} matches`
@@ -235,10 +239,10 @@ export function PipelineView({
               </div>
 
               <div className="flex items-center gap-3">
-                {shuttleSafe ? (
-                  <CircleCheck className="h-8 w-8 shrink-0 text-hig-ok-ink" />
-                ) : shuttleSyncing ? (
+                {shuttleSyncing ? (
                   <HardDrive className="h-8 w-8 shrink-0 text-hig-active" />
+                ) : shuttleSafe ? (
+                  <CircleCheck className="h-8 w-8 shrink-0 text-hig-ok-ink" />
                 ) : (
                   <HardDrive className="h-8 w-8 shrink-0 text-hig-ink-disabled" />
                 )}
@@ -247,25 +251,29 @@ export function PipelineView({
                     shuttleSafe ? "text-hig-ok-ink" : "text-hig-ink-primary"
                   }`}
                 >
-                  {shuttleSafe
-                    ? "Safe to remove shuttle"
-                    : shuttleSyncing
+                  {shuttleSyncing
+                    ? status?.shuttle_syncing
                       ? "Copying from shuttle…"
+                      : "Do not remove shuttle"
+                    : shuttleSafe
+                      ? "Safe to remove shuttle"
                       : "Insert FRC_SHUTTLE to import"}
                 </h2>
               </div>
 
               <p
                 className={`text-[15px] font-medium ${
-                  shuttleSafe
-                    ? "text-hig-ok-ink/90"
-                    : shuttleSyncing
-                      ? "text-hig-active-text"
+                  shuttleSyncing
+                    ? "text-hig-active-text"
+                    : shuttleSafe
+                      ? "text-hig-ok-ink/90"
                       : "text-hig-ink-tertiary"
                 }`}
               >
                 {status?.shuttle_detail ||
-                  "Plug in detachable exFAT shuttle drive if Pit Ethernet is unavailable."}
+                  (shuttleSyncing
+                    ? "Wait until import finishes before unplugging FRC_SHUTTLE."
+                    : "Plug in detachable exFAT shuttle drive if Pit Ethernet is unavailable.")}
               </p>
             </div>
 

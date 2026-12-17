@@ -231,18 +231,27 @@ export function App() {
         setStatus(next);
       }
       const currentStagedIds = new Set((next.staged_runs ?? []).map((r) => r.group_id));
-      let hasNewStaged = false;
-      for (const gid of currentStagedIds) {
-        if (!seenStagedIdsRef.current.has(gid)) {
-          hasNewStaged = true;
-          break;
-        }
-      }
-      seenStagedIdsRef.current = currentStagedIds;
-      if (hasNewStaged && currentStagedIds.size > 0) {
-        setShowStagedTriage(true);
-      } else if (currentStagedIds.size === 0) {
+      if (currentStagedIds.size === 0) {
+        seenStagedIdsRef.current = new Set();
         setShowStagedTriage(false);
+      } else if (next.robot_card_status === "transferring") {
+        // Keep only still-present seen IDs; leave newly arrived staged runs unseen so
+        // triage auto-opens cleanly as soon as robot transfers finish.
+        seenStagedIdsRef.current = new Set(
+          Array.from(seenStagedIdsRef.current).filter((gid) => currentStagedIds.has(gid))
+        );
+      } else {
+        let hasNewStaged = false;
+        for (const gid of currentStagedIds) {
+          if (!seenStagedIdsRef.current.has(gid)) {
+            hasNewStaged = true;
+            break;
+          }
+        }
+        seenStagedIdsRef.current = currentStagedIds;
+        if (hasNewStaged) {
+          setShowStagedTriage(true);
+        }
       }
     };
 
@@ -873,6 +882,7 @@ export function App() {
       {showStagedTriage && (status?.staged_runs?.length ?? 0) > 0 && (
         <StagedTriageModal
           runs={status?.staged_runs ?? []}
+          robotSafeToPowerOff={Boolean(status?.robot_safe_to_power_off)}
           activeMatchLabel={
             status?.session.mode === "active" ? status.session.display_name : null
           }
