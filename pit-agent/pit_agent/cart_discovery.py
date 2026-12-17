@@ -12,7 +12,7 @@ from zeroconf import ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncZeroconf
 
 from .config import PitConfig
-from .sync_engine import PitSyncEngine
+from .sync_engine import PitSyncEngine, verify_cart_pairing
 
 logger = logging.getLogger(__name__)
 SERVICE_TYPE = "_frc-carthub._tcp.local."
@@ -137,13 +137,16 @@ class CartDiscoveryWatcher:
         return candidates
 
     async def _probe_url(self, client: httpx.AsyncClient, url: str) -> bool:
+        if not self.sync_engine.is_cart_url_allowed(url):
+            return False
         try:
-            resp = await client.get(
-                f"{url}/api/health",
-                headers=self.sync_engine.cart_auth_headers(),
-            )
+            token = self.sync_engine.config.pairing_token.strip()
+            if token:
+                await verify_cart_pairing(client, url, token)
+                return True
+            resp = await client.get(f"{url}/api/health")
             return resp.status_code == 200
-        except (httpx.HTTPError, OSError):
+        except (PermissionError, httpx.HTTPError, OSError):
             return False
 
     async def poll_once(self) -> int:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import time
@@ -31,16 +30,12 @@ from frc_match_core import (
     require_valid_release_signature,
     validate_cart_config_overrides,
 )
-from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
-    compute_cart_identity_proof,
-    split_host,
-)
+from frc_match_core.http_security import split_host
 from frc_match_core.models import utc_now
 from pydantic import BaseModel, Field
 
 from .config import PitConfig
-from .sync_engine import PitLiveStatus
+from .sync_engine import PitLiveStatus, send_signed_cart_request, verify_cart_pairing
 
 logger = logging.getLogger(__name__)
 
@@ -514,9 +509,12 @@ class PitUpdateManager:
                 )
             return dest_zip, actual_sha
 
-    def _cart_auth_headers(self) -> dict[str, str]:
-        token = self.config.pairing_token.strip()
-        return {PAIRING_TOKEN_HEADER: token} if token else {}
+    async def _send_to_cart(
+        self, client: httpx.AsyncClient, base_url: str, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        return await send_signed_cart_request(
+            client, base_url, self.config.pairing_token, method, url, **kwargs
+        )
 
     async def _verify_cart_trust(self, base_url: str, client: httpx.AsyncClient) -> None:
         base = base_url.rstrip("/")
@@ -527,15 +525,7 @@ class PitUpdateManager:
             host = split_host(urlsplit(base).netloc)
             if not host or host not in allowed:
                 raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
-        token = self.config.pairing_token.strip()
-        if not token:
-            return
-        expected_proof = compute_cart_identity_proof(token)
-        resp = await client.get(f"{base}/api/health", headers=self._cart_auth_headers())
-        resp.raise_for_status()
-        actual_proof = str(resp.json().get("pairing_proof") or "")
-        if not actual_proof or not hmac.compare_digest(actual_proof, expected_proof):
-            raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+        await verify_cart_pairing(client, base, self.config.pairing_token)
 
     async def sync_with_cart(
         self,
@@ -551,8 +541,9 @@ class PitUpdateManager:
         )
         try:
             await self._verify_cart_trust(base, client)
-            auth_headers = self._cart_auth_headers()
-            resp = await client.get(f"{base}/api/version", params={"role": "pit"}, headers=auth_headers)
+            resp = await self._send_to_cart(
+                client, base, "GET", f"{base}/api/version", params={"role": "pit"}
+            )
             if resp.status_code != 200:
                 return
             info = NodeVersionResponse.model_validate(resp.json())
@@ -568,8 +559,8 @@ class PitUpdateManager:
 
             # Best-effort fetch of Cart's public config so Pit can surface any missing fields
             try:
-                cfg_resp = await client.get(
-                    f"{base}/api/config", params={"role": "pit"}, headers=auth_headers
+                cfg_resp = await self._send_to_cart(
+                    client, base, "GET", f"{base}/api/config", params={"role": "pit"}
                 )
                 if cfg_resp.status_code == 200:
                     raw_cfg = cfg_resp.json()
@@ -590,10 +581,12 @@ class PitUpdateManager:
                         pit_version=self.pit_version,
                         config_overrides_ready=bool(self.cart_config_overrides),
                     )
-                    nresp = await client.post(
+                    nresp = await self._send_to_cart(
+                        client,
+                        base,
+                        "POST",
                         f"{base}/api/update/notify",
                         json=offer.model_dump(mode="json"),
-                        headers=auth_headers,
                     )
                     if nresp.status_code == 200:
                         self._last_notified_cart_key = notify_key
@@ -670,11 +663,13 @@ class PitUpdateManager:
                     }
                     if self.cart_config_overrides:
                         form_data["config_overrides"] = json.dumps(self.cart_config_overrides)
-                    resp = await client.post(
+                    resp = await self._send_to_cart(
+                        client,
+                        target_url,
+                        "POST",
                         f"{target_url}/api/update/apply",
                         data=form_data,
                         files={"package": (zip_path.name, payload_bytes, "application/zip")},
-                        headers=self._cart_auth_headers(),
                     )
                     if resp.status_code == 409:
                         # Cart only installs updates confirmed on its own touchscreen.

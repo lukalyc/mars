@@ -292,12 +292,16 @@ class PitAgentController:
         self.status.active_event_code = clean
         await self.broadcast_status()
         if self.status.cart_connected and self.status.cart_url:
+            base = self.status.cart_url.rstrip("/")
             try:
                 async with httpx.AsyncClient(timeout=2.5) as client:
-                    await client.post(
-                        f"{self.status.cart_url.rstrip('/')}/api/event",
+                    await self.sync_engine.verify_cart_trust(base, client)
+                    await self.sync_engine.send_to_cart(
+                        client,
+                        base,
+                        "POST",
+                        f"{base}/api/event",
                         json=self.active_event.model_dump(mode="json"),
-                        headers=self.sync_engine.cart_auth_headers(),
                     )
             except Exception as exc:
                 logger.debug("Immediate push of Active Event to Cart skipped: %s", exc)
