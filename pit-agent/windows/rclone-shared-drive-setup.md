@@ -8,14 +8,17 @@ Open PowerShell on the Pit PC:
 winget install Rclone.Rclone
 ```
 
-## 2. Configure the `team118-gdrive` Remote
-Run:
+## 2. Configure the `team118-gdrive` Remote (Machine-Wide Config)
+Because the Pit Agent background service runs as `LocalSystem` (not your interactive desktop user), `rclone` must store its token at `C:\ProgramData\Team118\rclone.conf` (`RCLONE_CONFIG`). Run PowerShell as Administrator:
 ```powershell
-rclone config
+New-Item -ItemType Directory -Force -Path "C:\ProgramData\Team118" | Out-Null
+& "C:\Team118\current\bin\rclone.exe" config --config "C:\ProgramData\Team118\rclone.conf"
 ```
+(If `rclone` is on your PATH, `rclone config --config "C:\ProgramData\Team118\rclone.conf"` works identically.)
+
 Follow the prompts:
 1. `n` (New remote)
-2. Name: **`team118-gdrive`** (must match `rclone_remote: "team118-gdrive:"` in `pit-agent/config.example.yaml` / `C:\ProgramData\Team118\pit-agent.yaml`)
+2. Name: **`team118-gdrive`** (must match `rclone_remote: "team118-gdrive:"` in `pit-agent/config.example.yaml` / `C:\ProgramData\Team118\pit-config.yaml`)
 3. Storage type: **`drive`** (Google Drive)
 4. `client_id` / `client_secret`: press **Enter** to leave blank (or enter your team's Google OAuth app credentials for higher quota)
 5. Scope: **`1`** (Full access to all files) or **`drive.file`** if restricted
@@ -27,7 +30,7 @@ Follow the prompts:
 
 ## 3. Verify Upload Access
 ```powershell
-rclone lsd team118-gdrive:
-rclone mkdir team118-gdrive:FRC_MatchData
+& "C:\Team118\current\bin\rclone.exe" lsd team118-gdrive: --config "C:\ProgramData\Team118\rclone.conf"
+& "C:\Team118\current\bin\rclone.exe" mkdir team118-gdrive:FRC_MatchData --config "C:\ProgramData\Team118\rclone.conf"
 ```
 Once those succeed, `pit-agent` will automatically upload every synced match under `FRC_MatchData/<Year>_<Event>/<Match>/`.

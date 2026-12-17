@@ -495,6 +495,7 @@ if (-not $SkipServiceRegistration) {
             $wrapperBody = @"
 `$env:PYTHONUNBUFFERED = "1"
 `$env:PATH = "$CurrentBin;" + `$env:PATH
+`$env:RCLONE_CONFIG = "$DataRoot\rclone.conf"
 & "$pyExe" -m pit_agent.app --config "$ConfigPath"
 exit `$LASTEXITCODE
 "@

@@ -18,7 +18,8 @@ if ($SshTarget) {
     $remoteCmd = "powershell -ExecutionPolicy Bypass -File `"C:\Team118\current\deploy\collect-diag.ps1`" -Role $Role -Port $Port"
     $output = & ssh $SshTarget $remoteCmd
     if ($OutputPath) {
-        Set-Content -Path $OutputPath -Value $output -Encoding UTF8
+        $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+        [System.IO.File]::WriteAllText($resolvedOut, (($output | Out-String).TrimEnd() + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
         Write-Host "Saved remote diagnostics to $OutputPath"
     }
     else {
@@ -84,7 +85,8 @@ $report = [ordered]@{
 
 $jsonText = $report | ConvertTo-Json -Depth 8
 if ($OutputPath) {
-    Set-Content -Path $OutputPath -Value $jsonText -Encoding UTF8
+    $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    [System.IO.File]::WriteAllText($resolvedOut, $jsonText + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "Diagnostics saved to $OutputPath"
 }
 else {

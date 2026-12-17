@@ -644,7 +644,7 @@ class PitSyncEngine:
         if not marker_file.is_file():
             return None
         try:
-            data = json.loads(marker_file.read_text(encoding="utf-8"))
+            data = json.loads(marker_file.read_text(encoding="utf-8-sig"))
             marker = ShuttleMarker.model_validate(data)
             if marker.label != "FRC_SHUTTLE":
                 return None
@@ -657,7 +657,7 @@ class PitSyncEngine:
         """Write JSON atomically only when missing or content actually changed."""
         if path.is_file():
             try:
-                if json.loads(path.read_text(encoding="utf-8")) == payload:
+                if json.loads(path.read_text(encoding="utf-8-sig")) == payload:
                     return False
             except Exception:
                 pass

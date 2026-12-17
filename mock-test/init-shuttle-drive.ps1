@@ -25,6 +25,7 @@ $Payload = @{
     created_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 } | ConvertTo-Json -Depth 3
 
-Set-Content -Path $MarkerPath -Value $Payload -Encoding UTF8
+$resolvedMarker = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($MarkerPath)
+[System.IO.File]::WriteAllText($resolvedMarker, $Payload + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Shuttle marker created at $MarkerPath" -ForegroundColor Green
 Write-Host "Both Cart Hub and Pit Agent will now automatically detect $Root as the Detachable Shuttle SSD." -ForegroundColor Cyan

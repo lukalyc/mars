@@ -32,6 +32,7 @@ class PitConfig(BaseModel):
 
     rclone_enabled: bool = True
     rclone_executable: str = "rclone"
+    rclone_config_file: str | None = None
     rclone_remote: str = "team118-gdrive:"
     rclone_root_folder: str = "FRC_MatchData"
     rclone_base_backoff_seconds: float = 5.0

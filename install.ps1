@@ -1,6 +1,6 @@
-﻿<#
+<#
 .SYNOPSIS
-Team 118 MARS (Match Archive & Robot Sync) — One-Command Installer & Interactive Setup Wizard.
+Team 118 MARS (Match Archive & Robot Sync) - One-Command Installer & Interactive Setup Wizard.
 Downloads the latest (or specified) official GitHub Release, verifies SHA-256,
 installs the self-contained Python 3.12 runtime + packages, configures the Pit Station
 or Cart Hub interactively, registers background services, and creates Desktop & Start Menu shortcuts.

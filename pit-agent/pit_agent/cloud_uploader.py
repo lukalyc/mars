@@ -150,6 +150,24 @@ class CloudUploadWorker:
     def resolved_rclone_path(self) -> str | None:
         return shutil.which(self.config.rclone_executable)
 
+    def resolved_rclone_config_path(self) -> str | None:
+        configured = (self.config.rclone_config_file or "").strip()
+        if configured:
+            return configured
+        env_cfg = os.environ.get("RCLONE_CONFIG", "").strip()
+        if env_cfg:
+            return env_cfg
+        if os.name == "nt":
+            program_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+            candidate = os.path.join(program_data, "Team118", "rclone.conf")
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    def _resolve_rclone_config_args(self) -> list[str]:
+        cfg = self.resolved_rclone_config_path()
+        return ["--config", cfg] if cfg else []
+
     def is_rclone_available(self) -> bool:
         if not self.config.rclone_enabled or not self.config.rclone_remote.strip():
             return False
@@ -309,6 +327,7 @@ class CloudUploadWorker:
             subcmd,
             "--contimeout=15s",
             "--timeout=60s",
+            *self._resolve_rclone_config_args(),
             "--",
             remote_dest,
             stdout=asyncio.subprocess.DEVNULL,
@@ -487,6 +506,7 @@ class CloudUploadWorker:
             "--tpslimit=4",
             "--stats=1s",
             "--stats-one-line",
+            *self._resolve_rclone_config_args(),
             "--",
             str(local_path),
             remote_dest,

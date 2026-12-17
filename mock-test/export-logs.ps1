@@ -40,7 +40,8 @@ foreach ($svc in @(
     try {
         $resp = Invoke-WebRequest -Uri $svc.Url -UseBasicParsing -TimeoutSec 3
         $dest = Join-Path $OutDir "$($svc.Name)-diagnostics.json"
-        Set-Content -Path $dest -Value $resp.Content -Encoding UTF8
+        $resolvedDest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dest)
+        [System.IO.File]::WriteAllText($resolvedDest, [string]$resp.Content + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
         Write-Host "Saved live diagnostics: $dest" -ForegroundColor Green
     } catch {
         # Service not running on this machine
@@ -57,6 +58,9 @@ $netFile = Join-Path $OutDir "network-state.txt"
     (Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias,IPAddress,PrefixLength,PrefixOrigin -AutoSize | Out-String),
     "`n--- Get-NetRoute (10.* & default) ---",
     (Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like "10.*" -or $_.DestinationPrefix -eq "0.0.0.0/0" } | Format-Table ifIndex,InterfaceAlias,DestinationPrefix,NextHop,RouteMetric -AutoSize | Out-String)
-) | Set-Content -Path $netFile -Encoding UTF8
+) -join [Environment]::NewLine | ForEach-Object {
+    $resolvedNet = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($netFile)
+    [System.IO.File]::WriteAllText($resolvedNet, $_ + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+}
 
 Write-Host "`nDiagnostics exported to: $OutDir" -ForegroundColor Cyan

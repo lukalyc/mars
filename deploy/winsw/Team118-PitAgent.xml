@@ -7,6 +7,7 @@
   <workingdirectory>C:\Team118\current</workingdirectory>
   <env name="PYTHONUNBUFFERED" value="1" />
   <env name="PATH" value="C:\Team118\current\bin;%PATH%" />
+  <env name="RCLONE_CONFIG" value="C:\ProgramData\Team118\rclone.conf" />
   <startmode>Automatic</startmode>
   <onfailure action="restart" delay="2 sec" />
   <onfailure action="restart" delay="5 sec" />

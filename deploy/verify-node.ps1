@@ -248,9 +248,30 @@ else {
     Add-Check -Name "rclone Binary" -Passed ($rclonePath -ne "") -Detail $(if ($rclonePath) { $rclonePath } else { "not found (configured as '$rcloneExeSetting'; install via winget install Rclone.Rclone or copy rclone.exe to C:\ProgramData\Team118\bin)" }) -Critical $false
 
     if ($rcloneEnabled -and $rclonePath -ne "") {
+        $rcloneConfigPath = if ($env:RCLONE_CONFIG) { $env:RCLONE_CONFIG } else { "" }
+        if ((Test-Path $pitConfigPath) -and ($cfgText -match '(?m)^\s*rclone_config_file\s*:\s*"?([^"\r\n#]+)"?')) {
+            $parsedCfg = $Matches[1].Trim()
+            if ($parsedCfg -and $parsedCfg -ne "null" -and $parsedCfg -ne "~") {
+                $rcloneConfigPath = $parsedCfg
+            }
+        }
+        if (-not $rcloneConfigPath) {
+            $defaultRcloneCfg = Join-Path $DataRoot "rclone.conf"
+            if (Test-Path $defaultRcloneCfg) {
+                $rcloneConfigPath = $defaultRcloneCfg
+            }
+        }
         try {
-            & $rclonePath lsd $rcloneRemote --max-depth 1 2>$null | Out-Null
-            Add-Check -Name "Google Shared Drive (rclone)" -Passed ($LASTEXITCODE -eq 0) -Detail $(if ($LASTEXITCODE -eq 0) { "$rcloneRemote reachable" } else { "$rcloneRemote not configured or offline (run 'rclone config')" }) -Critical $false
+            $rcloneArgs = @("lsd", $rcloneRemote, "--max-depth", "1")
+            if ($rcloneConfigPath) {
+                $rcloneArgs += @("--config", $rcloneConfigPath)
+            }
+            & $rclonePath @rcloneArgs 2>$null | Out-Null
+            Add-Check -Name "Google Shared Drive (rclone)" -Passed ($LASTEXITCODE -eq 0) -Detail $(if ($LASTEXITCODE -eq 0) {
+                if ($rcloneConfigPath) { "$rcloneRemote reachable (config: $rcloneConfigPath)" } else { "$rcloneRemote reachable" }
+            } else {
+                "$rcloneRemote not configured or offline (run 'rclone config --config $DataRoot\rclone.conf')"
+            }) -Critical $false
         }
         catch {
             Add-Check -Name "Google Shared Drive (rclone)" -Passed $false -Detail $_.Exception.Message -Critical $false
