@@ -36,7 +36,9 @@ interface PipelineViewProps {
   onApplyPitUpdate: () => void;
   onApplyCartUpdate: () => void;
   onApplyAllUpdates: () => void;
-  onSaveCartConfigOverrides?: (overrides: Record<string, unknown>) => Promise<void>;
+  onSaveCartConfigOverrides?: (
+    overrides: Record<string, unknown>
+  ) => Promise<boolean | void>;
   onRestartPitAgent?: () => Promise<void> | void;
   onBackToMatches: () => void;
   onSetActiveEvent?: (eventCode: string) => Promise<void>;
@@ -75,6 +77,7 @@ export function PipelineView({
   const [restarting, setRestarting] = useState(false);
   const [showCartConfigPrep, setShowCartConfigPrep] = useState(false);
   const [cartOverridesDraft, setCartOverridesDraft] = useState<Record<string, unknown>>({});
+  const [overridesError, setOverridesError] = useState<string | null>(null);
   const [savingOverrides, setSavingOverrides] = useState(false);
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSyncing = Boolean(
@@ -91,7 +94,7 @@ export function PipelineView({
     ["checking", "downloading", "transferring", "installing", "restarting"].includes(
       updates?.state ?? ""
     ) ||
-    ["requested", "transferring", "installing", "restarting"].includes(
+    ["requested", "transferring", "downloading", "installing", "restarting"].includes(
       updates?.cart_update_state ?? ""
     );
 
@@ -583,11 +586,14 @@ export function PipelineView({
                       </p>
                       {(updates.cart_config_schema ?? []).map((field) => {
                         const currentVal =
-                          cartOverridesDraft[field.key] ??
-                          updates.cart_config_overrides?.[field.key] ??
-                          updates.cart_config?.[field.key] ??
-                          field.default;
+                          field.key in cartOverridesDraft
+                            ? cartOverridesDraft[field.key]
+                            : (updates.cart_config_overrides?.[field.key] ??
+                              updates.cart_config?.[field.key] ??
+                              field.default);
                         const isMissing = updates.cart_config_missing_keys?.includes(field.key);
+                        const isNumeric =
+                          field.type === "integer" || field.type === "number";
                         return (
                           <div
                             key={field.key}
@@ -608,12 +614,13 @@ export function PipelineView({
                             </div>
                             {field.type === "boolean" ? (
                               <PressableButton
-                                onClick={() =>
+                                onClick={() => {
+                                  setOverridesError(null);
                                   setCartOverridesDraft((prev) => ({
                                     ...prev,
                                     [field.key]: !Boolean(currentVal),
-                                  }))
-                                }
+                                  }));
+                                }}
                                 className={`h-8 shrink-0 rounded-hig-control border px-3 font-mono text-[12px] font-bold ${
                                   Boolean(currentVal)
                                     ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
@@ -622,32 +629,127 @@ export function PipelineView({
                               >
                                 {Boolean(currentVal) ? "ON" : "OFF"}
                               </PressableButton>
-                            ) : (
+                            ) : isNumeric ? (
                               <input
-                                type="text"
+                                type="number"
+                                inputMode={field.type === "integer" ? "numeric" : "decimal"}
+                                step={field.type === "integer" ? 1 : "any"}
+                                aria-label={field.label}
                                 value={String(currentVal ?? "")}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  setOverridesError(null);
                                   setCartOverridesDraft((prev) => ({
                                     ...prev,
                                     [field.key]: e.target.value,
-                                  }))
-                                }
+                                  }));
+                                }}
+                                className="h-8 w-36 shrink-0 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 font-mono text-[12px] text-hig-ink-primary outline-none focus:border-hig-active"
+                              />
+                            ) : (
+                              <input
+                                type="text"
+                                aria-label={field.label}
+                                value={String(currentVal ?? "")}
+                                onChange={(e) => {
+                                  setOverridesError(null);
+                                  setCartOverridesDraft((prev) => ({
+                                    ...prev,
+                                    [field.key]: e.target.value,
+                                  }));
+                                }}
                                 className="h-8 w-36 shrink-0 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 font-mono text-[12px] text-hig-ink-primary outline-none focus:border-hig-active"
                               />
                             )}
                           </div>
                         );
                       })}
+                      {overridesError && (
+                        <p
+                          role="alert"
+                          className="rounded-hig-sm border border-hig-err-border bg-hig-err-surface px-3 py-2 text-[12px] font-semibold text-hig-err-text"
+                        >
+                          {overridesError}
+                        </p>
+                      )}
                       <div className="flex justify-end pt-1">
                         <PressableButton
                           disabled={savingOverrides}
                           onClick={async () => {
+                            const schema = updates.cart_config_schema ?? [];
+                            const missingKeys = new Set(
+                              updates.cart_config_missing_keys ?? []
+                            );
+                            const existingOverrides =
+                              updates.cart_config_overrides ?? {};
+                            const payload: Record<string, unknown> = {
+                              ...existingOverrides,
+                            };
+
+                            for (const field of schema) {
+                              const inDraft = field.key in cartOverridesDraft;
+                              const inExisting = field.key in existingOverrides;
+                              const isMissing = missingKeys.has(field.key);
+                              if (!inDraft && !inExisting && !isMissing) continue;
+
+                              const raw = inDraft
+                                ? cartOverridesDraft[field.key]
+                                : (existingOverrides[field.key] ??
+                                  updates.cart_config?.[field.key] ??
+                                  field.default);
+
+                              if (field.type === "boolean") {
+                                payload[field.key] = Boolean(raw);
+                              } else if (
+                                field.type === "integer" ||
+                                field.type === "number"
+                              ) {
+                                const text =
+                                  typeof raw === "number"
+                                    ? String(raw)
+                                    : String(raw ?? "").trim();
+                                if (!text) {
+                                  setOverridesError(
+                                    `"${field.label}" must be a valid ${field.type === "integer" ? "whole number" : "number"}.`
+                                  );
+                                  return;
+                                }
+                                if (field.type === "integer") {
+                                  if (!/^-?\d+$/.test(text)) {
+                                    setOverridesError(
+                                      `"${field.label}" must be a valid whole number.`
+                                    );
+                                    return;
+                                  }
+                                  const parsed = Number.parseInt(text, 10);
+                                  if (!Number.isSafeInteger(parsed)) {
+                                    setOverridesError(
+                                      `"${field.label}" must be a valid whole number.`
+                                    );
+                                    return;
+                                  }
+                                  payload[field.key] = parsed;
+                                } else {
+                                  const parsed = Number(text);
+                                  if (!Number.isFinite(parsed)) {
+                                    setOverridesError(
+                                      `"${field.label}" must be a valid number.`
+                                    );
+                                    return;
+                                  }
+                                  payload[field.key] = parsed;
+                                }
+                              } else {
+                                payload[field.key] = String(raw ?? "");
+                              }
+                            }
+
+                            setOverridesError(null);
                             setSavingOverrides(true);
                             try {
-                              await onSaveCartConfigOverrides({
-                                ...(updates.cart_config_overrides ?? {}),
-                                ...cartOverridesDraft,
-                              });
+                              const ok = await onSaveCartConfigOverrides(payload);
+                              if (ok !== false) {
+                                setCartOverridesDraft({});
+                              }
                             } finally {
                               setSavingOverrides(false);
                             }

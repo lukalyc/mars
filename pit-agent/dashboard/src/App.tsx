@@ -452,10 +452,17 @@ export function App() {
       const resp = await fetch("/api/updates/apply-all", { method: "POST" });
       if (resp.ok) {
         const data = await resp.json().catch(() => ({}));
-        if (data?.cart?.status === "awaiting_cart_confirmation") {
+        if (data?.status === "already_running") {
+          showToast("An update is already in progress.");
+        } else if (
+          data?.status === "awaiting_cart_confirmation" ||
+          data?.cart?.status === "awaiting_cart_confirmation"
+        ) {
           showToast(
             'Pit Station is updating… Tap "Update Cart Now" on the Cart touchscreen to confirm Cart.'
           );
+        } else if (data?.status === "started") {
+          showToast("Updating Cart Hub & Pit Station…");
         } else {
           showToast("Updating Cart Hub & Pit Station…");
         }
@@ -469,23 +476,31 @@ export function App() {
     }
   };
 
-  const saveCartConfigOverrides = async (overrides: Record<string, unknown>) => {
+  const saveCartConfigOverrides = async (
+    overrides: Record<string, unknown>
+  ): Promise<boolean> => {
     if (isDemo) {
       showToast("Saved Cart settings for next update");
-      return;
+      return true;
     }
-    const resp = await fetch("/api/updates/cart-config-overrides", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ overrides }),
-    });
-    if (resp.ok) {
-      const snap: PitUpdateSnapshot = await resp.json();
-      setUpdates(snap);
-      showToast("Saved Cart settings for next update");
-    } else {
+    try {
+      const resp = await fetch("/api/updates/cart-config-overrides", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ overrides }),
+      });
+      if (resp.ok) {
+        const snap: PitUpdateSnapshot = await resp.json();
+        setUpdates(snap);
+        showToast("Saved Cart settings for next update");
+        return true;
+      }
       const err = await resp.json().catch(() => ({ detail: "Failed to save Cart overrides" }));
       showToast(err.detail || "Failed to save Cart overrides");
+      return false;
+    } catch {
+      showToast("Could not reach Pit Agent to save Cart overrides");
+      return false;
     }
   };
 

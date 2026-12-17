@@ -447,10 +447,12 @@ export function PitFeedbackOverlay({
 }: PitFeedbackOverlayProps) {
   if (kind === "updates") {
     const busy =
-      updates?.state === "downloading" ||
-      updates?.state === "transferring" ||
-      updates?.state === "installing" ||
-      updates?.state === "restarting";
+      ["checking", "downloading", "transferring", "installing", "restarting"].includes(
+        updates?.state ?? ""
+      ) ||
+      ["requested", "transferring", "downloading", "installing", "restarting"].includes(
+        updates?.cart_update_state ?? ""
+      );
     const pitNeeds = Boolean(updates?.pit_update_available);
     const cartNeeds = Boolean(updates?.cart_update_available);
     const bothNeed = pitNeeds && cartNeeds && Boolean(updates?.cart_connected);

@@ -116,7 +116,7 @@ export interface CartConfigFieldSpec {
   key: string;
   label: string;
   description: string;
-  type: "string" | "boolean" | "integer";
+  type: "string" | "boolean" | "integer" | "number";
   default: unknown;
   since_version?: string;
   required_if_missing?: boolean;
