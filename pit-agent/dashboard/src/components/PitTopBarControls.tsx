@@ -9,6 +9,7 @@ import {
   Minus,
   Network,
   RefreshCw,
+  Settings,
   Timer,
   X,
 } from "lucide-react";
@@ -367,6 +368,20 @@ export function PitUpdateButton({
           <X className="h-[11px] w-[11px]" strokeWidth={3.2} />
         </span>
       )}
+    </PressableButton>
+  );
+}
+
+export function PitSettingsButton({ onClick }: { onClick?: () => void }) {
+  return (
+    <PressableButton
+      onClick={onClick}
+      aria-label="Pit Settings"
+      data-tip="Settings."
+      data-testid="pit-open-settings"
+      className="hig-tip hig-tip-end relative flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised shadow-hig-control hig-hover-surface"
+    >
+      <Settings className="h-[21px] w-[21px] text-hig-ink-secondary" />
     </PressableButton>
   );
 }

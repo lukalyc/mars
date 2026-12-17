@@ -760,7 +760,11 @@ export function App() {
       )}
 
       {/* Main Workspace */}
-      <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+      <main
+        className={`min-h-0 flex-1 overflow-x-hidden ${
+          tab === "archive" ? "overflow-hidden" : "overflow-y-auto"
+        }`}
+      >
         {tab === "live" && (
           <LiveView
             status={status}

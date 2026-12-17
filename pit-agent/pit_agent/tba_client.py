@@ -185,7 +185,7 @@ class TbaScheduleWorker:
             active_name = (
                 ev_match.name
                 if ev_match
-                else ("Practice / Shop" if active_code == "TEST" else active_code)
+                else ("Practice" if active_code == "TEST" else active_code)
             )
             if active_code == "TEST":
                 matches = []
@@ -204,7 +204,7 @@ class TbaScheduleWorker:
             else:
                 active_code = "TEST"
                 active_key = None
-                active_name = "Practice / Shop"
+                active_name = "Practice"
                 active_source = "default"
                 matches = []
 

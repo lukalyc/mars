@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Python%203.12-0a0a0a)
 
-**Status:** Actively maintained (`v1.1.2`). **License:** No open-source license file is currently included in this repository (all rights reserved unless a license is added).
+**Status:** Actively maintained (`v1.2+`). **License:** No open-source license file is currently included in this repository (all rights reserved unless a license is added).
 
 ## Why MARS?
 
@@ -16,7 +16,8 @@ Manual USB thumb-drive workflows stall robot turnaround and scatter logs across 
 - **Crash-safe atomic transfers:** Every file streams into a `.part` staging file with single-pass SHA-256 verification and a SQLite transfer ledger so mid-transfer cable disconnects never corrupt bundles or duplicate downloads.
 - **Cart-side video transcoding:** `CartTranscodeWorker` converts Limelight MJPEG `.avi` clips to browser-playable H.264 (`yuv420p`) `.mp4` right on the Cart Hub; Pit Agent keeps FFmpeg disabled by default as an opt-in fallback.
 - **Offline-first pit sync & priority cloud upload:** Pit workstations open local `.wpilog`, `.hoot`, DS logs, and video in Desktop AdvantageScope completely offline, while `rclone` uploads to Google Shared Drive in 3 priority tiers (`.wpilog` and metadata first, video second) whenever internet is available.
-- **Self-contained Windows 11 releases:** Official release zips bundle standalone Python 3.12, an offline wheelhouse, prebuilt React UIs, and WinSW services, verified with SHA-256 checksums and Ed25519 signatures.
+- **Operator-driven match routing (TBA deprecated):** Pit sets the active event (`YYYY_<EventCode>`) once at load-in and Cart inherits it automatically when docked. Cart boots into `UNSET`, the operator sets the Active Match before each match, and WPILib header inspection catches mismatches, auto-routes non-FMS pit runs to `Test_<stamp>` (`bundle_kind: "test"`), and parks disabled runs in `_UNSORTED`.
+- **Pit-managed OTA & Cart bundle push:** Pit reuses `install.ps1` for updates and can push offline update packages + pre-staged config directly to a keyboardless Cart Hub over the pit link.
 
 ## Quick Install (Windows 11)
 
@@ -115,8 +116,10 @@ flowchart LR
 | [02 — Architecture & Networking](docs/02-architecture-and-networking.md) | Single-NIC `10.1.18.0/24` topology, bulkhead ports, canonical bundle schema, and atomic sync protocol. |
 | [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Shuttle SSD, and the AdvantageScope Lite portal. |
 | [04 — Cart UX & Touchscreen](docs/04-cart-ux-and-touchscreen.md) | High-Contrast Starfield UI states, Active Match Session state machine, and Driver Station browser view. |
-| [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Automated tests, local sandbox, bench rehearsal, official GitHub Releases, and SSH deploy/rollback. |
+| [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Automated unit/chaos/Playwright E2E tests, local sandbox, bench rehearsal, official GitHub Releases, and Pit/Cart OTA updates. |
 | [07 — Cart Hardware Requirements & Cabling](docs/07-cart-hardware-and-bom.md) | Hardware specifications, port allocation, debrief device criteria, and physical cable-flow diagrams. |
+| [08 — Competition Operator Quick Reference](docs/08-operator-quick-reference.md) | **Printable 1-page laminated card** for Pit & Cart competition operators. |
+| [TBA Deprecation & Hardware Notes](docs/tba-deprecation-and-hardware-notes.md) | Rationale for retiring The Blue Alliance UI dependency in favor of operator-driven routing. |
 | [Web Portal Setup Guide](web-portal/SETUP.md) | Building AdvantageScope Lite, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |
 | [Mock Test Runbook](mock-test/README.md) | Running an offline hardware-in-the-loop bench test with a real roboRIO and Pit PC. |
 
@@ -129,11 +132,13 @@ ruff check shared cart-hub/backend pit-agent tools tests
 pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
 ```
 
-Build the React frontends (`Node 20+`):
+Build the React frontends (`Node 20+`) and run Playwright browser E2E tests:
 
 ```powershell
 cd cart-hub/frontend; npm ci; npm run build
 cd ../../pit-agent/dashboard; npm ci; npm run build
+cd ../../web-portal; npm ci; npm run test:patch; npm run build
+cd ../e2e; npm ci; npx playwright test
 ```
 
 Cut and tag an official GitHub Release (runs checks, bumps versions, tags `vX.Y.Z`, and optionally pushes to trigger `.github/workflows/release.yml`), or build a release zip locally:

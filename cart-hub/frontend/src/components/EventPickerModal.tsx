@@ -51,7 +51,7 @@ export function EventPickerModal({
               Active event
             </h2>
             <p className="text-[13px] text-hig-ink-secondary">
-              Synced automatically from Pit PC when docked.
+              Inherited from Pit PC when connected.
             </p>
           </div>
           <PressableButton
@@ -125,7 +125,7 @@ export function EventPickerModal({
             <div className="flex items-center gap-2.5">
               <Wrench className="h-4 w-4 shrink-0" />
               <div>
-                <div className="text-[15px] font-semibold">Practice / Shop (TEST)</div>
+                <div className="text-[15px] font-semibold">Practice (TEST)</div>
                 <div
                   className={`text-[12px] ${
                     activeEventCode.toUpperCase() === "TEST"
@@ -133,7 +133,7 @@ export function EventPickerModal({
                       : "text-hig-ink-tertiary"
                   }`}
                 >
-                  Off-event robot testing &amp; shop runs
+                  Off-event robot testing
                 </div>
               </div>
             </div>

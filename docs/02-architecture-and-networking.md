@@ -128,7 +128,7 @@ Real logs coming off the robot follow WPILib's exact `DataLogManager` format (ti
 | **No FMS (Pit / Practice Field)** | `FRC_<YYYYMMDD>_<HHMMSS>.wpilog` | `FRC_20260320_140215.wpilog` (68 MB)<br/>`FRC_20260317_040214.wpilog` (125 MB) |
 | **Duplicate Match (Reboot / Replay)** | Same `<EVENT>_<TYPE><N>`, different `<HHMMSS>` | `FRC_20260626_213946_TXHOU1_Q23.wpilog` (18 MB)<br/>`FRC_20260626_214023_TXHOU1_Q23.wpilog` (57 MB) |
 
-*(The Cart pulls **every available log source**: WPILib `.wpilog`, CTRE `.hoot` logs, Limelight Rewind video, and Driver Station logs (`.dslog` / `.dsevents`). The regex below applies to `.wpilog` match identification; `.hoot` and DS logs are grouped into the same match bundle via timestamp and the Active Match Session.)*
+*(The Cart pulls **every available log source** newest-first: WPILib `.wpilog`, CTRE `.hoot` logs, Limelight Rewind video, and Driver Station logs (`.dslog` / `.dsevents`). The regex below parses `.wpilog` FMS labels, while `shared/frc_match_core/wpilog_inspector.py` (`inspect_wpilog`) stream-inspects DS enabled/auto/teleop/FMS state. TBA schedule matching is deprecated and unwired from the UI — see [TBA Deprecation & Hardware Notes](tba-deprecation-and-hardware-notes.md).)*
 
 **Parser Specification:**
 ```regex
@@ -136,42 +136,54 @@ Real logs coming off the robot follow WPILib's exact `DataLogManager` format (ti
 ```
 - Event codes are variable-length alphanumeric (e.g., `TXCLE`, `TXHOU`, `TXCL2`, `TXHOU1`, `CODE`).
 - Match types are strictly `P` (Practice), `Q` (Qualification), and `E` (Elimination), with integer match numbers (sorted numerically so `Q2` precedes `Q12`).
+- **Operator-Driven Event & Match Routing:** The Pit PC owns the authoritative **Active Event** (`active_event.json`, e.g., `2026_Manor`) and pushes it down to the Cart Hub on Ethernet connect (`POST /api/event`) and via Shuttle SSD (`.frc-event.json`). Cart Hub boots with Active Match `UNSET` (no "Start New Session" button); the operator sets Active Match (`P`/`Q`/`E` + `#`) before each match.
+- **Inspection & Triage Rules:**
+  - Single FMS-stamped `.wpilog` matching the Active Match routes directly to `<Season>_<Event>/<MatchID>/`.
+  - Enabled non-FMS runs auto-route to `<Season>_<Event>/Test_<YYYYMMDD_HHMMSS>/` (`bundle_kind: "test"`, `drive_approval: "local_only"` — Pit-synced, not Drive-uploaded).
+  - Non-enabled (`0s` enabled) runs auto-park in `_UNSORTED/<YYYYMMDD_HHMMSS>/` (`bundle_kind: "unsorted"`, `drive_approval: "local_only"` — Pit-synced, accessible via the Unsorted Vault, never Drive-uploaded).
+  - Multiple runs, FMS mismatches, or `UNSET` Active Match remain in `_STAGING/INBOX/` for operator resolution in `StagedTriageModal` (never synced to Pit, Shuttle, or Drive).
 - **Multi-Log Per Match Rule:** Because robot reboots or replays produce multiple files with the exact same `<EVENT>_<MATCH>` (like `TXHOU1_Q23`), every bundle's `robot/` folder holds **an array of logs preserving their exact original filenames** — never overwriting an earlier file.
 
 ### Canonical Directory Layout
-Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Google Drive, and Web Portal) uses the **exact same folder structure and manifest schema**:
+Every synced layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, and Google Drive for approved match bundles) uses the **exact same folder structure and manifest schema**:
 
 ```text
 <root>/
-├── 2026_TXMAN/                                 # Year + Event code (from FMS log)
-│   └── Q42/                                    # Canonical Match ID (P6, Q2, Q42, E11)
-│       ├── manifest.json                       # Single source of truth for bundle metadata & hashes
-│       ├── robot/
-│       │   ├── FRC_20260329_143001_TXMAN_Q42.wpilog
-│       │   └── rio_2026-03-29_14-30-01.hoot        # CTRE Phoenix log
-│       ├── driverstation/
-│       │   ├── 2026_03_29 09_30_01 Sun.dslog
-│       │   └── 2026_03_29 09_30_01 Sun.dsevents
-│       ├── limelight/
-│       │   ├── limelight-front/
-│       │   │   ├── recording_0042.avi          # Raw Limelight rewind capture
-│       │   │   ├── recording_0042.mp4          # Transcoded H.264 clip (Cart Hub FFmpeg)
-│       │   │   └── recording_0042_manifest.jsonl
-│       │   └── limelight-back/
-│       │       └── recording_0042.avi
-│       └── video/
-│           └── field_TXMAN_Q42_20260329_143012.mp4
+├── 2026_Manor/                                 # Year + Pit-configured Active Event (YYYY_<EventCode>)
+│   ├── Q42/                                    # Canonical Match ID (P6, Q2, Q42, E11)
+│   │   ├── manifest.json                       # Single source of truth for bundle metadata & hashes
+│   │   ├── robot/
+│   │   │   ├── FRC_20260329_143001_TXMAN_Q42.wpilog
+│   │   │   └── rio_2026-03-29_14-30-01.hoot        # CTRE Phoenix log
+│   │   ├── driverstation/
+│   │   │   ├── 2026_03_29 09_30_01 Sun.dslog
+│   │   │   └── 2026_03_29 09_30_01 Sun.dsevents
+│   │   ├── limelight/
+│   │   │   ├── limelight-front/
+│   │   │   │   ├── recording_0042.avi          # Raw Limelight rewind capture
+│   │   │   │   ├── recording_0042.mp4          # Transcoded H.264 clip (Cart Hub FFmpeg)
+│   │   │   │   └── recording_0042_manifest.jsonl
+│   │   │   └── limelight-back/
+│   │   │       └── recording_0042.avi
+│   │   └── video/
+│   │       └── field_Manor_Q42_20260329_143012.mp4
+│   └── Test_20260320_140215/                   # Enabled non-FMS run (local_only; Pit-synced, not Drive-uploaded)
+│       ├── manifest.json
+│       └── robot/
+│           └── FRC_20260320_140215.wpilog
 ├── 2026_TXHOU1/
 │   └── Q23/                                    # Example: robot reboot produced TWO logs for Q23
 │       ├── manifest.json
 │       └── robot/
 │           ├── FRC_20260626_213946_TXHOU1_Q23.wpilog
 │           └── FRC_20260626_214023_TXHOU1_Q23.wpilog
-└── UNMATCHED/                                  # Off-FMS pit/practice logs (1-tap reassignable via UI)
-    └── 20260320_140215/
-        ├── manifest.json
-        └── robot/
-            └── FRC_20260320_140215.wpilog
+├── _UNSORTED/                                  # Disabled-only (0s enabled) & parked files (Pit-synced, Vault-only)
+│   └── 20260320_091500/
+│       ├── manifest.json
+│       └── robot/
+│           └── FRC_20260320_091500.wpilog
+└── _STAGING/                                   # Cart-local transient triage inbox (StagedTriageModal; never synced)
+    └── INBOX/
 ```
 
 ### `manifest.json` Schema
@@ -179,12 +191,16 @@ Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Go
 ```json
 {
   "schema_version": 1,
-  "bundle_id": "2026_TXMAN_Q42",
-  "event_code": "TXMAN",
+  "bundle_id": "2026_Manor_Q42",
+  "event_code": "Manor",
   "season_year": 2026,
   "match_type": "Q",
   "match_number": 42,
   "display_name": "Q42",
+  "event_dir": "2026_Manor",
+  "match_dir": "Q42",
+  "bundle_kind": "match",
+  "drive_approval": "auto",
   "created_at": "2026-03-29T14:30:01Z",
   "updated_at": "2026-03-29T14:48:12Z",
   "files": [
@@ -195,16 +211,24 @@ Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Go
       "original_filename": "FRC_20260329_143001_TXMAN_Q42.wpilog",
       "size_bytes": 66307692,
       "sha256": "9f86d081884c7d659a2feaa0c55ad015...",
-      "ingested_at": "2026-03-29T14:46:10Z"
+      "ingested_at": "2026-03-29T14:46:10Z",
+      "sort_confidence": "verified",
+      "sort_reason": "Active match (Q42)",
+      "wpilog_was_enabled": true,
+      "wpilog_enabled_seconds": 152.4,
+      "fms_match_label": "Q42",
+      "fms_event_code": "TXMAN"
     },
     {
-      "relative_path": "video/field_TXMAN_Q42_20260329_143012.mp4",
+      "relative_path": "video/field_Manor_Q42_20260329_143012.mp4",
       "category": "field_video",
       "source_device": "android-media-tab-01",
       "original_filename": "VID_20260329_093012.mp4",
       "size_bytes": 491283910,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb924...",
-      "ingested_at": "2026-03-29T14:46:45Z"
+      "ingested_at": "2026-03-29T14:46:45Z",
+      "sort_confidence": "verified",
+      "sort_reason": "Active match (Q42)"
     }
   ],
   "sync_state": {
@@ -219,11 +243,11 @@ Every layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Archive, Go
 
 ---
 
-## 5. Atomic Transfer & Deduplication Guarantee
+## 5. Atomic Transfer, Deduplication & Edit Replication
 
 To guarantee that yanking a cable, powering off the robot early, or pulling the Shuttle SSD never leaves half-written corrupt files:
 
 1. **Staging Suffix:** Every incoming copy writes to `.<filename>.part` on the destination disk.
 2. **Verification:** On completion, the receiver verifies byte count (and computes streaming SHA-256 while writing — zero second read pass!).
 3. **Atomic Promote:** Once verified, `os.replace(".<filename>.part", "<filename>")` atomically commits the file, followed by an atomic update to `manifest.json` and the local SQLite transfer ledger (`state.db`).
-4. **Idempotent Sync:** When the Pit PC connects to the Cart (or mounts `FRC_SHUTTLE`), it compares `manifest.json` file lists and hashes against its own local archive and pulls **only missing or updated files**. Partial transfers are cleaned up automatically on startup.
+4. **Idempotent Sync & Edit Replication:** When the Pit PC connects to the Cart (or mounts `FRC_SHUTTLE`), it exchanges idempotent `BundleEditOp` records (`GET`/`POST /api/edits`) so file moves, bundle reassignments, deletions, and Drive approvals converge across Cart NVMe, Shuttle SSD, and Pit PC. It then compares `manifest.json` file lists and hashes against its own local archive and pulls **only missing or updated files** (including `Test_*` and `_UNSORTED` bundles, while skipping transient `_STAGING/INBOX`). Partial transfers are cleaned up automatically on startup.

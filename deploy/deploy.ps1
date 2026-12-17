@@ -17,10 +17,38 @@ param(
     [switch]$Rollback,
     [switch]$NoStart,
     [switch]$SkipVerify,
-    [string]$SshTarget = ""
+    [string]$SshTarget = "",
+    [string]$ProgressFile = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+function Write-OtaProgress {
+    param(
+        [string]$Stage,
+        [double]$Percent = -1,
+        [string]$Detail = "",
+        [bool]$Completed = $false,
+        [string]$ErrorText = ""
+    )
+    if (-not $ProgressFile) { return }
+    try {
+        $parent = Split-Path -Parent $ProgressFile
+        if ($parent -and -not (Test-Path $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        $obj = [ordered]@{
+            stage        = $Stage
+            progress_pct = if ($Percent -ge 0) { [math]::Round($Percent, 1) } else { $null }
+            detail       = $Detail
+            completed    = $Completed
+            error        = if ($ErrorText) { $ErrorText } else { $null }
+            updated_at   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        }
+        [System.IO.File]::WriteAllText($ProgressFile, ($obj | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch {}
+}
 
 if ($Port -eq 0) {
     $Port = if ($Role -eq "Cart") { 8080 } else { 8090 }
@@ -240,6 +268,7 @@ if (-not (Test-Path $ReleasesRoot)) {
 $BaseName = [IO.Path]::GetFileNameWithoutExtension($PkgResolved) -replace "^team118-(?:mars|pit-advantagescope)-", ""
 $Stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
 $TargetReleaseDir = Join-Path $ReleasesRoot ($BaseName + "_" + $Stamp)
+Write-OtaProgress -Stage "extracting" -Percent 55 -Detail "Extracting release archive..."
 Write-Host "Extracting release to $TargetReleaseDir..."
 New-Item -ItemType Directory -Path $TargetReleaseDir -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -247,6 +276,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $BasePython = Resolve-BasePython -ReleaseDir $TargetReleaseDir
 $VenvDir = Join-Path $TargetReleaseDir "venv"
+Write-OtaProgress -Stage "venv" -Percent 68 -Detail "Creating isolated Python runtime..."
 Write-Host "Creating isolated venv using $BasePython..."
 & $BasePython -m venv $VenvDir
 if ($LASTEXITCODE -ne 0) { throw "Failed to create venv using $BasePython" }
@@ -256,6 +286,7 @@ $WheelDir = Join-Path $TargetReleaseDir "wheelhouse"
 $SrcDir = Join-Path $TargetReleaseDir "src"
 
 $pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check")
+Write-OtaProgress -Stage "installing" -Percent 78 -Detail "Installing application packages..."
 if (Test-Path $WheelDir) {
     Write-Host "Installing prebuilt wheels offline from wheelhouse..."
     & $VenvPython @pipArgs --no-index --find-links $WheelDir frc-match-core cart-hub pit-agent
@@ -287,10 +318,12 @@ Set-CurrentJunction -TargetDir $TargetReleaseDir
 
 if ($NoStart) {
     Remove-OldReleases -ReleasesRoot $ReleasesRoot -KeepCurrent $TargetReleaseDir -KeepPrevious $OldTarget -KeepCount $KeepReleases
+    Write-OtaProgress -Stage "staged" -Percent 85 -Detail "Release staged at $CurrentLink"
     Write-Host "Release staged and activated at $CurrentLink -> $TargetReleaseDir (service not started due to -NoStart)." -ForegroundColor Green
     exit 0
 }
 
+Write-OtaProgress -Stage "restarting" -Percent 92 -Detail "Starting $ServiceName and verifying health..."
 $started = Start-NodeService -Name $ServiceName
 
 if ($started -and -not $SkipVerify) {
@@ -311,4 +344,5 @@ if ($started -and -not $SkipVerify) {
 }
 
 Remove-OldReleases -ReleasesRoot $ReleasesRoot -KeepCurrent $TargetReleaseDir -KeepPrevious $OldTarget -KeepCount $KeepReleases
+Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update complete" -Completed $true
 Write-Host "Deployment of $ServiceName succeeded ($TargetReleaseDir)." -ForegroundColor Green

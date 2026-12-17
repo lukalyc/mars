@@ -1,0 +1,65 @@
+[
+  {
+    "key": "default_event_code",
+    "label": "Default Event Code",
+    "description": "Fallback event name used before Pit PC syncs the Active Event.",
+    "type": "string",
+    "default": "TXHOU",
+    "since_version": "1.0.0",
+    "required_if_missing": false
+  },
+  {
+    "key": "roborio_host",
+    "label": "roboRIO Host / IP",
+    "description": "roboRIO IP or mDNS hostname for SFTP log offload.",
+    "type": "string",
+    "default": "10.1.18.2",
+    "since_version": "1.0.0",
+    "required_if_missing": false
+  },
+  {
+    "key": "auto_pull_non_fms_logs",
+    "label": "Auto-pull Non-FMS Logs",
+    "description": "Automatically pull practice/shop test logs from roboRIO.",
+    "type": "boolean",
+    "default": true,
+    "since_version": "1.2.0",
+    "required_if_missing": true
+  },
+  {
+    "key": "auto_pull_hoot_logs",
+    "label": "Auto-pull CTRE .hoot Logs",
+    "description": "Pull Phoenix 6 CANivore .hoot telemetry files.",
+    "type": "boolean",
+    "default": true,
+    "since_version": "1.0.0",
+    "required_if_missing": false
+  },
+  {
+    "key": "auto_pull_limelights",
+    "label": "Auto-pull Limelight Clips",
+    "description": "Pull rewind clips from configured Limelight cameras.",
+    "type": "boolean",
+    "default": true,
+    "since_version": "1.0.0",
+    "required_if_missing": false
+  },
+  {
+    "key": "ffmpeg_enabled",
+    "label": "Transcode Limelight .avi to .mp4",
+    "description": "Convert Limelight .avi clips to H.264 .mp4 for debrief tablets.",
+    "type": "boolean",
+    "default": true,
+    "since_version": "1.0.0",
+    "required_if_missing": false
+  },
+  {
+    "key": "audio_chimes",
+    "label": "Completion Chimes",
+    "description": "Play chime on Cart when safe to power off robot.",
+    "type": "boolean",
+    "default": true,
+    "since_version": "1.0.0",
+    "required_if_missing": false
+  }
+]

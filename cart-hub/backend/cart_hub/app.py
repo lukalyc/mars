@@ -59,7 +59,10 @@ from frc_match_core import (
     normalize_version,
     parse_manual_match_label,
     parse_semver,
+    read_ota_log_tail,
+    read_ota_progress,
     tail_log_file,
+    validate_cart_config_overrides,
     verify_release_signature,
 )
 from frc_match_core.http_security import (
@@ -467,6 +470,11 @@ def create_app(
         if role == "pit":
             ctrl.state.mark_pit_seen(sync_completed=False)
         live = await ctrl.state.build_live_status()
+        log_tail = (
+            read_ota_log_tail(ctrl.config.data_root_dir, "Cart", max_lines=80)
+            if live.update_state in ("installing", "restarting", "error")
+            else []
+        )
         resp = NodeVersionResponse(
             role="Cart",
             version=ctrl.state.app_version,
@@ -478,6 +486,8 @@ def create_app(
             ),
             update_detail=live.update_detail,
             update_error=live.update_error,
+            update_progress_pct=live.update_progress_pct,
+            update_log_tail=log_tail,
         )
         return resp.model_dump(mode="json")
 
@@ -544,6 +554,7 @@ def create_app(
         version: str = Form("unknown"),
         sha256: str = Form(""),
         signature: str = Form(""),
+        config_overrides: str = Form(""),
     ) -> dict[str, Any]:
         """Receive a signed release zip from the Pit PC and launch atomic Cart deployment.
 
@@ -623,19 +634,32 @@ def create_app(
             await ctrl.state.notify(force=True)
             raise HTTPException(status_code=409, detail=ctrl.state.update_error)
 
+        validated_overrides: dict[str, Any] = {}
+        if config_overrides and config_overrides.strip():
+            try:
+                raw_ovr = json.loads(config_overrides)
+                if not isinstance(raw_ovr, dict):
+                    raise ValueError("config_overrides must be a JSON object")
+                validated_overrides = validate_cart_config_overrides(raw_ovr)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid config_overrides: {exc}") from exc
+
         ctrl.state.update_state = "installing"
         ctrl.state.update_detail = f"Installing v{clean_ver} & restarting Cart Hub…"
         await ctrl.state.notify(force=True)
 
         executor = ctrl.deploy_executor or launch_detached_deploy
         try:
-            log_path = executor(
-                role="Cart",
-                package_path=dest_zip,
-                expected_sha256=actual_sha,
-                install_root=Path(ctrl.config.install_root),
-                data_root=ctrl.config.data_root_dir,
-            )
+            deploy_kwargs: dict[str, Any] = {
+                "role": "Cart",
+                "package_path": dest_zip,
+                "expected_sha256": actual_sha,
+                "install_root": Path(ctrl.config.install_root),
+                "data_root": ctrl.config.data_root_dir,
+            }
+            if validated_overrides:
+                deploy_kwargs["config_overrides"] = validated_overrides
+            log_path = executor(**deploy_kwargs)
         except Exception as exc:
             ctrl.state.update_state = "error"
             ctrl.state.update_error = str(exc)
@@ -652,6 +676,20 @@ def create_app(
             "version": clean_ver,
             "sha256": actual_sha,
             "log_file": str(log_path),
+        }
+
+    @app.get("/api/update/log", dependencies=kiosk_only)
+    async def get_cart_update_log() -> dict[str, Any]:
+        prog = read_ota_progress(ctrl.config.data_root_dir, "Cart")
+        lines = read_ota_log_tail(ctrl.config.data_root_dir, "Cart", max_lines=120)
+        live = await ctrl.state.build_live_status()
+        return {
+            "state": live.update_state,
+            "progress_pct": live.update_progress_pct,
+            "stage": prog.stage if prog else live.update_state,
+            "detail": live.update_detail,
+            "error": live.update_error,
+            "lines": lines,
         }
 
     @app.get("/api/status")
@@ -1427,8 +1465,13 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"status": "restarting", "role": "Cart"}
 
-    @app.get("/api/config", dependencies=kiosk_only)
-    async def get_config() -> dict[str, Any]:
+    @app.get("/api/config")
+    async def get_config(request: Request, role: str | None = None) -> dict[str, Any]:
+        client_role = role or request.headers.get("x-client-role")
+        if client_role == "pit":
+            require_paired_pit(request)
+        else:
+            require_kiosk(request)
         return ctrl.config.to_public_dict()
 
     @app.put("/api/config", dependencies=kiosk_only)

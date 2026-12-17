@@ -236,6 +236,7 @@ export interface CartLiveStatus {
   update_detail?: string;
   update_error?: string | null;
   update_dismissed?: boolean;
+  update_progress_pct?: number | null;
   updated_at: string;
 }
 

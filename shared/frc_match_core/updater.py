@@ -12,16 +12,74 @@ import re
 import subprocess
 import tempfile
 import tomllib
+import uuid
 import zipfile
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .storage import UnsafePathError, compute_file_sha256, safe_join
+
+SAFE_REMOTE_CART_CONFIG_KEYS: frozenset[str] = frozenset({
+    "default_event_code",
+    "roborio_host",
+    "auto_pull_fms_logs",
+    "auto_pull_non_fms_logs",
+    "auto_pull_hoot_logs",
+    "auto_pull_limelights",
+    "auto_pull_media",
+    "ffmpeg_enabled",
+    "audio_chimes",
+    "fms_log_max_age_days",
+    "media_recency_minutes",
+})
+
+
+def validate_cart_config_overrides(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and filter Pit-prepped Cart config overrides against the safe allowlist."""
+    cleaned: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k not in SAFE_REMOTE_CART_CONFIG_KEYS:
+            raise ValueError(f"Cart config key {k!r} cannot be set remotely.")
+        if v is None:
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def load_cart_config_migrations(
+    zip_path: Path | None = None,
+    install_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load declarative Cart config migration schema from a release zip, install root, or repo."""
+    if zip_path is not None and zip_path.is_file():
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for name in zf.namelist():
+                    if name.replace("\\", "/") == "deploy/cart-config-migrations.json":
+                        data = json.loads(zf.read(name).decode("utf-8-sig"))
+                        if isinstance(data, list):
+                            return [item for item in data if isinstance(item, dict)]
+        except Exception:
+            pass
+    candidates: list[Path] = []
+    if install_root is not None:
+        candidates.append(Path(install_root) / "current" / "deploy" / "cart-config-migrations.json")
+    candidates.append(Path(__file__).resolve().parents[2] / "deploy" / "cart-config-migrations.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                if isinstance(data, list):
+                    return [item for item in data if isinstance(item, dict)]
+            except Exception:
+                pass
+    return []
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +246,44 @@ UpdateWorkflowState = Literal[
 ]
 
 
+class OtaProgressSnapshot(BaseModel):
+    """Structured live progress written by `install.ps1` / `deploy.ps1` during OTA."""
+
+    stage: str = ""
+    progress_pct: float | None = None
+    detail: str = ""
+    completed: bool = False
+    error: str | None = None
+    updated_at: str = ""
+
+
+def ota_progress_file_path(data_root: Path, role: Literal["Cart", "Pit"]) -> Path:
+    return data_root / "updates" / f"ota-progress-{role.lower()}.json"
+
+
+def read_ota_progress(data_root: Path, role: Literal["Cart", "Pit"]) -> OtaProgressSnapshot | None:
+    p = ota_progress_file_path(data_root, role)
+    if not p.is_file():
+        return None
+    try:
+        return OtaProgressSnapshot.model_validate(json.loads(p.read_text(encoding="utf-8-sig")))
+    except Exception:
+        return None
+
+
+def read_ota_log_tail(
+    data_root: Path, role: Literal["Cart", "Pit"], max_lines: int = 80
+) -> list[str]:
+    log_path = data_root / "logs" / f"ota-update-{role.lower()}.log"
+    if not log_path.is_file():
+        return []
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines[-max_lines:]
+    except OSError:
+        return []
+
+
 class UpdateOfferPayload(BaseModel):
     """Lightweight update availability notice sent by Pit PC to a connected Cart Hub."""
 
@@ -196,6 +292,7 @@ class UpdateOfferPayload(BaseModel):
     asset_name: str = ""
     asset_size_mb: float | None = None
     pit_version: str = ""
+    config_overrides_ready: bool = False
 
 
 class NodeVersionResponse(BaseModel):
@@ -209,10 +306,82 @@ class NodeVersionResponse(BaseModel):
     update_requested_version: str | None = None
     update_detail: str = ""
     update_error: str | None = None
+    update_progress_pct: float | None = None
+    update_log_tail: list[str] = Field(default_factory=list)
 
 
-def _spawn_detached_powershell(script_path: Path, cwd: Path) -> None:
-    """Launch a hidden, detached PowerShell runner that survives parent process exit."""
+def _ps_single_quote(value: object) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
+
+
+def _spawn_detached_powershell(script_path: Path, cwd: Path) -> str:
+    """Launch a hidden PowerShell runner outside WinSW's Windows Job Object."""
+    ps_args = (
+        f'-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{script_path}"'
+    )
+    if platform.system() == "Windows" and subprocess.Popen is _REAL_SUBPROCESS_POPEN:
+        # 1) WMI Win32_Process.Create spawns under wmiprvse.exe outside WinSW's Job Object,
+        #    so stopping Team118-PitAgent / Team118-CartHub never kills the updater itself.
+        wmi_cmd = (
+            "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            f"-Arguments @{{ CommandLine = {_ps_single_quote('powershell.exe ' + ps_args)}; "
+            f"CurrentDirectory = {_ps_single_quote(cwd)} }}; "
+            "if ($res.ReturnValue -ne 0) { exit [int]$res.ReturnValue }"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", wmi_cmd],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return "wmi"
+            logger.debug("WMI Win32_Process.Create returned %d: %s", proc.returncode, proc.stderr)
+        except Exception as exc:
+            logger.debug("WMI Win32_Process.Create failed: %s", exc)
+
+        # 2) One-shot Scheduled Task runs in the Task Scheduler service's job, not WinSW's.
+        task_name = f"Team118-OTA-{uuid.uuid4().hex[:8]}"
+        try:
+            create_proc = subprocess.run(
+                [
+                    "schtasks.exe",
+                    "/Create",
+                    "/TN",
+                    task_name,
+                    "/SC",
+                    "ONCE",
+                    "/ST",
+                    "00:00",
+                    "/F",
+                    "/RL",
+                    "HIGHEST",
+                    "/TR",
+                    f"powershell.exe {ps_args}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if create_proc.returncode == 0:
+                run_proc = subprocess.run(
+                    ["schtasks.exe", "/Run", "/TN", task_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if run_proc.returncode == 0:
+                    return "schtasks"
+        except Exception as exc:
+            logger.debug("schtasks fallback failed: %s", exc)
+
     cmd = [
         "powershell.exe",
         "-NoProfile",
@@ -238,6 +407,7 @@ def _spawn_detached_powershell(script_path: Path, cwd: Path) -> None:
             close_fds=True,
             creationflags=detached_flags | breakaway_flag,
         )
+        return "popen_breakaway"
     except OSError:
         # Fallback if current Windows Job Object does not allow JOB_OBJECT_LIMIT_BREAKAWAY_OK
         subprocess.Popen(
@@ -249,6 +419,7 @@ def _spawn_detached_powershell(script_path: Path, cwd: Path) -> None:
             close_fds=True,
             creationflags=detached_flags,
         )
+        return "popen"
 
 
 def launch_detached_deploy(
@@ -258,12 +429,14 @@ def launch_detached_deploy(
     expected_sha256: str | None,
     install_root: Path,
     data_root: Path,
+    config_overrides: dict[str, Any] | None = None,
 ) -> Path:
-    """Verify a release zip and spawn a detached Windows PowerShell deploy runner.
+    """Verify a release zip and spawn an escaped Windows PowerShell updater runner.
 
-    Extracts ``deploy/deploy.ps1`` from inside the new release zip so the update
-    never depends on scripts inside ``C:\\Team118\\current`` while swapping the
-    directory junction. Returns the path to the generated OTA update log file.
+    Extracts ``deploy/*`` from inside the new release zip so the update never depends
+    on scripts inside ``C:\\Team118\\current`` while swapping the directory junction.
+    Reuses ``deploy/install.ps1 -UpdateOnly -NonInteractive`` when present in the zip
+    (falling back to ``deploy/deploy.ps1`` for minimal archives).
     """
     pkg = package_path.resolve()
     if not pkg.is_file():
@@ -286,13 +459,33 @@ def launch_detached_deploy(
     log_dir = data_root / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"ota-update-{role.lower()}.log"
+    progress_file = ota_progress_file_path(data_root, role)
+    progress_file.parent.mkdir(parents=True, exist_ok=True)
+    progress_file.write_text(
+        json.dumps(
+            {
+                "stage": "starting",
+                "progress_pct": 50.0,
+                "detail": f"Launching {role} installer…",
+                "completed": False,
+                "error": None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
 
-    # Extract deploy/deploy.ps1 from the release zip
+    overrides_path: Path | None = None
+    if config_overrides:
+        validated = validate_cart_config_overrides(config_overrides) if role == "Cart" else config_overrides
+        if validated:
+            overrides_path = staging_dir / f"config-overrides-{role.lower()}.json"
+            overrides_path.write_text(json.dumps(validated, indent=2), encoding="utf-8")
+
+    # Extract deploy/* from the release zip
     extracted_deploy = staging_dir / "deploy" / "deploy.ps1"
+    extracted_install = staging_dir / "deploy" / "install.ps1"
     with zipfile.ZipFile(pkg, "r") as zf:
-        # Entry names are "/"-separated per APPNOTE, but archives produced by .NET
-        # Framework's ZipFile::CreateFromDirectory on Windows use "\" instead (this is how
-        # v1.1.0 shipped). Normalize both layouts before matching.
         deploy_members = [(m, m.replace("\\", "/")) for m in zf.namelist()]
         deploy_members = [(m, n) for m, n in deploy_members if n.startswith("deploy/") and not n.endswith("/")]
         if not any(normalized == "deploy/deploy.ps1" for _, normalized in deploy_members):
@@ -310,31 +503,47 @@ def launch_detached_deploy(
     if role not in ("Cart", "Pit"):
         raise ValueError(f"Unknown role: {role!r}")
 
-    def ps_quote(value: object) -> str:
-        """Single-quoted PowerShell literal: a ' inside a path must not end the string."""
-        return "'" + str(value).replace("'", "''") + "'"
+    if extracted_install.is_file():
+        invoke_line = (
+            f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {_ps_single_quote(extracted_install)} "
+            f"-Role {role} -Package $pkgPath -InstallRoot {_ps_single_quote(install_root)} "
+            f"-DataRoot {_ps_single_quote(data_root)} -UpdateOnly -NonInteractive "
+            f"-ProgressFile $progressFile"
+        )
+        if overrides_path is not None:
+            invoke_line += f" -ConfigOverridesJson {_ps_single_quote(overrides_path)}"
+        invoke_line += " *>> $logFile\n"
+    else:
+        invoke_line = (
+            f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {_ps_single_quote(extracted_deploy)} "
+            f"-Role {role} -Package $pkgPath -InstallRoot {_ps_single_quote(install_root)} "
+            f"-DataRoot {_ps_single_quote(data_root)} -ProgressFile $progressFile *>> $logFile\n"
+        )
 
     runner_ps1 = staging_dir / f"run-ota-{role.lower()}.ps1"
     runner_body = (
         "$ErrorActionPreference = 'Continue'\n"
         "Start-Sleep -Seconds 2\n"
-        f"$logFile = {ps_quote(log_file)}\n"
-        f"$pkgPath = {ps_quote(pkg)}\n"
-        f"('[' + (Get-Date).ToString('s') + '] Starting OTA deploy for {role} from ' + $pkgPath)"
-        " | Out-File -FilePath $logFile -Append -Encoding ascii\n"
-        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {ps_quote(extracted_deploy)} "
-        f"-Role {role} -Package $pkgPath -InstallRoot {ps_quote(install_root)} "
-        f"-DataRoot {ps_quote(data_root)} *>> $logFile\n"
-        "$code = $LASTEXITCODE\n"
-        "'[' + (Get-Date).ToString('s') + '] OTA deploy exited with code ' + $code | Out-File -FilePath $logFile -Append -Encoding ascii\n"
+        f"$logFile = {_ps_single_quote(log_file)}\n"
+        f"$pkgPath = {_ps_single_quote(pkg)}\n"
+        f"$progressFile = {_ps_single_quote(progress_file)}\n"
+        f"('[' + (Get-Date).ToString('s') + '] Starting OTA update for {role} from ' + $pkgPath)"
+        " | Out-File -FilePath $logFile -Encoding utf8\n"
+        + invoke_line
+        + "$code = $LASTEXITCODE\n"
+        "'[' + (Get-Date).ToString('s') + '] OTA updater exited with code ' + $code | Out-File -FilePath $logFile -Append -Encoding utf8\n"
+        "if ($code -ne 0) {\n"
+        "    $errObj = [ordered]@{ stage = 'error'; progress_pct = $null; detail = ('Updater exited with code ' + $code); completed = $false; error = ('Installer exited with code ' + $code); updated_at = (Get-Date).ToUniversalTime().ToString('o') }\n"
+        "    [System.IO.File]::WriteAllText($progressFile, ($errObj | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))\n"
+        "}\n"
     )
     runner_ps1.write_text(runner_body, encoding="utf-8")
 
     if platform.system() != "Windows":
         raise RuntimeError("Detached Win11 OTA deploy is only supported on Windows.")
 
-    _spawn_detached_powershell(runner_ps1, staging_dir)
-    logger.info("Spawned detached OTA deploy runner for %s (log: %s)", role, log_file)
+    method = _spawn_detached_powershell(runner_ps1, staging_dir)
+    logger.info("Spawned detached OTA deploy runner for %s via %s (log: %s)", role, method, log_file)
     return log_file
 
 

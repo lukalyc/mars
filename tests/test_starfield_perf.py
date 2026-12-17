@@ -65,9 +65,9 @@ def test_pit_parallax_toggle_persists_in_local_storage() -> None:
     assert "localStorage" in sky_src
     assert "team118.sky.parallax" in sky_src
 
-    pipeline_src = (
-        REPO_ROOT / "pit-agent/dashboard/src/components/PipelineView.tsx"
+    settings_src = (
+        REPO_ROOT / "pit-agent/dashboard/src/components/PitSettingsModal.tsx"
     ).read_text(encoding="utf-8")
-    assert "pit-toggle-parallax" in pipeline_src
-    assert "setParallaxEnabled" in pipeline_src
-    assert "getParallaxEnabled" in pipeline_src
+    assert "pit-toggle-parallax" in settings_src
+    assert "setParallaxEnabled" in settings_src
+    assert "getParallaxEnabled" in settings_src
