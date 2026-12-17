@@ -81,7 +81,7 @@ export function MatchKeypadModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-lg flex-col rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
+      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-lg flex-col overflow-y-auto rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">

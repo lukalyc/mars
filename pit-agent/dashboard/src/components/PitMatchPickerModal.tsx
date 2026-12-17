@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Delete, Wrench, X } from "lucide-react";
 import { PressableButton } from "../motion/spring";
 
@@ -32,12 +32,12 @@ export function PitMatchPickerModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const appendDigit = (d: string) => {
+  const appendDigit = useCallback((d: string) => {
     setDigits((prev) => (prev.length >= 3 ? prev : prev === "0" ? d : prev + d));
-  };
+  }, []);
 
-  const handleSave = async () => {
-    if (!digits || Number(digits) <= 0) return;
+  const handleSave = useCallback(async () => {
+    if (!digits || Number(digits) <= 0 || saving) return;
     const targetLabel = `${matchType}${Number(digits)}`;
     setSaving(true);
     setError(null);
@@ -54,7 +54,7 @@ export function PitMatchPickerModal({
     } finally {
       setSaving(false);
     }
-  };
+  }, [digits, saving, matchType, onSubmit, eventCode, initialEventCode, onClose]);
 
   const handleTestRun = async () => {
     if (!onSelectTestRun) return;
@@ -72,6 +72,32 @@ export function PitMatchPickerModal({
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return;
+      }
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        appendDigit(e.key);
+      } else if (e.key === "Backspace") {
+        e.preventDefault();
+        setDigits((d) => d.slice(0, -1));
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        void handleSave();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [appendDigit, handleSave, onClose]);
+
   return (
     <div
       className="hig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-6"
@@ -79,7 +105,7 @@ export function PitMatchPickerModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-lg flex-col rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
+      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-lg flex-col overflow-y-auto rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">

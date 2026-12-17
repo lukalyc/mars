@@ -197,7 +197,7 @@ export function ArchiveView({
           <PressableButton
             key={key}
             onClick={() => setFilterMode(key)}
-            className={`h-10 rounded-full border px-4 text-[13px] font-semibold ${
+            className={`h-12 min-h-[48px] rounded-full border px-4 text-[14px] font-semibold ${
               filterMode === key
                 ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
                 : "border-hig-sep-hairline bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"

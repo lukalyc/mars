@@ -148,7 +148,7 @@ export function BrowseLogsModal({ isDemo = false, onClose, onDownloadComplete }:
               <PressableButton
                 onClick={fetchLogs}
                 disabled={loading}
-                className="flex h-9 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-err-text hig-hover-surface"
+                className="flex h-12 min-h-[48px] shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-err-text hig-hover-surface"
               >
                 Retry
               </PressableButton>

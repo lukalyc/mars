@@ -476,7 +476,7 @@ export function SystemView({
                             onClick={onRecheckPit}
                             disabled={recheckingPit}
                             data-testid="system-recheck-pit"
-                            className="flex h-8 items-center gap-1.5 rounded-hig-control border border-hig-sep-strong bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface disabled:opacity-60"
+                            className="flex h-11 min-h-[44px] items-center gap-1.5 rounded-hig-control border border-hig-sep-strong bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface disabled:opacity-60"
                           >
                             <RefreshCw
                               className={`h-3.5 w-3.5 text-hig-ink-secondary ${
@@ -492,7 +492,7 @@ export function SystemView({
                               ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                               : isFault
                                 ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
-                                : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                                : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
                           }`}
                         >
                           {row.ok ? (
@@ -534,7 +534,7 @@ export function SystemView({
               {onOpenEventPicker && (
                 <PressableButton
                   onClick={onOpenEventPicker}
-                  className="mt-1 flex h-10 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                  className="mt-1 flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
                 >
                   Switch Active Event ({status?.event_code || "No active event"})
                 </PressableButton>
@@ -543,7 +543,7 @@ export function SystemView({
                 <PressableButton
                   onClick={onOpenUnsortedVault}
                   data-testid="system-open-unsorted"
-                  className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-[12px] font-medium text-hig-ink-tertiary hig-hover-surface"
+                  className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-[13px] font-medium text-hig-ink-secondary hig-hover-surface"
                 >
                   Unsorted vault ({status?.unsorted_file_count ?? 0} file
                   {(status?.unsorted_file_count ?? 0) === 1 ? "" : "s"})
@@ -788,7 +788,7 @@ export function SystemView({
                       }}
                       disabled={restarting}
                       data-testid="confirm-restart-cart"
-                      className="flex h-[52px] flex-1 items-center justify-center gap-2 rounded-hig-tile bg-hig-err px-4 text-[15px] font-bold text-hig-ink-primary shadow-hig-control"
+                      className="flex h-[52px] flex-1 items-center justify-center gap-2 rounded-hig-tile bg-hig-alert px-4 text-[15px] font-bold text-hig-ink-primary shadow-hig-control"
                     >
                       <Power className="h-4 w-4" />
                       <span>{restarting ? "Restarting…" : "Confirm restart"}</span>

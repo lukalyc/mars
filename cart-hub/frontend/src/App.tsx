@@ -911,13 +911,13 @@ export function App() {
                 setCopyError(null);
                 setShowBrowseLogs(true);
               }}
-              className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+              className="flex h-12 min-h-[48px] shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
             >
               Browse logs
             </PressableButton>
             <PressableButton
               onClick={() => setCopyError(null)}
-              className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+              className="flex h-12 min-h-[48px] shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
             >
               Dismiss
             </PressableButton>
@@ -1191,7 +1191,7 @@ export function App() {
                       const allSelected = all.every((p) => selectedDetailPaths.has(p));
                       setSelectedDetailPaths(allSelected ? new Set() : new Set(all));
                     }}
-                    className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                    className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
                   >
                     {selectedBundleDetail.files.every((f) =>
                       selectedDetailPaths.has(f.relative_path)
@@ -1213,7 +1213,7 @@ export function App() {
                         displayName: selectedBundleDetail.display_name,
                       })
                     }
-                    className="hig-btn-primary h-10 rounded-hig-control px-3.5 text-[13px]"
+                    className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                   >
                     Move selected ({selectedDetailPaths.size})
                   </PressableButton>
@@ -1253,29 +1253,43 @@ export function App() {
                     (other) => other.relative_path === mp4Path
                   );
                 const isChecked = selectedDetailPaths.has(f.relative_path);
+                const toggleDetailPath = () => {
+                  setSelectedDetailPaths((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(f.relative_path)) next.delete(f.relative_path);
+                    else next.add(f.relative_path);
+                    return next;
+                  });
+                };
                 return (
                   <div
                     key={f.relative_path}
-                    className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline hig-glass px-4 py-3"
+                    onClick={toggleDetailPath}
+                    className={`flex min-h-[60px] cursor-pointer items-center justify-between gap-3 rounded-hig-sm border px-3 py-2.5 transition-colors ${
+                      isChecked
+                        ? "border-hig-active-border bg-hig-active-surface"
+                        : "border-hig-sep-hairline hig-glass hig-hover-row"
+                    }`}
                   >
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 items-center gap-2">
                       <PressableButton
-                        onClick={() => {
-                          setSelectedDetailPaths((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(f.relative_path)) next.delete(f.relative_path);
-                            else next.add(f.relative_path);
-                            return next;
-                          });
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleDetailPath();
                         }}
                         aria-label={`Select ${f.original_filename}`}
-                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded border ${
-                          isChecked
-                            ? "border-hig-active bg-hig-active text-hig-ink-inverse"
-                            : "border-hig-sep-strong bg-hig-inset"
-                        }`}
+                        aria-pressed={isChecked}
+                        className="flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-hig-control"
                       >
-                        {isChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                        <span
+                          className={`flex h-6 w-6 items-center justify-center rounded border ${
+                            isChecked
+                              ? "border-hig-active bg-hig-active text-hig-ink-inverse"
+                              : "border-hig-sep-strong bg-hig-inset"
+                          }`}
+                        >
+                          {isChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                        </span>
                       </PressableButton>
                       <div className="min-w-0">
                         <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
@@ -1293,7 +1307,8 @@ export function App() {
                         {formatBytes(f.size_bytes)}
                       </div>
                       <PressableButton
-                        onClick={() =>
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setMoveFileTarget({
                             bundleId: selectedBundleDetail.bundle_id,
                             relativePaths: [f.relative_path],
@@ -1303,17 +1318,20 @@ export function App() {
                                 : selectedBundleDetail.event_code,
                             displayName: selectedBundleDetail.display_name,
                             suggestedMatchLabel: f.suggested_match_label,
-                          })
-                        }
-                        className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                          });
+                        }}
+                        className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                       >
                         Move
                       </PressableButton>
                       {showConvert && (
                         <PressableButton
-                          onClick={() => handleConvertAvi(f.relative_path)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleConvertAvi(f.relative_path);
+                          }}
                           disabled={convertingPath !== null}
-                          className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                          className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                         >
                           {convertingPath === f.relative_path
                             ? "Converting…"

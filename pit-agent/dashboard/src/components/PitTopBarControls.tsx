@@ -58,7 +58,7 @@ export function PitCartLinkButton({
       frame: "border border-hig-warn-border bg-hig-warn-surface",
       icon: "text-hig-warn",
       badgeBg: "bg-hig-alert",
-      badgeInk: "text-hig-ink-inverse",
+      badgeInk: "text-hig-ink-primary",
       badge: <Timer className="h-[11px] w-[11px]" strokeWidth={2.8} />,
       label: "Waiting for Cart Ethernet connection",
     },
@@ -363,7 +363,7 @@ export function PitUpdateButton({
       {state === "error" && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar bg-hig-err px-0.5 font-mono text-[11px] font-bold leading-none text-hig-ink-primary"
+          className="pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar bg-hig-alert px-0.5 font-mono text-[11px] font-bold leading-none text-hig-ink-primary"
         >
           <X className="h-[11px] w-[11px]" strokeWidth={3.2} />
         </span>
@@ -408,11 +408,13 @@ interface PitFeedbackOverlayProps {
   failedCount?: number;
   uploadPct?: number | null;
   uploadLastError?: string | null;
+  rcloneEnabled?: boolean;
   updates?: PitUpdateSnapshot | null;
   checkingUpdates?: boolean;
   recheckingDrive?: boolean;
   onCheckUpdates?: () => void;
   onRecheckDrive?: () => void;
+  onOpenSettings?: () => void;
   onApplyPitUpdate?: () => void;
   onApplyCartUpdate?: () => void;
   onApplyAllUpdates?: () => void;
@@ -433,11 +435,13 @@ export function PitFeedbackOverlay({
   failedCount = 0,
   uploadPct = null,
   uploadLastError = null,
+  rcloneEnabled,
   updates,
   checkingUpdates = false,
   recheckingDrive = false,
   onCheckUpdates,
   onRecheckDrive,
+  onOpenSettings,
   onApplyPitUpdate,
   onApplyCartUpdate,
   onApplyAllUpdates,
@@ -548,7 +552,7 @@ export function PitFeedbackOverlay({
               Current
             </span>
           ) : (
-            <span className="rounded-full bg-hig-control px-2.5 py-1 font-mono text-[11px] font-semibold text-hig-ink-tertiary">
+            <span className="rounded-full bg-hig-control px-2.5 py-1 font-mono text-[11px] font-semibold text-hig-ink-secondary">
               Offline
             </span>
           )}
@@ -711,24 +715,39 @@ export function PitFeedbackOverlay({
   }
 
   if (kind === "drive_disabled") {
+    const disabledInSettings = rcloneEnabled === false;
     return (
       <div
         role="status"
         aria-live="polite"
-        className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface px-4 py-3.5"
+        className="hig-popover-top-right flex w-full flex-col gap-3 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
           <PitDriveSyncButton state="disabled" />
           <div className="min-w-0">
             <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
-              Google Shared Drive offline
+              {disabledInSettings
+                ? "Google Shared Drive disabled"
+                : "Google Shared Drive offline"}
             </div>
             <div className="text-[13px] text-hig-ink-secondary">
-              rclone is disabled or not configured on this Pit Station
+              {disabledInSettings
+                ? "Disabled in Settings — enable Google Shared Drive auto-upload to resume."
+                : "rclone missing or not configured on this Pit Station."}
             </div>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {onOpenSettings && (
+            <PressableButton
+              onClick={onOpenSettings}
+              data-testid="drive-overlay-open-settings"
+              className="flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+            >
+              <Settings className="h-4 w-4 text-hig-ink-secondary" />
+              <span>Open Settings</span>
+            </PressableButton>
+          )}
           {onRecheckDrive && (
             <PressableButton
               onClick={onRecheckDrive}

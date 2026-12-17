@@ -244,7 +244,7 @@ export function PitUnsortedVaultModal({
                         <PressableButton
                           key={f.relative_path}
                           onClick={() => toggleFile(b.bundle_id, f.relative_path)}
-                          className="flex w-full items-center justify-between gap-2 rounded-hig-sm px-2.5 py-1.5 text-left hig-hover-row"
+                          className="flex min-h-[48px] w-full items-center justify-between gap-2 rounded-hig-sm px-3 py-2.5 text-left hig-hover-row"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <span

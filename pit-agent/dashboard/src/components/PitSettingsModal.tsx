@@ -35,6 +35,7 @@ export interface PitConfigPayload {
 interface PitSettingsModalProps {
   isDemo?: boolean;
   unsortedFileCount: number;
+  rclonePath?: string | null;
   onClose: () => void;
   onOpenUnsortedVault: () => void;
   onRestartPitAgent?: () => Promise<void> | void;
@@ -99,6 +100,7 @@ function SettingsSwitch({
 export function PitSettingsModal({
   isDemo = false,
   unsortedFileCount,
+  rclonePath = null,
   onClose,
   onOpenUnsortedVault,
   onRestartPitAgent,
@@ -115,11 +117,16 @@ export function PitSettingsModal({
   const [archiveRoot, setArchiveRoot] = useState("C:\\FRC_MatchData");
   const [ascopeInput, setAscopeInput] = useState("");
   const [resolvedAscope, setResolvedAscope] = useState<string | null>(null);
+  const [resolvedRclonePath, setResolvedRclonePath] = useState<string | null>(rclonePath);
   const [cartHubUrl, setCartHubUrl] = useState("");
   const [rcloneEnabled, setRcloneEnabled] = useState(true);
   const [rcloneRemote, setRcloneRemote] = useState("team118-gdrive:");
   const [rcloneRootFolder, setRcloneRootFolder] = useState("FRC_MatchData");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (rclonePath) setResolvedRclonePath(rclonePath);
+  }, [rclonePath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -155,6 +162,9 @@ export function PitSettingsModal({
           const diag = await diagRes.json();
           if (diag.advantagescope_exe) {
             setResolvedAscope(diag.advantagescope_exe);
+          }
+          if (diag.rclone_path !== undefined) {
+            setResolvedRclonePath(diag.rclone_path ?? null);
           }
         }
       } catch {
@@ -222,11 +232,14 @@ export function PitSettingsModal({
     setRecheckingRclone(true);
     setErrorMsg(null);
     try {
-      const data = await apiPost<{ rclone_available?: boolean }>(
+      const data = await apiPost<{ rclone_available?: boolean; rclone_path?: string | null }>(
         "/api/diagnostics/recheck",
         undefined,
         "Failed to recheck rclone"
       );
+      if (data.rclone_path !== undefined) {
+        setResolvedRclonePath(data.rclone_path ?? null);
+      }
       onConfigSaved?.(
         data.rclone_available
           ? "rclone online and ready"
@@ -423,6 +436,16 @@ export function PitSettingsModal({
               </div>
             </div>
 
+            <div
+              data-testid="pit-rclone-path"
+              className="truncate font-mono text-[12px] text-hig-ink-secondary"
+            >
+              rclone binary:{" "}
+              {loading
+                ? "Checking…"
+                : resolvedRclonePath || "Not detected on PATH"}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <PressableButton
                 disabled={recheckingRclone}
@@ -491,7 +514,7 @@ export function PitSettingsModal({
                         }
                       }}
                       disabled={restarting}
-                      className="flex h-10 items-center gap-1.5 rounded-hig-control bg-hig-err px-3.5 text-[13px] font-bold text-hig-ink-primary"
+                      className="flex h-10 items-center gap-1.5 rounded-hig-control bg-hig-alert px-3.5 text-[13px] font-bold text-hig-ink-primary"
                     >
                       <Power className="h-4 w-4" />
                       <span>{restarting ? "Restarting…" : "Confirm restart"}</span>

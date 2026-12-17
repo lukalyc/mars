@@ -41,7 +41,7 @@ function mapShuttleState(status: PitLiveStatus | null): PitShuttleVisualState {
 
 function mapDriveState(status: PitLiveStatus | null): PitDriveVisualState {
   if (!status) return "disabled";
-  if (!status.rclone_available) return "disabled";
+  if (status.rclone_enabled === false || !status.rclone_available) return "disabled";
   if (status.upload_failed_count > 0) return "attention";
   if (status.upload_active_file || status.upload_pending_count > 0) return "uploading";
   return "synced";
@@ -107,6 +107,7 @@ export function App() {
   );
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [recheckingDrive, setRecheckingDrive] = useState(false);
+  const [approvingAllReview, setApprovingAllReview] = useState(false);
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
   const [wsReconnecting, setWsReconnecting] = useState(false);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
@@ -660,6 +661,51 @@ export function App() {
     }
   };
 
+  const handleApproveAllReview = async (bundleIds: string[]) => {
+    if (bundleIds.length === 0 || approvingAllReview) return;
+    if (isDemo) {
+      showToast(
+        `Approved ${bundleIds.length} bundle${bundleIds.length === 1 ? "" : "s"} for Google Drive (demo)`
+      );
+      return;
+    }
+    setApprovingAllReview(true);
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      for (const bundleId of bundleIds) {
+        try {
+          await apiPost(
+            `/api/matches/${encodeURIComponent(bundleId)}/approve-drive`,
+            { drive_approval: "approved" },
+            "Could not approve bundle for Google Drive"
+          );
+          succeeded += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+      await refreshMatches();
+      if (failed > 0 && succeeded > 0) {
+        showToast(
+          `Approved ${succeeded} bundle${succeeded === 1 ? "" : "s"}; ${failed} failed.`,
+          true
+        );
+      } else if (failed > 0) {
+        showToast(
+          `Could not approve ${failed} Needs Review bundle${failed === 1 ? "" : "s"}.`,
+          true
+        );
+      } else {
+        showToast(
+          `Approved ${succeeded} bundle${succeeded === 1 ? "" : "s"} & queued for Google Drive`
+        );
+      }
+    } finally {
+      setApprovingAllReview(false);
+    }
+  };
+
   const handleDeleteBundle = async (bundleId: string) => {
     if (isDemo) {
       showToast("Bundle deleted (demo)");
@@ -903,11 +949,16 @@ export function App() {
               failedCount={status?.upload_failed_count ?? 0}
               uploadPct={status?.upload_active_pct ?? null}
               uploadLastError={status?.upload_last_error ?? null}
+              rcloneEnabled={status?.rclone_enabled}
               updates={updates}
               checkingUpdates={checkingUpdates}
               recheckingDrive={recheckingDrive}
               onCheckUpdates={checkUpdatesNow}
               onRecheckDrive={recheckDrive}
+              onOpenSettings={() => {
+                setActiveOverlay(null);
+                setShowSettings(true);
+              }}
               onApplyPitUpdate={applyPitUpdate}
               onApplyCartUpdate={applyCartUpdate}
               onApplyAllUpdates={applyAllUpdates}
@@ -952,6 +1003,8 @@ export function App() {
             onOpenAdvantageScope={openAdvantageScope}
             onOpenFolder={openFolder}
             onApproveDrive={handleApproveDrive}
+            onApproveAllReview={handleApproveAllReview}
+            approvingAllReview={approvingAllReview}
             onReassignBundle={(b) => setReassignBundle(b)}
             onMoveFile={(bundle, file) =>
               setMoveFileTarget({
@@ -992,6 +1045,7 @@ export function App() {
             onSetActiveEvent={(ev) => handleSetActiveEvent(ev)}
             onOpenEventPicker={() => setShowEventPicker(true)}
             onOpenUnsortedVault={() => setShowUnsortedVault(true)}
+            onOpenSettings={() => setShowSettings(true)}
             syncingCart={syncingCart}
             scanningShuttle={scanningShuttle}
             checkingUpdates={checkingUpdates}
@@ -1029,6 +1083,7 @@ export function App() {
         <PitSettingsModal
           isDemo={isDemo}
           unsortedFileCount={status?.unsorted_file_count ?? 0}
+          rclonePath={status?.rclone_path ?? null}
           onClose={() => setShowSettings(false)}
           onOpenUnsortedVault={() => setShowUnsortedVault(true)}
           onRestartPitAgent={restartPitAgent}

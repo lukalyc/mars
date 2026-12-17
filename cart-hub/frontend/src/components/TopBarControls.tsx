@@ -179,7 +179,7 @@ export function PitStatusButton({
         "border border-hig-warn-border bg-hig-warn-surface",
       icon: "text-hig-warn",
       badgeBg: "bg-hig-alert",
-      badgeInk: "text-hig-ink-inverse",
+      badgeInk: "text-hig-ink-primary",
       badgeContent: String(Math.max(1, pendingCount)),
       label: `Pit PC Ethernet warning: ${pendingCount} match pending sync.`,
       tip: `Pit PC connected · ${pendingCount} matches pending.`,

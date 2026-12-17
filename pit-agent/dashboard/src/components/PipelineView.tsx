@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
   Calendar,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleAlert,
   CircleCheck,
   CloudUpload,
+  Copy,
   Cpu,
   Download,
   HardDrive,
@@ -16,6 +18,7 @@ import {
   Network,
   Power,
   RefreshCw,
+  Settings,
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
 import type {
@@ -44,9 +47,40 @@ interface PipelineViewProps {
   onSetActiveEvent?: (eventCode: string) => Promise<void>;
   onOpenEventPicker?: () => void;
   onOpenUnsortedVault?: () => void;
+  onOpenSettings?: () => void;
   syncingCart?: boolean;
   scanningShuttle?: boolean;
   checkingUpdates?: boolean;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (e.g. non-HTTPS LAN HTTP contexts)
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
 }
 
 export function PipelineView({
@@ -67,6 +101,7 @@ export function PipelineView({
   onSetActiveEvent,
   onOpenEventPicker,
   onOpenUnsortedVault,
+  onOpenSettings,
   syncingCart = false,
   scanningShuttle = false,
   checkingUpdates = false,
@@ -79,6 +114,17 @@ export function PipelineView({
   const [cartOverridesDraft, setCartOverridesDraft] = useState<Record<string, unknown>>({});
   const [overridesError, setOverridesError] = useState<string | null>(null);
   const [savingOverrides, setSavingOverrides] = useState(false);
+  const [uploadErrorExpanded, setUploadErrorExpanded] = useState(false);
+  const [copiedUploadError, setCopiedUploadError] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
   const cartOnline = Boolean(status?.cart_connected);
   const shuttleSyncing = Boolean(
     status?.shuttle_syncing || (status?.shuttle_connected && !status?.shuttle_safe_to_remove)
@@ -89,6 +135,8 @@ export function PipelineView({
   const driveFault = (status?.upload_failed_count ?? 0) > 0;
   const driveUploading = Boolean(status?.upload_active_file);
   const rcloneAvailable = Boolean(status?.rclone_available);
+  const rcloneDisabledByConfig = status?.rclone_enabled === false;
+  const driveDisabled = rcloneDisabledByConfig || !rcloneAvailable;
   // Mirrors the update overlay's guard so the in-page buttons cannot start a second run.
   const updateBusy =
     ["checking", "downloading", "transferring", "installing", "restarting"].includes(
@@ -305,7 +353,7 @@ export function PipelineView({
                 <div className="flex items-center gap-2.5">
                   <CloudUpload
                     className={`h-[22px] w-[22px] ${
-                      !rcloneAvailable
+                      driveDisabled
                         ? "text-hig-ink-tertiary"
                         : driveFault
                           ? "text-hig-err"
@@ -320,7 +368,7 @@ export function PipelineView({
                 </div>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[12px] font-bold ${
-                    !rcloneAvailable
+                    driveDisabled
                       ? "border-hig-sep-subtle bg-hig-control text-hig-ink-secondary"
                       : driveFault
                         ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
@@ -329,15 +377,17 @@ export function PipelineView({
                           : "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                   }`}
                 >
-                  {driveFault && rcloneAvailable && <CircleAlert className="h-3.5 w-3.5 text-hig-err" />}
+                  {driveFault && !driveDisabled && <CircleAlert className="h-3.5 w-3.5 text-hig-err" />}
                   <span>
-                    {!rcloneAvailable
-                      ? "Disabled / Not configured"
-                      : driveFault
-                        ? "ATTENTION"
-                        : driveUploading
-                          ? `SYNCING · rclone${status?.upload_active_pct != null ? ` (${Math.round(status.upload_active_pct)}%)` : ""}`
-                          : "SYNCED"}
+                    {rcloneDisabledByConfig
+                      ? "Disabled in Settings"
+                      : !rcloneAvailable
+                        ? "rclone missing / not configured"
+                        : driveFault
+                          ? "ATTENTION"
+                          : driveUploading
+                            ? `SYNCING · rclone${status?.upload_active_pct != null ? ` (${Math.round(status.upload_active_pct)}%)` : ""}`
+                            : "SYNCED"}
                   </span>
                 </span>
               </div>
@@ -345,11 +395,13 @@ export function PipelineView({
               <div className="flex flex-col gap-2.5 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono text-[15px] font-semibold text-hig-ink-primary">
-                    {!rcloneAvailable
-                      ? "Google Shared Drive sync disabled"
-                      : status?.upload_active_file
-                        ? `Uploading ${status.upload_active_file}`
-                        : "All bundles uploaded"}
+                    {rcloneDisabledByConfig
+                      ? "Google Shared Drive disabled in Pit Settings"
+                      : !rcloneAvailable
+                        ? "rclone missing or not configured"
+                        : status?.upload_active_file
+                          ? `Uploading ${status.upload_active_file}`
+                          : "All bundles uploaded"}
                   </span>
                   <span className="shrink-0 font-mono text-[13px] font-semibold text-hig-active-text hig-tabular">
                     {status?.upload_pending_count ?? 0} pending ·{" "}
@@ -358,9 +410,55 @@ export function PipelineView({
                 </div>
 
                 {status?.upload_last_error && (
-                  <p className="truncate font-mono text-[12px] text-hig-err-text">
-                    {status.upload_last_error}
-                  </p>
+                  <div
+                    data-testid="pit-upload-last-error"
+                    className="flex flex-col gap-2 rounded-hig-sm border border-hig-err-border bg-hig-err-surface px-3 py-2"
+                  >
+                    <p
+                      className={`font-mono text-[12px] text-hig-err-text ${
+                        uploadErrorExpanded ? "whitespace-pre-wrap break-words" : "truncate"
+                      }`}
+                    >
+                      {status.upload_last_error}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setUploadErrorExpanded((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-hig-sm border border-hig-err-border bg-hig-surface-raised px-2.5 py-1 text-[11px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        {uploadErrorExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        <span>{uploadErrorExpanded ? "Collapse error" : "Show full error"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const copied = await copyTextToClipboard(status.upload_last_error ?? "");
+                          if (copied) {
+                            setCopiedUploadError(true);
+                            if (copyTimerRef.current !== null) {
+                              window.clearTimeout(copyTimerRef.current);
+                            }
+                            copyTimerRef.current = window.setTimeout(() => {
+                              copyTimerRef.current = null;
+                              setCopiedUploadError(false);
+                            }, 2000);
+                          } else {
+                            setCopiedUploadError(false);
+                            setUploadErrorExpanded(true);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-hig-sm border border-hig-sep-subtle bg-hig-surface-raised px-2.5 py-1 text-[11px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>{copiedUploadError ? "Copied" : "Copy error"}</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -378,13 +476,25 @@ export function PipelineView({
               </div>
             </div>
 
-            <PressableButton
-              onClick={onRetryUploads}
-              className="flex h-[52px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
-            >
-              <RefreshCw className="h-[18px] w-[18px] text-hig-ink-secondary" />
-              <span>Retry pending uploads</span>
-            </PressableButton>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <PressableButton
+                onClick={onRetryUploads}
+                className="flex h-[52px] min-w-[200px] flex-1 items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised px-4 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
+              >
+                <RefreshCw className="h-[18px] w-[18px] text-hig-ink-secondary" />
+                <span>Retry pending uploads</span>
+              </PressableButton>
+              {onOpenSettings && (
+                <PressableButton
+                  onClick={onOpenSettings}
+                  data-testid="pipeline-open-settings"
+                  className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
+                >
+                  <Settings className="h-[18px] w-[18px] text-hig-ink-secondary" />
+                  <span>Open Settings</span>
+                </PressableButton>
+              )}
+            </div>
           </section>
 
           {/* Software & OTA Updates Card (Pit + Connected Cart) */}
@@ -451,7 +561,7 @@ export function PipelineView({
                         }}
                         disabled={restarting}
                         data-testid="confirm-restart-pit"
-                        className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-err px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
+                        className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-alert px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
                       >
                         <Power className="h-4 w-4" />
                         <span>{restarting ? "Restarting…" : "Confirm restart"}</span>
@@ -543,7 +653,7 @@ export function PipelineView({
                     Up to date
                   </span>
                 ) : (
-                  <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-tertiary">
+                  <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-secondary">
                     Offline
                   </span>
                 )}
@@ -624,7 +734,7 @@ export function PipelineView({
                                 className={`h-8 shrink-0 rounded-hig-control border px-3 font-mono text-[12px] font-bold ${
                                   Boolean(currentVal)
                                     ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                                    : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                                    : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
                                 }`}
                               >
                                 {Boolean(currentVal) ? "ON" : "OFF"}
