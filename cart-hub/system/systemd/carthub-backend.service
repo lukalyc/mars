@@ -9,7 +9,7 @@ User=carthub
 Group=carthub
 WorkingDirectory=/opt/mars
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/miniconda3/envs/mars/bin/python -m cart_hub.app --config /etc/carthub/config.yaml
+ExecStart=/opt/mars/.venv/bin/python -m cart_hub.app --config /etc/carthub/config.yaml
 Restart=always
 RestartSec=1
 

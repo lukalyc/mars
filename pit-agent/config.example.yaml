@@ -15,8 +15,15 @@ rclone_remote: "team118-gdrive:"
 rclone_root_folder: FRC_MatchData
 rclone_max_backoff_seconds: 120.0
 
+# TBA schedule lookups are deprecated and disabled by default in v1.2+
+tba_enabled: false
+
 # Limelight .avi -> .mp4 transcoding runs on Cart Hub by default (enable here only as a fallback)
 ffmpeg_enabled: false
 ffmpeg_executable: ffmpeg
 advantagescope_exe: null
+scan_system_drives: true
 extra_shuttle_watch_dirs: []
+log_dir: C:\ProgramData\Team118\logs
+dashboard_dist_dir: null
+install_root: C:\Team118

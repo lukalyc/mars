@@ -1,4 +1,9 @@
-"""Pure timeline-based match and test-run sorting engine."""
+"""Legacy timeline-based match and test-run sorting helper.
+
+Kept for backwards compatibility with ``CartRuntimeState.resolve_bundle_for_file``
+and regression tests; v1.2+ primary ingestion uses deterministic operator-driven
+Active Match routing and ``group_staged_runs`` (``StagedTriageModal``).
+"""
 
 from __future__ import annotations
 
@@ -192,7 +197,7 @@ def decide_file_bundle(
     parsed_wpilog: ParsedWpilog | None = None,
     now: datetime | None = None,
 ) -> SortDecision:
-    """Decide which bundle an incoming file belongs to based on FMS anchors, timestamps, and schedule."""
+    """Decide which bundle an incoming file belongs to (legacy heuristic helper)."""
     now_utc = _ensure_utc(now or datetime.now(timezone.utc))
     clean_event = (active_event_code or "TEST").strip().upper()
 
@@ -395,7 +400,7 @@ def decide_file_bundle(
             reason="Non-FMS robot log",
         )
 
-    # 7. No FMS anchor yet -> pending holding bundle with TBA suggestion if available.
+    # 7. No FMS anchor yet -> pending holding bundle (deprecated TBA suggestion kept for legacy callers/tests).
     tba_match = suggest_tba_match_for_time(schedule, ts_utc, offset_seconds=offset_sec)
     suggested_label = tba_match.match_label if tba_match else recent_match_label
     suggested_ev = clean_event if tba_match else (recent_event or clean_event)

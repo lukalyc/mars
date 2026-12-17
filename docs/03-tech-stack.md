@@ -12,7 +12,7 @@ This stack optimizes for **competition reliability**, **fast transfers**, **low 
 | **Cart OS & Kiosk** | **Windows 11 Pro** (`install.ps1` + WinSW + Edge `--kiosk`) primary; **Ubuntu 24.04 LTS Server** (`cart-hub/system/` + Cage + Chromium) alternative | Matches the Windows 11 Pit PC ecosystem while keeping Linux kiosk provisioning available in `cart-hub/system/`; Wi-Fi & Bluetooth disabled in BIOS/OS. |
 | **Cart Backend Daemon** | **Python 3.12+ (`FastAPI` + `uvicorn` + `asyncio` + `SQLite`)** | Async concurrency handles Robot SFTP, Limelight HTTP, Media USB/SD, FFmpeg transcoding, Shuttle mirroring, and WebSocket UI updates simultaneously. |
 | **Cart & Pit Frontend UI** | **React + TypeScript + Vite + Tailwind CSS** | Responsive High-Contrast Starfield UI (`1024×600` to `1920×1080`) with viewport-locked split-pane **Matches** / **Archive** browsers (`useSmartScroll`), `StagedTriageModal`, `EventPickerModal` / `PitEventPickerModal`, `UnsortedVaultModal` / `PitUnsortedVaultModal`, and `PitSettingsModal`; served by FastAPI and accessible from Driver Station (`http://10.1.18.250:8080/ds`). |
-| **Robot Log Pull** | **`asyncssh` (SFTP)** over Cart LAN (`lvuser@10.1.18.2`) | Native non-blocking Python SFTP pulling WPILib `.wpilog` and CTRE `.hoot` files from `/U/logs`, `/media/sda1/logs`, and `/home/lvuser/logs`. |
+| **Robot Log Pull** | **`asyncssh` (SFTP)** over Cart LAN (`lvuser@10.1.18.2`) | Native non-blocking Python SFTP pulling WPILib `.wpilog` and CTRE `.hoot` files from `/U/logs`, `/media/sda1/logs`, `/home/lvuser/logs`, and their `/ctre-logs` counterparts. |
 | **Limelight Pull** | **`httpx` (Async HTTP streaming)** to Limelight REST API (`:5801`) | Streams `/recording-list` and `/recording/<file>` directly from all configured Limelights in parallel. |
 | **Media Transcoding (Cart Hub)** | **FFmpeg** (`CartTranscodeWorker`, `ffmpeg_enabled: true`) | Transcodes Limelight MJPEG `.avi` → browser/tablet-friendly H.264 (`yuv420p`) `.mp4` right on the Cart Hub (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). Per-bundle manual conversion is available via `POST /api/bundles/{id}/transcode` / the Cart archive file list; the Pit dashboard has no transcode UI. |
 | **Field Video Ingest** | **Pluggable `MediaIngestAdapter` Layer**: Android Pre-Authorized ADB + Mass Storage/SD + iOS (`libimobiledevice`/`ifuse`) + HTTP Upload | Keeps multiple hardware paths supported cleanly while Android ADB & SD/SSD deliver **zero-tap** operation. |
@@ -54,8 +54,8 @@ Built in **Python 3.12+** using `asyncio` so every I/O pipeline runs concurrentl
 #### A. Robot Log Worker (`asyncssh`)
 - **Discovery Loop:** Lightweight TCP probe on `10.1.18.2:22` (every 1.5s while disconnected; optional fallback to `roborio-118-frc.local` and USB `172.22.11.2`).
 - **Log Locations Scanned (in priority order):**
-  1. `/U/logs` (and `/media/sda1/logs`) — where WPILib `DataLogManager` writes when a USB stick is installed in the roboRIO.
-  2. `/home/lvuser/logs` — internal roboRIO fallback.
+  1. `/U/logs` and `/media/sda1/logs` (plus `/U/ctre-logs` and `/media/sda1/ctre-logs`) — where WPILib `DataLogManager` and CTRE write when a USB stick is installed in the roboRIO.
+  2. `/home/lvuser/logs` (and `/home/lvuser/ctre-logs`) — internal roboRIO fallback.
 - **Smart "Latest Match Log" Detection (Calibrated to Real Team 118 Logs):**
   - Targets WPILib `DataLogManager` `.wpilog` files for match identification (UTC timestamps), and also pulls CTRE `.hoot` logs and any other available robot log sources into the same bundle:
     - **With FMS:** `FRC_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog` (e.g., `FRC_20260329_143001_TXMAN_Q42.wpilog`, `FRC_20260321_195500_TXHOU_E11.wpilog`, `FRC_20260409_190741_CODE_P6.wpilog`).
@@ -87,7 +87,7 @@ All four ingestion adapters are supported cleanly behind a unified `MediaIngestA
 | **1 (Recommended Tablet)** | **Android Tablet via USB-C 3.2** | `udev` + **Pre-Authorized ADB** (`adb pull` + optional Kotlin companion app) | **4 – 12 seconds** | **100% Zero-Tap (Even Screen Off!).** Set screen lock to `None/Swipe`, pre-authorize Cart Hub's persistent RSA key (`~/.android/adbkey`), and disable ADB timeout. |
 | **2 (Zero-OS Hardware)** | **GoPro SD Card** or **USB-C Recording SSD** | `udev` + `udisks2` read-only mount + Python copy | **1 – 6 seconds** | **100% Zero-Tap.** Pure block storage — no OS trust layer at all. |
 | **3 (Supported Adapter)** | **iPad via USB-C** | `udev` (VID `05ac`) + `libimobiledevice` + `ifuse` (AFC) | **10 – 25 seconds** | Pre-paired in `/var/lib/lockdown`. *Caveat:* Apple's USB Restricted Mode & periodic pairing expiration can occasionally trigger a lockscreen/trust prompt after reboots or OS updates — hence Android or SD/SSD is preferred if strict zero-tap is non-negotiable. |
-| **4 (Fallback)** | Any device over Cart Ethernet or local upload | Web upload endpoint on Cart UI (`http://10.1.18.250:8080/upload`) | **5 – 15 seconds** | Instant manual backup if a USB cable is damaged. |
+| **4 (Fallback)** | Any device over Cart Ethernet or local upload | **Import video manually** in the Cart UI (`POST /api/media/upload`) or `/ds` | **5 – 15 seconds** | Instant manual backup if a USB cable is damaged. |
 
 > [!NOTE]
 > **Match-Labeling Sidecar Convention (`.match.json`):**

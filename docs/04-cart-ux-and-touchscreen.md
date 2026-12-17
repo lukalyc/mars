@@ -76,12 +76,12 @@ MARS uses deterministic, offline-first operator routing (The Blue Alliance UI in
 - Tapping the event pill in `TopNavBar` (or **`Switch Active Event`** in **System & settings**) opens `EventPickerModal` (`"Inherited from Pit PC when connected."`), allowing manual local switching or selecting **`Practice (TEST)`** for off-event shop work.
 
 ### B. Automatic Robot Log Inspection & Routing (`RobotLogWorker`)
-When the roboRIO connects on `10.1.18.2`, Cart Hub scans `/U/logs`, `/media/sda1/logs`, `/home/lvuser/logs`, `/U/ctre-logs`, and `/home/lvuser/ctre-logs` over SFTP, skipping boot stubs (`< 50 KB`) unless manually selected, and inspects every `.wpilog` header (`inspect_wpilog`) for enabled duration, Auto, and Teleop segments:
+When the roboRIO connects on `10.1.18.2`, Cart Hub scans `/U/logs`, `/media/sda1/logs`, `/home/lvuser/logs`, `/U/ctre-logs`, `/media/sda1/ctre-logs`, and `/home/lvuser/ctre-logs` over SFTP, skipping boot stubs (`< 50 KB`) unless manually selected, and inspects every `.wpilog` header (`inspect_wpilog`) for enabled duration, Auto, and Teleop segments:
 
 1. **Disabled-Only Runs (`0s` enabled) → `_UNSORTED` Vault:**
    - Automatically parked into `_UNSORTED/<timestamp>/` (`bundle_kind="unsorted"`, `drive_approval="local_only"`).
    - Syncs locally to Pit PC for inspection in the Unsorted Vault, is excluded from Debrief tablets and the main Archive list, and is **never** uploaded to Google Shared Drive unless manually assigned to a match.
-2. **Enabled Non-FMS Runs (Pit / Practice Tests) → Local-Only Test Runs (`_TEST`):**
+2. **Enabled Non-FMS Runs (Pit / Practice Tests) → Local-Only Test Runs (`Test_<stamp>`):**
    - Automatically saved under `2026_<EventCode>/Test_<YYYYMMDD_HHMMSS>/` (`bundle_kind="test"`, `drive_approval="local_only"`) **without clearing or altering the Cart's Active Match**.
    - Surfaces a live arrival banner (`live-arrival-banner`) on the `Live` screen (`<filename> → Test ...`, reason `"Non-FMS test run (local only)"`) with **`Move to Active`**, **`Move`**, and **`OK`** buttons, and appears under the **`Test Runs`** filter in Archive. Never uploaded to Google Drive unless moved to a match.
 3. **Single FMS Match Log Matching Active Match → Direct Match Bundle:**

@@ -37,12 +37,12 @@ flowchart TB
 
     subgraph PitLAN["Pit Local Wired Switch (10.1.18.0/24 — No Router/DHCP)"]
         PSW["Pit Unmanaged Gigabit Switch"]
-        PITPC1["Pit PC #1 (AdvantageScope + Sync)<br/>Wired: 10.1.18.240/24 (No Gateway)"]
+        PITPC1["Pit PC #1 (AdvantageScope + Sync)<br/>Wired: 10.1.18.240/24 (+ Pinned/DHCP Uplink)"]
         PITPC2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241/24 (No Gateway)"]
-        WAN["Venue Wi-Fi / Cellular<br/>(Client Uplink Only)"]
+        WAN["Venue/Lab Wired Uplink or Wi-Fi/Cellular<br/>(Shared NIC or Client Uplink)"]
         PSW --- PITPC1
         PSW --- PITPC2
-        PITPC1 -.->|"Wi-Fi / Cellular"| WAN
+        PITPC1 -.->|"Uplink (Alias / Pinned / Wi-Fi)"| WAN
     end
 
     SW -.->|"Pit Uplink Bulkhead RJ45<br/>(Plugged in when docked)"| PSW

@@ -207,14 +207,14 @@ flowchart LR
     subgraph PIT["Team Pit (Flat 10.1.18.0/24 Wired LAN — No Router/DHCP)"]
         PIT_WALL["Pit AC Power Strip"]
         PSW["Pit Unmanaged Gigabit Switch<br/>(Local Only)"]
-        PIT1["Pit PC #1 (Windows 11)<br/>Wired: 10.1.18.240 (No Gateway)<br/>AdvantageScope + Drive Sync"]
+        PIT1["Pit PC #1 (Windows 11)<br/>Wired: 10.1.18.240 (+ Pinned/DHCP Uplink)<br/>AdvantageScope + Drive Sync"]
         PIT2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241 (No Gateway)"]
         MON1["Monitor 1<br/>AdvantageScope"]
         MON2["Monitor 2<br/>Secondary Pit Display"]
     end
 
-    subgraph CLOUD["Internet & Stands (Client Uplink Only)"]
-        INET["Venue Wi-Fi or Cellular<br/>(Connected on Pit PC Only)"]
+    subgraph CLOUD["Internet & Stands (Pit Uplink)"]
+        INET["Venue/Lab Wired Uplink (or Cellular)<br/>(Shared NIC or Dedicated Uplink on Pit)"]
         GD["Team Google Shared Drive<br/>(Central Archive)"]
         WEB["Team Website Portal<br/>AdvantageScope Lite + Downloads"]
     end
