@@ -8,6 +8,8 @@
     "build": "tsc -b && vite build",
     "build:ascope": "node scripts/build-ascope-lite.mjs",
     "test:patch": "node scripts/test-patch.mjs",
+    "test:api": "node scripts/test-api.mjs",
+    "test": "npm run test:patch && npm run test:api",
     "preview": "wrangler pages dev dist"
   },
   "dependencies": {
