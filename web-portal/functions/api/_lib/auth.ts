@@ -117,8 +117,29 @@ export async function verifySessionToken(
   return timingSafeEqual(mac, expectedMac);
 }
 
-export function sessionCookie(token: string): string {
-  return `${SESSION_COOKIE}=${token}; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}; HttpOnly; Secure; SameSite=Lax`;
+function isHttpsRequest(request?: Request): boolean {
+  if (!request) return true;
+  try {
+    const url = new URL(request.url);
+    if (url.protocol === "https:") return true;
+    const forwardedProto = request.headers.get("x-forwarded-proto");
+    if (forwardedProto && forwardedProto.split(",")[0].trim().toLowerCase() === "https") {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function sessionCookie(token: string, request?: Request): string {
+  const secure = isHttpsRequest(request) ? "; Secure" : "";
+  return `${SESSION_COOKIE}=${token}; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}; HttpOnly${secure}; SameSite=Lax`;
+}
+
+export function clearSessionCookie(request?: Request): string {
+  const secure = isHttpsRequest(request) ? "; Secure" : "";
+  return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly${secure}; SameSite=Lax`;
 }
 
 export async function isAuthorized(request: Request, env: Env): Promise<boolean> {

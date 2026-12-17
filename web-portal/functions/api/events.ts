@@ -10,8 +10,9 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   if (!hasDriveConfig(env)) {
     return jsonResponse({ events: [], configured: false });
   }
+  const refresh = new URL(request.url).searchParams.get("refresh") === "1";
   try {
-    const events = await listEvents(env);
+    const events = await listEvents(env, { refresh });
     return jsonResponse({ events, configured: true });
   } catch (err) {
     return serverErrorResponse(err, "Failed to list events");

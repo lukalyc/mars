@@ -1,5 +1,5 @@
 import { isAuthorized, jsonResponse, serverErrorResponse, unauthorizedResponse, withSecurityHeaders, type Env } from "./_lib/auth";
-import { hasDriveConfig, listMatchesForEvent } from "./_lib/gdrive";
+import { hasControlChars, hasDriveConfig, isSafePathSegment, listMatchesForEvent } from "./_lib/gdrive";
 
 export const onRequestOptions: PagesFunction<Env> = async () => {
   return new Response(null, { status: 204, headers: withSecurityHeaders() });
@@ -7,15 +7,27 @@ export const onRequestOptions: PagesFunction<Env> = async () => {
 
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   if (!(await isAuthorized(request, env))) return unauthorizedResponse();
-  if (!hasDriveConfig(env)) {
-    return jsonResponse({ matches: [], configured: false });
+  const url = new URL(request.url);
+  const rawEvent = url.searchParams.get("event");
+  if (rawEvent === null) {
+    return jsonResponse({ error: "Missing required ?event= parameter" }, 400);
   }
-  const eventDir = new URL(request.url).searchParams.get("event")?.trim();
+  if (hasControlChars(rawEvent)) {
+    return jsonResponse({ error: "Invalid ?event= parameter" }, 400);
+  }
+  const eventDir = rawEvent.trim();
   if (!eventDir) {
     return jsonResponse({ error: "Missing required ?event= parameter" }, 400);
   }
+  if (!isSafePathSegment(eventDir)) {
+    return jsonResponse({ error: "Invalid ?event= parameter" }, 400);
+  }
+  if (!hasDriveConfig(env)) {
+    return jsonResponse({ matches: [], configured: false });
+  }
+  const refresh = url.searchParams.get("refresh") === "1";
   try {
-    const matches = await listMatchesForEvent(env, eventDir);
+    const matches = await listMatchesForEvent(env, eventDir, { refresh });
     return jsonResponse({ event: eventDir, matches });
   } catch (err) {
     return serverErrorResponse(err, "Failed to list matches");
