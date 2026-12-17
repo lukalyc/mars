@@ -190,16 +190,21 @@ async def test_concurrent_multi_source_faults_and_clean_recovery(tmp_path: Path)
             assert await cart_ctrl.limelight_worker.sync_once() == 1
             assert await cart_ctrl.media_worker.sync_once() == 1
 
-            # Simulate Shuttle SSD write failure once, then recover cleanly
+            # Simulate Shuttle SSD write failure once (isolated without raising), then recover cleanly
             with patch(
                 "cart_hub.workers.shuttle_worker.StreamingAtomicWriter",
                 side_effect=OSError("Simulated USB shuttle unplug"),
             ):
-                with pytest.raises(OSError):
-                    await cart_ctrl.shuttle_worker.mirror_once()
+                assert await cart_ctrl.shuttle_worker.mirror_once() == 0
+                assert cart_ctrl.state.shuttle_state_obj == "error"
+                assert cart_ctrl.state.shuttle_device.status == "error"
+                assert "Simulated USB shuttle unplug" in (cart_ctrl.state.shuttle_device.error or "")
 
             mirrored = await cart_ctrl.shuttle_worker.mirror_once()
             assert mirrored >= 3
+            assert cart_ctrl.state.shuttle_state_obj == "synced"
+            assert cart_ctrl.state.shuttle_device.status == "complete"
+            assert cart_ctrl.state.shuttle_device.error is None
             assert list(cart_cfg.archive_dir.rglob("*.part")) == []
             assert list(shuttle_dir.rglob("*.part")) == []
 
