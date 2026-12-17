@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Check, RefreshCw, X } from "lucide-react";
+import { apiJson, apiPost } from "../api";
 import type { RemoteLogFile } from "../types";
-import { formatBytes, readErrorDetail } from "../utils";
+import { formatBytes } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
+  isDemo?: boolean;
   onClose: () => void;
   onDownloadComplete: (error?: string) => void;
 }
 
-export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
+export function BrowseLogsModal({ isDemo = false, onClose, onDownloadComplete }: Props) {
   const [logs, setLogs] = useState<RemoteLogFile[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [showStubs, setShowStubs] = useState(false);
@@ -17,28 +19,49 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
   const [error, setError] = useState<string | null>(null);
 
   const fetchLogs = async () => {
+    if (isDemo) {
+      setLogs([]);
+      setSelected(new Set());
+      setError(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      const resp = await fetch("/api/robot/logs");
-      if (resp.ok) {
-        const data: RemoteLogFile[] = await resp.json();
-        setLogs(data);
-        return;
-      }
-      setError((await readErrorDetail(resp)) ?? "Could not reach the roboRIO.");
-    } catch {
-      setError("Could not reach the roboRIO.");
+      const data = await apiJson<RemoteLogFile[]>(
+        "/api/robot/logs",
+        undefined,
+        "Could not reach the roboRIO."
+      );
+      setLogs(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not reach the roboRIO.");
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchLogs();
-  }, []);
+    void fetchLogs();
+  }, [isDemo]);
 
   const visibleLogs = showStubs ? logs : logs.filter((l) => !l.is_stub);
+
+  useEffect(() => {
+    const visiblePaths = new Set(visibleLogs.map((l) => l.remote_path));
+    setSelected((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (visiblePaths.has(p)) next.add(p);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [showStubs, logs]);
+
+  const visibleSelectedLogs = visibleLogs.filter((l) => selected.has(l.remote_path));
 
   const toggle = (remotePath: string) => {
     setSelected((prev) => {
@@ -50,32 +73,30 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
   };
 
   const handleDownload = async () => {
-    if (selected.size === 0) return;
-    const paths = Array.from(selected);
+    if (visibleSelectedLogs.length === 0) return;
+    const paths = visibleSelectedLogs.map((l) => l.remote_path);
     // Close first so the operator can watch copy progress on the Live view.
     onClose();
-    try {
-      const resp = await fetch("/api/robot/download", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ remote_paths: paths }),
-      });
-      if (!resp.ok) {
-        onDownloadComplete(
-          (await readErrorDetail(resp)) ?? "Could not copy logs from the roboRIO."
-        );
-        return;
-      }
+    if (isDemo) {
       onDownloadComplete();
-    } catch {
+      return;
+    }
+    try {
+      await apiPost(
+        "/api/robot/download",
+        { remote_paths: paths },
+        "Could not copy logs from the roboRIO."
+      );
+      onDownloadComplete();
+    } catch (err) {
       // The dialog is already gone, so the parent surfaces the failure.
-      onDownloadComplete("Could not reach the cart backend.");
+      onDownloadComplete(
+        err instanceof Error ? err.message : "Could not reach the cart backend."
+      );
     }
   };
 
-  const totalSelectedBytes = visibleLogs
-    .filter((l) => selected.has(l.remote_path))
-    .reduce((acc, l) => acc + l.size_bytes, 0);
+  const totalSelectedBytes = visibleSelectedLogs.reduce((acc, l) => acc + l.size_bytes, 0);
 
   return (
     <div
@@ -219,11 +240,11 @@ export function BrowseLogsModal({ onClose, onDownloadComplete }: Props) {
           </PressableButton>
 
           <PressableButton
-            disabled={selected.size === 0}
+            disabled={visibleSelectedLogs.length === 0}
             onClick={handleDownload}
             className="hig-btn-primary h-[52px] rounded-hig-control px-6 text-[16px] hig-tabular"
           >
-            {`Copy selected (${selected.size}, ${formatBytes(totalSelectedBytes)})`}
+            {`Copy selected (${visibleSelectedLogs.length}, ${formatBytes(totalSelectedBytes)})`}
           </PressableButton>
         </div>
       </div>

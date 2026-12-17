@@ -22,6 +22,7 @@ import type { CartConfig, CartLiveStatus, DiagnosticsSnapshot } from "../types";
 import { PressableButton } from "./PressableButton";
 
 interface SystemViewProps {
+  isDemo?: boolean;
   status: CartLiveStatus | null;
   config: CartConfig | null;
   diag: DiagnosticsSnapshot | null;
@@ -188,6 +189,7 @@ function IdentityConfigTile({
 }
 
 export function SystemView({
+  isDemo = false,
   status,
   config,
   diag,
@@ -209,15 +211,15 @@ export function SystemView({
   const [updateLogLines, setUpdateLogLines] = useState<string[]>([]);
 
   const cartUpdateState = status?.update_state ?? "idle";
-  const cartUpdateActive =
+  const cartUpdatePolling =
     cartUpdateState === "requested" ||
     cartUpdateState === "transferring" ||
     cartUpdateState === "installing" ||
-    cartUpdateState === "restarting" ||
-    cartUpdateState === "error";
+    cartUpdateState === "restarting";
+  const cartUpdateShowLog = cartUpdatePolling || cartUpdateState === "error";
 
   useEffect(() => {
-    if (!cartUpdateActive) {
+    if (!cartUpdateShowLog || isDemo) {
       setUpdateLogLines([]);
       return;
     }
@@ -234,14 +236,20 @@ export function SystemView({
       }
     };
     void fetchLog();
+    if (!cartUpdatePolling) {
+      return () => {
+        alive = false;
+      };
+    }
     const timer = window.setInterval(() => void fetchLog(), 1500);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [cartUpdateActive]);
-  const cartIp = config?.cart_robot_ip ?? "10.1.18.250";
-  const roborioHost = config?.roborio_host ?? "10.1.18.2";
+  }, [cartUpdatePolling, cartUpdateShowLog, isDemo]);
+
+  const cartIp = config?.cart_robot_ip ?? "";
+  const roborioHost = config?.roborio_host ?? "";
   const roborioOk = Boolean(diag?.roborio_reachable);
   const pitOk = Boolean(status?.pit_connected);
   const mediaConnected =
@@ -256,14 +264,16 @@ export function SystemView({
   const hardwareRows = [
     {
       name: "roboRIO",
-      sub: roborioHost,
+      sub: roborioHost || "Not configured",
       icon: Cpu,
       ok: roborioOk,
       status: roborioOk ? "Reachable" : "Unreachable",
     },
     {
       name: "Pit PC",
-      sub: "10.1.18.240 · Pit Station",
+      sub:
+        status?.pit_status_text ||
+        (pitOk ? "Connected to Pit Station" : "Waiting for Pit Station"),
       icon: Server,
       ok: pitOk,
       status: pitOk ? "Online" : "Offline",
@@ -318,9 +328,12 @@ export function SystemView({
   ];
 
   const healthyCount = hardwareRows.filter((r) => r.ok).length;
-  const freeGb = status?.disk_cart_free_gb ?? 394;
-  const totalGb = Math.max(1, status?.disk_cart_total_gb ?? 512);
-  const usedPct = Math.min(100, Math.max(4, Math.round(((totalGb - freeGb) / totalGb) * 100)));
+  const freeGb = status?.disk_cart_free_gb ?? null;
+  const totalGb = status?.disk_cart_total_gb ?? null;
+  const usedPct =
+    freeGb != null && totalGb != null && totalGb > 0
+      ? Math.min(100, Math.max(0, Math.round(((totalGb - freeGb) / totalGb) * 100)))
+      : 0;
 
   const rules: { field: keyof CartConfig; name: string; desc: string }[] = [
     {
@@ -373,7 +386,7 @@ export function SystemView({
             System &amp; settings
           </h1>
           <p className="text-[15px] text-hig-ink-secondary hig-tabular">
-            Opened from the top-right settings cog · Cart Hub {cartIp}
+            Opened from the top-right settings cog · Cart Hub {cartIp || "—"}
           </p>
         </div>
 
@@ -507,7 +520,9 @@ export function SystemView({
                   Cart NVMe storage
                 </span>
                 <span className="font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
-                  {freeGb} / {totalGb} GB free
+                  {freeGb != null && totalGb != null
+                    ? `${freeGb} / ${totalGb} GB free`
+                    : "—"}
                 </span>
               </div>
               <div className="h-2.5 w-full overflow-hidden rounded-full bg-hig-inset">
@@ -521,7 +536,7 @@ export function SystemView({
                   onClick={onOpenEventPicker}
                   className="mt-1 flex h-10 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-surface-raised text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                 >
-                  Switch Active Event ({status?.event_code ?? "TEST"})
+                  Switch Active Event ({status?.event_code || "No active event"})
                 </PressableButton>
               )}
               {onOpenUnsortedVault && (
@@ -547,7 +562,7 @@ export function SystemView({
                 Driver Station portal
               </h2>
               <span className="font-mono text-[13px] font-semibold text-hig-active-text hig-tabular">
-                {cartIp}:8080/ds
+                {cartIp ? `${cartIp}:8080/ds` : "/ds"}
               </span>
             </div>
 
@@ -684,7 +699,7 @@ export function SystemView({
 
               if (uState === "error") {
                 return (
-                  <div className="flex flex-col gap-2 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5">
+                  <div className="flex flex-col gap-2.5 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5">
                     <div className="text-[13px] text-hig-err-text">
                       {status?.update_error ||
                         status?.update_detail ||
@@ -694,6 +709,16 @@ export function SystemView({
                       <pre className="hig-scroll-clean max-h-28 overflow-y-auto rounded-hig-sm border border-hig-err-border bg-ink p-2 font-mono text-[11px] leading-relaxed text-hig-ink-secondary">
                         {updateLogLines.join("\n")}
                       </pre>
+                    )}
+                    {status?.pit_connected && availVer && onRequestUpdate && (
+                      <PressableButton
+                        onClick={onRequestUpdate}
+                        data-testid="cart-retry-update"
+                        className="flex h-12 min-h-[48px] w-full items-center justify-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
+                      >
+                        <Download className="h-4 w-4" />
+                        <span>Retry Cart Update (v{availVer})</span>
+                      </PressableButton>
                     )}
                   </div>
                 );
@@ -838,7 +863,11 @@ export function SystemView({
                 uppercase
                 testId="config-default-event"
                 onCommit={(v) =>
-                  onSaveIdentity(config.team_number, v || "TXMAN", config.roborio_host)
+                  onSaveIdentity(
+                    config.team_number,
+                    v || config.default_event_code,
+                    config.roborio_host
+                  )
                 }
               />
               <IdentityConfigTile
@@ -849,7 +878,7 @@ export function SystemView({
                   onSaveIdentity(
                     config.team_number,
                     config.default_event_code,
-                    v || "10.1.18.2"
+                    v || config.roborio_host
                   )
                 }
               />

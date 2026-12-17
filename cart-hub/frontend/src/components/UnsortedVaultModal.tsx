@@ -1,34 +1,53 @@
 import { useEffect, useState } from "react";
-import { Check, RefreshCw, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, RefreshCw, Trash2, X } from "lucide-react";
+import { apiJson } from "../api";
 import type { MatchManifest } from "../types";
 import { formatBytes, formatTime } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
+  isDemo?: boolean;
   onClose: () => void;
   onMoveFiles: (
     bundleId: string,
     relativePaths: string[],
     suggestedLabel?: string | null
   ) => void;
-  onDeleteBundle: (bundleId: string) => Promise<void>;
+  onDeleteBundle: (bundleId: string) => Promise<boolean | void>;
 }
 
-export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Props) {
+export function UnsortedVaultModal({
+  isDemo = false,
+  onClose,
+  onMoveFiles,
+  onDeleteBundle,
+}: Props) {
   const [bundles, setBundles] = useState<MatchManifest[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedByBundle, setSelectedByBundle] = useState<Record<string, Set<string>>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const loadUnsorted = async () => {
-    setLoading(true);
     setConfirmDeleteId(null);
+    if (isDemo) {
+      setBundles([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setError(null);
     try {
-      const resp = await fetch("/api/unsorted");
-      if (resp.ok) {
-        setBundles(await resp.json());
-      }
+      const data = await apiJson<MatchManifest[]>(
+        "/api/unsorted",
+        undefined,
+        "Could not load unsorted vault."
+      );
+      setBundles(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load unsorted vault.");
     } finally {
       setLoading(false);
     }
@@ -36,7 +55,7 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
 
   useEffect(() => {
     void loadUnsorted();
-  }, []);
+  }, [isDemo]);
 
   const toggleFile = (bundleId: string, rel: string) => {
     setSelectedByBundle((prev) => {
@@ -81,6 +100,16 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
             </PressableButton>
           </div>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-3 flex items-center gap-2.5 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
 
         <div className="flex-1 space-y-3 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
           {bundles.length === 0 && !loading ? (
@@ -141,10 +170,19 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
                               disabled={isDeleting}
                               onClick={async () => {
                                 setDeletingId(b.bundle_id);
+                                setError(null);
                                 try {
-                                  await onDeleteBundle(b.bundle_id);
-                                  setConfirmDeleteId(null);
-                                  await loadUnsorted();
+                                  const ok = await onDeleteBundle(b.bundle_id);
+                                  if (ok !== false) {
+                                    setConfirmDeleteId(null);
+                                    await loadUnsorted();
+                                  }
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Could not delete unsorted bundle."
+                                  );
                                 } finally {
                                   setDeletingId(null);
                                 }

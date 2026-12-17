@@ -203,7 +203,7 @@ export function IconStatesPreview() {
               matchCount={14}
               remainingFiles={3}
               progressPct={68}
-              etaText="~4s left"
+              etaText="Estimating…"
               onEject={() => {}}
               onRescan={() => {}}
               onDismiss={() => {}}

@@ -176,7 +176,7 @@ export function PipelineView({
                 }`}
               >
                 {status?.cart_detail ||
-                  "Waiting for Cart Hub on Pit Ethernet (10.1.18.250:8080)"}
+                  "Waiting for Cart Hub on Pit Ethernet"}
               </p>
             </div>
 
@@ -185,7 +185,7 @@ export function PipelineView({
                 type="text"
                 value={manualCartUrl}
                 onChange={(e) => onManualCartUrlChange(e.target.value)}
-                placeholder="Optional Cart URL override (default 10.1.18.250:8080)"
+                placeholder="Optional Cart URL override (auto-discovered via mDNS)"
                 aria-label="Optional Cart URL override"
                 className="h-[52px] min-w-0 flex-1 rounded-hig-control border border-hig-sep-subtle bg-ink px-4 font-mono text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none focus:border-hig-active"
               />
@@ -827,10 +827,10 @@ export function PipelineView({
                 const clean = eventInput.trim().replace(/\s+/g, "_");
                 if (e.key === "Enter" && clean && !savingEvent) {
                   setSavingEvent(true);
-                  void onSetActiveEvent(clean).finally(() => {
-                    setEventInput("");
-                    setSavingEvent(false);
-                  });
+                  void onSetActiveEvent(clean)
+                    .then(() => setEventInput(""))
+                    .catch(() => {})
+                    .finally(() => setSavingEvent(false));
                 }
               }}
               placeholder="Type active event name (e.g. Manor)"
@@ -846,6 +846,8 @@ export function PipelineView({
                 try {
                   await onSetActiveEvent(clean);
                   setEventInput("");
+                } catch {
+                  // Parent shows error toast
                 } finally {
                   setSavingEvent(false);
                 }

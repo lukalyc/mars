@@ -605,7 +605,7 @@ export const LiveView = memo(function LiveView({
                     : "border-hig-active-border bg-hig-active-surface text-hig-active-text"
                 }`}
               >
-                {verifiedCount} of {robotDevices.length || 3} verified
+                {verifiedCount} of {robotDevices.length} verified
               </span>
             </div>
 
@@ -775,9 +775,9 @@ export const LiveView = memo(function LiveView({
             </span>
           </div>
 
-          <div className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
             {debriefDevices.length > 0 ? (
-              debriefDevices.slice(0, 2).map((dev) => (
+              debriefDevices.map((dev) => (
                 <DebriefTile key={dev.device_id} device={dev} />
               ))
             ) : (

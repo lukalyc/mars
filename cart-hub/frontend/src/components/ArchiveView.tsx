@@ -17,7 +17,7 @@ interface ArchiveViewProps {
   onSelectBundle: (bundle: MatchManifest) => void;
   onOpenBundleDetail: (bundle: MatchManifest) => void;
   onRefresh: () => void;
-  freeGb: number;
+  freeGb: number | null;
   pendingPitCount: number;
   refreshing?: boolean;
 }
@@ -99,7 +99,7 @@ function formatManifestRows(files: BundleFileEntry[]) {
   }
 
   if (rows.length === 0) {
-    return files.slice(0, 6).map((f) => ({
+    return files.map((f) => ({
       key: f.relative_path,
       name: f.original_filename,
       kind: f.category,
@@ -107,7 +107,7 @@ function formatManifestRows(files: BundleFileEntry[]) {
     }));
   }
 
-  return rows.slice(0, 6);
+  return rows;
 }
 
 export function ArchiveView({
@@ -163,7 +163,9 @@ export function ArchiveView({
             Match archive
           </h1>
           <p className="text-[15px] text-hig-ink-secondary hig-tabular">
-            {bundles.length} matches saved · {freeGb} GB free · {pendingPitCount} pending Pit sync
+            {bundles.length} matches saved ·{" "}
+            {freeGb != null ? `${freeGb} GB free` : "— GB free"} · {pendingPitCount} pending Pit
+            sync
           </p>
         </div>
 
@@ -229,10 +231,10 @@ export function ArchiveView({
             ) : (
               filteredBundles.map((b, idx) => {
                 const isSel = selected?.bundle_id === b.bundle_id;
+                const isPitSynced = b.sync_state.pit_pc === "complete";
                 const isAllSynced =
-                  b.sync_state.pit_pc === "complete" &&
-                  b.sync_state.shuttle_ssd === "complete";
-                const isPitPending = b.sync_state.pit_pc !== "complete";
+                  isPitSynced && b.sync_state.shuttle_ssd === "complete";
+                const isPitPending = !isPitSynced;
                 const isUnmatched = b.event_code === "UNMATCHED";
                 const isNeedsReview =
                   b.drive_approval === "pending_review" ||
@@ -251,7 +253,7 @@ export function ArchiveView({
                       isSel
                         ? "border border-hig-sep-strong bg-hig-surface-raised pl-3"
                         : `pl-7 hig-hover-row ${
-                            idx < bundles.length - 1
+                            idx < filteredBundles.length - 1
                               ? "border-b border-hig-sep-hairline rounded-b-none"
                               : ""
                           }`
@@ -302,15 +304,17 @@ export function ArchiveView({
                             ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
                             : isTestRun
                               ? "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
-                              : isAllSynced
+                              : isAllSynced || isPitSynced
                                 ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                                 : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
                         }`}
                       >
-                        {isNeedsReview || !isAllSynced ? (
+                        {isNeedsReview ? (
                           <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
-                        ) : (
+                        ) : isTestRun ? null : isAllSynced || isPitSynced ? (
                           <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
+                        ) : (
+                          <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
                         )}
                         <span>
                           {isNeedsReview
@@ -319,7 +323,9 @@ export function ArchiveView({
                               ? "Test Run"
                               : isAllSynced
                                 ? "All synced"
-                                : "Pit pending"}
+                                : isPitSynced
+                                  ? "Pit synced"
+                                  : "Pit pending"}
                         </span>
                       </span>
 

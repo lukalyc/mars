@@ -121,6 +121,27 @@ export function MatchesView({
     filteredMatches[0] ??
     null;
 
+  const selectedFilesKey = selected
+    ? selected.files.map((f) => f.relative_path).join("\0")
+    : "";
+
+  useEffect(() => {
+    if (!selected) {
+      setSelectedFiles(new Set());
+      return;
+    }
+    const valid = new Set(selected.files.map((f) => f.relative_path));
+    setSelectedFiles((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (valid.has(p)) next.add(p);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selected?.bundle_id, selectedFilesKey]);
+
   const uploadedCount = matches.filter(
     (m) => m.sync_state.google_drive === "complete"
   ).length;
@@ -265,7 +286,7 @@ export function MatchesView({
                       isSel
                         ? "border border-hig-sep-strong bg-hig-surface-raised pl-3"
                         : `pl-7 hig-hover-row ${
-                            idx < matches.length - 1
+                            idx < filteredMatches.length - 1
                               ? "border-b border-hig-sep-hairline rounded-b-none"
                               : ""
                           }`

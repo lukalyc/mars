@@ -28,8 +28,8 @@ interface UsbShuttleButtonProps {
 
 export function UsbShuttleButton({
   state,
-  remainingFiles = 3,
-  progressPct = 68,
+  remainingFiles = 0,
+  progressPct = 0,
   onClick,
   ariaExpanded,
 }: UsbShuttleButtonProps) {
@@ -63,7 +63,7 @@ export function UsbShuttleButton({
       glyph: "text-hig-active",
       badgeBg: "bg-hig-active",
       badgeInk: "text-hig-ink-inverse",
-      badgeContent: String(Math.max(1, remainingFiles)),
+      badgeContent: remainingFiles > 0 ? String(remainingFiles) : "…",
       label: `USB shuttle syncing ${remainingFiles} files (${Math.round(progressPct)}%).`,
       tip: "Mirroring to USB shuttle.",
     },
@@ -353,9 +353,9 @@ interface UsbFeedbackOverlayProps {
 export function UsbFeedbackOverlay({
   state,
   matchCount,
-  remainingFiles = 3,
-  progressPct = 68,
-  etaText = "~4s left",
+  remainingFiles = 0,
+  progressPct = 0,
+  etaText = "",
   onEject,
   onRescan,
   onDismiss,
@@ -407,10 +407,12 @@ export function UsbFeedbackOverlay({
             />
             <div className="min-w-0">
               <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
-                Mirroring {remainingFiles} files to USB shuttle
+                {remainingFiles > 0
+                  ? `Mirroring ${remainingFiles} file${remainingFiles === 1 ? "" : "s"} to USB shuttle`
+                  : "Mirroring to USB shuttle"}
               </div>
               <div className="text-[13px] text-hig-active-text hig-tabular">
-                Hold unplug until the check appears · {etaText}
+                Hold unplug until the check appears{etaText ? ` · ${etaText}` : ""}
               </div>
             </div>
           </div>

@@ -19,9 +19,9 @@ interface Props {
       alsoMoveRecentFromBundleId?: string;
       alsoMoveRecentPaths?: string[];
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onOpenCustomAssign: (relativePaths: string[], initialLabel: string) => void;
-  onParkRemaining: () => Promise<void>;
+  onParkRemaining: () => Promise<boolean | void>;
   onClose: () => void;
 }
 
@@ -39,6 +39,7 @@ export function StagedTriageModal({
   const [unchecked, setUnchecked] = useState<Set<string>>(new Set());
   const [rescueDisabled, setRescueDisabled] = useState<Set<string>>(new Set());
   const [busyGroup, setBusyGroup] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const selectedPathsForGroup = (g: StagedRunGroup) =>
     g.files.map((f) => f.relative_path).filter((rel) => !unchecked.has(rel));
@@ -70,6 +71,7 @@ export function StagedTriageModal({
     const paths = selectedPathsForGroup(g);
     if (paths.length === 0) return;
     setBusyGroup(g.group_id);
+    setError(null);
     try {
       const includeRescue =
         switchActiveMatch &&
@@ -86,6 +88,8 @@ export function StagedTriageModal({
           ? g.recent_active_files.map((r) => r.relative_path)
           : undefined,
       });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not assign staged files.");
     } finally {
       setBusyGroup(null);
     }
@@ -125,6 +129,15 @@ export function StagedTriageModal({
             <X className="h-5 w-5" />
           </PressableButton>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-3 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            {error}
+          </div>
+        )}
 
         <div className="flex-1 space-y-3 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
           {runs.map((g) => {
@@ -327,8 +340,17 @@ export function StagedTriageModal({
         <div className="mt-4 flex items-center justify-between gap-3">
           <PressableButton
             onClick={async () => {
-              await onParkRemaining();
-              onClose();
+              setError(null);
+              try {
+                const ok = await onParkRemaining();
+                if (ok !== false) {
+                  onClose();
+                }
+              } catch (err) {
+                setError(
+                  err instanceof Error ? err.message : "Could not park remaining staged runs."
+                );
+              }
             }}
             className="h-12 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
           >

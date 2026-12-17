@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle } from "lucide-react";
+import { apiDelete, apiPost } from "./api";
 import { MatchesView } from "./components/MatchesView";
 import { PipelineView } from "./components/PipelineView";
 import { PitEventPickerModal } from "./components/PitEventPickerModal";
@@ -92,7 +94,7 @@ export function App() {
     isDemo ? DEMO_PIT_MATCHES : []
   );
   const [eventFilter, setEventFilter] = useState<string>(
-    isDemo ? "2026_TXMAN" : "ALL"
+    isDemo ? DEMO_PIT_MATCHES[0].event_dir : "ALL"
   );
   const [selectedBundleId, setSelectedBundleId] = useState<string | null>(
     isDemo ? DEMO_PIT_MATCHES[0].bundle_id : null
@@ -105,7 +107,8 @@ export function App() {
   );
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [recheckingDrive, setRecheckingDrive] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
+  const [wsReconnecting, setWsReconnecting] = useState(false);
   const [activeOverlay, setActiveOverlay] = useState<PitOverlayKind | null>(null);
   const [showEventPicker, setShowEventPicker] = useState(false);
   const [showUnsortedVault, setShowUnsortedVault] = useState(false);
@@ -120,11 +123,39 @@ export function App() {
   const lastMatchesRawRef = useRef<string>("");
   const lastUpdatesRawRef = useRef<string>("");
   const lastStatusKeyRef = useRef<string>("");
+  const toastTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast(null), 3500);
-  };
+  const showToast = useCallback((message: string, isError = false) => {
+    setToast({ message, isError });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 3500);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleNewStatus = useCallback((next: PitLiveStatus) => {
+    if (!mountedRef.current) return;
+    const comparableKey = JSON.stringify({ ...next, updated_at: "" });
+    if (comparableKey !== lastStatusKeyRef.current) {
+      lastStatusKeyRef.current = comparableKey;
+      setStatus(next);
+    }
+  }, []);
 
   const refreshMatches = useCallback(async () => {
     if (isDemo) return;
@@ -165,38 +196,74 @@ export function App() {
     let active = true;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let watchdogTimer: number | null = null;
+    let lastMessageAt = Date.now();
+
+    const clearSocketTimers = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (watchdogTimer !== null) {
+        window.clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
 
     const connectWs = () => {
+      if (!active) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${window.location.host}/ws/status`);
+      ws.onopen = () => {
+        if (!active) return;
+        lastMessageAt = Date.now();
+        setWsReconnecting(false);
+        clearSocketTimers();
+        heartbeatTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send("ping");
+            } catch {
+              ws.close();
+            }
+          }
+        }, 10_000);
+        watchdogTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN && Date.now() - lastMessageAt > 24_000) {
+            ws.close();
+          }
+        }, 5_000);
+      };
       ws.onmessage = (ev) => {
         if (!active) return;
+        lastMessageAt = Date.now();
+        if (ev.data === "pong") return;
         try {
-          const next: PitLiveStatus = JSON.parse(ev.data);
-          const comparableKey = JSON.stringify({ ...next, updated_at: "" });
-          if (comparableKey !== lastStatusKeyRef.current) {
-            lastStatusKeyRef.current = comparableKey;
-            setStatus(next);
-          }
+          handleNewStatus(JSON.parse(ev.data));
         } catch {
           // ignore malformed payload
         }
       };
       ws.onclose = () => {
-        if (active) reconnectTimer = window.setTimeout(connectWs, 2500);
+        clearSocketTimers();
+        if (active) {
+          setWsReconnecting(true);
+          reconnectTimer = window.setTimeout(connectWs, 2500);
+        }
       };
     };
 
     fetch("/api/status")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d && active) setStatus(d);
+        if (d && active) handleNewStatus(d);
       })
       .catch(() => {});
 
     connectWs();
-    refreshMatches();
-    refreshUpdates();
+    void refreshMatches();
+    void refreshUpdates();
     const onVisibility = () => {
       if (!document.hidden) {
         void refreshMatches();
@@ -211,26 +278,42 @@ export function App() {
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
+      clearSocketTimers();
       ws?.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.clearInterval(matchesTimer);
       window.clearInterval(updatesTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [isDemo]);
+  }, [isDemo, handleNewStatus, refreshMatches, refreshUpdates]);
 
   useEffect(() => {
     if (isDemo) return;
-    const busyStates = ["downloading", "transferring", "installing", "restarting", "requested"];
+    const busyStates = [
+      "checking",
+      "downloading",
+      "transferring",
+      "installing",
+      "restarting",
+      "requested",
+    ];
     const isUpdateBusy =
       busyStates.includes(updates?.state ?? "") ||
-      busyStates.includes(updates?.cart_update_state ?? "");
+      busyStates.includes(updates?.cart_update_state ?? "") ||
+      busyStates.includes(status?.update_state ?? "");
     if (!isUpdateBusy) return;
+    void refreshUpdates();
     const timer = window.setInterval(() => {
       void refreshUpdates();
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [isDemo, updates?.state, updates?.cart_update_state]);
+  }, [
+    isDemo,
+    updates?.state,
+    updates?.cart_update_state,
+    status?.update_state,
+    refreshUpdates,
+  ]);
 
   useEffect(() => {
     if (!activeOverlay) return;
@@ -241,16 +324,27 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeOverlay]);
 
-  const events = Array.from(new Set(matches.map((m) => m.event_dir))).sort();
+  const events = useMemo(
+    () => Array.from(new Set(matches.map((m) => m.event_dir))).sort(),
+    [matches]
+  );
+
+  useEffect(() => {
+    if (eventFilter !== "ALL" && !events.includes(eventFilter)) {
+      setEventFilter("ALL");
+    }
+  }, [eventFilter, events]);
+
   const visibleMatches =
     eventFilter === "ALL"
       ? matches
       : matches.filter((m) => m.event_dir === eventFilter);
 
   const activeEventCode =
+    status?.active_event_code ||
     visibleMatches[0]?.event_code ||
     matches[0]?.event_code ||
-    "TXMAN";
+    "";
 
   const triggerCartSync = async () => {
     setSyncingCart(true);
@@ -259,25 +353,15 @@ export function App() {
         showToast("Cart sync complete (+0 new files)");
         return;
       }
-      const resp = await fetch("/api/sync/cart", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cart_url: manualCartUrl.trim() || null }),
-      });
-      if (resp.ok) {
-        const res = await resp.json();
-        showToast(`Cart sync complete (+${res.pulled} files)`);
-        await refreshMatches();
-      } else {
-        const err = await resp.json().catch(() => null);
-        const detail =
-          err && typeof err.detail === "string" && err.detail.trim()
-            ? err.detail
-            : `Cart sync failed (${resp.status})`;
-        showToast(detail);
-      }
-    } catch {
-      showToast("Could not reach Cart Hub");
+      const res = await apiPost<{ pulled: number }>(
+        "/api/sync/cart",
+        { cart_url: manualCartUrl.trim() || null },
+        "Cart sync failed"
+      );
+      showToast(`Cart sync complete (+${res.pulled} files)`);
+      await refreshMatches();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not reach Cart Hub", true);
     } finally {
       setSyncingCart(false);
     }
@@ -290,12 +374,15 @@ export function App() {
         setActiveOverlay("shuttle_safe");
         return;
       }
-      const resp = await fetch("/api/sync/shuttle", { method: "POST" });
-      if (resp.ok) {
-        const res = await resp.json();
-        showToast(`Shuttle scan complete (+${res.pulled} files)`);
-        await refreshMatches();
-      }
+      const res = await apiPost<{ pulled: number }>(
+        "/api/sync/shuttle",
+        undefined,
+        "Shuttle scan failed"
+      );
+      showToast(`Shuttle scan complete (+${res.pulled} files)`);
+      await refreshMatches();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not scan USB shuttle", true);
     } finally {
       setScanningShuttle(false);
     }
@@ -307,11 +394,19 @@ export function App() {
       setActiveOverlay(null);
       return;
     }
-    const resp = await fetch("/api/upload/retry", { method: "POST" });
-    if (resp.ok) {
-      const res = await resp.json();
+    try {
+      const res = await apiPost<{ queued: number }>(
+        "/api/upload/retry",
+        undefined,
+        "Could not retry Google Drive uploads"
+      );
       showToast(`Queued ${res.queued} pending files for Google Shared Drive`);
       setActiveOverlay(null);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not retry Google Drive uploads",
+        true
+      );
     }
   };
 
@@ -322,22 +417,22 @@ export function App() {
         showToast("rclone still not found in PATH");
         return;
       }
-      const resp = await fetch("/api/diagnostics/recheck", { method: "POST" });
-      if (resp.ok) {
-        const res = await resp.json();
-        if (res.rclone_available) {
-          showToast(
-            res.upload_pending_count > 0
-              ? `Google Shared Drive online · ${res.upload_pending_count} pending`
-              : "Google Shared Drive online"
-          );
-          setActiveOverlay(null);
-        } else {
-          showToast("rclone still unavailable — check config or PATH");
-        }
+      const res = await apiPost<{
+        rclone_available?: boolean;
+        upload_pending_count?: number;
+      }>("/api/diagnostics/recheck", undefined, "Failed to recheck rclone");
+      if (res.rclone_available) {
+        showToast(
+          (res.upload_pending_count ?? 0) > 0
+            ? `Google Shared Drive online · ${res.upload_pending_count} pending`
+            : "Google Shared Drive online"
+        );
+        setActiveOverlay(null);
+      } else {
+        showToast("rclone still unavailable — check config or PATH", true);
       }
-    } catch {
-      showToast("Failed to recheck rclone");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to recheck rclone", true);
     } finally {
       setRecheckingDrive(false);
     }
@@ -348,9 +443,15 @@ export function App() {
       showToast(`Opening local folder for ${bundleId}`);
       return;
     }
-    await fetch(`/api/matches/${encodeURIComponent(bundleId)}/open-folder`, {
-      method: "POST",
-    });
+    try {
+      await apiPost(
+        `/api/matches/${encodeURIComponent(bundleId)}/open-folder`,
+        undefined,
+        "Could not open local folder"
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not open local folder", true);
+    }
   };
 
   const openAdvantageScope = async (bundleId: string, relativePath?: string) => {
@@ -358,21 +459,21 @@ export function App() {
       showToast(`Launching AdvantageScope for ${bundleId}`);
       return;
     }
-    const resp = await fetch(
-      `/api/matches/${encodeURIComponent(bundleId)}/open-advantagescope`,
-      {
-        method: "POST",
-        headers: relativePath ? { "Content-Type": "application/json" } : undefined,
-        body: relativePath ? JSON.stringify({ relative_path: relativePath }) : undefined,
-      }
-    );
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({ detail: "Failed to launch AdvantageScope" }));
-      showToast(err.detail || "AdvantageScope executable not found — configure path in Settings");
-      return;
+    try {
+      const data = await apiPost<{ filename?: string }>(
+        `/api/matches/${encodeURIComponent(bundleId)}/open-advantagescope`,
+        relativePath ? { relative_path: relativePath } : undefined,
+        "AdvantageScope executable not found — configure path in Settings"
+      );
+      showToast(`Opened ${data?.filename || bundleId} in AdvantageScope`);
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : "AdvantageScope executable not found — configure path in Settings",
+        true
+      );
     }
-    const data = await resp.json().catch(() => ({}));
-    showToast(`Opened ${data.filename || bundleId} in AdvantageScope`);
   };
 
   const checkUpdatesNow = async () => {
@@ -382,14 +483,18 @@ export function App() {
         showToast("Checked GitHub Releases · v1.1.0 available");
         return;
       }
-      const resp = await fetch("/api/updates/check", { method: "POST" });
-      if (resp.ok) {
-        const snap: PitUpdateSnapshot = await resp.json();
-        setUpdates(snap);
-        showToast(snap.detail || "Checked for updates");
-      }
-    } catch {
-      showToast("Could not reach GitHub Releases");
+      const snap = await apiPost<PitUpdateSnapshot>(
+        "/api/updates/check",
+        undefined,
+        "Could not reach GitHub Releases"
+      );
+      setUpdates(snap);
+      showToast(snap.detail || "Checked for updates");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not reach GitHub Releases",
+        true
+      );
     } finally {
       setCheckingUpdates(false);
     }
@@ -402,16 +507,11 @@ export function App() {
       return;
     }
     try {
-      const resp = await fetch("/api/updates/apply-pit", { method: "POST" });
-      if (resp.ok) {
-        showToast("Pit Station is updating & restarting…");
-        await refreshUpdates();
-      } else {
-        const err = await resp.json().catch(() => ({ detail: "Update failed" }));
-        showToast(err.detail || "Pit update failed");
-      }
-    } catch {
-      showToast("Could not start Pit update");
+      await apiPost("/api/updates/apply-pit", undefined, "Pit update failed");
+      showToast("Pit Station is updating & restarting…");
+      await refreshUpdates();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not start Pit update", true);
     }
   };
 
@@ -422,23 +522,24 @@ export function App() {
       return;
     }
     try {
-      const resp = await fetch("/api/updates/apply-cart", { method: "POST" });
-      if (resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        if (data?.status === "awaiting_cart_confirmation") {
-          showToast(
-            `Tap "Update Cart Now" on the Cart touchscreen to install v${data.version ?? ""}.`
-          );
-        } else {
-          showToast("Pushed update to Cart Hub — Cart is restarting…");
-        }
-        await refreshUpdates();
+      const data = await apiPost<{ status?: string; version?: string }>(
+        "/api/updates/apply-cart",
+        undefined,
+        "Cart update failed"
+      );
+      if (data?.status === "awaiting_cart_confirmation") {
+        showToast(
+          `Tap "Update Cart Now" on the Cart touchscreen to install v${data.version ?? ""}.`
+        );
       } else {
-        const err = await resp.json().catch(() => ({ detail: "Cart update failed" }));
-        showToast(err.detail || "Cart update failed");
+        showToast("Pushed update to Cart Hub — Cart is restarting…");
       }
-    } catch {
-      showToast("Could not push update to Cart Hub");
+      await refreshUpdates();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not push update to Cart Hub",
+        true
+      );
     }
   };
 
@@ -449,30 +550,30 @@ export function App() {
       return;
     }
     try {
-      const resp = await fetch("/api/updates/apply-all", { method: "POST" });
-      if (resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        if (data?.status === "already_running") {
-          showToast("An update is already in progress.");
-        } else if (
-          data?.status === "awaiting_cart_confirmation" ||
-          data?.cart?.status === "awaiting_cart_confirmation"
-        ) {
-          showToast(
-            'Pit Station is updating… Tap "Update Cart Now" on the Cart touchscreen to confirm Cart.'
-          );
-        } else if (data?.status === "started") {
-          showToast("Updating Cart Hub & Pit Station…");
-        } else {
-          showToast("Updating Cart Hub & Pit Station…");
-        }
-        await refreshUpdates();
+      const data = await apiPost<{
+        status?: string;
+        cart?: { status?: string };
+      }>("/api/updates/apply-all", undefined, "Update failed");
+      if (data?.status === "already_running") {
+        showToast("An update is already in progress.");
+      } else if (
+        data?.status === "awaiting_cart_confirmation" ||
+        data?.cart?.status === "awaiting_cart_confirmation"
+      ) {
+        showToast(
+          'Pit Station is updating… Tap "Update Cart Now" on the Cart touchscreen to confirm Cart.'
+        );
+      } else if (data?.status === "started") {
+        showToast("Updating Cart Hub & Pit Station…");
       } else {
-        const err = await resp.json().catch(() => ({ detail: "Update failed" }));
-        showToast(err.detail || "Update failed");
+        showToast("Updating Cart Hub & Pit Station…");
       }
-    } catch {
-      showToast("Could not start combined update");
+      await refreshUpdates();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not start combined update",
+        true
+      );
     }
   };
 
@@ -484,22 +585,19 @@ export function App() {
       return true;
     }
     try {
-      const resp = await fetch("/api/updates/cart-config-overrides", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ overrides }),
-      });
-      if (resp.ok) {
-        const snap: PitUpdateSnapshot = await resp.json();
-        setUpdates(snap);
-        showToast("Saved Cart settings for next update");
-        return true;
-      }
-      const err = await resp.json().catch(() => ({ detail: "Failed to save Cart overrides" }));
-      showToast(err.detail || "Failed to save Cart overrides");
-      return false;
-    } catch {
-      showToast("Could not reach Pit Agent to save Cart overrides");
+      const snap = await apiPost<PitUpdateSnapshot>(
+        "/api/updates/cart-config-overrides",
+        { overrides },
+        "Failed to save Cart overrides"
+      );
+      setUpdates(snap);
+      showToast("Saved Cart settings for next update");
+      return true;
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to save Cart overrides",
+        true
+      );
       return false;
     }
   };
@@ -511,10 +609,17 @@ export function App() {
       return;
     }
     try {
-      const resp = await fetch("/api/updates/dismiss", { method: "POST" });
-      if (resp.ok) setUpdates(await resp.json());
-    } catch {
-      // ignore
+      const snap = await apiPost<PitUpdateSnapshot>(
+        "/api/updates/dismiss",
+        undefined,
+        "Could not dismiss update notice"
+      );
+      setUpdates(snap);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not dismiss update notice",
+        true
+      );
     }
   };
 
@@ -523,140 +628,156 @@ export function App() {
     seasonYear?: number
   ) => {
     if (isDemo) return;
-    const resp = await fetch("/api/event", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ event_code: eventCode, season_year: seasonYear }),
-    });
-    if (resp.ok) {
-      const ev = await resp.json();
+    try {
+      const ev = await apiPost<{ event_code: string }>(
+        "/api/event",
+        { event_code: eventCode, season_year: seasonYear },
+        "Could not set active event"
+      );
       showToast(`Active event: ${ev.event_code}`);
       await refreshMatches();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not set active event", true);
+      throw err;
     }
   };
 
   const handleApproveDrive = async (bundleId: string) => {
     if (isDemo) return;
-    const resp = await fetch(
-      `/api/matches/${encodeURIComponent(bundleId)}/approve-drive`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ drive_approval: "approved" }),
-      }
-    );
-    if (resp.ok) {
+    try {
+      await apiPost(
+        `/api/matches/${encodeURIComponent(bundleId)}/approve-drive`,
+        { drive_approval: "approved" },
+        "Could not approve bundle for Google Drive"
+      );
       showToast("Approved & queued for Google Drive");
       await refreshMatches();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not approve bundle for Google Drive",
+        true
+      );
     }
   };
 
   const handleDeleteBundle = async (bundleId: string) => {
-    if (isDemo) return;
-    const resp = await fetch(`/api/matches/${encodeURIComponent(bundleId)}`, {
-      method: "DELETE",
-    });
-    if (resp.ok) {
+    if (isDemo) {
+      showToast("Bundle deleted (demo)");
+      return;
+    }
+    try {
+      await apiDelete(
+        `/api/matches/${encodeURIComponent(bundleId)}`,
+        "Could not delete bundle"
+      );
       showToast("Bundle deleted");
       await refreshMatches();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not delete bundle", true);
+      throw err;
     }
   };
 
   const handleReassignBundle = async (matchLabel: string, eventCode: string) => {
     if (!reassignBundle || isDemo) return;
-    const resp = await fetch(
-      `/api/matches/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ match_label: matchLabel, event_code: eventCode }),
-      }
-    );
-    if (resp.ok) {
+    try {
+      await apiPost(
+        `/api/matches/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+        { match_label: matchLabel, event_code: eventCode },
+        "Could not reassign bundle"
+      );
       showToast(`Reassigned to ${matchLabel}`);
       await refreshMatches();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not reassign bundle", true);
+      throw err;
     }
   };
 
   const handleReassignToTestRun = async () => {
     if (!reassignBundle || isDemo) return;
-    await fetch(
-      `/api/matches/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bundle_kind: "test" }),
-      }
-    );
-    showToast("Moved to Practice / Test Run");
-    await refreshMatches();
+    try {
+      await apiPost(
+        `/api/matches/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+        { bundle_kind: "test" },
+        "Could not move bundle to Test Run"
+      );
+      showToast("Moved to Practice / Test Run");
+      await refreshMatches();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not move bundle to Test Run",
+        true
+      );
+      throw err;
+    }
   };
 
   const handleMoveFile = async (matchLabel: string, eventCode: string) => {
     if (!moveFileTarget || isDemo) return;
     const paths = moveFileTarget.relativePaths;
-    const resp =
-      paths.length === 1
-        ? await fetch(
-            `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-file`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                relative_path: paths[0],
-                match_label: matchLabel,
-                event_code: eventCode,
-              }),
-            }
-          )
-        : await fetch(
-            `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-files`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                relative_paths: paths,
-                match_label: matchLabel,
-                event_code: eventCode,
-              }),
-            }
-          );
-    if (resp.ok) {
+    try {
+      if (paths.length === 1) {
+        await apiPost(
+          `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-file`,
+          {
+            relative_path: paths[0],
+            match_label: matchLabel,
+            event_code: eventCode,
+          },
+          "Could not move file"
+        );
+      } else {
+        await apiPost(
+          `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-files`,
+          {
+            relative_paths: paths,
+            match_label: matchLabel,
+            event_code: eventCode,
+          },
+          "Could not move files"
+        );
+      }
       showToast(`Moved ${paths.length} file${paths.length === 1 ? "" : "s"} to ${matchLabel}`);
       await refreshMatches();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not move file(s)", true);
+      throw err;
     }
   };
 
   const handleMoveFileToTestRun = async () => {
     if (!moveFileTarget || isDemo) return;
     const paths = moveFileTarget.relativePaths;
-    if (paths.length === 1) {
-      await fetch(
-        `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-file`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+    try {
+      if (paths.length === 1) {
+        await apiPost(
+          `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-file`,
+          {
             relative_path: paths[0],
             bundle_kind: "test",
-          }),
-        }
-      );
-    } else {
-      await fetch(
-        `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-files`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+          },
+          "Could not move file to Test Run"
+        );
+      } else {
+        await apiPost(
+          `/api/matches/${encodeURIComponent(moveFileTarget.bundle.bundle_id)}/move-files`,
+          {
             relative_paths: paths,
             bundle_kind: "test",
-          }),
-        }
+          },
+          "Could not move files to Test Run"
+        );
+      }
+      showToast(`Moved ${paths.length} file${paths.length === 1 ? "" : "s"} to Test Run`);
+      await refreshMatches();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not move file(s) to Test Run",
+        true
       );
+      throw err;
     }
-    showToast(`Moved ${paths.length} file${paths.length === 1 ? "" : "s"} to Test Run`);
-    await refreshMatches();
   };
 
   const restartPitAgent = async () => {
@@ -665,15 +786,13 @@ export function App() {
       return;
     }
     try {
-      const resp = await fetch("/api/system/restart", { method: "POST" });
-      if (resp.ok) {
-        showToast("Pit Agent is restarting…");
-      } else {
-        const err = await resp.json().catch(() => ({ detail: "Restart failed" }));
-        showToast(err.detail || "Could not restart Pit Agent");
-      }
-    } catch {
-      showToast("Could not reach Pit Agent");
+      await apiPost("/api/system/restart", undefined, "Could not restart Pit Agent");
+      showToast("Pit Agent is restarting…");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not restart Pit Agent",
+        true
+      );
     }
   };
   const cartState = mapCartState(status);
@@ -691,7 +810,7 @@ export function App() {
           setTab(next);
         }}
         teamNumber={status?.team_number ?? 118}
-        eventCode={status?.active_event_code || activeEventCode}
+        eventCode={status?.active_event_code || activeEventCode || "—"}
         onEventClick={() => setShowEventPicker(true)}
         matchCount={totalCount}
         cartState={cartState}
@@ -733,7 +852,7 @@ export function App() {
           setActiveOverlay((curr) => (curr === target ? null : target));
         }}
         onUpdateClick={() => {
-          refreshUpdates();
+          void refreshUpdates();
           setActiveOverlay((curr) => (curr === "updates" ? null : "updates"));
         }}
         onSettingsClick={() => {
@@ -741,6 +860,17 @@ export function App() {
           setShowSettings(true);
         }}
       />
+
+      {!isDemo && wsReconnecting && (
+        <div
+          role="alert"
+          data-testid="pit-ws-reconnecting-banner"
+          className="flex shrink-0 items-center justify-center gap-2 border-b border-hig-warn-border bg-hig-warn-surface px-4 py-2 text-[13px] font-semibold text-hig-warn-text"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>Connection to Pit Agent lost — reconnecting automatically…</span>
+        </div>
+      )}
 
       {/* Contextual Top-Right Pipeline Feedback Popover */}
       {activeOverlay && (
@@ -792,11 +922,15 @@ export function App() {
       {/* Transient Action Toast */}
       {toast && (
         <div
-          role="status"
+          role={toast.isError ? "alert" : "status"}
           aria-live="polite"
-          className="hig-popover-top-right fixed right-6 bottom-6 z-40 rounded-hig-control border border-hig-active-border bg-hig-active-surface px-4 py-3 text-[14px] font-semibold text-hig-active-text"
+          className={`hig-popover-top-right fixed right-6 bottom-6 z-40 rounded-hig-control border px-4 py-3 text-[14px] font-semibold ${
+            toast.isError
+              ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
+              : "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+          }`}
         >
-          {toast}
+          {toast.message}
         </div>
       )}
 
@@ -829,7 +963,9 @@ export function App() {
             onMoveFilesBatch={(bundle, relativePaths) =>
               setMoveFileTarget({ bundle, relativePaths })
             }
-            onDeleteBundle={handleDeleteBundle}
+            onDeleteBundle={(id) => {
+              void handleDeleteBundle(id).catch(() => {});
+            }}
             archiveRoot={status?.archive_root ?? "C:\\FRC_MatchData"}
             totalMatchesCount={totalCount}
             syncingCart={syncingCart}
@@ -874,6 +1010,7 @@ export function App() {
 
       {showUnsortedVault && (
         <PitUnsortedVaultModal
+          isDemo={isDemo}
           onClose={() => setShowUnsortedVault(false)}
           onMoveFiles={(bundle, relativePaths) => {
             setShowUnsortedVault(false);
@@ -890,6 +1027,7 @@ export function App() {
 
       {showSettings && (
         <PitSettingsModal
+          isDemo={isDemo}
           unsortedFileCount={status?.unsorted_file_count ?? 0}
           onClose={() => setShowSettings(false)}
           onOpenUnsortedVault={() => setShowUnsortedVault(true)}

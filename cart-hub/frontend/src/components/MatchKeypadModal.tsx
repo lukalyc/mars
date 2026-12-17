@@ -7,9 +7,9 @@ interface Props {
   initialEventCode: string;
   initialMatchLabel: string;
   showTestRunOption?: boolean;
-  onSelectTestRun?: () => Promise<void>;
+  onSelectTestRun?: () => Promise<boolean | void>;
   onClose: () => void;
-  onSubmit: (matchLabel: string, eventCode: string) => Promise<void>;
+  onSubmit: (matchLabel: string, eventCode: string) => Promise<boolean | void>;
 }
 
 export function MatchKeypadModal({
@@ -32,6 +32,7 @@ export function MatchKeypadModal({
   const [digits, setDigits] = useState<string>(initialDigits);
   const [eventCode, setEventCode] = useState<string>(initialEventCode);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const appendDigit = (d: string) => {
     setDigits((prev) => (prev.length >= 3 ? prev : prev === "0" ? d : prev + d));
@@ -41,12 +42,17 @@ export function MatchKeypadModal({
     if (!digits || Number(digits) <= 0) return;
     const targetLabel = `${matchType}${Number(digits)}`;
     setSaving(true);
+    setError(null);
     try {
-      await onSubmit(
+      const ok = await onSubmit(
         targetLabel,
         eventCode.trim().replace(/\s+/g, "_") || initialEventCode
       );
-      onClose();
+      if (ok !== false) {
+        onClose();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save match.");
     } finally {
       setSaving(false);
     }
@@ -55,9 +61,14 @@ export function MatchKeypadModal({
   const handleTestRun = async () => {
     if (!onSelectTestRun) return;
     setSaving(true);
+    setError(null);
     try {
-      await onSelectTestRun();
-      onClose();
+      const ok = await onSelectTestRun();
+      if (ok !== false) {
+        onClose();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not move to Test Run.");
     } finally {
       setSaving(false);
     }
@@ -150,6 +161,15 @@ export function MatchKeypadModal({
             </PressableButton>
           ))}
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-4 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-3.5 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            {error}
+          </div>
+        )}
 
         <PressableButton
           disabled={!digits || Number(digits) <= 0 || saving}
