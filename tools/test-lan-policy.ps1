@@ -182,16 +182,19 @@ function Set-AdapterPinnedLan {
     $script:Sim.Gateway = [string]$Gateway
     $script:Sim.Dns = @($DnsServers)
     $script:Sim.HasApipa = $false
+    $script:Sim.GatewayPingReachable = $null
+    $script:Sim.DnsReachable = $null
     return [pscustomobject]@{ ExitCode = 0; Output = "stub: pinned" }
 }
 
 # ---- assertions ----
 function Assert-Scenario {
-    param([string]$Name, $Result, [string]$ExpectedMode, [bool]$ExpectedTeamIp, [bool]$ExpectedInternet = $false)
+    param([string]$Name, $Result, [string]$ExpectedMode, [bool]$ExpectedTeamIp, [bool]$ExpectedInternet = $false, $ExpectedOk = $null)
     $script:ScenarioCount++
     $present = @($script:Sim.Addresses | Where-Object { $_ -eq $script:TeamIp }).Count -gt 0
     $problems = @()
     if ($Result.Mode -ne $ExpectedMode) { $problems += "mode=$($Result.Mode), expected $ExpectedMode" }
+    if ($null -ne $ExpectedOk -and ([bool]$Result.Ok -ne [bool]$ExpectedOk)) { $problems += "ok=$($Result.Ok), expected $ExpectedOk" }
     if ($present -ne $ExpectedTeamIp) { $problems += "team address present=$present, expected $ExpectedTeamIp" }
     if ($ExpectedInternet -and -not $Result.InternetOk) { $problems += "internet not reported up" }
     if ($Result.Mode -eq "pinned" -and -not $script:Sim.Gateway) { $problems += "pinned without a gateway" }
@@ -207,36 +210,54 @@ function Assert-Scenario {
 }
 
 function Invoke-Scenario {
-    param([string]$Name, [hashtable]$Overrides = @{}, [string]$ExpectedMode, [bool]$ExpectedTeamIp, [bool]$ExpectedInternet = $false, [switch]$ReplaceAddress, [string]$StatePath = "", $Backup = $null)
+    param([string]$Name, [hashtable]$Overrides = @{}, [string]$ExpectedMode, [bool]$ExpectedTeamIp, [bool]$ExpectedInternet = $false, [switch]$ReplaceAddress, [string]$StatePath = "", $Backup = $null, $ExpectedOk = $null)
     Reset-Sim -Overrides $Overrides
     $result = Set-TeamLanAddress -AdapterName "Ethernet Test" -TeamIp $script:TeamIp -PrefixLength 24 -Backup $Backup -StatePath $StatePath -ReplaceAddress:$ReplaceAddress
-    Assert-Scenario -Name $Name -Result $result -ExpectedMode $ExpectedMode -ExpectedTeamIp $ExpectedTeamIp -ExpectedInternet $ExpectedInternet
+    Assert-Scenario -Name $Name -Result $result -ExpectedMode $ExpectedMode -ExpectedTeamIp $ExpectedTeamIp -ExpectedInternet $ExpectedInternet -ExpectedOk $ExpectedOk
+    return $result
 }
 
 Write-Host "=== Team 118 MARS - LAN addressing policy test ===" -ForegroundColor Cyan
 
-Invoke-Scenario -Name "alias (DHCP survives)" -Overrides @{ AddDisablesDhcp = $false } -ExpectedMode "alias" -ExpectedTeamIp $true -ExpectedInternet $true
-Invoke-Scenario -Name "pinned (OS drops DHCP)" -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true
-Invoke-Scenario -Name "rolled-back (pin breaks net)" -Overrides @{ PinWorks = $false } -ExpectedMode "rolled-back" -ExpectedTeamIp $false -ExpectedInternet $true
-Invoke-Scenario -Name "team-only (no DHCP server)" -Overrides @{ DhcpServer = $false; Dhcp = "Enabled" } -ExpectedMode "team-only" -ExpectedTeamIp $true
-Invoke-Scenario -Name "already (configured, no net)" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled" } -ExpectedMode "already" -ExpectedTeamIp $true
-Invoke-Scenario -Name "already (configured, internet)" -Overrides @{ Addresses = @("192.168.50.31", "10.1.18.240"); Gateway = "192.168.50.1"; Dns = @("192.168.50.1") } -ExpectedMode "already" -ExpectedTeamIp $true -ExpectedInternet $true
-Invoke-Scenario -Name "replaced (operator choice)" -Overrides @{ AddDisablesDhcp = $false } -ExpectedMode "replaced" -ExpectedTeamIp $true -ReplaceAddress
-Invoke-Scenario -Name "repaired (DHCP comes back)" -Overrides @{ ResetKeepsManual = $true } -ExpectedMode "repaired" -ExpectedTeamIp $true -ExpectedInternet $true
-Invoke-Scenario -Name "never pin the robot subnet" -Overrides @{ LeaseIp = "10.1.18.50"; LeaseGateway = "10.1.18.4" } -ExpectedMode "rolled-back" -ExpectedTeamIp $false
+[void](Invoke-Scenario -Name "alias (DHCP survives)" -Overrides @{ AddDisablesDhcp = $false } -ExpectedMode "alias" -ExpectedTeamIp $true -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "pinned (OS drops DHCP)" -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "rolled-back (pin breaks net)" -Overrides @{ PinWorks = $false } -ExpectedMode "rolled-back" -ExpectedTeamIp $false -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "team-only (no DHCP server)" -Overrides @{ DhcpServer = $false; Dhcp = "Enabled" } -ExpectedMode "team-only" -ExpectedTeamIp $true)
+[void](Invoke-Scenario -Name "already (configured, no net)" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled" } -ExpectedMode "already" -ExpectedTeamIp $true)
+[void](Invoke-Scenario -Name "already (configured, internet)" -Overrides @{ Addresses = @("192.168.50.31", "10.1.18.240"); Gateway = "192.168.50.1"; Dns = @("192.168.50.1") } -ExpectedMode "already" -ExpectedTeamIp $true -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "replaced (operator choice)" -Overrides @{ AddDisablesDhcp = $false } -ExpectedMode "replaced" -ExpectedTeamIp $true -ExpectedOk $true -ReplaceAddress)
+$script:ScenarioCount++
+if ((Test-TeamLanStateHealthy -State ([pscustomobject]@{ mode = "replaced" })) -and -not (Test-TeamLanStateHealthy -State ([pscustomobject]@{ mode = "rolled-back" }))) {
+    Write-Host "[PASS] Test-TeamLanStateHealthy handles replaced & rolled-back" -ForegroundColor Green
+}
+else {
+    $script:Failures++
+    Write-Host "[FAIL] Test-TeamLanStateHealthy did not accept 'replaced' cleanly" -ForegroundColor Red
+}
+[void](Invoke-Scenario -Name "repaired (DHCP comes back)" -Overrides @{ ResetKeepsManual = $true } -ExpectedMode "repaired" -ExpectedTeamIp $true -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "never pin the robot subnet" -Overrides @{ LeaseIp = "10.1.18.50"; LeaseGateway = "10.1.18.4" } -ExpectedMode "rolled-back" -ExpectedTeamIp $false)
 
 # A pin goes stale when the machine moves to a wire whose gateway is gone.
-$statePath = Join-Path $env:TEMP "mars-lan-policy-state.json"
+$statePath = Join-Path ([IO.Path]::GetTempPath()) "mars-lan-policy-state.json"
 $state = [ordered]@{ mode = "pinned"; team_ip = $script:TeamIp; lan_ip = "192.168.50.31"; gateway = "192.168.50.1"; dhcp = "Disabled"; recorded_at = "2026-01-01T00:00:00Z" }
 [System.IO.File]::WriteAllText($statePath, ($state | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
-Invoke-Scenario -Name "stale pin repaired on net wire" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; Gateway = ""; InternetReachable = $false } -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true -StatePath $statePath
-Invoke-Scenario -Name "stale pin on docked wire" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; DhcpServer = $false; Gateway = ""; InternetReachable = $false } -ExpectedMode "team-only" -ExpectedTeamIp $true -StatePath $statePath
-Invoke-Scenario -Name "stale pin no infinite recursion" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; Gateway = ""; InternetReachable = $false; ResetKeepsManual = $true; ResetLeavesDhcpOff = $true } -ExpectedMode "already" -ExpectedTeamIp $true -StatePath $statePath
+[void](Invoke-Scenario -Name "stale pin repaired on net wire" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; Gateway = ""; InternetReachable = $false } -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true -StatePath $statePath)
+[void](Invoke-Scenario -Name "stale pin on docked wire" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; DhcpServer = $false; Gateway = ""; InternetReachable = $false } -ExpectedMode "team-only" -ExpectedTeamIp $true -StatePath $statePath)
+[void](Invoke-Scenario -Name "stale pin no infinite recursion" -Overrides @{ Addresses = @("10.1.18.240"); Dhcp = "Disabled"; Gateway = ""; InternetReachable = $false; ResetKeepsManual = $true; ResetLeavesDhcpOff = $true } -ExpectedMode "already" -ExpectedTeamIp $true -StatePath $statePath)
 Remove-Item -Path $statePath -Force -ErrorAction SilentlyContinue
 
-# Regression: gateway ping must never mask broken DNS; DHCP check on repaired; cross-adapter backup ignored.
-Invoke-Scenario -Name "dns fails despite gateway ping" -Overrides @{ AddDisablesDhcp = $false; AddBreaksDns = $true; PinWorks = $false } -ExpectedMode "rolled-back" -ExpectedTeamIp $false -ExpectedInternet $true
-Invoke-Scenario -Name "repaired fails if DHCP disabled" -Overrides @{ ResetKeepsManual = $true; ResetLeavesDhcpOff = $true } -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true
+# Regression: gateway ping must never mask broken DNS; DHCP check on repaired; cross-adapter backup ignored; static IP rollback.
+[void](Invoke-Scenario -Name "dns fails despite gateway ping" -Overrides @{ AddDisablesDhcp = $false; AddBreaksDns = $true; PinWorks = $false } -ExpectedMode "rolled-back" -ExpectedTeamIp $false -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "repaired fails if DHCP disabled" -Overrides @{ ResetKeepsManual = $true; ResetLeavesDhcpOff = $true } -ExpectedMode "pinned" -ExpectedTeamIp $true -ExpectedInternet $true)
+[void](Invoke-Scenario -Name "static IP restored on rollback" -Overrides @{ Dhcp = "Disabled"; Addresses = @("192.168.50.31"); Gateway = "192.168.50.1"; Dns = @("192.168.50.1"); AddBreaksDns = $true; DhcpServer = $false; PinWorks = $true } -ExpectedMode "rolled-back" -ExpectedTeamIp $false -ExpectedInternet $true)
+$script:ScenarioCount++
+if ($script:Sim.Dhcp -eq "Disabled" -and ($script:Sim.Addresses -contains "192.168.50.31")) {
+    Write-Host "[PASS] static IP preserved after rollback without DHCP reset" -ForegroundColor Green
+}
+else {
+    $script:Failures++
+    Write-Host ("[FAIL] static IP lost during rollback: Dhcp={0} Addresses={1}" -f $script:Sim.Dhcp, ($script:Sim.Addresses -join ",")) -ForegroundColor Red
+}
 
 $wrongBackup = [pscustomobject]@{
     adapter           = "Other Adapter"
@@ -246,7 +267,7 @@ $wrongBackup = [pscustomobject]@{
     dns_servers       = @("192.168.99.1")
     configured_static = "10.1.18.240"
 }
-Invoke-Scenario -Name "cross-adapter backup ignored" -Overrides @{ Addresses = @(); Gateway = "192.168.50.1"; Dns = @("192.168.50.1"); DhcpServer = $false; InternetReachable = $true } -ExpectedMode "failed" -ExpectedTeamIp $false -Backup $wrongBackup
+[void](Invoke-Scenario -Name "cross-adapter backup ignored" -Overrides @{ Addresses = @(); Gateway = "192.168.50.1"; Dns = @("192.168.50.1"); DhcpServer = $false; InternetReachable = $true } -ExpectedMode "failed" -ExpectedTeamIp $false -Backup $wrongBackup)
 if ($script:Sim.Addresses -contains "192.168.99.42") {
     $script:Failures++
     Write-Host "[FAIL] cross-adapter backup leaked 192.168.99.42 onto Ethernet Test" -ForegroundColor Red

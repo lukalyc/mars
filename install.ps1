@@ -718,11 +718,22 @@ else {
     if (-not $NonInteractive -and $scriptPath -and (Test-Path $scriptPath)) {
         if (Read-YesNo -Prompt "Re-launch this wizard as Administrator for full production setup (recommended)?" -Default $true) {
             $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"")
+            if ($PSBoundParameters.ContainsKey("Repo") -and $Repo) { $argList += @("-Repo", "`"$Repo`"") }
+            if ($Version -and $Version -ne "latest") { $argList += @("-Version", "`"$Version`"") }
             if ($Role) { $argList += @("-Role", $Role) }
-            if ($Version -and $Version -ne "latest") { $argList += @("-Version", $Version) }
+            if ($PSBoundParameters.ContainsKey("InstallRoot") -and $InstallRoot) { $argList += @("-InstallRoot", "`"$InstallRoot`"") }
+            if ($PSBoundParameters.ContainsKey("DataRoot") -and $DataRoot) { $argList += @("-DataRoot", "`"$DataRoot`"") }
+            if ($PSBoundParameters.ContainsKey("ArchiveRoot") -and $ArchiveRoot) { $argList += @("-ArchiveRoot", "`"$ArchiveRoot`"") }
             if ($Package) { $argList += @("-Package", "`"$Package`"") }
+            if ($GitHubToken) { $argList += @("-GitHubToken", "`"$GitHubToken`"") }
             if ($UpdateOnly) { $argList += "-UpdateOnly" }
+            if ($NonInteractive) { $argList += "-NonInteractive" }
+            if ($ForceConfig) { $argList += "-ForceConfig" }
+            if ($SkipShortcuts) { $argList += "-SkipShortcuts" }
             if ($EnableBootKiosk) { $argList += "-EnableBootKiosk" }
+            if ($ProgressFile) { $argList += @("-ProgressFile", "`"$ProgressFile`"") }
+            if ($ConfigOverridesJson) { $argList += @("-ConfigOverridesJson", "`"$ConfigOverridesJson`"") }
+            if ($ReplaceAddress) { $argList += "-ReplaceAddress" }
             Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
             exit 0
         }
@@ -746,7 +757,10 @@ if ($UpdateOnly) {
     if (-not $Role -and $ExistingMeta -and $ExistingMeta.role) {
         $Role = $ExistingMeta.role
     }
-    if ($ExistingMeta -and $ExistingMeta.archive_root) {
+    if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) {
+        $Repo = $ExistingMeta.repo
+    }
+    if (-not $PSBoundParameters.ContainsKey("ArchiveRoot") -and $ExistingMeta -and $ExistingMeta.archive_root) {
         $ArchiveRoot = $ExistingMeta.archive_root
     }
 }
@@ -767,11 +781,14 @@ elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
         "1" {
             $Mode = "Update"
             if (-not $Role -and $curRole -in @("Pit", "Cart")) { $Role = $curRole }
+            if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
+            if (-not $PSBoundParameters.ContainsKey("ArchiveRoot") -and $ExistingMeta -and $ExistingMeta.archive_root) { $ArchiveRoot = $ExistingMeta.archive_root }
         }
         "2" {
             $Mode = "Reconfigure"
             $ForceConfig = $true
             if (-not $Role -and $curRole -in @("Pit", "Cart")) { $Role = $curRole }
+            if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
         }
         "3" {
             $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart")) { $curRole } else { "Pit" }
@@ -845,26 +862,55 @@ try {
             throw "Release '$($release.tag_name)' does not contain a release .zip asset."
         }
         $shaAsset = $release.assets | Where-Object { $_.name -eq ($zipAsset.name + ".sha256") } | Select-Object -First 1
+        if ($null -eq $shaAsset) {
+            throw "Release '$($release.tag_name)' is missing required $($zipAsset.name).sha256 asset."
+        }
+        $sigAsset = $release.assets | Where-Object { $_.name -eq ($zipAsset.name + ".sig") } | Select-Object -First 1
+        if ($null -eq $sigAsset) {
+            throw "Release '$($release.tag_name)' is missing required $($zipAsset.name).sig asset."
+        }
 
         $dlZip = Join-Path $TempWorkDir $zipAsset.name
         $sizeMb = [math]::Round($zipAsset.size / 1MB, 1)
         Write-Host "  Downloading $($zipAsset.name) ($sizeMb MB)..." -ForegroundColor Cyan
         Invoke-GitHubAssetDownload -Asset $zipAsset -RepoSlug $Repo -DestPath $dlZip -Token $tok
 
-        if ($null -ne $shaAsset) {
-            $dlSha = $dlZip + ".sha256"
-            Invoke-GitHubAssetDownload -Asset $shaAsset -RepoSlug $Repo -DestPath $dlSha -Token $tok
-            $expected = ((Get-Content -Path $dlSha -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
-            $actual = (Get-FileHash -Path $dlZip -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($expected -ne $actual) {
-                throw "SHA-256 checksum mismatch for $($zipAsset.name)! Expected $expected, got $actual."
+        $dlSha = $dlZip + ".sha256"
+        Invoke-GitHubAssetDownload -Asset $shaAsset -RepoSlug $Repo -DestPath $dlSha -Token $tok
+        $expected = ((Get-Content -Path $dlSha -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
+        $actual = (Get-FileHash -Path $dlZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($expected -ne $actual) {
+            throw "SHA-256 checksum mismatch for $($zipAsset.name)! Expected $expected, got $actual."
+        }
+        Write-Host "  SHA-256 verified ($actual)." -ForegroundColor Green
+
+        $dlSig = $dlZip + ".sig"
+        Invoke-GitHubAssetDownload -Asset $sigAsset -RepoSlug $Repo -DestPath $dlSig -Token $tok
+        $sigText = (Get-Content -Path $dlSig -Raw).Trim()
+        try {
+            $sigBytes = [Convert]::FromBase64String($sigText)
+        }
+        catch {
+            throw "Invalid Ed25519 signature encoding in $($sigAsset.name)."
+        }
+        if ($sigBytes.Length -ne 64) {
+            throw "Invalid Ed25519 signature length in $($sigAsset.name) ($($sigBytes.Length) bytes; expected 64)."
+        }
+        $existingVenvPy = Join-Path (Join-Path $InstallRoot "current") "venv\Scripts\python.exe"
+        if (Test-Path $existingVenvPy) {
+            & $existingVenvPy -c "import sys; from frc_match_core.updater import require_valid_release_signature; require_valid_release_signature(sys.argv[1], sys.argv[2], sys.argv[3])" $ResolvedVersion $actual $sigText
+            if ($LASTEXITCODE -ne 0) {
+                throw "Ed25519 release signature verification failed for $($zipAsset.name) ($ResolvedVersion)."
             }
-            Write-Host "  SHA-256 verified ($actual)." -ForegroundColor Green
+            Write-Host "  Ed25519 release signature verified." -ForegroundColor Green
+        }
+        else {
+            Write-Host "  Ed25519 signature asset present ($($sigAsset.name), 64 bytes)." -ForegroundColor Green
         }
         $ResolvedPackage = $dlZip
     }
 
-    # Extract deploy scripts from zip so we always run the version matching this release
+    # Extract deploy scripts (and release-manifest.json) from zip so we always run the version matching this release
     $BootstrapDir = Join-Path $TempWorkDir "bootstrap"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($ResolvedPackage)
@@ -875,7 +921,7 @@ try {
             # Normalize so both layouts bootstrap correctly.
             $entryName = $entry.FullName.Replace([char]92, [char]47)
             # Skip directory entries and any entry that would escape the temp bootstrap dir.
-            if ($entryName -like "deploy/*" -and -not $entryName.EndsWith("/") -and $entryName -notmatch '(^|/)\.\.(/|$)') {
+            if (($entryName -like "deploy/*" -or $entryName -eq "release-manifest.json") -and -not $entryName.EndsWith("/") -and $entryName -notmatch '(^|/)\.\.(/|$)') {
                 $targetPath = Join-Path $BootstrapDir ($entryName.Replace([char]47, [char]92))
                 $targetParent = Split-Path -Parent $targetPath
                 if (-not (Test-Path $targetParent)) { New-Item -ItemType Directory -Path $targetParent -Force | Out-Null }
@@ -887,27 +933,30 @@ try {
         $zipArchive.Dispose()
     }
 
+    if ($Package -and ($ResolvedVersion -eq "local")) {
+        $pkgManifestPath = Join-Path $BootstrapDir "release-manifest.json"
+        if (Test-Path $pkgManifestPath) {
+            try {
+                $pkgManifest = Get-Content -Path $pkgManifestPath -Raw | ConvertFrom-Json
+                if ($pkgManifest.version) {
+                    $ResolvedVersion = "v" + ([string]$pkgManifest.version -replace "^v", "")
+                }
+            }
+            catch {}
+        }
+    }
+
     $DeployScript = Join-Path $BootstrapDir "deploy\deploy.ps1"
     if (-not (Test-Path $DeployScript)) {
         throw "Release archive is missing deploy/deploy.ps1."
     }
 
-    # Fast path: Update-Only preserves existing config & service registration, applies
-    # tool/config migrations (including AdvantageScope auto-detection & Pit-prepped Cart overrides)
-    # BEFORE restarting the service.
+    # Fast path: Update-Only preserves existing config, applies tool/config migrations &
+    # WinSW refresh, leaves the running service alive until deploy.ps1 swaps current\,
+    # and auto-rolls back if provisioning, service startup, or health verification fails.
     if ($Mode -eq "Update" -and (Test-Path (Join-Path $InstallRoot "current"))) {
         $ServiceName = if ($Role -eq "Cart") { "Team118-CartHub" } else { "Team118-PitAgent" }
         $ServicePort = if ($Role -eq "Cart") { 8080 } else { 8090 }
-        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-        if ($null -ne $svc -and $svc.Status -ne "Stopped") {
-            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
-        }
-        $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
-        if ($null -ne $task) {
-            Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 1
-        }
 
         Write-Host "`nStep 3: Applying atomic update for $Role..." -ForegroundColor Cyan
         $deployArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $DeployScript, "-Role", $Role, "-Package", $ResolvedPackage, "-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot, "-NoStart")
@@ -925,51 +974,81 @@ try {
         else {
             Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
         }
-        if (Test-Path $provScript) {
-            $provArgs = @{
-                InstallRoot             = $InstallRoot
-                DataRoot                = $DataRoot
-                SkipPower               = $true
-                SkipFirewall            = $true
-                SkipSsh                 = $true
-                SkipServiceRegistration = $true
-            }
-            if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
-                $provArgs["ConfigOverridesJson"] = $ConfigOverridesJson
-            }
-            if ($Role -eq "Pit") {
-                $provArgs["ArchiveRoot"] = $ArchiveRoot
-                if ($SkipShortcuts -or $NonInteractive) {
-                    $provArgs["CreateDesktopShortcuts"] = $false
-                    $provArgs["CreateStartMenuShortcuts"] = $false
+
+        $previousFile = Join-Path $InstallRoot "previous.txt"
+        try {
+            if (Test-Path $provScript) {
+                $provArgs = @{
+                    InstallRoot  = $InstallRoot
+                    DataRoot     = $DataRoot
+                    SkipPower    = $true
+                    SkipFirewall = $true
+                    SkipSsh      = $true
                 }
-                if ($NonInteractive) { $provArgs["SkipDashboardAutoLaunch"] = $true }
-                $detectedAscope = Find-AdvantageScopeLocal
-                if ($detectedAscope) { $provArgs["AdvantageScopeExe"] = $detectedAscope }
+                if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
+                    $provArgs["ConfigOverridesJson"] = $ConfigOverridesJson
+                }
+                if ($Role -eq "Pit") {
+                    $provArgs["ArchiveRoot"] = $ArchiveRoot
+                    if ($SkipShortcuts -or $NonInteractive) {
+                        $provArgs["CreateDesktopShortcuts"] = $false
+                        $provArgs["CreateStartMenuShortcuts"] = $false
+                    }
+                    if ($NonInteractive) { $provArgs["SkipDashboardAutoLaunch"] = $true }
+                    $detectedAscope = Find-AdvantageScopeLocal
+                    if ($detectedAscope) { $provArgs["AdvantageScopeExe"] = $detectedAscope }
+                }
+                else {
+                    $provArgs["SkipWirelessDisable"] = $true
+                    $provArgs["SkipKiosk"] = $true
+                    if ($SkipShortcuts -or $NonInteractive) {
+                        $provArgs["CreateDesktopShortcuts"] = $false
+                        $provArgs["CreateStartMenuShortcuts"] = $false
+                    }
+                }
+                & $provScript @provArgs
+            }
+
+            Write-OtaProgress -Stage "restarting" -Percent 92 -Detail "Starting $ServiceName and verifying health..."
+            $startedOk = Start-And-WaitService -ServiceName $ServiceName -Port $ServicePort
+            if (-not $startedOk) {
+                throw "$ServiceName failed health check at http://127.0.0.1:$ServicePort/api/health after update."
+            }
+            $verifyScript = Join-Path (Join-Path $InstallRoot "current") "deploy\verify-node.ps1"
+            if (Test-Path $verifyScript) {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $ServicePort -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Post-update verification failed (exit $LASTEXITCODE)."
+                }
+            }
+
+            Write-InstallMeta -Version $ResolvedVersion
+            Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update to $ResolvedVersion complete" -Completed $true
+
+            Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
+            exit 0
+        }
+        catch {
+            $errMsg = $_.Exception.Message
+            Write-Warning "Update failed after staging: $errMsg"
+            Write-OtaProgress -Stage "rolling_back" -Percent 95 -Detail "Rolling back $ServiceName after failure..." -ErrorText $errMsg
+            if (Test-Path $previousFile) {
+                try {
+                    & powershell -NoProfile -ExecutionPolicy Bypass -File $DeployScript -Role $Role -Rollback -InstallRoot $InstallRoot -DataRoot $DataRoot
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "Automatic rollback exited with code $LASTEXITCODE."
+                    }
+                }
+                catch {
+                    Write-Warning "Automatic rollback failed: $($_.Exception.Message)"
+                }
             }
             else {
-                $provArgs["SkipWirelessDisable"] = $true
-                $provArgs["SkipKiosk"] = $true
-                if ($SkipShortcuts -or $NonInteractive) {
-                    $provArgs["CreateDesktopShortcuts"] = $false
-                    $provArgs["CreateStartMenuShortcuts"] = $false
-                }
+                try { Start-And-WaitService -ServiceName $ServiceName -Port $ServicePort | Out-Null } catch {}
             }
-            & $provScript @provArgs
+            Write-OtaProgress -Stage "error" -Detail "Update failed and rolled back: $errMsg" -ErrorText $errMsg
+            throw
         }
-
-        Write-OtaProgress -Stage "restarting" -Percent 92 -Detail "Starting $ServiceName and verifying health..."
-        Start-And-WaitService -ServiceName $ServiceName -Port $ServicePort | Out-Null
-        $verifyScript = Join-Path (Join-Path $InstallRoot "current") "deploy\verify-node.ps1"
-        if (Test-Path $verifyScript) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $ServicePort -InstallRoot $InstallRoot -DataRoot $DataRoot -ArchiveRoot $ArchiveRoot
-        }
-
-        Write-InstallMeta -Version $ResolvedVersion
-        Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update to $ResolvedVersion complete" -Completed $true
-
-        Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
-        exit 0
     }
 
     # Step 3: Stage release & build isolated venv (before tool checks so bundled current\bin\ exists,

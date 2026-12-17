@@ -126,25 +126,35 @@ function Test-TeamLanInternet {
 
     $dnsOk = $false
     $dnsDetail = "no DNS server configured on '$AdapterName'"
-    $dnsTarget = ""
-    if (@($DnsServers).Count -gt 0) { $dnsTarget = [string]$DnsServers[0] }
-    elseif ($Gateway) { $dnsTarget = $Gateway }
-    if ($dnsTarget) {
+    $dnsTargets = New-Object System.Collections.Generic.List[string]
+    foreach ($srv in @($DnsServers)) {
+        $s = [string]$srv
+        if ($s -and -not $dnsTargets.Contains($s)) { $dnsTargets.Add($s) }
+    }
+    if ($dnsTargets.Count -eq 0 -and $Gateway) { $dnsTargets.Add([string]$Gateway) }
+    $dnsErrors = New-Object System.Collections.Generic.List[string]
+    foreach ($dnsTarget in $dnsTargets) {
         try {
             $answer = Resolve-DnsName -Name 'www.googleapis.com' -Type A -Server $dnsTarget -DnsOnly -QuickTimeout -ErrorAction Stop
-            $dnsOk = @($answer | Where-Object { $_.IPAddress }).Count -gt 0
-            $dnsDetail = "$dnsTarget answered www.googleapis.com"
+            if (@($answer | Where-Object { $_.IPAddress }).Count -gt 0) {
+                $dnsOk = $true
+                $dnsDetail = "$dnsTarget answered www.googleapis.com"
+                break
+            }
+            $dnsErrors.Add("$dnsTarget returned no A record")
         }
         catch {
             # "does not exist" still means the server answered, which is all we need to know.
             if ($_.Exception.Message -match 'does not exist|Non-Existent') {
                 $dnsOk = $true
                 $dnsDetail = "$dnsTarget answered the query"
+                break
             }
-            else {
-                $dnsDetail = "$dnsTarget did not answer: $($_.Exception.Message)"
-            }
+            $dnsErrors.Add("$dnsTarget did not answer: $($_.Exception.Message)")
         }
+    }
+    if (-not $dnsOk -and $dnsErrors.Count -gt 0) {
+        $dnsDetail = $dnsErrors -join "; "
     }
 
     $ok = $snapshot.HasDefaultRoute -and ($pingOk -or $dnsOk)
@@ -222,7 +232,14 @@ function Add-TeamLanIpv4 {
     }
     catch {
         # Some third-party/USB NICs reject the cmdlet but accept the netsh equivalent.
-        & netsh interface ipv4 add address name="$AdapterName" address=$Ip mask=(Convert-PrefixLengthToNetmask -PrefixLength $PrefixLength) | Out-Null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & netsh interface ipv4 add address name="$AdapterName" address=$Ip mask=(Convert-PrefixLengthToNetmask -PrefixLength $PrefixLength) 2>&1 | Out-Null
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
         return [bool](Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -IPAddress $Ip -ErrorAction SilentlyContinue)
     }
 }
@@ -258,7 +275,14 @@ function Reset-AdapterToDhcp {
         Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
     Get-NetRoute -InterfaceAlias $AdapterName -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
         Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-    & netsh interface ipv4 set address name="$AdapterName" source=dhcp 2>&1 | Out-Null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & netsh interface ipv4 set address name="$AdapterName" source=dhcp 2>&1 | Out-Null
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
     Set-NetIPInterface -InterfaceAlias $AdapterName -AddressFamily IPv4 -Dhcp Enabled -ErrorAction SilentlyContinue
     Set-DnsClientServerAddress -InterfaceAlias $AdapterName -ResetServerAddresses -ErrorAction SilentlyContinue
     & ipconfig /renew $AdapterName | Out-Null
@@ -286,15 +310,24 @@ function Set-AdapterPinnedLan {
         [string[]]$DnsServers = @()
     )
     $mask = Convert-PrefixLengthToNetmask -PrefixLength $PrefixLength
-    if ($Gateway) {
-        # No gwmetric override: the route metric stays whatever Windows assigns for this adapter,
-        # so a dual-homed PC does not see this NIC steal an existing default route.
-        $output = & netsh interface ipv4 set address name="$AdapterName" source=static address=$Ip mask=$mask gateway=$Gateway 2>&1
+    $output = @()
+    $exit = 1
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($Gateway) {
+            # No gwmetric override: the route metric stays whatever Windows assigns for this adapter,
+            # so a dual-homed PC does not see this NIC steal an existing default route.
+            $output = & netsh interface ipv4 set address name="$AdapterName" source=static address=$Ip mask=$mask gateway=$Gateway 2>&1
+        }
+        else {
+            $output = & netsh interface ipv4 set address name="$AdapterName" source=static address=$Ip mask=$mask gateway=none 2>&1
+        }
+        $exit = $LASTEXITCODE
     }
-    else {
-        $output = & netsh interface ipv4 set address name="$AdapterName" source=static address=$Ip mask=$mask gateway=none 2>&1
+    finally {
+        $ErrorActionPreference = $prevEap
     }
-    $exit = $LASTEXITCODE
     if (@($DnsServers).Count -gt 0) {
         Set-DnsClientServerAddress -InterfaceAlias $AdapterName -ServerAddresses ([string[]]$DnsServers) -ErrorAction SilentlyContinue
     }
@@ -367,12 +400,16 @@ function Set-TeamLanAddress {
     $teamSubnet = Get-TeamLanSubnet -TeamIp $TeamIp
 
     if ($ReplaceAddress) {
-        $mask = Convert-PrefixLengthToNetmask -PrefixLength $PrefixLength
-        & netsh interface ipv4 set address name="$AdapterName" source=static address=$TeamIp mask=$mask gateway=none | Out-Null
-        Add-TeamLanIpv4 -AdapterName $AdapterName -Ip $TeamIp -PrefixLength $PrefixLength | Out-Null
-        $actions.Add("replaced adapter settings with static $TeamIp/$PrefixLength (no gateway)")
-        $detail = "adapter replaced with static $TeamIp/$PrefixLength as requested - this PC has no internet on '$AdapterName'"
-        return (New-TeamLanResult -AdapterName $AdapterName -TeamIp $TeamIp -Ok $false -Mode 'replaced' -Detail $detail -Actions $actions.ToArray())
+        $replace = Set-AdapterPinnedLan -AdapterName $AdapterName -Ip $TeamIp -PrefixLength $PrefixLength -Gateway "" -DnsServers @()
+        if ($replace.ExitCode -eq 0) {
+            Add-TeamLanIpv4 -AdapterName $AdapterName -Ip $TeamIp -PrefixLength $PrefixLength | Out-Null
+            $actions.Add("replaced adapter settings with static $TeamIp/$PrefixLength (no gateway)")
+            $detail = "adapter replaced with static $TeamIp/$PrefixLength as requested - this PC has no internet on '$AdapterName'"
+            return (New-TeamLanResult -AdapterName $AdapterName -TeamIp $TeamIp -Ok $true -Mode 'replaced' -Detail $detail -Actions $actions.ToArray())
+        }
+        $actions.Add("failed to replace adapter settings (netsh exit $($replace.ExitCode): $($replace.Output))")
+        $detail = "failed to replace '$AdapterName' with static $TeamIp/$PrefixLength (netsh exit $($replace.ExitCode))"
+        return (New-TeamLanResult -AdapterName $AdapterName -TeamIp $TeamIp -Ok $false -Mode 'failed' -Detail $detail -Actions $actions.ToArray())
     }
 
     $before = Get-TeamLanSnapshot -AdapterName $AdapterName -TeamIp $TeamIp
@@ -446,12 +483,12 @@ function Set-TeamLanAddress {
     }
 
     # 4. Internet existed before: losing it is a regression this function must undo.
-    if ((Test-TeamLanInternetPreserved -After $internetAfter -Before $internetBefore) -and $afterAdd.Dhcp -eq 'Enabled') {
-        $detail = "$TeamIp/$PrefixLength added as a secondary address; DHCP and internet untouched"
+    if ((Test-TeamLanInternetPreserved -After $internetAfter -Before $internetBefore) -and ($afterAdd.Dhcp -eq 'Enabled' -or $before.Dhcp -ne 'Enabled')) {
+        $detail = "$TeamIp/$PrefixLength added as a secondary address; connection and internet untouched"
         return (New-TeamLanResult -AdapterName $AdapterName -TeamIp $TeamIp -Ok $true -Mode 'alias' -Detail $detail -Actions $actions.ToArray() -Internet $internetAfter)
     }
 
-    if ($afterAdd.Dhcp -ne 'Enabled' -or -not (Test-TeamLanInternetPreserved -After $internetAfter -Before $internetBefore)) {
+    if ($before.Dhcp -eq 'Enabled' -and ($afterAdd.Dhcp -ne 'Enabled' -or -not (Test-TeamLanInternetPreserved -After $internetAfter -Before $internetBefore))) {
         $renewed = Reset-AdapterToDhcp -AdapterName $AdapterName -TeamIp $TeamIp -WaitSeconds 15
         $actions.Add("the address change turned DHCP off; re-enabled the adapter and renewed the lease")
         Add-TeamLanIpv4 -AdapterName $AdapterName -Ip $TeamIp -PrefixLength $PrefixLength | Out-Null
@@ -486,6 +523,18 @@ function Set-TeamLanAddress {
 
     # 6. Nothing kept the internet up: restore what the machine had before this call.
     Remove-TeamLanIpv4 -AdapterName $AdapterName -Ip $TeamIp
+    if ($before.Dhcp -ne 'Enabled' -and $pinIp) {
+        $restorePin = Set-AdapterPinnedLan -AdapterName $AdapterName -Ip $pinIp -PrefixLength $pinPrefix -Gateway $pinGateway -DnsServers $pinDns
+        $internetRestored = Wait-TeamLanInternet -AdapterName $AdapterName -TimeoutSeconds 10 -RequireDns:$requireDns
+        $actions.Add("rolled back to original static $pinIp/$pinPrefix without $TeamIp")
+        if ($restorePin.ExitCode -eq 0 -and (Test-TeamLanInternetPreserved -After $internetRestored -Before $internetBefore)) {
+            $detail = "could not keep $TeamIp and the internet together; restored original static $pinIp/$pinPrefix and internet is back, so the team LAN is not configured on this adapter"
+            return (New-TeamLanResult -AdapterName $AdapterName -TeamIp $TeamIp -Ok $false -Mode 'rolled-back' -Detail $detail -Actions $actions.ToArray() -Internet $internetRestored)
+        }
+        $detail = "internet was reachable on '$AdapterName' before the change and is not reachable after restoring static $pinIp/$pinPrefix (exit $($restorePin.ExitCode))"
+        return (New-TeamLanResult -AdapterName $AdapterName -TeamIp $TeamIp -Ok $false -Mode 'failed' -Detail $detail -Actions $actions.ToArray() -Internet $internetRestored)
+    }
+
     $restored = Reset-AdapterToDhcp -AdapterName $AdapterName -TeamIp $TeamIp -WaitSeconds 15
     $internetRestored = Wait-TeamLanInternet -AdapterName $AdapterName -TimeoutSeconds 10 -RequireDns:$requireDns
     $actions.Add("rolled back to DHCP without $TeamIp")
@@ -521,7 +570,7 @@ function Test-TeamLanStateHealthy {
     #>
     param($State)
     if ($null -eq $State) { return $false }
-    return -not ($State.mode -eq 'rolled-back' -or $State.mode -eq 'failed' -or $State.mode -eq 'replaced')
+    return -not ($State.mode -eq 'rolled-back' -or $State.mode -eq 'failed')
 }
 
 function Write-TeamLanState {

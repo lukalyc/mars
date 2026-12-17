@@ -204,6 +204,32 @@ Invoke-Step "Create $InstallRoot, $DataRoot, $LogsDir, $CartDataDir" {
     }
 }
 
+# Auto-resolve ffmpeg.exe and adb directory from standardized install paths so direct
+# provisioner runs and install.ps1 -UpdateOnly find them under LocalSystem.
+if (-not $FFmpegExe) {
+    foreach ($ffProbe in @(
+        (Join-Path $InstallRoot "current\bin\ffmpeg.exe"),
+        (Join-Path $DataRoot "bin\ffmpeg.exe")
+    )) {
+        if (Test-Path $ffProbe) {
+            $FFmpegExe = $ffProbe
+            break
+        }
+    }
+}
+if (-not $AdbDir) {
+    foreach ($adbDirProbe in @(
+        (Join-Path $InstallRoot "current\bin"),
+        (Join-Path $DataRoot "bin"),
+        (Join-Path $DataRoot "platform-tools")
+    )) {
+        if (Test-Path (Join-Path $adbDirProbe "adb.exe")) {
+            $AdbDir = $adbDirProbe
+            break
+        }
+    }
+}
+
 if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $teamHigh = [math]::Floor($TeamNumber / 100)
     $teamLow = $TeamNumber % 100
@@ -259,8 +285,8 @@ else {
     if ($FFmpegExe) {
         Invoke-Step "Update ffmpeg_executable in $ConfigPath" {
             $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
-            if ($cfgText -match '(?m)^\s*ffmpeg_executable\s*:') {
-                $patched = [regex]::Replace($cfgText, '(?m)^\s*ffmpeg_executable\s*:.*$', "ffmpeg_executable: $FFmpegExe")
+            if ($cfgText -match '(?m)^ffmpeg_executable\s*:') {
+                $patched = [regex]::Replace($cfgText, '(?m)^ffmpeg_executable\s*:.*$', { param($m) "ffmpeg_executable: $FFmpegExe" })
             }
             else {
                 $patched = $cfgText.TrimEnd() + "`nffmpeg_executable: $FFmpegExe`n"
@@ -268,26 +294,36 @@ else {
             [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
-    if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
-        Invoke-Step "Apply Pit-prepped Cart config overrides from $ConfigOverridesJson" {
-            $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
-            $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
-            foreach ($prop in $overrides.PSObject.Properties) {
-                $k = $prop.Name
-                $v = $prop.Value
-                $yamlVal = if ($v -is [bool]) { if ($v) { "true" } else { "false" } }
-                    elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { "$v" }
-                    else { "`"$([string]$v -replace '\\', '\\' -replace '"', '\"')`"" }
-                $pat = "(?m)^\s*" + [regex]::Escape($k) + "\s*:.*$"
-                if ($cfgText -match $pat) {
-                    $cfgText = [regex]::Replace($cfgText, $pat, { param($m) "${k}: $yamlVal" })
-                }
-                else {
-                    $cfgText = $cfgText.TrimEnd() + "`n${k}: $yamlVal`n"
-                }
+}
+
+if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
+    Invoke-Step "Apply Pit-prepped Cart config overrides from $ConfigOverridesJson" {
+        $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        foreach ($prop in $overrides.PSObject.Properties) {
+            $k = $prop.Name
+            if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+                throw "Invalid config override key '$k'."
             }
-            [System.IO.File]::WriteAllText($ConfigPath, $cfgText, (New-Object System.Text.UTF8Encoding($false)))
+            $v = $prop.Value
+            if ($v -is [bool]) { $yamlVal = if ($v) { "true" } else { "false" } }
+            elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { $yamlVal = "$v" }
+            else {
+                $s = [string]$v
+                if ($s -match '[\r\n\x00]') {
+                    throw "Config override '$k' contains invalid newline or NUL control characters."
+                }
+                $yamlVal = "`"$($s -replace '\\', '\\' -replace '"', '\"')`""
+            }
+            $pat = "(?m)^" + [regex]::Escape($k) + "\s*:.*$"
+            if ($cfgText -match $pat) {
+                $cfgText = [regex]::Replace($cfgText, $pat, { param($m) "${k}: $yamlVal" })
+            }
+            else {
+                $cfgText = $cfgText.TrimEnd() + "`n${k}: $yamlVal`n"
+            }
         }
+        [System.IO.File]::WriteAllText($ConfigPath, $cfgText, (New-Object System.Text.UTF8Encoding($false)))
     }
 }
 

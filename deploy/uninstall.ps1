@@ -14,6 +14,32 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+$IsAdmin = Test-IsAdmin
+if (-not $IsAdmin) {
+    $scriptPath = $MyInvocation.MyCommand.Path
+    if (-not $Force -and $scriptPath -and (Test-Path $scriptPath)) {
+        $elev = Read-Host "Administrator privileges are required to uninstall services and restore settings. Re-launch as Administrator? [Y/n]"
+        if (-not $elev -or $elev -match "^(y|yes)$") {
+            $argList = @(
+                "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"",
+                "-InstallRoot", "`"$InstallRoot`"",
+                "-DataRoot", "`"$DataRoot`""
+            )
+            if ($PurgeData) { $argList += "-PurgeData" }
+            if ($Force) { $argList += "-Force" }
+            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
+            exit 0
+        }
+    }
+    throw "Run uninstall.ps1 in an elevated Administrator PowerShell (required to remove services, tasks, and firewall rules)."
+}
+
 Write-Host "=== Team 118 MARS Uninstaller ===" -ForegroundColor Yellow
 Write-Host "InstallRoot : $InstallRoot"
 Write-Host "DataRoot    : $DataRoot (preserved unless -PurgeData is passed)"

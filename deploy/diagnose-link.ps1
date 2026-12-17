@@ -118,9 +118,11 @@ function Test-TcpPorts {
             catch { $pending += [pscustomobject]@{ Host = "$Prefix.$i"; Port = $port; Client = $client; Async = $null } }
         }
     }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     foreach ($p in $pending) {
         try {
-            if ($p.Async -and $p.Async.AsyncWaitHandle.WaitOne($TimeoutMs) -and $p.Client.Connected) {
+            $remainingMs = [math]::Max(0, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            if ($p.Async -and $p.Async.AsyncWaitHandle.WaitOne($remainingMs) -and $p.Client.Connected) {
                 $open += "$($p.Host):$($p.Port)"
             }
         }
@@ -345,9 +347,10 @@ else { Write-Host "  no ARP entries for $robotPrefix.0/24" }
 
 if ($Scan) {
     Write-Section "LAN scan for :8080 / :8090"
-    $lan = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixLength -le 24 } |
-        Select-Object -First 1
+    $candidates = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixLength -le 24 })
+    $lan = $candidates | Where-Object { $_.IPAddress -match ('^' + [regex]::Escape("$robotPrefix.")) } | Select-Object -First 1
+    if ($null -eq $lan) { $lan = $candidates | Select-Object -First 1 }
     if ($null -eq $lan) {
         Write-Host "  no suitable /24 interface found"
     }
