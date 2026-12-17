@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import mimetypes
+import os
 import platform
 import re
 import shutil
@@ -52,6 +53,7 @@ from frc_match_core import (
     cleanup_part_files,
     configure_logging,
     extract_capture_timestamp,
+    is_ds_log,
     is_newer_version,
     launch_detached_deploy,
     launch_detached_service_restart,
@@ -97,6 +99,60 @@ from .workers.transcode_worker import CartTranscodeWorker, TranscodeExecutor
 
 logger = logging.getLogger(__name__)
 MAX_OTA_PACKAGE_BYTES = 512 * 1024 * 1024
+MAX_DS_LOG_BYTES = 128 * 1024 * 1024
+
+
+class DsUploadSizeLimitMiddleware:
+    """Fast-reject oversized POST /api/ds/upload via Content-Length before multipart spooling."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") == "http"
+            and scope.get("method", "").upper() == "POST"
+            and scope.get("path") == "/api/ds/upload"
+        ):
+            for key, val in scope.get("headers", []):
+                if key == b"content-length":
+                    try:
+                        content_length = int(val.decode("latin-1"))
+                    except ValueError:
+                        content_length = None
+                    if content_length is not None and content_length > MAX_DS_LOG_BYTES + 65_536:
+                        body = json.dumps(
+                            {
+                                "detail": (
+                                    f"DS log exceeds maximum allowed size ({MAX_DS_LOG_BYTES // (1024 * 1024)} MB)."
+                                )
+                            }
+                        ).encode("utf-8")
+                        await send(
+                            {
+                                "type": "http.response.start",
+                                "status": 413,
+                                "headers": [
+                                    (b"content-type", b"application/json"),
+                                    (b"content-length", str(len(body)).encode("ascii")),
+                                ],
+                            }
+                        )
+                        await send({"type": "http.response.body", "body": body})
+                        return
+                    break
+        await self.app(scope, receive, send)
+
+
+def _measure_upload_size(file_obj: Any) -> int | None:
+    try:
+        pos = file_obj.tell()
+        file_obj.seek(0, os.SEEK_END)
+        size = int(file_obj.tell())
+        file_obj.seek(pos)
+        return size
+    except Exception:
+        return None
 
 
 class WebSocketHub:
@@ -454,6 +510,7 @@ def create_app(
     # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
     # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
     app.add_middleware(PairingBodyDigestMiddleware)
+    app.add_middleware(DsUploadSizeLimitMiddleware)
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     def require_kiosk(request: Request) -> None:
@@ -1494,10 +1551,60 @@ def create_app(
 
     @app.post("/api/ds/upload")
     async def upload_ds_log(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
-        """Ingest a Driver Station log (.dslog / .dsevents / applicable DS file) into the active bundle."""
+        """Ingest a Driver Station log (.dslog / .dsevents) into the active bundle."""
+
+        class _DsUploadTooLarge(Exception):
+            pass
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > MAX_DS_LOG_BYTES + 65_536:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"DS log exceeds maximum allowed size ({MAX_DS_LOG_BYTES // (1024 * 1024)} MB).",
+                    )
+            except ValueError:
+                pass
+
+        safe_name = safe_path_segment(
+            Path((file.filename or "driverstation.dslog").replace("\\", "/")).name
+        )
+        if not is_ds_log(safe_name):
+            raise HTTPException(
+                status_code=400,
+                detail="Only .dslog and .dsevents files are accepted.",
+            )
+
+        upload_size = file.size if file.size is not None else await asyncio.to_thread(_measure_upload_size, file.file)
+        if upload_size is not None and upload_size > MAX_DS_LOG_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"DS log exceeds maximum allowed size ({MAX_DS_LOG_BYTES // (1024 * 1024)} MB).",
+            )
+
         client_ip = request.client.host if request.client else "driver-station"
+        was_ds = (
+            (time.monotonic() - ctrl.state.ds_last_seen_mono) < 20.0
+            if ctrl.state.ds_last_seen_mono
+            else False
+        )
         ctrl.state.mark_ds_seen(client_ip)
-        safe_name = safe_path_segment(Path((file.filename or "driverstation.dslog").replace("\\", "/")).name)
+        source_id = f"ds:{client_ip}"
+
+        if upload_size is not None and await ctrl.ledger.is_ingested(
+            source_id, safe_name, upload_size
+        ):
+            if not was_ds:
+                await ctrl.state.notify(force=True)
+            return {
+                "status": "duplicate",
+                "deduplicated": True,
+                "bundle_id": None,
+                "filename": safe_name,
+                "size_bytes": upload_size,
+            }
+
         captured_at, _ = extract_capture_timestamp(safe_name)
         if captured_at is None:
             captured_at = utc_now()
@@ -1554,13 +1661,29 @@ def create_app(
         rel_path = f"driverstation/{safe_name}"
         dest = safe_join(bdir, rel_path)
 
-        with StreamingAtomicWriter(dest) as writer:
-            while True:
-                chunk = file.file.read(256 * 1024)
-                if not chunk:
-                    break
-                writer.write(chunk)
-        bytes_written, sha256 = writer.bytes_written, writer.sha256
+        def _copy_and_hash_sync() -> tuple[int, str]:
+            total_written = 0
+            try:
+                file.file.seek(0)
+            except Exception:
+                pass
+            with StreamingAtomicWriter(dest) as writer:
+                while True:
+                    chunk = file.file.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > MAX_DS_LOG_BYTES:
+                        raise _DsUploadTooLarge(
+                            f"DS log exceeds maximum allowed size ({MAX_DS_LOG_BYTES // (1024 * 1024)} MB)."
+                        )
+                    writer.write(chunk)
+            return writer.bytes_written, writer.sha256
+
+        try:
+            bytes_written, sha256 = await asyncio.to_thread(_copy_and_hash_sync)
+        except _DsUploadTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
 
         entry = BundleFileEntry(
             relative_path=rel_path,
@@ -1576,9 +1699,9 @@ def create_app(
             suggested_match_label=decision.suggested_match_label,
             suggested_event_code=decision.suggested_event_code,
         )
-        ctrl.store.record_file(bdir, entry)
+        await asyncio.to_thread(ctrl.store.record_file, bdir, entry)
         await ctrl.ledger.mark_ingested(
-            source_id=f"ds:{client_ip}",
+            source_id=source_id,
             original_name=safe_name,
             size_bytes=bytes_written,
             mtime_epoch=time.time(),
@@ -1596,7 +1719,11 @@ def create_app(
             manifest.bundle_id,
         )
         await ctrl.state.notify(force=True)
-        return {"bundle_id": manifest.bundle_id, "file": entry.model_dump(mode="json")}
+        return {
+            "bundle_id": manifest.bundle_id,
+            "display_name": manifest.display_name,
+            "file": entry.model_dump(mode="json"),
+        }
 
     @app.post("/api/debrief/heartbeat")
     async def debrief_heartbeat(request: Request, body: DebriefHeartbeatRequest) -> dict[str, Any]:
