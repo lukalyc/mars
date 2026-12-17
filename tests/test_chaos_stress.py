@@ -211,8 +211,10 @@ async def test_offline_unsorted_move_on_pit_converges_on_cart_without_shuttle_re
     """Moving _UNSORTED files on Pit while Cart is away converges to Cart and never resurrects from Shuttle."""
     rio_logs = tmp_path / "rio_logs"
     rio_logs.mkdir()
-    disabled_log = rio_logs / "FRC_20260401_160000_Manor_Q60.wpilog"
-    build_synthetic_wpilog(disabled_log, enabled_segments=[], total_duration_s=10.0)
+    disabled_log = rio_logs / "FRC_20260401_160000.wpilog"
+    build_synthetic_wpilog(
+        disabled_log, enabled_segments=[], total_duration_s=10.0, fms_attached=False
+    )
 
     shuttle_dir = tmp_path / "shuttle"
     init_mock_shuttle(shuttle_dir, team_number=118)

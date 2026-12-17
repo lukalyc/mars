@@ -454,10 +454,11 @@ class RobotLogWorker:
         ]
         groups = group_staged_runs(items, active_match_label=active_lbl)
 
-        # 1. Disabled-only runs -> auto-park in hidden _UNSORTED vault
+        # 1. Disabled-only non-FMS runs (without attached .hoot logs) -> auto-park in hidden _UNSORTED vault
         remaining_groups = []
         for g in groups:
-            if g.was_enabled is False:
+            has_hoot = any(f.category == "hoot_log" for f in g.files)
+            if g.was_enabled is False and g.group_kind != "fms_match" and not has_hoot:
                 rels = [f.relative_path for f in g.files]
                 async with self.state.session_lock:
                     _, tm = self.state.ensure_unsorted_bundle()
@@ -530,6 +531,11 @@ class RobotLogWorker:
         if len(fms_groups) == 1 and active_lbl is not None and fms_groups[0].suggested_match_label == active_lbl:
             g = fms_groups[0]
             rels = [f.relative_path for f in g.files]
+            fms_reason = (
+                f"Active match ({active_lbl}) — warning: 0s enabled"
+                if g.was_enabled is False
+                else f"Active match ({active_lbl})"
+            )
             async with self.state.session_lock:
                 _, tm = self.state.ensure_active_match_bundle()
                 _, tm, moved = self.state.store.move_files_batch(
@@ -544,7 +550,7 @@ class RobotLogWorker:
                     target_event_dir=tm.event_dir,
                     target_match_dir=tm.match_dir,
                     sort_confidence="verified",
-                    sort_reason=f"Active match ({active_lbl})",
+                    sort_reason=fms_reason,
                 )
                 for s_rel, d_rel in moved:
                     await self.state.ledger.move_file_records(
@@ -558,7 +564,7 @@ class RobotLogWorker:
                 filename=primary_log.original_filename,
                 category=primary_log.category,
                 sort_confidence="verified",
-                sort_reason=f"Active match ({active_lbl})",
+                sort_reason=fms_reason,
                 captured_at=primary_log.captured_at,
             )
             fms_groups = []
@@ -610,6 +616,8 @@ class RobotLogWorker:
                             rsn = "Multiple runs detected"
                         else:
                             rsn = "Review and assign to match"
+                        if g.was_enabled is False:
+                            rsn = f"{rsn} — warning: 0s enabled"
                         for f in g.files:
                             reason_by_rel[f.relative_path] = rsn
                     for g in orphan_hoot_groups:

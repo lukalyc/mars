@@ -192,33 +192,49 @@ def group_staged_runs(
             cl.items.append(rlog)
             clusters.append(cl)
 
+    def _cluster_is_disabled_only(c: _Cluster) -> bool:
+        rlogs = [x for x in c.items if x.category == "robot_log"]
+        return bool(rlogs) and all(x.wpilog_was_enabled is False for x in rlogs)
+
     def _find_closest_cluster(
         ts: datetime,
         *,
         pre_s: float,
         post_s: float,
         allowed_kinds: tuple[GroupKind, ...] | None = None,
+        prefer_enabled: bool = False,
+        exclude_disabled_non_fms: bool = False,
     ) -> _Cluster | None:
-        best: tuple[_Cluster, float] | None = None
+        best: tuple[_Cluster, int, float] | None = None
         for c in clusters:
             if allowed_kinds and c.kind not in allowed_kinds:
                 continue
             if c.ts is None:
                 continue
+            is_dis = _cluster_is_disabled_only(c)
+            if exclude_disabled_non_fms and is_dis and c.kind == "non_fms_run":
+                continue
             delta = (ts - c.ts).total_seconds()
             if -pre_s <= delta <= post_s:
                 dist = abs(delta)
-                if best is None or dist < best[1]:
-                    best = (c, dist)
+                tier = 1 if (prefer_enabled and is_dis) else 0
+                if best is None or (tier, dist) < (best[1], best[2]):
+                    best = (c, tier, dist)
         return best[0] if best else None
 
-    # 2. Attach .hoot logs to closest robot_log run [-300s, +240s], or cluster orphan hoots
+    # 2. Attach .hoot logs to closest robot_log run [-300s, +240s], preferring enabled clusters
+    # and never dragging .hoot into a disabled non-FMS bench-boot cluster.
     orphan_hoots: list[StagedFileItem] = []
     for h in hoot_logs:
         h_ts = _file_time(h)
         if h_ts is not None:
             target = _find_closest_cluster(
-                h_ts, pre_s=300.0, post_s=240.0, allowed_kinds=("fms_match", "non_fms_run")
+                h_ts,
+                pre_s=300.0,
+                post_s=240.0,
+                allowed_kinds=("fms_match", "non_fms_run"),
+                prefer_enabled=True,
+                exclude_disabled_non_fms=True,
             )
             if target is not None:
                 target.items.append(h)
@@ -234,7 +250,12 @@ def group_staged_runs(
         placed = False
         if h_ts is not None:
             for c in clusters:
-                if c.kind == "non_fms_run" and c.ts is not None and abs((h_ts - c.ts).total_seconds()) <= 240.0:
+                if (
+                    c.kind == "non_fms_run"
+                    and not _cluster_is_disabled_only(c)
+                    and c.ts is not None
+                    and abs((h_ts - c.ts).total_seconds()) <= 240.0
+                ):
                     c.items.append(h)
                     placed = True
                     break
@@ -380,12 +401,18 @@ def group_staged_runs(
         reasons = [x.sort_reason for x in c.items if x.sort_reason]
         if is_mismatch:
             reason = f"Robot log says {suggested}, Active Match is {active_clean}"
+            if c.kind == "fms_match" and was_enabled is False:
+                reason = f"{reason} (0s enabled)"
         elif reasons:
             reason = reasons[0]
         elif active_clean is None:
             reason = "No Active Match set"
+            if c.kind == "fms_match" and was_enabled is False:
+                reason = f"{reason} (0s enabled)"
         elif c.kind == "unstamped_clips":
             reason = "Camera clock unsynced — choose match"
+        elif c.kind == "fms_match" and was_enabled is False:
+            reason = "FMS match log (0s enabled) — review and assign"
         else:
             reason = "Review and assign to match"
 
