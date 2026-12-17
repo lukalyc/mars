@@ -1,0 +1,3 @@
+{
+  "install": "python3 -m pip install --no-input --disable-pip-version-check pytest pytest-asyncio ruff && python3 -m pip install --no-input --disable-pip-version-check -e ./shared -e ./cart-hub/backend -e ./pit-agent && npm --prefix cart-hub/frontend ci --no-audit --no-fund && npm --prefix pit-agent/dashboard ci --no-audit --no-fund && npm --prefix web-portal ci --no-audit --no-fund"
+}
