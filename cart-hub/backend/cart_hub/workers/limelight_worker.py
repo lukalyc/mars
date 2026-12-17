@@ -21,7 +21,7 @@ from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
 from frc_match_core.storage import safe_join, safe_path_segment
 
-from ..state import CartRuntimeState
+from ..state import STAGING_BUNDLE_ID, CartRuntimeState
 
 logger = logging.getLogger(__name__)
 
@@ -115,25 +115,49 @@ class LimelightWorker:
         category: FileCategory,
         expected_size: int | None = None,
         target_bundle: tuple[Path, MatchManifest, SortDecision] | None = None,
+        stage_reason: str | None = None,
     ) -> tuple[Path, MatchManifest, SortDecision]:
         ll_state = self.state.limelight_states[ll_cfg.name]
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
         source_id = f"limelight:{ll_cfg.name}"
 
-        captured_at, capture_source = extract_capture_timestamp(filename)
+        captured_at, _ = extract_capture_timestamp(filename)
         if captured_at is None:
             captured_at = utc_now()
-            capture_source = "ingest_time"
 
         if target_bundle is not None:
             bdir, manifest, decision = target_bundle
         else:
-            bdir, manifest, decision = await self.state.resolve_bundle_for_file(
-                category=category,
-                filename=filename,
-                captured_at=captured_at,
-                capture_source=capture_source,
-            )
+            async with self.state.session_lock:
+                active_lbl = self.state.active_match_label
+                if stage_reason is not None or active_lbl is None:
+                    bdir, manifest = self.state.ensure_staging_bundle()
+                    decision = SortDecision(
+                        target_kind="staged",
+                        event_code=manifest.event_code,
+                        season_year=manifest.season_year,
+                        display_name=manifest.display_name,
+                        event_dir=manifest.event_dir,
+                        match_dir=manifest.match_dir,
+                        bundle_id=manifest.bundle_id,
+                        confidence="needs_review",
+                        reason=stage_reason or "No Active Match set",
+                    )
+                else:
+                    bdir, manifest = self.state.ensure_active_match_bundle()
+                    decision = SortDecision(
+                        target_kind="match",
+                        event_code=manifest.event_code,
+                        season_year=manifest.season_year,
+                        match_type=manifest.match_type,
+                        match_number=manifest.match_number,
+                        display_name=manifest.display_name,
+                        event_dir=manifest.event_dir,
+                        match_dir=manifest.match_dir,
+                        bundle_id=manifest.bundle_id,
+                        confidence="verified",
+                        reason=f"Active match ({active_lbl})",
+                    )
         # Recording names come from the network device: never let them leave the bundle folder
         rel_path = f"limelight/{safe_path_segment(ll_cfg.name)}/{safe_path_segment(filename)}"
         dest = safe_join(bdir, rel_path)
@@ -192,18 +216,19 @@ class LimelightWorker:
             relative_path=rel_path,
         )
         if category == "limelight_video":
-            await self.state.record_arrival(
-                manifest=updated_manifest,
-                relative_path=rel_path,
-                filename=filename,
-                category=category,
-                sort_confidence=decision.confidence,
-                sort_reason=decision.reason,
-                suggested_match_label=decision.suggested_match_label,
-                captured_at=captured_at,
-            )
-            if self._on_video_ingested is not None:
-                await self._on_video_ingested(updated_manifest.bundle_id, entry)
+            if decision.target_kind != "staged":
+                await self.state.record_arrival(
+                    manifest=updated_manifest,
+                    relative_path=rel_path,
+                    filename=filename,
+                    category=category,
+                    sort_confidence=decision.confidence,
+                    sort_reason=decision.reason,
+                    suggested_match_label=decision.suggested_match_label,
+                    captured_at=captured_at,
+                )
+                if self._on_video_ingested is not None:
+                    await self._on_video_ingested(updated_manifest.bundle_id, entry)
         return bdir, updated_manifest, decision
 
     async def sync_limelight(self, ll_cfg: LimelightConfig) -> int:
@@ -235,7 +260,7 @@ class LimelightWorker:
                     await self.state.notify(force=False)
                     return 0
 
-                pulled = 0
+                unsynced_recs: list[tuple[dict[str, Any], str, int]] = []
                 for rec in recordings:
                     video_name = rec.get("video")
                     if not isinstance(video_name, str) or not video_name:
@@ -243,7 +268,21 @@ class LimelightWorker:
                     reported_size = int(rec.get("size", 0))
                     if await self.state.ledger.is_ingested(source_id, video_name, reported_size):
                         continue
+                    unsynced_recs.append((rec, video_name, reported_size))
 
+                staged_found = self.state.store.get_bundle(STAGING_BUNDLE_ID)
+                has_staged = bool(staged_found and staged_found[1].files)
+                active_lbl = self.state.active_match_label
+                stage_reason: str | None = None
+                if active_lbl is None:
+                    stage_reason = "No Active Match set"
+                elif has_staged:
+                    stage_reason = "Pending match triage"
+                elif len(unsynced_recs) >= 2:
+                    stage_reason = "Multiple Limelight clips detected"
+
+                pulled = 0
+                for _rec, video_name, reported_size in unsynced_recs:
                     stable_rec, stable_size = await self._wait_until_flushed(
                         client, ll_cfg, video_name, reported_size
                     )
@@ -251,7 +290,12 @@ class LimelightWorker:
                         continue
 
                     parent_bundle = await self._download_limelight_file(
-                        client, ll_cfg, video_name, "limelight_video", expected_size=stable_size
+                        client,
+                        ll_cfg,
+                        video_name,
+                        "limelight_video",
+                        expected_size=stable_size,
+                        stage_reason=stage_reason,
                     )
                     pulled += 1
 

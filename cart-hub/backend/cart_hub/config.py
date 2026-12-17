@@ -51,7 +51,7 @@ class CartConfig(BaseModel):
     probe_interval_seconds: float = 1.5
 
     auto_pull_fms_logs: bool = True
-    auto_pull_non_fms_logs: bool = False
+    auto_pull_non_fms_logs: bool = True
     auto_pull_hoot_logs: bool = True
     auto_pull_limelights: bool = True
     auto_pull_media: bool = True

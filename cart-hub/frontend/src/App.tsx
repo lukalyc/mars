@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, X } from "lucide-react";
+import { AlertTriangle, Check, X } from "lucide-react";
 import { ArchiveView } from "./components/ArchiveView";
 import { BrowseLogsModal } from "./components/BrowseLogsModal";
 import { DriverStationView } from "./components/DriverStationView";
@@ -9,6 +9,7 @@ import { LiveView } from "./components/LiveView";
 import { MatchKeypadModal } from "./components/MatchKeypadModal";
 import { PickMediaModal } from "./components/PickMediaModal";
 import { PressableButton } from "./components/PressableButton";
+import { StagedTriageModal } from "./components/StagedTriageModal";
 import { SystemView } from "./components/SystemView";
 import {
   PitFeedbackOverlay,
@@ -18,12 +19,12 @@ import {
   type UsbVisualState,
 } from "./components/TopBarControls";
 import { TopNavBar, type CartViewTab } from "./components/TopNavBar";
+import { UnsortedVaultModal } from "./components/UnsortedVaultModal";
 import { DEMO_BUNDLES, DEMO_CONFIG, DEMO_DIAG, DEMO_STATUS } from "./demoData";
 import type {
   CartConfig,
   CartLiveStatus,
   DiagnosticsSnapshot,
-  EventScheduleSnapshot,
   MatchManifest,
   RecentArrival,
 } from "./types";
@@ -101,18 +102,25 @@ export function App() {
   const [copyError, setCopyError] = useState<string | null>(null);
   const [showPickMedia, setShowPickMedia] = useState(false);
   const [selectedBundleDetail, setSelectedBundleDetail] = useState<MatchManifest | null>(null);
+  const [selectedDetailPaths, setSelectedDetailPaths] = useState<Set<string>>(new Set());
   const [convertingPath, setConvertingPath] = useState<string | null>(null);
   const [convertError, setConvertError] = useState<string | null>(null);
-  const [schedule, setSchedule] = useState<EventScheduleSnapshot | null>(null);
   const [showEventPicker, setShowEventPicker] = useState(false);
+  const [showStagedTriage, setShowStagedTriage] = useState(false);
+  const [showUnsortedVault, setShowUnsortedVault] = useState(false);
+  const [stagedCustomAssign, setStagedCustomAssign] = useState<{
+    relativePaths: string[];
+    initialLabel: string;
+  } | null>(null);
   const [moveFileTarget, setMoveFileTarget] = useState<{
     bundleId: string;
-    relativePath: string;
+    relativePaths: string[];
     eventCode: string;
     displayName: string;
     suggestedMatchLabel?: string | null;
   } | null>(null);
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
+  const seenStagedIdsRef = useRef<Set<string>>(new Set());
 
   const showToast = (message: string, isError = false) => {
     setToast({ message, isError });
@@ -131,10 +139,7 @@ export function App() {
     if (isDemo) return;
     if (manual) setRefreshingBundles(true);
     try {
-      const [resp, schedResp] = await Promise.all([
-        fetch("/api/bundles"),
-        fetch("/api/schedule"),
-      ]);
+      const resp = await fetch("/api/bundles");
       if (resp.ok) {
         const text = await resp.text();
         if (text === lastBundlesRawRef.current) return;
@@ -144,9 +149,9 @@ export function App() {
         setSelectedBundleId((prev) =>
           prev && list.some((b) => b.bundle_id === prev) ? prev : list[0]?.bundle_id ?? null
         );
-      }
-      if (schedResp.ok) {
-        setSchedule(await schedResp.json());
+        setSelectedBundleDetail((prev) =>
+          prev ? list.find((b) => b.bundle_id === prev.bundle_id) ?? null : null
+        );
       }
     } catch {
       // ignore transient network errors
@@ -224,6 +229,20 @@ export function App() {
       if (comparableKey !== lastStatusKeyRef.current) {
         lastStatusKeyRef.current = comparableKey;
         setStatus(next);
+      }
+      const currentStagedIds = new Set((next.staged_runs ?? []).map((r) => r.group_id));
+      let hasNewStaged = false;
+      for (const gid of currentStagedIds) {
+        if (!seenStagedIdsRef.current.has(gid)) {
+          hasNewStaged = true;
+          break;
+        }
+      }
+      seenStagedIdsRef.current = currentStagedIds;
+      if (hasNewStaged && currentStagedIds.size > 0) {
+        setShowStagedTriage(true);
+      } else if (currentStagedIds.size === 0) {
+        setShowStagedTriage(false);
       }
     };
 
@@ -362,11 +381,6 @@ export function App() {
     await refreshBundles();
   };
 
-  const handleClearOverride = async () => {
-    if (isDemo) return;
-    await fetch("/api/session/override/clear", { method: "POST" });
-  };
-
   const handleDismissArrival = async (arrivalId: string) => {
     if (isDemo) return;
     await fetch(`/api/arrivals/${encodeURIComponent(arrivalId)}/dismiss`, {
@@ -374,40 +388,105 @@ export function App() {
     });
   };
 
+  const handleAssignStagedPaths = async (
+    relativePaths: string[],
+    targetMode: "active" | "match" | "test" | "unsorted",
+    options?: {
+      matchLabel?: string;
+      eventCode?: string;
+      switchActiveMatch?: boolean;
+      alsoMoveRecentFromBundleId?: string;
+      alsoMoveRecentPaths?: string[];
+    }
+  ) => {
+    if (isDemo) return;
+    await fetch("/api/staging/assign", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        relative_paths: relativePaths,
+        target_mode: targetMode,
+        match_label: options?.matchLabel ?? null,
+        event_code: options?.eventCode ?? null,
+        switch_active_match: Boolean(options?.switchActiveMatch),
+        also_move_recent_from_bundle_id: options?.alsoMoveRecentFromBundleId ?? null,
+        also_move_recent_paths: options?.alsoMoveRecentPaths ?? null,
+      }),
+    });
+    await refreshBundles();
+  };
+
+  const handleParkRemainingStaged = async () => {
+    if (isDemo) return;
+    await fetch("/api/staging/park-remaining", { method: "POST" });
+    await refreshBundles();
+  };
+
   const handleMoveFile = async (matchLabel: string, eventCode: string) => {
     if (!moveFileTarget || isDemo) return;
-    await fetch(
-      `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          relative_path: moveFileTarget.relativePath,
-          match_label: matchLabel,
-          event_code: eventCode,
-        }),
-      }
-    );
+    const paths = moveFileTarget.relativePaths;
+    if (paths.length === 1) {
+      await fetch(
+        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            relative_path: paths[0],
+            match_label: matchLabel,
+            event_code: eventCode,
+          }),
+        }
+      );
+    } else {
+      await fetch(
+        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-files`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            relative_paths: paths,
+            match_label: matchLabel,
+            event_code: eventCode,
+          }),
+        }
+      );
+    }
     setMoveFileTarget(null);
-    setSelectedBundleDetail(null);
+    setSelectedDetailPaths(new Set());
     await refreshBundles();
   };
 
   const handleMoveFileToTestRun = async () => {
     if (!moveFileTarget || isDemo) return;
-    await fetch(
-      `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          relative_path: moveFileTarget.relativePath,
-          bundle_kind: "test",
-        }),
-      }
-    );
+    const paths = moveFileTarget.relativePaths;
+    if (paths.length === 1) {
+      await fetch(
+        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            relative_path: paths[0],
+            bundle_kind: "test",
+          }),
+        }
+      );
+    } else {
+      await fetch(
+        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-files`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            relative_paths: paths,
+            bundle_kind: "test",
+          }),
+        }
+      );
+    }
     setMoveFileTarget(null);
-    setSelectedBundleDetail(null);
+    setSelectedDetailPaths(new Set());
     await refreshBundles();
   };
 
@@ -502,14 +581,6 @@ export function App() {
       }),
     });
     if (resp.ok) setConfig(await resp.json());
-  };
-
-  const handleStartNewSession = async () => {
-    if (!isDemo) {
-      await fetch("/api/session/new", { method: "POST" });
-      await refreshBundles();
-    }
-    setTab("live");
   };
 
   const handleRequestUpdate = async () => {
@@ -699,10 +770,11 @@ export function App() {
               setShowBrowseLogs(true);
             }}
             onOpenPickMedia={() => setShowPickMedia(true)}
+            onOpenStagedTriage={() => setShowStagedTriage(true)}
             onMoveArrival={(arr) =>
               setMoveFileTarget({
                 bundleId: arr.bundle_id,
-                relativePath: arr.relative_path,
+                relativePaths: [arr.relative_path],
                 eventCode:
                   arr.event_code === "UNMATCHED"
                     ? status?.event_code ?? "TXMAN"
@@ -713,7 +785,6 @@ export function App() {
             }
             onQuickAssignArrival={handleQuickAssignArrival}
             onDismissArrival={handleDismissArrival}
-            onClearOverride={handleClearOverride}
           />
         )}
 
@@ -725,10 +796,10 @@ export function App() {
             onOpenBundleDetail={(b) => {
               setConvertError(null);
               setConvertingPath(null);
+              setSelectedDetailPaths(new Set());
               setSelectedBundleDetail(b);
             }}
             onRefresh={() => void refreshBundles(true)}
-            onStartNewSession={handleStartNewSession}
             freeGb={status?.disk_cart_free_gb ?? 394}
             pendingPitCount={effectivePendingPit}
             refreshing={refreshingBundles}
@@ -749,6 +820,7 @@ export function App() {
             onRequestUpdate={handleRequestUpdate}
             onDismissUpdate={handleDismissUpdate}
             onOpenEventPicker={() => setShowEventPicker(true)}
+            onOpenUnsortedVault={() => setShowUnsortedVault(true)}
             onRestartCartHub={async () => {
               if (isDemo) {
                 showToast("Cart Hub is restarting…");
@@ -775,7 +847,7 @@ export function App() {
       {showEventPicker && (
         <EventPickerModal
           activeEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
-          events={schedule?.events ?? []}
+          seasonYear={status?.session.season_year ?? new Date().getFullYear()}
           localEventCodes={Array.from(new Set(bundles.map((b) => b.event_code)))}
           onClose={() => setShowEventPicker(false)}
           onSelectEvent={handleSelectEvent}
@@ -786,12 +858,71 @@ export function App() {
         <MatchKeypadModal
           title="Switch active match"
           initialEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
-          initialMatchLabel={status?.session.display_name ?? "Q1"}
-          scheduleMatches={schedule?.matches ?? []}
-          isManualOverride={Boolean(status?.session.manual_override)}
-          onClearOverride={handleClearOverride}
+          initialMatchLabel={
+            status?.session.mode === "active" ? status.session.display_name : "Q1"
+          }
           onClose={() => setShowMatchKeypad(false)}
           onSubmit={handleSetMatch}
+        />
+      )}
+
+      {showStagedTriage && (status?.staged_runs?.length ?? 0) > 0 && (
+        <StagedTriageModal
+          runs={status?.staged_runs ?? []}
+          activeMatchLabel={
+            status?.session.mode === "active" ? status.session.display_name : null
+          }
+          activeEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          onAssignPaths={handleAssignStagedPaths}
+          onOpenCustomAssign={(relativePaths, initialLabel) =>
+            setStagedCustomAssign({ relativePaths, initialLabel })
+          }
+          onParkRemaining={handleParkRemainingStaged}
+          onClose={() => setShowStagedTriage(false)}
+        />
+      )}
+
+      {stagedCustomAssign && (
+        <MatchKeypadModal
+          title={`Assign ${stagedCustomAssign.relativePaths.length} staged file(s)`}
+          initialEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          initialMatchLabel={stagedCustomAssign.initialLabel}
+          showTestRunOption
+          onSelectTestRun={async () => {
+            await handleAssignStagedPaths(stagedCustomAssign.relativePaths, "test");
+            setStagedCustomAssign(null);
+          }}
+          onClose={() => setStagedCustomAssign(null)}
+          onSubmit={async (matchLabel, eventCode) => {
+            await handleAssignStagedPaths(stagedCustomAssign.relativePaths, "match", {
+              matchLabel,
+              eventCode,
+              switchActiveMatch: status?.session.mode !== "active",
+            });
+            setStagedCustomAssign(null);
+          }}
+        />
+      )}
+
+      {showUnsortedVault && (
+        <UnsortedVaultModal
+          onClose={() => setShowUnsortedVault(false)}
+          onMoveFiles={(bundleId, relativePaths, suggestedLabel) => {
+            setShowUnsortedVault(false);
+            setMoveFileTarget({
+              bundleId,
+              relativePaths,
+              eventCode: status?.event_code ?? config?.default_event_code ?? "TXMAN",
+              displayName: suggestedLabel || "Q1",
+              suggestedMatchLabel: suggestedLabel,
+            });
+          }}
+          onDeleteBundle={async (bundleId) => {
+            await fetch(`/api/bundles/${encodeURIComponent(bundleId)}`, {
+              method: "DELETE",
+            });
+            await refreshBundles();
+          }}
         />
       )}
 
@@ -804,7 +935,6 @@ export function App() {
               : reassignBundle.event_code
           }
           initialMatchLabel={reassignBundle.display_name}
-          scheduleMatches={schedule?.matches ?? []}
           showTestRunOption
           onSelectTestRun={handleReassignToTestRun}
           onClose={() => setReassignBundle(null)}
@@ -814,13 +944,15 @@ export function App() {
 
       {moveFileTarget && (
         <MatchKeypadModal
-          title={`Move file (${moveFileTarget.relativePath.split("/").pop()})`}
+          title={
+            moveFileTarget.relativePaths.length > 1
+              ? `Move ${moveFileTarget.relativePaths.length} files`
+              : `Move file (${moveFileTarget.relativePaths[0]?.split("/").pop() ?? "file"})`
+          }
           initialEventCode={moveFileTarget.eventCode}
           initialMatchLabel={
             moveFileTarget.suggestedMatchLabel || moveFileTarget.displayName
           }
-          scheduleMatches={schedule?.matches ?? []}
-          suggestedMatchLabel={moveFileTarget.suggestedMatchLabel}
           showTestRunOption
           onSelectTestRun={handleMoveFileToTestRun}
           onClose={() => setMoveFileTarget(null)}
@@ -865,14 +997,50 @@ export function App() {
                   {selectedBundleDetail.bundle_id}
                 </div>
               </div>
-              <PressableButton
-                onClick={() => setSelectedBundleDetail(null)}
-                aria-label="Close bundle details"
-                data-tip="Close bundle details."
-                className="hig-tip flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
-              >
-                <X className="h-5 w-5" />
-              </PressableButton>
+              <div className="flex items-center gap-2">
+                {selectedBundleDetail.files.length > 1 && (
+                  <PressableButton
+                    onClick={() => {
+                      const all = selectedBundleDetail.files.map((f) => f.relative_path);
+                      const allSelected = all.every((p) => selectedDetailPaths.has(p));
+                      setSelectedDetailPaths(allSelected ? new Set() : new Set(all));
+                    }}
+                    className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                  >
+                    {selectedBundleDetail.files.every((f) =>
+                      selectedDetailPaths.has(f.relative_path)
+                    )
+                      ? "Clear"
+                      : "Select all"}
+                  </PressableButton>
+                )}
+                {selectedDetailPaths.size > 0 && (
+                  <PressableButton
+                    onClick={() =>
+                      setMoveFileTarget({
+                        bundleId: selectedBundleDetail.bundle_id,
+                        relativePaths: Array.from(selectedDetailPaths),
+                        eventCode:
+                          selectedBundleDetail.event_code === "UNMATCHED"
+                            ? status?.event_code ?? "TXMAN"
+                            : selectedBundleDetail.event_code,
+                        displayName: selectedBundleDetail.display_name,
+                      })
+                    }
+                    className="hig-btn-primary h-10 rounded-hig-control px-3.5 text-[13px]"
+                  >
+                    Move selected ({selectedDetailPaths.size})
+                  </PressableButton>
+                )}
+                <PressableButton
+                  onClick={() => setSelectedBundleDetail(null)}
+                  aria-label="Close bundle details"
+                  data-tip="Close bundle details."
+                  className="hig-tip flex h-12 w-12 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                >
+                  <X className="h-5 w-5" />
+                </PressableButton>
+              </div>
             </div>
 
             <div className="flex-1 space-y-2 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
@@ -898,19 +1066,40 @@ export function App() {
                   !selectedBundleDetail.files.some(
                     (other) => other.relative_path === mp4Path
                   );
+                const isChecked = selectedDetailPaths.has(f.relative_path);
                 return (
                   <div
                     key={f.relative_path}
                     className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline hig-glass px-4 py-3"
                   >
-                    <div className="min-w-0">
-                      <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
-                        {f.relative_path}
-                      </div>
-                      <div className="text-[12px] text-hig-ink-tertiary">
-                        {f.category} · {f.source_device}
-                        {f.captured_at ? ` · Filmed ${formatTime(f.captured_at)}` : ""}
-                        {f.sort_confidence ? ` · ${f.sort_confidence.replace("_", " ")}` : ""}
+                    <div className="flex min-w-0 items-center gap-3">
+                      <PressableButton
+                        onClick={() => {
+                          setSelectedDetailPaths((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(f.relative_path)) next.delete(f.relative_path);
+                            else next.add(f.relative_path);
+                            return next;
+                          });
+                        }}
+                        aria-label={`Select ${f.original_filename}`}
+                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded border ${
+                          isChecked
+                            ? "border-hig-active bg-hig-active text-hig-ink-inverse"
+                            : "border-hig-sep-strong bg-hig-inset"
+                        }`}
+                      >
+                        {isChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                      </PressableButton>
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
+                          {f.relative_path}
+                        </div>
+                        <div className="text-[12px] text-hig-ink-tertiary">
+                          {f.category} · {f.source_device}
+                          {f.captured_at ? ` · Filmed ${formatTime(f.captured_at)}` : ""}
+                          {f.sort_confidence ? ` · ${f.sort_confidence.replace("_", " ")}` : ""}
+                        </div>
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2.5">
@@ -921,7 +1110,7 @@ export function App() {
                         onClick={() =>
                           setMoveFileTarget({
                             bundleId: selectedBundleDetail.bundle_id,
-                            relativePath: f.relative_path,
+                            relativePaths: [f.relative_path],
                             eventCode:
                               selectedBundleDetail.event_code === "UNMATCHED"
                                 ? status?.event_code ?? "TXMAN"

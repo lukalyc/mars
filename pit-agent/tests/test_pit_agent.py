@@ -50,9 +50,19 @@ async def test_pit_agent_syncs_cart_and_shuttle_without_duplicates_and_prioritiz
             )
             cart_ctrl = CartHubController(cart_cfg)
             await cart_ctrl.initialize()
+            await cart_ctrl.state.set_active_event("TXMAN", source="pit")
 
-            # Ingest robot logs, limelight clip, and field video onto Cart Hub, then mirror to Shuttle
+            # Ingest robot logs, assign staged runs, then ingest limelight clip and field video onto Cart Hub, then mirror to Shuttle
             await cart_ctrl.robot_worker.sync_once()
+            for card in cart_ctrl.state.list_staged_runs():
+                label = card.suggested_match_label or "Q42"
+                await cart_ctrl.state.assign_staged_files(
+                    [f.relative_path for f in card.files],
+                    target_mode="match",
+                    match_label=label,
+                    event_code="TXMAN",
+                    switch_active_match=(label == "Q42"),
+                )
             await cart_ctrl.limelight_worker.sync_once()
             clip = create_mock_video(media_dir, filename="VID_Q42.mp4", size_bytes=64_000)
             os.utime(clip, (time.time(), time.time()))

@@ -91,6 +91,12 @@ class DebriefSyncClient:
 
             targets = manifests[: self.max_recent_bundles]
             latest = targets[0]
+            valid_bundle_ids = {m.bundle_id for m in manifests}
+
+            # Prune local bundles that were reassigned or deleted on Cart
+            for local_b in self.store.list_bundles():
+                if local_b.bundle_id not in valid_bundle_ids:
+                    self.store.delete_bundle(local_b.bundle_id)
 
             # Build per-bundle filtered file lists: prefer Cart-converted .mp4 over raw MJPEG .avi
             # so debrief tablets receive directly playable Limelight video without duplicate .avi bloat.
@@ -168,6 +174,18 @@ class DebriefSyncClient:
                     self.store.record_file(bdir, entry, reset_downstream_sync=False)
                     pulled += 1
                     done_files += 1
+
+                # Reconcile stale files moved out of this bundle on Cart (except intentional .avi->.mp4 replacement)
+                expected_rels = {e.relative_path.replace("\\", "/") for e in entries}
+                local_m = self.store.load_manifest(bdir)
+                if local_m is not None:
+                    stale_rels = [
+                        lf.relative_path
+                        for lf in local_m.files
+                        if lf.relative_path.replace("\\", "/") not in expected_rels
+                    ]
+                    for s_rel in stale_rels:
+                        self.store.delete_file(rmanifest.bundle_id, s_rel)
 
             latest_entries = target_entries[0][1]
             if latest.bundle_id in pending_transcode:

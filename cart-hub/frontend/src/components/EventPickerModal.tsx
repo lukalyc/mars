@@ -1,11 +1,10 @@
 import { useState } from "react";
-import { Calendar, Check, Wrench, X } from "lucide-react";
-import type { TbaEventSummary } from "../types";
+import { Check, Wrench, X } from "lucide-react";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
   activeEventCode: string;
-  events: TbaEventSummary[];
+  seasonYear?: number;
   localEventCodes: string[];
   onClose: () => void;
   onSelectEvent: (eventCode: string, seasonYear?: number) => Promise<void>;
@@ -13,31 +12,30 @@ interface Props {
 
 export function EventPickerModal({
   activeEventCode,
-  events,
+  seasonYear = new Date().getFullYear(),
   localEventCodes,
   onClose,
   onSelectEvent,
 }: Props) {
   const [saving, setSaving] = useState(false);
-  const [showCustom, setShowCustom] = useState(false);
   const [customCode, setCustomCode] = useState("");
 
-  const handlePick = async (code: string, year?: number) => {
-    const clean = code.trim().toUpperCase();
+  const handlePick = async (code: string) => {
+    const clean = code.trim().replace(/\s+/g, "_");
     if (!clean) return;
     setSaving(true);
     try {
-      await onSelectEvent(clean, year);
+      await onSelectEvent(clean, seasonYear);
       onClose();
     } finally {
       setSaving(false);
     }
   };
 
-  const tbaCodes = new Set(events.map((e) => e.event_code.toUpperCase()));
   const extraLocal = localEventCodes.filter(
-    (c) => c && c !== "UNMATCHED" && c !== "TEST" && !tbaCodes.has(c.toUpperCase())
+    (c) => c && !["UNMATCHED", "_UNSORTED", "_STAGING", "TEST"].includes(c)
   );
+  const previewClean = customCode.trim().replace(/\s+/g, "_");
 
   return (
     <div
@@ -50,10 +48,10 @@ export function EventPickerModal({
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">
-              Select active event
+              Active event
             </h2>
             <p className="text-[13px] text-hig-ink-secondary">
-              Tap an event below — no keyboard needed.
+              Synced automatically from Pit PC when docked.
             </p>
           </div>
           <PressableButton
@@ -65,47 +63,39 @@ export function EventPickerModal({
           </PressableButton>
         </div>
 
-        <div className="flex-1 space-y-2.5 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
-          {events.map((ev) => {
-            const isActive = ev.event_code.toUpperCase() === activeEventCode.toUpperCase();
-            return (
-              <PressableButton
-                key={ev.event_key}
-                disabled={saving}
-                onClick={() => handlePick(ev.event_code, ev.year)}
-                className={`flex w-full items-center justify-between gap-3 rounded-hig-control border px-4 py-3.5 text-left ${
-                  isActive
-                    ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
-                    : "border-hig-sep-hairline bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-[16px] font-bold hig-tabular">
-                      {ev.event_code}
-                    </span>
-                    <span className="truncate text-[15px] font-semibold">
-                      {ev.short_name || ev.name}
-                    </span>
-                  </div>
-                  <div
-                    className={`mt-0.5 flex items-center gap-1.5 text-[12px] ${
-                      isActive ? "text-hig-ink-inverse/80" : "text-hig-ink-tertiary"
-                    }`}
-                  >
-                    <Calendar className="h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      {ev.start_date} – {ev.end_date}
-                    </span>
-                  </div>
-                </div>
-                {isActive && <Check className="h-5 w-5 shrink-0" />}
-              </PressableButton>
-            );
-          })}
+        <div className="mb-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3.5">
+          <label className="block text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">
+            Set event name
+          </label>
+          <div className="mt-2 flex items-center gap-2">
+            <input
+              value={customCode}
+              onChange={(e) => setCustomCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && previewClean && !saving) {
+                  void handlePick(previewClean);
+                }
+              }}
+              placeholder="e.g. Manor"
+              maxLength={24}
+              className="h-12 flex-1 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 font-mono text-[16px] font-bold text-hig-ink-primary outline-none focus:border-hig-active"
+            />
+            <PressableButton
+              disabled={!previewClean || saving}
+              onClick={() => handlePick(previewClean)}
+              className="hig-btn-primary h-12 rounded-hig-control px-5 text-[15px]"
+            >
+              Use
+            </PressableButton>
+          </div>
+          <div className="mt-2 font-mono text-[12px] text-hig-ink-tertiary">
+            Folder: {seasonYear}_{previewClean || activeEventCode}/
+          </div>
+        </div>
 
+        <div className="flex-1 space-y-2 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
           {extraLocal.map((code) => {
-            const isActive = code.toUpperCase() === activeEventCode.toUpperCase();
+            const isActive = code.toLowerCase() === activeEventCode.toLowerCase();
             return (
               <PressableButton
                 key={code}
@@ -149,34 +139,6 @@ export function EventPickerModal({
             </div>
             {activeEventCode.toUpperCase() === "TEST" && <Check className="h-5 w-5 shrink-0" />}
           </PressableButton>
-        </div>
-
-        <div className="mt-4">
-          {!showCustom ? (
-            <PressableButton
-              onClick={() => setShowCustom(true)}
-              className="flex h-11 w-full items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
-            >
-              Enter custom event code…
-            </PressableButton>
-          ) : (
-            <div className="flex items-center gap-2">
-              <input
-                value={customCode}
-                onChange={(e) => setCustomCode(e.target.value.toUpperCase())}
-                placeholder="e.g. TXHOU"
-                maxLength={16}
-                className="h-12 flex-1 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-4 font-mono text-[16px] font-bold text-hig-ink-primary outline-none focus:border-hig-active"
-              />
-              <PressableButton
-                disabled={!customCode.trim() || saving}
-                onClick={() => handlePick(customCode)}
-                className="hig-btn-primary h-12 rounded-hig-control px-5 text-[15px]"
-              >
-                Use
-              </PressableButton>
-            </div>
-          )}
         </div>
       </div>
     </div>

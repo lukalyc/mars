@@ -11,7 +11,6 @@ import {
   Cpu,
   Download,
   HardDrive,
-  KeyRound,
   Laptop,
   Lock,
   Network,
@@ -21,9 +20,7 @@ import {
 import { PressableButton } from "../motion/spring";
 import { getParallaxEnabled, setParallaxEnabled } from "../sky";
 import type {
-  EventScheduleSnapshot,
   PitLiveStatus,
-  PitPublicConfig,
   PitUpdateSnapshot,
 } from "../types";
 import { PitUpdateSteps } from "./PitUpdateSteps";
@@ -42,11 +39,9 @@ interface PipelineViewProps {
   onApplyAllUpdates: () => void;
   onRestartPitAgent?: () => Promise<void> | void;
   onBackToMatches: () => void;
-  schedule?: EventScheduleSnapshot | null;
-  pitConfig?: PitPublicConfig | null;
-  onSaveTbaKey?: (apiKey: string) => Promise<void>;
-  onRefreshTba?: () => Promise<void>;
+  onSetActiveEvent?: (eventCode: string) => Promise<void>;
   onOpenEventPicker?: () => void;
+  onOpenUnsortedVault?: () => void;
   syncingCart?: boolean;
   scanningShuttle?: boolean;
   checkingUpdates?: boolean;
@@ -66,17 +61,15 @@ export function PipelineView({
   onApplyAllUpdates,
   onRestartPitAgent,
   onBackToMatches,
-  schedule,
-  pitConfig,
-  onSaveTbaKey,
-  onRefreshTba,
+  onSetActiveEvent,
   onOpenEventPicker,
+  onOpenUnsortedVault,
   syncingCart = false,
   scanningShuttle = false,
   checkingUpdates = false,
 }: PipelineViewProps) {
-  const [tbaKeyInput, setTbaKeyInput] = useState("");
-  const [savingTba, setSavingTba] = useState(false);
+  const [eventInput, setEventInput] = useState("");
+  const [savingEvent, setSavingEvent] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [parallaxEnabled, setParallaxState] = useState<boolean>(() => getParallaxEnabled());
@@ -615,9 +608,9 @@ export function PipelineView({
           </section>
         </div>
       </div>
-      {/* The Blue Alliance & Event Schedule Card */}
+      {/* Active Event & Archive Tools Card */}
       <section
-        aria-label="The Blue Alliance schedule"
+        aria-label="Active Event and Archive Tools"
         className="flex shrink-0 flex-col gap-4 rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -625,12 +618,21 @@ export function PipelineView({
             <Calendar className="h-[22px] w-[22px] text-hig-active" />
             <div>
               <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
-                The Blue Alliance &amp; Event Schedule
+                Active Event &amp; Archive Tools
               </h2>
               <p className="text-[13px] text-hig-ink-secondary">
-                Active: {schedule?.active_event_name || status?.active_event_name || status?.active_event_code || "TEST"} (
-                <span className="font-mono">{status?.active_event_code ?? "TEST"}</span>) ·{" "}
-                {schedule?.matches?.length ?? status?.tba_match_count ?? 0} Team {status?.team_number ?? 118} matches
+                Active:{" "}
+                <span className="font-mono font-bold text-hig-ink-primary">
+                  {status?.active_event_code ?? "TEST"}
+                </span>{" "}
+                · Folder:{" "}
+                <span className="font-mono">
+                  {new Date().getFullYear()}_
+                  {eventInput.trim().replace(/\s+/g, "_") ||
+                    status?.active_event_code ||
+                    "TEST"}
+                </span>{" "}
+                · Automatically synced to Cart Hub &amp; Shuttle SSD
               </p>
             </div>
           </div>
@@ -644,65 +646,57 @@ export function PipelineView({
                 Switch Event
               </PressableButton>
             )}
-            {onRefreshTba && (
+            {onOpenUnsortedVault && (
               <PressableButton
-                onClick={() => onRefreshTba()}
-                className="flex h-11 items-center gap-2 rounded-hig-control hig-btn-secondary px-4 text-[14px]"
+                onClick={onOpenUnsortedVault}
+                data-testid="pit-open-unsorted"
+                className="flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-4 text-[13px] font-medium text-hig-ink-secondary hig-hover-surface"
               >
-                <RefreshCw className="h-4 w-4" />
-                <span>Refresh TBA now</span>
+                Unsorted vault ({status?.unsorted_file_count ?? 0} file
+                {(status?.unsorted_file_count ?? 0) === 1 ? "" : "s"})
               </PressableButton>
             )}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-1 min-w-[260px] items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3.5 py-2">
-            <KeyRound className="h-4 w-4 shrink-0 text-hig-ink-tertiary" />
+        {onSetActiveEvent && (
+          <div className="flex flex-wrap items-center gap-3">
             <input
-              type="password"
-              value={tbaKeyInput}
-              onChange={(e) => setTbaKeyInput(e.target.value)}
-              placeholder={
-                pitConfig?.tba_configured || status?.tba_configured
-                  ? "TBA Read API Key configured (enter new key to replace)"
-                  : "Paste TBA Read API Key (X-TBA-Auth-Key)"
-              }
-              className="w-full bg-transparent font-mono text-[13px] text-hig-ink-primary outline-none"
+              type="text"
+              value={eventInput}
+              onChange={(e) => setEventInput(e.target.value)}
+              onKeyDown={(e) => {
+                const clean = eventInput.trim().replace(/\s+/g, "_");
+                if (e.key === "Enter" && clean && !savingEvent) {
+                  setSavingEvent(true);
+                  void onSetActiveEvent(clean).finally(() => {
+                    setEventInput("");
+                    setSavingEvent(false);
+                  });
+                }
+              }}
+              placeholder="Type active event name (e.g. Manor)"
+              maxLength={24}
+              className="h-11 min-w-[260px] flex-1 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-4 font-mono text-[14px] font-bold text-hig-ink-primary outline-none focus:border-hig-active"
             />
-          </div>
-          {onSaveTbaKey && (
             <PressableButton
-              disabled={!tbaKeyInput.trim() || savingTba}
+              disabled={!eventInput.trim() || savingEvent}
               onClick={async () => {
-                setSavingTba(true);
+                const clean = eventInput.trim().replace(/\s+/g, "_");
+                if (!clean) return;
+                setSavingEvent(true);
                 try {
-                  await onSaveTbaKey(tbaKeyInput.trim());
-                  setTbaKeyInput("");
+                  await onSetActiveEvent(clean);
+                  setEventInput("");
                 } finally {
-                  setSavingTba(false);
+                  setSavingEvent(false);
                 }
               }}
               className="hig-btn-primary h-11 rounded-hig-control px-5 text-[14px]"
             >
-              {savingTba ? "Saving…" : "Save Key"}
+              {savingEvent ? "Saving…" : "Set Active Event"}
             </PressableButton>
-          )}
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] font-semibold ${
-              pitConfig?.tba_configured || status?.tba_configured
-                ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
-            }`}
-          >
-            {pitConfig?.tba_configured || status?.tba_configured ? "Key configured" : "No TBA key"}
-          </span>
-        </div>
-
-        {(schedule?.last_error || status?.tba_last_error) && (
-          <p className="text-[13px] text-hig-err-text">
-            TBA error: {schedule?.last_error || status?.tba_last_error}
-          </p>
+          </div>
         )}
       </section>
     </div>

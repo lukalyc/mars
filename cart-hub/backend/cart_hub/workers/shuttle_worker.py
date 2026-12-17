@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from frc_match_core import (
+    ActiveEventState,
     BundleStore,
     EventScheduleSnapshot,
     StreamingAtomicWriter,
@@ -72,6 +73,17 @@ class ShuttleMirrorWorker:
             self.state.shuttle_device.connected = True
             shuttle_store = BundleStore(mount)
 
+            # Import Active Event pushed onto shuttle by Pit if present
+            shuttle_event_path = mount / ".frc-event.json"
+            if shuttle_event_path.is_file():
+                try:
+                    ev_state = ActiveEventState.model_validate(
+                        json.loads(shuttle_event_path.read_text(encoding="utf-8"))
+                    )
+                    await self.state.apply_pit_active_event(ev_state)
+                except Exception as exc:
+                    logger.debug("Skipping invalid shuttle event file: %s", exc)
+
             # Import TBA schedule pushed onto shuttle by Pit if newer than Cart cache
             shuttle_sched_path = mount / ".frc-schedule.json"
             if shuttle_sched_path.is_file():
@@ -95,7 +107,11 @@ class ShuttleMirrorWorker:
                 elif op.op_type in ("move_file", "delete_file") and op.src_relative_path:
                     shuttle_store.delete_file(op.src_bundle_id, op.src_relative_path)
 
-            manifests = [m for m in self.state.store.list_bundles() if m.files]
+            manifests = [
+                m
+                for m in self.state.store.list_bundles()
+                if m.files and m.bundle_kind != "staged"
+            ]
 
             copied_files = 0
             for manifest in manifests:

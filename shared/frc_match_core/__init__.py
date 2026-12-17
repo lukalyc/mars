@@ -1,5 +1,12 @@
 """Shared core models, WPILib log parser, atomic bundle storage, and transfer ledger."""
 
+from .clustering import (
+    GroupKind,
+    RecentMatchFileRef,
+    StagedFileItem,
+    StagedRunGroup,
+    group_staged_runs,
+)
 from .config import DEFAULT_TEAM_NUMBER, LimelightConfig, Team118Defaults, load_yaml_dict, save_yaml_dict
 from .ledger import TransferLedger
 from .logging_utils import configure_logging, tail_log_file
@@ -11,6 +18,7 @@ from .matcher import (
     extract_test_windows,
 )
 from .models import (
+    ActiveEventState,
     BundleEditOp,
     BundleFileEntry,
     BundleKind,
@@ -46,6 +54,7 @@ from .storage import (
     atomic_write_json,
     cleanup_part_files,
     compute_file_sha256,
+    normalize_event_name,
     safe_join,
     safe_path_segment,
     validate_event_code,
@@ -80,9 +89,16 @@ from .updater import (
     verify_release_signature,
 )
 from .volumes import eject_volume, list_candidate_volume_roots
+from .wpilog_inspector import WpilogInspection, build_synthetic_wpilog, inspect_wpilog
 
 __all__ = [
+    "ActiveEventState",
+    "GroupKind",
     "RELEASE_SIGNING_PUBLIC_KEY_B64",
+    "RecentMatchFileRef",
+    "StagedFileItem",
+    "StagedRunGroup",
+    "WpilogInspection",
     "BundleEditOp",
     "BundleFileEntry",
     "BundleKind",
@@ -115,6 +131,7 @@ __all__ = [
     "UpdateWorkflowState",
     "WPILOG_REGEX",
     "atomic_write_json",
+    "build_synthetic_wpilog",
     "cleanup_part_files",
     "compute_drive_approval",
     "compute_file_sha256",
@@ -126,6 +143,8 @@ __all__ = [
     "extract_capture_timestamp",
     "extract_test_windows",
     "get_installed_version",
+    "group_staged_runs",
+    "inspect_wpilog",
     "is_boot_stub",
     "is_ds_log",
     "is_hoot_log",
@@ -136,6 +155,7 @@ __all__ = [
     "launch_detached_service_restart",
     "list_candidate_volume_roots",
     "load_yaml_dict",
+    "normalize_event_name",
     "normalize_version",
     "parse_manual_match_label",
     "parse_semver",

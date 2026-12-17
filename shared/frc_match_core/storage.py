@@ -23,8 +23,8 @@ from .models import (
 
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
 
-# FRC event codes are short alphanumerics (e.g. TXHOU, TXHOU1); the store also uses UNMATCHED.
-_EVENT_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,24}$")
+# FRC event codes/names are short alphanumerics/underscores/hyphens (e.g. TXHOU, Manor, _UNSORTED).
+_EVENT_CODE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,23}$")
 _FORBIDDEN_SEGMENT_CHARS = set('/\\:*?"<>|\x00')
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -43,10 +43,20 @@ class UnsafePathError(ValueError):
 
 
 def validate_event_code(code: str) -> str:
-    """Return ``code`` if it is a plain alphanumeric FRC event code, else raise ``UnsafePathError``."""
+    """Return ``code`` if it is a valid FRC event code/name, else raise ``UnsafePathError``."""
     if not isinstance(code, str) or not _EVENT_CODE_RE.match(code):
         raise UnsafePathError(f"Invalid event code: {code!r}")
     return code
+
+
+def normalize_event_name(raw: str, *, season_year: int | None = None) -> str:
+    """Normalize a user-entered event name (e.g. 'Manor' or 'Houston District' -> 'Houston_District')."""
+    cleaned = re.sub(r"\s+", "_", (raw or "").strip())
+    if season_year is not None:
+        prefix = f"{season_year}_"
+        if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+            cleaned = cleaned[len(prefix) :]
+    return validate_event_code(cleaned)
 
 
 def safe_path_segment(name: str) -> str:
@@ -351,7 +361,12 @@ class BundleStore:
     ) -> tuple[Path, MatchManifest]:
         """Load an existing bundle or initialize a new bundle directory + manifest.json."""
         validate_event_code(event_code)
-        resolved_event_dir = event_dir or (f"{season_year}_{event_code}" if event_code != "UNMATCHED" else "UNMATCHED")
+        if event_dir:
+            resolved_event_dir = event_dir
+        elif event_code in ("UNMATCHED", "_UNSORTED", "_STAGING"):
+            resolved_event_dir = event_code
+        else:
+            resolved_event_dir = f"{season_year}_{event_code}"
         if match_dir:
             resolved_match_dir = match_dir
         elif match_type and match_number is not None:
@@ -367,11 +382,18 @@ class BundleStore:
         if existing is not None:
             return bdir, existing
 
-        resolved_kind: BundleKind = bundle_kind or (
-            "pending"
-            if (event_code == "UNMATCHED" and resolved_match_dir.startswith(("PROV_", "REVIEW_")))
-            else ("test" if event_code == "UNMATCHED" else "match")
-        )
+        if bundle_kind is not None:
+            resolved_kind: BundleKind = bundle_kind
+        elif event_code == "_UNSORTED":
+            resolved_kind = "unsorted"
+        elif event_code == "_STAGING":
+            resolved_kind = "staged"
+        elif event_code == "UNMATCHED" and resolved_match_dir.startswith(("PROV_", "REVIEW_")):
+            resolved_kind = "pending"
+        elif event_code == "UNMATCHED":
+            resolved_kind = "test"
+        else:
+            resolved_kind = "match"
         manifest = MatchManifest(
             bundle_id=resolved_bundle_id,
             event_code=event_code,
@@ -623,6 +645,70 @@ class BundleStore:
         target_manifest.drive_approval = compute_drive_approval(target_manifest)
         self.save_manifest(target_dir, target_manifest)
         return target_dir, target_manifest, moved_pairs
+
+    def move_files_batch(
+        self,
+        src_bundle_id: str,
+        relative_paths: list[str],
+        *,
+        target_event_code: str,
+        target_season_year: int,
+        target_match_type: str | None,
+        target_match_number: int | None,
+        target_display_name: str,
+        target_bundle_kind: BundleKind = "match",
+        target_event_dir: str | None = None,
+        target_match_dir: str | None = None,
+        sort_confidence: SortConfidence = "verified",
+        sort_reason: str = "Moved by operator",
+        include_limelight_siblings: bool = True,
+    ) -> tuple[Path, MatchManifest, list[tuple[str, str]]]:
+        """Move multiple files from `src_bundle_id` into a target bundle atomically."""
+        all_moved: list[tuple[str, str]] = []
+        seen_src: set[str] = set()
+        target_dir: Path | None = None
+        target_manifest: MatchManifest | None = None
+
+        for raw_rel in relative_paths:
+            norm_rel = raw_rel.replace("\\", "/")
+            if norm_rel in seen_src:
+                continue
+            found = self.get_bundle(src_bundle_id)
+            if found is None:
+                break
+            if not any(f.relative_path == norm_rel for f in found[1].files):
+                continue
+            target_dir, target_manifest, moved_pairs = self.move_file(
+                src_bundle_id,
+                norm_rel,
+                target_event_code=target_event_code,
+                target_season_year=target_season_year,
+                target_match_type=target_match_type,
+                target_match_number=target_match_number,
+                target_display_name=target_display_name,
+                target_bundle_kind=target_bundle_kind,
+                target_event_dir=target_event_dir,
+                target_match_dir=target_match_dir,
+                sort_confidence=sort_confidence,
+                sort_reason=sort_reason,
+                include_limelight_siblings=include_limelight_siblings,
+            )
+            for s_rel, d_rel in moved_pairs:
+                seen_src.add(s_rel)
+                all_moved.append((s_rel, d_rel))
+
+        if target_dir is None or target_manifest is None:
+            target_dir, target_manifest = self.ensure_bundle(
+                event_code=target_event_code,
+                season_year=target_season_year,
+                match_type=target_match_type,
+                match_number=target_match_number,
+                display_name=target_display_name,
+                event_dir=target_event_dir,
+                match_dir=target_match_dir,
+                bundle_kind=target_bundle_kind,
+            )
+        return target_dir, target_manifest, all_moved
 
     def delete_file(self, bundle_id: str, relative_path: str) -> bool:
         """Delete a single file from a bundle; removes the bundle if it becomes empty."""

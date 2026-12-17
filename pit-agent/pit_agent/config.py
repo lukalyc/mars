@@ -55,7 +55,7 @@ class PitConfig(BaseModel):
 
     tba_api_key: str = ""
     tba_base_url: str = "https://www.thebluealliance.com/api/v3"
-    tba_enabled: bool = True
+    tba_enabled: bool = False
     tba_poll_interval_seconds: float = 300.0
     active_event_code: str | None = None
     active_event_year: int | None = None

@@ -34,8 +34,59 @@ export interface DeviceTransferState {
 }
 
 export type SortConfidence = "verified" | "auto" | "needs_review";
-export type BundleKind = "match" | "test" | "pending";
+export type BundleKind = "match" | "test" | "pending" | "staged" | "unsorted";
 export type DriveApprovalState = "auto" | "pending_review" | "approved" | "local_only";
+
+export type StagedGroupKind =
+  | "fms_match"
+  | "non_fms_run"
+  | "media_only"
+  | "ds_only"
+  | "unstamped_clips";
+
+export interface StagedFileItem {
+  relative_path: string;
+  original_filename: string;
+  category: BundleFileEntry["category"];
+  source_device: string;
+  size_bytes: number;
+  captured_at: string | null;
+  ingested_at: string | null;
+  fms_match_label: string | null;
+  fms_event_code: string | null;
+  wpilog_was_enabled: boolean | null;
+  wpilog_enabled_seconds: number | null;
+  wpilog_had_auto: boolean | null;
+  wpilog_had_teleop: boolean | null;
+  sort_reason: string | null;
+}
+
+export interface RecentMatchFileRef {
+  bundle_id: string;
+  bundle_display_name: string;
+  relative_path: string;
+  original_filename: string;
+  category: BundleFileEntry["category"];
+  ingested_at: string;
+}
+
+export interface StagedRunGroup {
+  group_id: string;
+  group_kind: StagedGroupKind;
+  title: string;
+  reason: string;
+  suggested_match_label: string | null;
+  matches_active: boolean;
+  is_mismatch: boolean;
+  timestamp_utc: string | null;
+  was_enabled: boolean | null;
+  enabled_seconds: number | null;
+  had_auto: boolean | null;
+  had_teleop: boolean | null;
+  total_bytes: number;
+  files: StagedFileItem[];
+  recent_active_files: RecentMatchFileRef[];
+}
 
 export interface TbaEventSummary {
   event_key: string;
@@ -134,12 +185,16 @@ export type UpdateWorkflowState =
 export interface CartLiveStatus {
   team_number: number;
   event_code: string;
+  active_event_source?: "pit" | "cart" | "default";
   active_event_name?: string | null;
   schedule_synced_at?: string | null;
   schedule_status?: "fresh" | "stale" | "missing";
   schedule_match_count?: number;
   needs_review_count?: number;
   test_run_count?: number;
+  staged_file_count?: number;
+  unsorted_file_count?: number;
+  staged_runs?: StagedRunGroup[];
   recent_arrivals?: RecentArrival[];
   session: ActiveMatchSession;
   robot_card_status: CardStatus;

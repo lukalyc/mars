@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ChevronRight,
   CircleCheck,
-  CirclePlus,
   FolderOpen,
   RefreshCw,
 } from "lucide-react";
@@ -17,7 +16,6 @@ interface ArchiveViewProps {
   onSelectBundle: (bundle: MatchManifest) => void;
   onOpenBundleDetail: (bundle: MatchManifest) => void;
   onRefresh: () => void;
-  onStartNewSession: () => void;
   freeGb: number;
   pendingPitCount: number;
   refreshing?: boolean;
@@ -117,30 +115,15 @@ export function ArchiveView({
   onSelectBundle,
   onOpenBundleDetail,
   onRefresh,
-  onStartNewSession,
   freeGb,
   pendingPitCount,
   refreshing = false,
 }: ArchiveViewProps) {
-  const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
-
-  const reviewCount = bundles.filter(
-    (b) =>
-      b.drive_approval === "pending_review" ||
-      b.bundle_kind === "pending" ||
-      b.files.some((f) => f.sort_confidence === "needs_review")
-  ).length;
+  const [filterMode, setFilterMode] = useState<"all" | "matches" | "test">("all");
   const testCount = bundles.filter((b) => b.bundle_kind === "test").length;
 
   const filteredBundles = bundles.filter((b) => {
     if (filterMode === "matches") return b.bundle_kind !== "test" && b.event_code !== "UNMATCHED";
-    if (filterMode === "review") {
-      return (
-        b.drive_approval === "pending_review" ||
-        b.bundle_kind === "pending" ||
-        b.files.some((f) => f.sort_confidence === "needs_review")
-      );
-    }
     if (filterMode === "test") return b.bundle_kind === "test";
     return true;
   });
@@ -180,15 +163,6 @@ export function ArchiveView({
             />
             <span>Refresh list</span>
           </PressableButton>
-
-          <PressableButton
-            onClick={onStartNewSession}
-            data-testid="archive-new-session-btn"
-            className="flex h-[52px] items-center gap-2.5 rounded-hig-control hig-btn-secondary pl-[18px] pr-[22px] text-[15px]"
-          >
-            <CirclePlus className="h-[18px] w-[18px]" />
-            <span>Start new session</span>
-          </PressableButton>
         </div>
       </div>
 
@@ -198,7 +172,6 @@ export function ArchiveView({
           [
             ["all", `All (${bundles.length})`],
             ["matches", "Matches"],
-            ["review", `Needs Review (${reviewCount})`],
             ["test", `Test Runs (${testCount})`],
           ] as const
         ).map(([key, label]) => (

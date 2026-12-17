@@ -24,10 +24,10 @@ interface LiveViewProps {
   onOpenMatchKeypad: () => void;
   onOpenBrowseLogs: () => void;
   onOpenPickMedia: () => void;
+  onOpenStagedTriage?: () => void;
   onMoveArrival?: (arrival: RecentArrival) => void;
   onQuickAssignArrival?: (arrival: RecentArrival) => void;
   onDismissArrival?: (arrivalId: string) => void;
-  onClearOverride?: () => void;
 }
 
 function SpringProgressTrack({
@@ -250,10 +250,10 @@ export const LiveView = memo(function LiveView({
   onOpenMatchKeypad,
   onOpenBrowseLogs,
   onOpenPickMedia,
+  onOpenStagedTriage,
   onMoveArrival,
   onQuickAssignArrival,
   onDismissArrival,
-  onClearOverride,
 }: LiveViewProps) {
   const robotDevices = status?.robot_devices ?? [];
   const activeDevice =
@@ -314,12 +314,41 @@ export const LiveView = memo(function LiveView({
       ? "No tablets docked"
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
 
-  const matchLabel = status?.session.display_name || "READY";
+  const activeMatchSet = status?.session.mode === "active";
+  const matchLabel = activeMatchSet ? status?.session.display_name || "UNSET" : "SET MATCH";
   const latestArrival = status?.recent_arrivals?.[0] ?? null;
-  const isManualOverride = Boolean(status?.session.manual_override);
+  const stagedRuns = status?.staged_runs ?? [];
+  const stagedFileCount = status?.staged_file_count ?? 0;
 
   return (
     <div className="flex min-h-full w-full flex-col gap-4 p-6">
+      {stagedRuns.length > 0 && onOpenStagedTriage && (
+        <div
+          data-testid="staged-triage-banner"
+          className="flex shrink-0 items-center justify-between gap-4 rounded-hig-card border border-hig-warn-border bg-hig-warn-surface px-5 py-3"
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-hig-warn" />
+            <div className="min-w-0">
+              <div className="truncate text-[15px] font-bold text-hig-ink-primary">
+                {stagedRuns.length} run{stagedRuns.length === 1 ? "" : "s"} ({stagedFileCount} file
+                {stagedFileCount === 1 ? "" : "s"}) ready to sort — Robot safe to power off
+              </div>
+              <div className="truncate text-[13px] text-hig-ink-secondary">
+                {stagedRuns[0]?.reason || "Assign staged runs to matches"}
+              </div>
+            </div>
+          </div>
+          <PressableButton
+            onClick={onOpenStagedTriage}
+            data-testid="open-staged-triage-btn"
+            className="hig-btn-primary h-11 shrink-0 rounded-hig-control px-5 text-[14px]"
+          >
+            Sort Now
+          </PressableButton>
+        </div>
+      )}
+
       {latestArrival && (
         <div
           data-testid="live-arrival-banner"
@@ -361,13 +390,13 @@ export const LiveView = memo(function LiveView({
 
           <div className="flex shrink-0 items-center gap-2">
             {latestArrival.suggested_match_label &&
-              latestArrival.sort_confidence === "needs_review" &&
+              latestArrival.sort_confidence !== "verified" &&
               onQuickAssignArrival && (
                 <PressableButton
                   onClick={() => onQuickAssignArrival(latestArrival)}
                   className="hig-btn-primary h-10 rounded-hig-control px-4 text-[13px]"
                 >
-                  Assign {latestArrival.suggested_match_label}
+                  Move to Active ({latestArrival.suggested_match_label})
                 </PressableButton>
               )}
             {onMoveArrival && (
@@ -412,22 +441,16 @@ export const LiveView = memo(function LiveView({
               </span>
               <span className="flex flex-col text-left">
                 <span className="hig-eyebrow leading-tight">
-                  {isManualOverride ? "Manual override" : "Active match · Auto"}
+                  {activeMatchSet
+                    ? `Active match · ${status?.session.season_year ?? new Date().getFullYear()}_${status?.event_code ?? "TEST"}`
+                    : "No active match set"}
                 </span>
                 <span className="text-[15px] font-semibold leading-tight text-hig-brand">
-                  Switch match
+                  {activeMatchSet ? "Switch match" : "Set match"}
                 </span>
               </span>
               <Pencil className="h-[18px] w-[18px] shrink-0 text-hig-ink-secondary" />
             </PressableButton>
-            {isManualOverride && onClearOverride && (
-              <PressableButton
-                onClick={onClearOverride}
-                className="h-10 rounded-hig-control border border-hig-warn-border bg-hig-warn-surface px-3 text-[12px] font-semibold text-hig-warn-text"
-              >
-                Auto
-              </PressableButton>
-            )}
 
             <div className="flex min-w-[200px] flex-col items-end gap-1">
               <span
