@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import (
+    BundleEditOp,
     BundleFileEntry,
     BundleKind,
     DriveApprovalState,
@@ -36,6 +37,9 @@ _WINDOWS_RESERVED_NAMES = frozenset(
         *(f"LPT{i}" for i in range(1, 10)),
     }
 )
+
+
+_SPECIAL_EVENT_DIRS = frozenset({"UNMATCHED", "_UNSORTED", "_STAGING"})
 
 
 class UnsafePathError(ValueError):
@@ -96,6 +100,101 @@ def safe_join(base: Path, relative: str) -> Path:
     if not target.resolve().is_relative_to(base_resolved):
         raise UnsafePathError(f"Path escapes {base}: {relative!r}")
     return target
+
+
+def _legacy_safe_match_dir_from_display(display_name: str) -> str:
+    """Derive a safe directory segment from a legacy display name (e.g. 'Test 03-29 14:30').
+
+    Traversal sequences and path separators are NOT sanitized so ``safe_path_segment``
+    continues to reject malicious paths with ``UnsafePathError``.
+    """
+    try:
+        return safe_path_segment(display_name)
+    except UnsafePathError:
+        pass
+    if (
+        not isinstance(display_name, str)
+        or not display_name.strip()
+        or display_name.strip() in (".", "..")
+        or any(ch in "/\\\x00" for ch in display_name)
+        or any(ord(ch) < 32 for ch in display_name)
+    ):
+        return safe_path_segment(display_name)
+    cleaned = display_name.strip().replace(":", "-")
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r'[*?"<>|]+', "_", cleaned)
+    cleaned = cleaned.rstrip(" .")
+    return safe_path_segment(cleaned)
+
+
+def resolve_edit_op_target_dirs(
+    op: BundleEditOp,
+    *,
+    fallback_season_year: int,
+    store: BundleStore | None = None,
+) -> tuple[int, str, str, BundleKind]:
+    """Resolve safe ``(season_year, event_dir, match_dir, bundle_kind)`` for a ``BundleEditOp``.
+
+    Prefers explicit ``op.target_event_dir`` / ``op.target_match_dir`` when present, preserves
+    existing target bundle paths when ``op.target_bundle_id`` already exists locally, handles
+    special top-level dirs (``_UNSORTED``, ``_STAGING``, ``UNMATCHED``) without year prefixing,
+    and safely falls back for older edit ops that omitted directory fields.
+    """
+    yr = op.target_season_year or fallback_season_year
+    existing_manifest: MatchManifest | None = None
+    if store is not None and op.target_bundle_id:
+        existing = store.get_bundle(op.target_bundle_id)
+        if existing is not None:
+            existing_manifest = existing[1]
+
+    if op.target_event_code and op.target_event_code not in _SPECIAL_EVENT_DIRS:
+        validate_event_code(op.target_event_code)
+
+    if op.target_event_dir:
+        ev_dir = op.target_event_dir
+    elif existing_manifest is not None:
+        ev_dir = existing_manifest.event_dir
+    elif op.target_event_code in _SPECIAL_EVENT_DIRS:
+        ev_dir = op.target_event_code
+    else:
+        ev_dir = f"{yr}_{op.target_event_code}"
+
+    if op.target_match_dir:
+        m_dir = op.target_match_dir
+    elif existing_manifest is not None:
+        m_dir = existing_manifest.match_dir
+    elif op.target_match_type and op.target_match_number is not None:
+        m_dir = f"{op.target_match_type}{op.target_match_number}"
+    else:
+        derived_from_id: str | None = None
+        prefix = f"{ev_dir}_"
+        if op.target_bundle_id and op.target_bundle_id.startswith(prefix):
+            candidate = op.target_bundle_id[len(prefix) :]
+            try:
+                derived_from_id = safe_path_segment(candidate)
+            except UnsafePathError:
+                derived_from_id = None
+        if derived_from_id is not None:
+            m_dir = derived_from_id
+        else:
+            m_dir = _legacy_safe_match_dir_from_display(op.target_display_name or "")
+
+    if op.target_bundle_kind is not None:
+        t_kind: BundleKind = op.target_bundle_kind
+    elif existing_manifest is not None:
+        t_kind = existing_manifest.bundle_kind
+    elif op.target_event_code == "_UNSORTED":
+        t_kind = "unsorted"
+    elif op.target_event_code == "_STAGING":
+        t_kind = "staged"
+    elif op.target_event_code == "UNMATCHED":
+        t_kind = "test"
+    else:
+        t_kind = "match"
+
+    ev_dir = safe_path_segment(ev_dir)
+    m_dir = safe_path_segment(m_dir)
+    return yr, ev_dir, m_dir, t_kind
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:

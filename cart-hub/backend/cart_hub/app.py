@@ -73,7 +73,12 @@ from frc_match_core.http_security import (
     verify_pairing_token,
 )
 from frc_match_core.models import utc_now
-from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment
+from frc_match_core.storage import (
+    _SPECIAL_EVENT_DIRS,
+    UnsafePathError,
+    safe_join,
+    safe_path_segment,
+)
 from pydantic import BaseModel, field_validator
 
 from .config import CartConfig, load_cart_config, save_cart_config
@@ -154,6 +159,7 @@ class ReassignBundleRequest(BaseModel):
     event_code: str | None = None
     bundle_kind: BundleKind | None = None
     custom_label: str | None = None
+    target_bundle_id: str | None = None
 
     _event_code_ok = field_validator("event_code")(_check_event_code)
 
@@ -956,12 +962,66 @@ def create_app(
         event_code: str | None,
         bundle_kind: BundleKind | None,
         custom_label: str | None = None,
-    ) -> tuple[str, int, Literal["P", "Q", "E"] | None, int | None, str, BundleKind]:
+    ) -> tuple[str, int, Literal["P", "Q", "E"] | None, int | None, str, BundleKind, str, str]:
+        yr = src_manifest.season_year or ctrl.state.active_event.season_year
+        if bundle_kind == "unsorted":
+            ts = utc_now()
+            ev = "_UNSORTED"
+            ev_dir = "_UNSORTED"
+            base_tag = f"Run_{ts.strftime('%Y%m%d_%H%M%S')}"
+            m_dir = base_tag
+            counter = 2
+            while (
+                ctrl.store.get_bundle(f"{ev_dir}_{m_dir}") is not None
+                or f"{ev_dir}_{m_dir}" == src_manifest.bundle_id
+            ):
+                m_dir = f"{base_tag}_{counter}"
+                counter += 1
+            disp = (custom_label or "").strip() or f"Unsorted {ts.strftime('%m-%d %H:%M')}"
+            return ev, yr, None, None, disp, "unsorted", ev_dir, m_dir
+        def _resolve_non_special_event() -> str:
+            raw_ev = (event_code or "").strip() or None
+            explicit_ev: str | None = None
+            if raw_ev is not None:
+                norm_req = normalize_event_name(raw_ev, season_year=yr)
+                if norm_req not in _SPECIAL_EVENT_DIRS:
+                    explicit_ev = norm_req
+            src_ev = (
+                src_manifest.event_code
+                if src_manifest.event_code not in _SPECIAL_EVENT_DIRS
+                else None
+            )
+            active_ev = (
+                ctrl.state.active_event.event_code
+                if ctrl.state.active_event.event_code not in _SPECIAL_EVENT_DIRS
+                else None
+            )
+            default_ev = (
+                ctrl.config.default_event_code
+                if ctrl.config.default_event_code not in _SPECIAL_EVENT_DIRS
+                else None
+            )
+            resolved_ev = normalize_event_name(
+                explicit_ev or src_ev or active_ev or default_ev or "LOCAL",
+                season_year=yr,
+            )
+            return "LOCAL" if resolved_ev in _SPECIAL_EVENT_DIRS else resolved_ev
+
         if bundle_kind == "test":
-            ev = "UNMATCHED"
-            yr = src_manifest.season_year
-            disp = (custom_label or "").strip() or f"Test {utc_now().strftime('%m-%d %H:%M')}"
-            return ev, yr, None, None, disp, "test"
+            ts = utc_now()
+            ev = _resolve_non_special_event()
+            ev_dir = f"{yr}_{ev}"
+            base_tag = f"Test_{ts.strftime('%Y%m%d_%H%M%S')}"
+            m_dir = base_tag
+            counter = 2
+            while (
+                ctrl.store.get_bundle(f"{ev_dir}_{m_dir}") is not None
+                or f"{ev_dir}_{m_dir}" == src_manifest.bundle_id
+            ):
+                m_dir = f"{base_tag}_{counter}"
+                counter += 1
+            disp = (custom_label or "").strip() or f"Test {ts.strftime('%m-%d %H:%M')}"
+            return ev, yr, None, None, disp, "test", ev_dir, m_dir
         if not match_label:
             raise HTTPException(
                 status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
@@ -972,14 +1032,9 @@ def create_app(
                 status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
             )
         mtype, mnum = parsed
-        ev = normalize_event_name(
-            event_code
-            or (src_manifest.event_code if src_manifest.event_code not in ("UNMATCHED", "_UNSORTED", "_STAGING") else None)
-            or ctrl.state.active_event.event_code
-            or ctrl.config.default_event_code,
-            season_year=src_manifest.season_year,
-        )
-        return ev, src_manifest.season_year, mtype, mnum, f"{mtype}{mnum}", "match"
+        ev = _resolve_non_special_event()
+        m_dir = f"{mtype}{mnum}"
+        return ev, yr, mtype, mnum, m_dir, "match", f"{yr}_{ev}", m_dir
 
     @app.post("/api/bundles/{bundle_id}/reassign", dependencies=kiosk_only)
     async def reassign_bundle(bundle_id: str, body: ReassignBundleRequest) -> dict[str, Any]:
@@ -987,14 +1042,31 @@ def create_app(
         if found is None:
             raise HTTPException(status_code=404, detail="Source bundle not found")
         src_manifest = found[1]
-        ev, yr, mtype, mnum, display, t_kind = _resolve_target_fields(
-            src_manifest,
-            match_label=body.match_label,
-            event_code=body.event_code,
-            bundle_kind=body.bundle_kind,
-            custom_label=body.custom_label,
-        )
-        target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+        if body.target_bundle_id:
+            target_found = ctrl.store.get_bundle(body.target_bundle_id)
+            if target_found is None:
+                raise HTTPException(status_code=404, detail="Target bundle not found")
+            tm = target_found[1]
+            ev, yr, mtype, mnum, display, t_kind, ev_dir, m_dir = (
+                tm.event_code,
+                tm.season_year,
+                tm.match_type,
+                tm.match_number,
+                tm.display_name,
+                tm.bundle_kind,
+                tm.event_dir,
+                tm.match_dir,
+            )
+            target_id = tm.bundle_id
+        else:
+            ev, yr, mtype, mnum, display, t_kind, ev_dir, m_dir = _resolve_target_fields(
+                src_manifest,
+                match_label=body.match_label,
+                event_code=body.event_code,
+                bundle_kind=body.bundle_kind,
+                custom_label=body.custom_label,
+            )
+            target_id = f"{ev_dir}_{m_dir}"
         op = BundleEditOp(
             op_id=uuid.uuid4().hex,
             origin="cart",
@@ -1006,15 +1078,16 @@ def create_app(
             target_match_type=mtype,
             target_match_number=mnum,
             target_display_name=display,
+            target_event_dir=ev_dir,
+            target_match_dir=m_dir,
             target_bundle_kind=t_kind,
             custom_label=body.custom_label,
         )
         await ctrl.state.apply_edit_op(op)
         refreshed = ctrl.store.get_bundle(target_id)
         if refreshed is None:
-            # Check by display_name fallback in case of sanitized test dir
             for m in ctrl.store.list_bundles():
-                if m.display_name == display and m.event_code == ev:
+                if m.event_dir == ev_dir and m.match_dir == m_dir:
                     return m.model_dump(mode="json")
             raise HTTPException(status_code=500, detail="Reassigned bundle missing")
         return refreshed[1].model_dump(mode="json")
@@ -1035,23 +1108,25 @@ def create_app(
             if target_found is None:
                 raise HTTPException(status_code=404, detail="Target bundle not found")
             tm = target_found[1]
-            ev, yr, mtype, mnum, display, t_kind = (
+            ev, yr, mtype, mnum, display, t_kind, ev_dir, m_dir = (
                 tm.event_code,
                 tm.season_year,
                 tm.match_type,
                 tm.match_number,
                 tm.display_name,
                 tm.bundle_kind,
+                tm.event_dir,
+                tm.match_dir,
             )
             target_id = tm.bundle_id
         else:
-            ev, yr, mtype, mnum, display, t_kind = _resolve_target_fields(
+            ev, yr, mtype, mnum, display, t_kind, ev_dir, m_dir = _resolve_target_fields(
                 src_manifest,
                 match_label=body.match_label,
                 event_code=body.event_code,
                 bundle_kind=body.bundle_kind,
             )
-            target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+            target_id = f"{ev_dir}_{m_dir}"
 
         op = BundleEditOp(
             op_id=uuid.uuid4().hex,
@@ -1066,6 +1141,8 @@ def create_app(
             target_match_type=mtype,
             target_match_number=mnum,
             target_display_name=display,
+            target_event_dir=ev_dir,
+            target_match_dir=m_dir,
             target_bundle_kind=t_kind,
         )
         await ctrl.state.apply_edit_op(op)
@@ -1087,23 +1164,25 @@ def create_app(
             if target_found is None:
                 raise HTTPException(status_code=404, detail="Target bundle not found")
             tm = target_found[1]
-            ev, yr, mtype, mnum, display, t_kind = (
+            ev, yr, mtype, mnum, display, t_kind, ev_dir, m_dir = (
                 tm.event_code,
                 tm.season_year,
                 tm.match_type,
                 tm.match_number,
                 tm.display_name,
                 tm.bundle_kind,
+                tm.event_dir,
+                tm.match_dir,
             )
             target_id = tm.bundle_id
         else:
-            ev, yr, mtype, mnum, display, t_kind = _resolve_target_fields(
+            ev, yr, mtype, mnum, display, t_kind, ev_dir, m_dir = _resolve_target_fields(
                 src_manifest,
                 match_label=body.match_label,
                 event_code=body.event_code,
                 bundle_kind=body.bundle_kind,
             )
-            target_id = f"{yr}_{ev}_{display}" if ev != "UNMATCHED" else f"UNMATCHED_{display}"
+            target_id = f"{ev_dir}_{m_dir}"
 
         for rel in body.relative_paths:
             norm_rel = rel.replace("\\", "/")
@@ -1126,6 +1205,8 @@ def create_app(
                 target_match_type=mtype,
                 target_match_number=mnum,
                 target_display_name=display,
+                target_event_dir=ev_dir,
+                target_match_dir=m_dir,
                 target_bundle_kind=t_kind,
             )
             await ctrl.state.apply_edit_op(op)

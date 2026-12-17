@@ -140,6 +140,8 @@ class BundleEditOp(BaseModel):
     target_match_type: Literal["P", "Q", "E"] | None = None
     target_match_number: int | None = None
     target_display_name: str | None = None
+    target_event_dir: str | None = None
+    target_match_dir: str | None = None
     target_bundle_kind: BundleKind | None = None
     drive_approval: DriveApprovalState | None = None
     custom_label: str | None = None

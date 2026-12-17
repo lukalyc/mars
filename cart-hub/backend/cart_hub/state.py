@@ -40,10 +40,13 @@ from frc_match_core import (
     normalize_event_name,
     parse_manual_match_label,
     read_ota_progress,
+    resolve_edit_op_target_dirs,
     save_yaml_dict,
+    validate_event_code,
 )
-from frc_match_core.models import utc_now
+from frc_match_core.models import BundleKind, utc_now
 from frc_match_core.parser import MatchType
+from frc_match_core.storage import _SPECIAL_EVENT_DIRS
 from pydantic import BaseModel, Field
 
 from .config import CartConfig
@@ -555,6 +558,12 @@ class CartRuntimeState:
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         ev = self.active_event.event_code
+        if ev in _SPECIAL_EVENT_DIRS:
+            ev = (
+                self.config.default_event_code
+                if self.config.default_event_code not in _SPECIAL_EVENT_DIRS
+                else "LOCAL"
+            )
         yr = self.active_event.season_year
         tag = f"Test_{ts.strftime('%Y%m%d_%H%M%S')}"
         disp = f"Test {ts.strftime('%m-%d %H:%M')}"
@@ -704,11 +713,28 @@ class CartRuntimeState:
                 if parsed_m is None:
                     raise ValueError(f"Invalid match label: {match_label!r}")
                 t_type, t_num = parsed_m
-                t_ev = (
-                    normalize_event_name(event_code, season_year=yr)
-                    if event_code
-                    else self.active_event.event_code
+                raw_ev = (event_code or "").strip() or None
+                explicit_ev: str | None = None
+                if raw_ev is not None:
+                    norm_req = normalize_event_name(raw_ev, season_year=yr)
+                    if norm_req not in _SPECIAL_EVENT_DIRS:
+                        explicit_ev = norm_req
+                active_ev = (
+                    self.active_event.event_code
+                    if self.active_event.event_code not in _SPECIAL_EVENT_DIRS
+                    else None
                 )
+                default_ev = (
+                    self.config.default_event_code
+                    if self.config.default_event_code not in _SPECIAL_EVENT_DIRS
+                    else None
+                )
+                t_ev = normalize_event_name(
+                    explicit_ev or active_ev or default_ev or "LOCAL",
+                    season_year=yr,
+                )
+                if t_ev in _SPECIAL_EVENT_DIRS:
+                    t_ev = "LOCAL"
                 t_disp = f"{t_type}{t_num}"
                 t_ev_dir = f"{yr}_{t_ev}"
                 t_m_dir = t_disp
@@ -754,6 +780,10 @@ class CartRuntimeState:
                 and also_move_recent_paths
                 and also_move_recent_from_bundle_id != target_manifest.bundle_id
             ):
+                src_sha_by_rel: dict[str, str] = {}
+                src_found = self.store.get_bundle(also_move_recent_from_bundle_id)
+                if src_found is not None:
+                    src_sha_by_rel = {f.relative_path: f.sha256 for f in src_found[1].files}
                 _, target_manifest, rescued_pairs = self.store.move_files_batch(
                     also_move_recent_from_bundle_id,
                     also_move_recent_paths,
@@ -769,6 +799,7 @@ class CartRuntimeState:
                     sort_reason="Moved with match switch",
                     include_limelight_siblings=True,
                 )
+                dst_sha_by_rel = {f.relative_path: f.sha256 for f in target_manifest.files}
                 for src_rel, dst_rel in rescued_pairs:
                     await self.ledger.move_file_records(
                         also_move_recent_from_bundle_id,
@@ -783,12 +814,15 @@ class CartRuntimeState:
                             op_type="move_file",
                             src_bundle_id=also_move_recent_from_bundle_id,
                             src_relative_path=src_rel,
+                            file_sha256=src_sha_by_rel.get(src_rel) or dst_sha_by_rel.get(dst_rel),
                             target_bundle_id=target_manifest.bundle_id,
                             target_event_code=t_ev,
                             target_season_year=yr,
                             target_match_type=t_type,
                             target_match_number=t_num,
                             target_display_name=t_disp,
+                            target_event_dir=t_ev_dir,
+                            target_match_dir=t_m_dir,
                             target_bundle_kind=t_kind,  # type: ignore[arg-type]
                         )
                     )
@@ -1051,24 +1085,34 @@ class CartRuntimeState:
 
     async def apply_edit_op(self, op: BundleEditOp, *, record: bool = True) -> bool:
         """Apply a BundleEditOp idempotently to Cart store + ledger."""
-        if await self.ledger.has_edit(op.op_id):
-            return False
-
         async with self.session_lock:
+            if await self.ledger.has_edit(op.op_id):
+                return False
+
+            resolved_target: tuple[int, str, str, BundleKind] | None = None
+            if op.op_type in ("move_file", "reassign_bundle"):
+                if op.target_event_code and op.target_event_code not in _SPECIAL_EVENT_DIRS:
+                    validate_event_code(op.target_event_code)
+                if (
+                    (op.target_event_code and op.target_display_name)
+                    or op.target_event_dir
+                    or op.target_match_dir
+                ):
+                    resolved_target = resolve_edit_op_target_dirs(
+                        op,
+                        fallback_season_year=self.session.season_year,
+                        store=self.store,
+                    )
+
             if op.op_type == "move_file" and op.src_relative_path:
                 found = self.store.get_bundle(op.src_bundle_id)
-                if found is not None and op.target_event_code and op.target_display_name:
-                    yr = op.target_season_year or self.session.season_year
-                    ev_dir = (
-                        "UNMATCHED"
-                        if op.target_event_code == "UNMATCHED"
-                        else f"{yr}_{op.target_event_code}"
-                    )
-                    m_dir = (
-                        f"{op.target_match_type}{op.target_match_number}"
-                        if op.target_match_type and op.target_match_number is not None
-                        else op.target_display_name
-                    )
+                if (
+                    found is not None
+                    and op.target_event_code
+                    and op.target_display_name
+                    and resolved_target is not None
+                ):
+                    yr, ev_dir, m_dir, t_kind = resolved_target
                     try:
                         _, target_manifest, moved_pairs = self.store.move_file(
                             op.src_bundle_id,
@@ -1078,9 +1122,7 @@ class CartRuntimeState:
                             target_match_type=op.target_match_type,
                             target_match_number=op.target_match_number,
                             target_display_name=op.target_display_name,
-                            target_bundle_kind=op.target_bundle_kind or (
-                                "test" if op.target_event_code == "UNMATCHED" else "match"
-                            ),
+                            target_bundle_kind=t_kind,
                             target_event_dir=ev_dir,
                             target_match_dir=m_dir,
                             sort_confidence="verified",
@@ -1103,21 +1145,13 @@ class CartRuntimeState:
 
             elif op.op_type == "reassign_bundle":
                 found = self.store.get_bundle(op.src_bundle_id)
-                if found is not None and op.target_event_code and op.target_display_name:
-                    yr = op.target_season_year or self.session.season_year
-                    ev_dir = (
-                        "UNMATCHED"
-                        if op.target_event_code == "UNMATCHED"
-                        else f"{yr}_{op.target_event_code}"
-                    )
-                    m_dir = (
-                        f"{op.target_match_type}{op.target_match_number}"
-                        if op.target_match_type and op.target_match_number is not None
-                        else op.target_display_name
-                    )
-                    t_kind = op.target_bundle_kind or (
-                        "test" if op.target_event_code == "UNMATCHED" else "match"
-                    )
+                if (
+                    found is not None
+                    and op.target_event_code
+                    and op.target_display_name
+                    and resolved_target is not None
+                ):
+                    yr, ev_dir, m_dir, t_kind = resolved_target
                     _, target_manifest = self.store.merge_bundle(
                         op.src_bundle_id,
                         target_event_code=op.target_event_code,
