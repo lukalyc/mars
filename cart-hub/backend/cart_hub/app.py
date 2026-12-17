@@ -1290,13 +1290,17 @@ def create_app(
         return {"status": "deleted", "bundle_id": bundle_id}
 
     @app.get("/api/edits")
-    async def get_edits(request: Request, role: str | None = None) -> list[dict[str, Any]]:
+    async def get_edits(
+        request: Request,
+        role: str | None = None,
+        since: str | None = None,
+    ) -> list[dict[str, Any]]:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             require_paired_pit(request)
         else:
             require_kiosk(request)
-        ops = await ctrl.ledger.list_edits()
+        ops = await ctrl.ledger.list_edits(since=since)
         return [op.model_dump(mode="json") for op in ops]
 
     @app.post("/api/edits", dependencies=paired_pit_only)

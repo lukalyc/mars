@@ -100,18 +100,42 @@ class ShuttleMirrorWorker:
                 except Exception as exc:
                     logger.debug("Skipping invalid shuttle schedule file: %s", exc)
 
-            # Prune bundles/files superseded by edits so old copies aren't left on Shuttle SSD
-            for op in await self.state.ledger.list_edits():
-                if op.op_type in ("reassign_bundle", "delete_bundle"):
-                    shuttle_store.delete_bundle(op.src_bundle_id)
-                elif op.op_type in ("move_file", "delete_file") and op.src_relative_path:
-                    shuttle_store.delete_file(op.src_bundle_id, op.src_relative_path)
-
             manifests = [
                 m
                 for m in self.state.store.list_bundles()
                 if m.files and m.bundle_kind != "staged"
             ]
+            live_files_by_bundle: dict[str, set[str]] = {
+                m.bundle_id: {f.relative_path.replace("\\", "/") for f in m.files}
+                for m in manifests
+            }
+
+            # Prune bundles/files superseded by edits ONLY when absent from current live Cart manifests,
+            # and clean moved Limelight sibling files so recreated bundles never thrash Shuttle SSD.
+            for op in await self.state.ledger.list_edits():
+                if op.op_type in ("reassign_bundle", "delete_bundle"):
+                    if op.src_bundle_id not in live_files_by_bundle:
+                        shuttle_store.delete_bundle(op.src_bundle_id)
+                elif op.op_type in ("move_file", "delete_file") and op.src_relative_path:
+                    live_rels = live_files_by_bundle.get(op.src_bundle_id)
+                    if live_rels is None:
+                        shuttle_store.delete_bundle(op.src_bundle_id)
+                        continue
+                    norm_src = op.src_relative_path.replace("\\", "/")
+                    if norm_src not in live_rels:
+                        shuttle_store.delete_file(op.src_bundle_id, norm_src)
+                    if norm_src.startswith("limelight/") and norm_src.lower().endswith((".avi", ".mp4")):
+                        p_rel = Path(norm_src)
+                        parent = p_rel.parent.as_posix()
+                        stem = p_rel.stem
+                        for sib in (
+                            f"{parent}/{stem}.avi",
+                            f"{parent}/{stem}.mp4",
+                            f"{parent}/{stem}_manifest.jsonl",
+                            f"{parent}/{stem}_bootlog.txt.gz",
+                        ):
+                            if sib != norm_src and sib not in live_rels:
+                                shuttle_store.delete_file(op.src_bundle_id, sib)
 
             copied_files = 0
             for manifest in manifests:
@@ -120,6 +144,20 @@ class ShuttleMirrorWorker:
                 dest_dir.mkdir(parents=True, exist_ok=True)
 
                 bundle_dirty = False
+                live_rels = live_files_by_bundle[manifest.bundle_id]
+                existing_shuttle = shuttle_store.load_manifest(dest_dir)
+                if existing_shuttle is not None:
+                    for old_entry in list(existing_shuttle.files):
+                        old_rel = old_entry.relative_path.replace("\\", "/")
+                        if old_rel not in live_rels:
+                            try:
+                                stale_file = safe_join(dest_dir, old_rel)
+                                if stale_file.is_file():
+                                    stale_file.unlink(missing_ok=True)
+                            except UnsafePathError:
+                                pass
+                            bundle_dirty = True
+
                 for entry in manifest.files:
                     already = await self.state.ledger.is_synced(
                         manifest.bundle_id, entry.relative_path, "shuttle_ssd", entry.sha256

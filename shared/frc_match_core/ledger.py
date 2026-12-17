@@ -56,6 +56,26 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_utc_dt(value: datetime | str | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    else:
+        dt = value
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _close_conn_quietly(conn: sqlite3.Connection) -> None:
     try:
         conn.close()
@@ -263,6 +283,11 @@ class TransferLedger:
                     "UPDATE OR IGNORE sync_records SET bundle_id = ? WHERE bundle_id = ?",
                     (new_bundle_id, old_bundle_id),
                 )
+                if old_bundle_id != new_bundle_id:
+                    db.execute(
+                        "DELETE FROM sync_records WHERE bundle_id = ?",
+                        (old_bundle_id,),
+                    )
                 db.commit()
 
         await asyncio.to_thread(_write)
@@ -350,54 +375,101 @@ class TransferLedger:
 
         return await asyncio.to_thread(_query)
 
-    async def list_edits(self, limit: int = 500) -> list[BundleEditOp]:
+    async def list_edits(
+        self,
+        limit: int | None = None,
+        *,
+        origin: str | None = None,
+        since: datetime | str | None = None,
+    ) -> list[BundleEditOp]:
+        since_dt = _parse_utc_dt(since)
+
         def _query() -> list[tuple[str]]:
             with self._lock:
                 db = self._get_conn_sync()
-                return db.execute(
-                    "SELECT op_json FROM edit_log ORDER BY created_at ASC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+                clauses: list[str] = []
+                params: list[Any] = []
+                if origin is not None:
+                    clauses.append("origin = ?")
+                    params.append(origin)
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                sql = f"SELECT op_json FROM edit_log {where} ORDER BY created_at ASC"
+                return db.execute(sql, tuple(params)).fetchall()
 
         rows = await asyncio.to_thread(_query)
         ops: list[BundleEditOp] = []
         for (raw_json,) in rows:
             try:
-                ops.append(BundleEditOp.model_validate_json(raw_json))
+                op = BundleEditOp.model_validate_json(raw_json)
             except Exception:
                 continue
+            if since_dt is not None:
+                op_dt = _parse_utc_dt(op.created_at)
+                if op_dt is None or op_dt <= since_dt:
+                    continue
+            ops.append(op)
+        ops.sort(
+            key=lambda o: _parse_utc_dt(o.created_at)
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
+        if limit is not None:
+            if limit <= 0:
+                return []
+            if len(ops) > limit:
+                ops = ops[-limit:]
         return ops
 
-    async def is_bundle_superseded(self, bundle_id: str) -> bool:
-        """Return True if a bundle was reassigned or deleted in edit_log."""
+    async def is_bundle_superseded(
+        self,
+        bundle_id: str,
+        *,
+        bundle_updated_at: datetime | str | None = None,
+    ) -> bool:
+        """Return True if a bundle was reassigned or deleted at/after ``bundle_updated_at``."""
+        target_dt = _parse_utc_dt(bundle_updated_at)
 
-        def _query() -> bool:
+        def _query() -> list[tuple[str]]:
             with self._lock:
                 db = self._get_conn_sync()
-                row = db.execute(
+                return db.execute(
                     """
-                    SELECT 1 FROM edit_log
+                    SELECT created_at FROM edit_log
                     WHERE src_bundle_id = ? AND op_type IN ('reassign_bundle', 'delete_bundle')
-                    LIMIT 1
                     """,
                     (bundle_id,),
-                ).fetchone()
-                return row is not None
+                ).fetchall()
 
-        return await asyncio.to_thread(_query)
+        rows = await asyncio.to_thread(_query)
+        if not rows:
+            return False
+        if target_dt is None:
+            return True
+        for (created_at_raw,) in rows:
+            edit_dt = _parse_utc_dt(created_at_raw)
+            if edit_dt is None or edit_dt >= target_dt:
+                return True
+        return False
 
     async def is_file_moved_or_deleted(
-        self, bundle_id: str, relative_path: str, sha256: str
+        self,
+        bundle_id: str,
+        relative_path: str,
+        sha256: str,
+        *,
+        ingested_at: datetime | str | None = None,
+        bundle_updated_at: datetime | str | None = None,
     ) -> bool:
-        """Return True if a specific file in a bundle was moved or deleted."""
+        """Return True if a specific file in a bundle was moved or deleted at/after its timestamp."""
         norm_rel = relative_path.replace("\\", "/")
+        ingested_dt = _parse_utc_dt(ingested_at)
+        bundle_dt = _parse_utc_dt(bundle_updated_at)
 
-        def _query() -> bool:
+        def _query() -> list[tuple[str, str]]:
             with self._lock:
                 db = self._get_conn_sync()
-                row = db.execute(
+                return db.execute(
                     """
-                    SELECT 1 FROM edit_log
+                    SELECT op_type, created_at FROM edit_log
                     WHERE src_bundle_id = ?
                       AND op_type IN ('move_file', 'delete_file', 'reassign_bundle', 'delete_bundle')
                       AND (
@@ -405,13 +477,29 @@ class TransferLedger:
                         OR src_relative_path = ?
                         OR (file_sha256 IS NOT NULL AND file_sha256 = ?)
                       )
-                    LIMIT 1
                     """,
                     (bundle_id, norm_rel, sha256),
-                ).fetchone()
-                return row is not None
+                ).fetchall()
 
-        return await asyncio.to_thread(_query)
+        rows = await asyncio.to_thread(_query)
+        if not rows:
+            return False
+        if ingested_dt is not None and bundle_dt is not None:
+            bundle_ref_dt: datetime | None = max(ingested_dt, bundle_dt)
+        else:
+            bundle_ref_dt = bundle_dt if bundle_dt is not None else ingested_dt
+        for op_type, created_at_raw in rows:
+            edit_dt = _parse_utc_dt(created_at_raw)
+            ref_dt = (
+                bundle_ref_dt
+                if op_type in ("reassign_bundle", "delete_bundle")
+                else ingested_dt
+            )
+            if ref_dt is None:
+                return True
+            if edit_dt is None or edit_dt >= ref_dt:
+                return True
+        return False
 
     async def list_unsynced_for_target(
         self, target: str, manifests: list[MatchManifest]

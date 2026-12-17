@@ -204,7 +204,7 @@ class PitSyncEngine:
 
                 # 2) Push Pit-originated edit ops to Cart
                 try:
-                    local_edits = await self.ledger.list_edits()
+                    local_edits = await self.ledger.list_edits(origin="pit")
                     if local_edits:
                         await client.post(
                             f"{base}/api/edits",
@@ -258,13 +258,19 @@ class PitSyncEngine:
                 for rmanifest in remote_manifests:
                     if not rmanifest.files:
                         continue
-                    if await self.ledger.is_bundle_superseded(rmanifest.bundle_id):
+                    if await self.ledger.is_bundle_superseded(
+                        rmanifest.bundle_id, bundle_updated_at=rmanifest.updated_at
+                    ):
                         continue
                     active_remote_files = [
                         e
                         for e in rmanifest.files
                         if not await self.ledger.is_file_moved_or_deleted(
-                            rmanifest.bundle_id, e.relative_path, e.sha256
+                            rmanifest.bundle_id,
+                            e.relative_path,
+                            e.sha256,
+                            ingested_at=e.ingested_at,
+                            bundle_updated_at=rmanifest.updated_at,
                         )
                     ]
                     if not active_remote_files:
@@ -484,13 +490,19 @@ class PitSyncEngine:
                 for smanifest in shuttle_manifests:
                     if not smanifest.files:
                         continue
-                    if await self.ledger.is_bundle_superseded(smanifest.bundle_id):
+                    if await self.ledger.is_bundle_superseded(
+                        smanifest.bundle_id, bundle_updated_at=smanifest.updated_at
+                    ):
                         continue
                     active_shuttle_files = [
                         e
                         for e in smanifest.files
                         if not await self.ledger.is_file_moved_or_deleted(
-                            smanifest.bundle_id, e.relative_path, e.sha256
+                            smanifest.bundle_id,
+                            e.relative_path,
+                            e.sha256,
+                            ingested_at=e.ingested_at,
+                            bundle_updated_at=smanifest.updated_at,
                         )
                     ]
                     if not active_shuttle_files:

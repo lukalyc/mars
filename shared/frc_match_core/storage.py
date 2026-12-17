@@ -621,7 +621,7 @@ class BundleStore:
                 dest_rel = dest_file.relative_to(target_dir).as_posix()
 
             shutil.move(str(src_file), str(dest_file))
-            updates: dict[str, Any] = {"relative_path": dest_rel}
+            updates: dict[str, Any] = {"relative_path": dest_rel, "ingested_at": utc_now()}
             if upgrade_confidence is not None:
                 updates["sort_confidence"] = upgrade_confidence
                 updates["suggested_match_label"] = None
@@ -721,6 +721,7 @@ class BundleStore:
             moved_entry = entry.model_copy(
                 update={
                     "relative_path": dest_rel,
+                    "ingested_at": utc_now(),
                     "sort_confidence": sort_confidence,
                     "sort_reason": sort_reason,
                     "suggested_match_label": None,
