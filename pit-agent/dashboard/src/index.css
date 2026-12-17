@@ -632,3 +632,39 @@
     --hig-ink-tertiary: var(--muted);
   }
 }
+
+/* ---- Clean overflow-only split-pane scrolling ---- */
+.hig-scroll-clean {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+.hig-scroll-clean::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.hig-scroll-clean::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.hig-scroll-clean::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+}
+
+.hig-scroll-clean::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.34);
+}
+
+.hig-scroll-locked {
+  overflow-y: hidden;
+  overscroll-behavior-y: none;
+  scrollbar-width: none;
+}
+
+.hig-scroll-locked::-webkit-scrollbar {
+  display: none;
+}

@@ -108,6 +108,17 @@ export interface PitLiveStatus {
   update_detail?: string;
   update_error?: string | null;
   update_dismissed?: boolean;
+  update_progress_pct?: number | null;
+}
+
+export interface CartConfigFieldSpec {
+  key: string;
+  label: string;
+  description: string;
+  type: "string" | "boolean" | "integer";
+  default: unknown;
+  since_version?: string;
+  required_if_missing?: boolean;
 }
 
 export interface PitUpdateSnapshot {
@@ -133,6 +144,12 @@ export interface PitUpdateSnapshot {
   last_checked_at: string | null;
   dismissed_version: string | null;
   has_github_token: boolean;
+  progress_pct?: number | null;
+  log_tail?: string[];
+  cart_config?: Record<string, unknown>;
+  cart_config_schema?: CartConfigFieldSpec[];
+  cart_config_overrides?: Record<string, unknown>;
+  cart_config_missing_keys?: string[];
 }
 
 export interface BundleFileEntry {

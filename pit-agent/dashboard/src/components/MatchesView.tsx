@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
+import { useHasOverflow, useRubberBand } from "../hooks/useSmartScroll";
 import { PressableButton } from "../motion/spring";
 import {
   formatBytes,
@@ -27,7 +28,7 @@ interface MatchesViewProps {
   selectedBundleId: string | null;
   onSelectBundle: (bundle: MatchManifest) => void;
   onSyncCartNow: () => void;
-  onOpenAdvantageScope: (bundleId: string) => void;
+  onOpenAdvantageScope: (bundleId: string, relativePath?: string) => void;
   onOpenFolder: (bundleId: string) => void;
   onApproveDrive?: (bundleId: string) => void;
   onReassignBundle?: (bundle: MatchManifest) => void;
@@ -87,6 +88,10 @@ export function MatchesView({
   const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const listContentRef = useRef<HTMLDivElement>(null);
+  const detailScrollRef = useRef<HTMLDivElement>(null);
+  const detailContentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setSelectedFiles(new Set());
@@ -135,8 +140,21 @@ export function MatchesView({
   const selectedNeedsReview = selected ? isBundleReview(selected) : false;
   const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
 
+  const listHasOverflow = useHasOverflow(listScrollRef, listContentRef, [
+    filteredMatches.length,
+    filterMode,
+    eventFilter,
+  ]);
+  useRubberBand(listScrollRef, listContentRef, listHasOverflow);
+
+  const detailHasOverflow = useHasOverflow(detailScrollRef, detailContentRef, [
+    selected?.bundle_id,
+    selected?.files.length,
+  ]);
+  useRubberBand(detailScrollRef, detailContentRef, detailHasOverflow);
+
   return (
-    <div className="flex min-h-full w-full flex-col gap-5 p-6">
+    <div className="flex h-full min-h-0 w-full flex-col gap-4 overflow-hidden p-6">
       {/* Header Row */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1">
@@ -205,18 +223,22 @@ export function MatchesView({
         ))}
       </div>
 
-      {/* Master-Detail Split (880px list / flex-1 inspector) */}
-      <div className="flex min-h-0 flex-1 gap-6">
+      {/* Master-Detail Split (viewport-locked: each pane scrolls independently only on overflow) */}
+      <div className="flex min-h-0 flex-1 items-stretch gap-6 overflow-hidden">
         {/* Left: Match List Card */}
         <section
           aria-label="Synced match list"
-          className="flex min-h-[480px] w-[63.2%] min-w-[560px] flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
+          className="flex min-h-0 w-[63.2%] min-w-[520px] flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
           <div
+            ref={listScrollRef}
             role="listbox"
             aria-label="Pit synced matches"
-            className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto"
+            className={`min-h-0 flex-1 ${
+              listHasOverflow ? "hig-scroll-clean pr-1" : "hig-scroll-locked"
+            }`}
           >
+            <div ref={listContentRef} className="flex flex-col gap-1.5">
             {filteredMatches.length === 0 ? (
               <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-center text-[15px] text-hig-ink-tertiary">
                 No match bundles in this filter.
@@ -320,6 +342,7 @@ export function MatchesView({
                 );
               })
             )}
+            </div>
           </div>
 
           <div className="flex shrink-0 items-center justify-between border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
@@ -335,7 +358,7 @@ export function MatchesView({
         {/* Right: Selected Match Pit Inspector */}
         <section
           aria-label="Selected match pit inspector"
-          className="flex min-h-[480px] min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
         >
           {selected ? (
             <>
@@ -430,9 +453,16 @@ export function MatchesView({
                   </div>
                 )}
 
-                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+                <div
+                  ref={detailScrollRef}
+                  className={`min-h-0 flex-1 ${
+                    detailHasOverflow ? "hig-scroll-clean pr-1" : "hig-scroll-locked"
+                  }`}
+                >
+                  <div ref={detailContentRef} className="flex flex-col gap-2">
                   {selected.files.map((f) => {
                     const isFileChecked = selectedFiles.has(f.relative_path);
+                    const isLogFile = f.category === "robot_log" || f.category === "hoot_log";
                     return (
                       <div
                         key={f.relative_path}
@@ -470,10 +500,19 @@ export function MatchesView({
                             </div>
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2.5">
+                        <div className="flex shrink-0 items-center gap-2">
                           <span className="font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
                             {formatBytes(f.size_bytes)}
                           </span>
+                          {isLogFile && (
+                            <PressableButton
+                              onClick={() => onOpenAdvantageScope(selected.bundle_id, f.relative_path)}
+                              aria-label={`Open ${f.original_filename} in AdvantageScope`}
+                              className="flex h-8 w-8 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </PressableButton>
+                          )}
                           {onMoveFile && (
                             <PressableButton
                               onClick={() => onMoveFile(selected, f)}
@@ -486,6 +525,7 @@ export function MatchesView({
                       </div>
                     );
                   })}
+                  </div>
                 </div>
               </div>
 
