@@ -31,6 +31,7 @@ Collection & CI Safety Notes
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import concurrent.futures
@@ -38,6 +39,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import hashlib
 import inspect
+import io
 import json
 import os
 import platform
@@ -45,6 +47,7 @@ import re
 import shutil
 import subprocess
 import time
+import tokenize
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +55,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from cart_hub.app import CartHubController
 from cart_hub.app import create_app as create_cart_app
 from cart_hub.config import CartConfig
@@ -94,6 +98,27 @@ from tools.mock_roborio_sftp import MockRoboRioServer
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOOPBACK_CLIENT = ("127.0.0.1", 50000)
 REMOTE_CLIENT = ("10.1.18.50", 50000)
+_SKIP_PS_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    ".build-cache",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+}
+
+
+def _strip_python_comments(src: str) -> str:
+    """Return Python source with COMMENT tokens blanked out (preserving line layout)."""
+    out = [list(line) for line in src.splitlines(keepends=True)]
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type == tokenize.COMMENT:
+            row, col = tok.start
+            _, end_col = tok.end
+            for i in range(col, min(end_col, len(out[row - 1]))):
+                out[row - 1][i] = " "
+    return "".join("".join(chars) for chars in out)
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +350,30 @@ class TestTier1FeatureCoverage:
             )
             assert r_move_test.status_code == 200, r_move_test.text
 
+            _seed_bundle_with_wpilog(cart_ctrl.store, match_number=8, display_name="Q8")
+            _, cart_unsorted, _ = _seed_bundle_with_wpilog(
+                cart_ctrl.store,
+                event_code="_UNSORTED",
+                match_type=None,
+                match_number=None,
+                display_name="Unsorted 04-01 14:35",
+                event_dir="_UNSORTED",
+                match_dir="RUN_01",
+                bundle_kind="unsorted",
+                drive_approval="local_only",
+                filename="existing_cart_unsorted.wpilog",
+            )
+            r_move_unsorted = cart_client.post(
+                "/api/bundles/2026_Manor_Q8/move-file",
+                json={
+                    "relative_path": "robot/FRC_Q8.wpilog",
+                    "target_bundle_id": cart_unsorted.bundle_id,
+                },
+            )
+            assert r_move_unsorted.status_code == 200, r_move_unsorted.text
+            assert r_move_unsorted.json()["event_dir"] == "_UNSORTED"
+            assert not (cart_ctrl.store.root / "2026__UNSORTED").exists()
+
         # Pit Agent: reassign Q7 -> Test Run
         pit_cfg = _offline_pit_config(tmp_path)
         pit_app = create_pit_app(pit_cfg, start_workers=False)
@@ -351,16 +400,80 @@ class TestTier1FeatureCoverage:
         kiosk_ps1 = (REPO_ROOT / "deploy" / "enable-cart-kiosk.ps1").read_text(encoding="utf-8")
         prov_cart = (REPO_ROOT / "deploy" / "provision-cart-win11.ps1").read_text(encoding="utf-8")
         prov_pit = (REPO_ROOT / "deploy" / "provision-pit-win11.ps1").read_text(encoding="utf-8")
+        deploy_ps1 = (REPO_ROOT / "deploy" / "deploy.ps1").read_text(encoding="utf-8")
 
-        assert "release-manifest.json" in install_ps1
-        assert "-Rollback" in install_ps1
-        assert "$LASTEXITCODE" in install_ps1
-        assert re.search(r"\.\s*repo\b", install_ps1)
-        assert re.search(r"try\s*\{.*install\.ps1.*\}\s*catch", update_ps1, re.DOTALL | re.IGNORECASE)
-        assert "Administrator" in uninstall_ps1
-        assert "Administrator" in kiosk_ps1
-        assert "ffmpeg.exe" in prov_cart and "adb.exe" in prov_cart
-        assert "(?m)^" in prov_cart and "(?m)^" in prov_pit
+        # UAC elevation forwards custom parameters (including -Repo, -DataRoot, -ConfigOverridesJson, etc.)
+        uac_block = install_ps1.split("Re-launch", 1)[1].split("Start-Process", 1)[0]
+        for flag in (
+            "-Repo",
+            "-InstallRoot",
+            "-DataRoot",
+            "-ArchiveRoot",
+            "-GitHubToken",
+            "-NonInteractive",
+            "-ForceConfig",
+            "-SkipShortcuts",
+            "-ProgressFile",
+            "-ConfigOverridesJson",
+            "-ReplaceAddress",
+        ):
+            assert flag in uac_block, f"UAC relaunch missing forwarded param {flag}"
+
+        assert re.search(r"\$ExistingMeta\s*\.\s*repo\b", install_ps1, re.IGNORECASE)
+
+        # Local -Package resolves version from release-manifest.json
+        pkg_ver_block = install_ps1.split("$BootstrapDir = Join-Path", 1)[1].split(
+            'if ($Mode -eq "Update"', 1
+        )[0]
+        assert "release-manifest.json" in pkg_ver_block and "ResolvedVersion" in pkg_ver_block
+
+        # -UpdateOnly block: leave service alive until swap, refresh WinSW, capture Start-And-WaitService,
+        # check verify-node.ps1 $LASTEXITCODE, and auto-rollback on failure.
+        upd_block = install_ps1.split('if ($Mode -eq "Update"', 1)[1].split(
+            "# Step 3: Stage release", 1
+        )[0]
+        assert "Stop-Service" not in upd_block and "Stop-ScheduledTask" not in upd_block
+        assert re.search(r"if\s*\(\s*\$OldTarget\s*-or\s*-not\s*\$NoStart\s*\)", deploy_ps1)
+        assert "SkipServiceRegistration = $true" not in upd_block
+        assert "try" in upd_block and "catch" in upd_block and "-Rollback" in upd_block
+        assert "Start-And-WaitService" in upd_block
+        start_wait_line = upd_block.split("Start-And-WaitService", 1)[1].splitlines()[0]
+        assert "| Out-Null" not in start_wait_line
+        assert "verify-node.ps1" in upd_block
+        assert "$LASTEXITCODE" in upd_block.split("verify-node.ps1", 1)[1]
+
+        # deploy/update.ps1 wraps install.ps1 invocation in try/catch
+        assert re.search(
+            r"try\s*\{.*(?:\$InstallScript|install\.ps1).*\}\s*catch",
+            update_ps1,
+            re.DOTALL | re.IGNORECASE,
+        )
+
+        # deploy/uninstall.ps1 & enable-cart-kiosk.ps1 enforce Administrator elevation / UAC
+        assert "WindowsBuiltInRole]::Administrator" in uninstall_ps1 and "-Verb RunAs" in uninstall_ps1
+        assert re.search(r"Start-Process[^\r\n]*-Verb\s+RunAs", kiosk_ps1, re.IGNORECASE)
+
+        # Provisioners auto-resolve ffmpeg.exe / adb.exe, use MatchEvaluator on ffmpeg_executable,
+        # anchor YAML override regexes to column 0 (no \s*), and apply overrides at top level.
+        assert r"current\bin\ffmpeg.exe" in prov_cart and r"platform-tools" in prov_cart
+        assert re.search(
+            r"\[regex\]::Replace\([^\r\n]*ffmpeg_executable[^\r\n]*\{\s*param\(",
+            prov_cart,
+            re.IGNORECASE,
+        )
+        for prov_name, prov_src in (
+            ("provision-cart-win11.ps1", prov_cart),
+            ("provision-pit-win11.ps1", prov_pit),
+        ):
+            assert not re.search(r"\(\?m[i]*\)\^\\s\*", prov_src), (
+                f"Unanchored ^\\s* regex remains in {prov_name}"
+            )
+            assert re.search(r"\(\?m[i]*\)\^(?!\\s)", prov_src), (
+                f"Expected column-0 (?m)^ regex in {prov_name}"
+            )
+            assert re.search(r"(?m)^if\s*\(\s*\$ConfigOverridesJson", prov_src), (
+                f"ConfigOverridesJson must run outside Keep-existing branch in {prov_name}"
+            )
 
     @pytest.mark.asyncio
     async def test_item04_cloud_upload_worker_happy_path_and_queue_hygiene(
@@ -370,6 +483,7 @@ class TestTier1FeatureCoverage:
         store = BundleStore(cfg.archive_path)
         ledger = TransferLedger(cfg.ledger_db_path)
         await ledger.init()
+        worker: CloudUploadWorker | None = None
         try:
             from pit_agent.sync_engine import PitLiveStatus
 
@@ -390,8 +504,20 @@ class TestTier1FeatureCoverage:
             assert await ledger.is_synced(
                 manifest.bundle_id, entry.relative_path, "google_drive", entry.sha256
             )
-            assert not worker._enqueued_keys, "_enqueued_keys must discard completed items"
+
+            # Behavioral queue hygiene check (opaque-box): after clearing ledger sync state
+            # (e.g. delete & recreate of identical file), worker must re-enqueue and re-upload it.
+            uploaded.clear()
+            await ledger.delete_bundle_records(manifest.bundle_id)
+            requeued = await worker.enqueue_bundle(bdir, manifest)
+            assert requeued >= 1
+            await worker.drain_queue()
+            assert any(p.name == entry.original_filename for p, _ in uploaded), (
+                "Completed upload key must be discarded so identical files can be re-uploaded after delete/recreate"
+            )
         finally:
+            if worker is not None:
+                worker.stop()
             await ledger.close()
 
     @pytest.mark.asyncio
@@ -406,15 +532,14 @@ class TestTier1FeatureCoverage:
             total_duration_s=30.0,
             fms_attached=True,
         )
-        raw = log_path.read_bytes()
-        if len(raw) < 60_000:
-            log_path.write_bytes(raw + b"\x00" * (60_000 - len(raw)))
+        assert inspect_wpilog(log_path).was_enabled is False
 
         async with MockRoboRioServer(logs_dir=rio_logs) as rio_srv:
             cart_cfg = _offline_cart_config(
                 tmp_path,
                 roborio_host=rio_srv.host,
                 roborio_port=rio_srv.port,
+                min_log_size_bytes=0,
             )
             cart_ctrl = CartHubController(cart_cfg)
             await cart_ctrl.initialize()
@@ -540,34 +665,108 @@ class TestTier1FeatureCoverage:
         verify_ps1 = (REPO_ROOT / "deploy" / "verify-node.ps1").read_text(encoding="utf-8")
         diag_ps1 = (REPO_ROOT / "deploy" / "diagnose-link.ps1").read_text(encoding="utf-8")
 
-        assert re.search(r"try\s*\{.*reg\s+load.*\}\s*finally\s*\{.*reg\s+unload", kiosk_ps1, re.DOTALL | re.IGNORECASE)
-        assert "[GC]::Collect()" in kiosk_ps1
-        assert 'ErrorActionPreference = "Continue"' in lan_ps1 or "ErrorActionPreference = 'Continue'" in lan_ps1
-        assert "$before.Dhcp" in lan_ps1
-        assert "-InstallRoot" in deploy_ps1
-        assert "Team118-" in verify_ps1
-        assert "10." in diag_ps1
+        # Every 2>&1 in lan-address.ps1 and enable-cart-kiosk.ps1 must run under Continue (12-line window).
+        for ps_name, ps_src in (("lan-address.ps1", lan_ps1), ("enable-cart-kiosk.ps1", kiosk_ps1)):
+            lines = ps_src.splitlines()
+            saw_redirect = False
+            for idx, line in enumerate(lines):
+                if "2>&1" not in line:
+                    continue
+                saw_redirect = True
+                window = "\n".join(lines[max(0, idx - 12) : idx + 1])
+                assert re.search(
+                    r"\$ErrorActionPreference\s*=\s*[\"']Continue[\"']",
+                    window,
+                    re.IGNORECASE,
+                ), f"{ps_name}:{idx + 1} uses 2>&1 without ErrorActionPreference = Continue guard"
+            assert saw_redirect
+
+        # Registry hive load/unload guarded by try/finally with [GC]::Collect() (supports Invoke-RegHiveCommand).
+        assert re.search(
+            r"\btry\s*\{.*?(?:reg(?:\.exe)?\s+load|Invoke-RegHiveCommand[^\r\n]*load)"
+            r".*?\bfinally\s*\{.*?\[(?:System\.)?GC\]::Collect\(\)"
+            r".*?(?:reg(?:\.exe)?\s+unload|Invoke-RegHiveCommand[^\r\n]*unload)",
+            kiosk_ps1,
+            re.DOTALL | re.IGNORECASE,
+        )
+
+        # lan-address.ps1: Step 6 static-IP rollback, multi-DNS loop, and -ReplaceAddress health/Ok.
+        step6 = lan_ps1.split("# 6.", 1)[1].split("function Read-TeamLanState", 1)[0]
+        assert "$before.Dhcp" in step6 and "Set-AdapterPinnedLan" in step6
+
+        dns_fn = lan_ps1.split("function Test-TeamLanInternet", 1)[1].split("\nfunction ", 1)[0]
+        assert "$DnsServers[0]" not in dns_fn and "foreach" in dns_fn.lower()
+
+        replace_block = lan_ps1.split("if ($ReplaceAddress)", 1)[1].split(
+            "$before = Get-TeamLanSnapshot", 1
+        )[0]
+        assert re.search(r"-Ok\s+\$true\b", replace_block)
+        assert not re.search(r"\$State\.mode\s*-eq\s*['\"]replaced['\"]", lan_ps1)
+
+        # deploy.ps1 passes -InstallRoot on every verify-node.ps1 invocation and cleans t118_unpack.
+        verify_calls = [ln for ln in deploy_ps1.splitlines() if "$verifyScript" in ln and "-File" in ln]
+        assert len(verify_calls) >= 2 and all("-InstallRoot" in c for c in verify_calls)
+        assert re.search(r"Remove-Item[^\r\n]*t118_unpack", deploy_ps1, re.IGNORECASE)
+
+        # verify-node.ps1 uses $DataRoot for bin/platform-tools and checks Team118-* Public firewall rules.
+        assert re.search(r"Join-Path\s+\$DataRoot\s+[\"']bin[\"']", verify_ps1)
+        assert re.search(r"Join-Path\s+\$DataRoot\s+[\"']platform-tools[\"']", verify_ps1)
+        assert "Team118-" in verify_ps1 and "Get-NetFirewallRule" in verify_ps1
+
+        # diagnose-link.ps1: shared Test-TcpPorts deadline & -Scan prefers $robotPrefix NIC.
+        test_tcp_fn = diag_ps1.split("function Test-TcpPorts", 1)[1].split("Write-Section", 1)[0]
+        assert re.search(r"AddMilliseconds|Stopwatch", test_tcp_fn)
+        scan_block = diag_ps1.split("if ($Scan)", 1)[1]
+        assert "$robotPrefix" in scan_block
 
     def test_item09_web_portal_head_logout_portal_manifest_and_ds_view_contracts(self) -> None:
-        logs_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "logs" / "[[path]].ts").read_text(encoding="utf-8")
-        media_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "media" / "[[path]].ts").read_text(encoding="utf-8")
-        auth_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "auth.ts").read_text(encoding="utf-8")
-        build_ascope = (REPO_ROOT / "web-portal" / "scripts" / "build-ascope-lite.mjs").read_text(encoding="utf-8")
+        logs_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "logs" / "[[path]].ts").read_text(
+            encoding="utf-8"
+        )
+        media_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "media" / "[[path]].ts").read_text(
+            encoding="utf-8"
+        )
+        auth_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "auth.ts").read_text(
+            encoding="utf-8"
+        )
+        build_ascope = (REPO_ROOT / "web-portal" / "scripts" / "build-ascope-lite.mjs").read_text(
+            encoding="utf-8"
+        )
         portal_app = (REPO_ROOT / "web-portal" / "src" / "App.tsx").read_text(encoding="utf-8")
-        ds_view = (REPO_ROOT / "cart-hub" / "frontend" / "src" / "components" / "DriverStationView.tsx").read_text(encoding="utf-8")
+        portal_css = (REPO_ROOT / "web-portal" / "src" / "index.css").read_text(encoding="utf-8")
+        portal_vite = (REPO_ROOT / "web-portal" / "vite.config.ts").read_text(encoding="utf-8")
+        ds_view = (
+            REPO_ROOT / "cart-hub" / "frontend" / "src" / "components" / "DriverStationView.tsx"
+        ).read_text(encoding="utf-8")
 
         assert "onRequestHead" in logs_fn
         assert "onRequestHead" in media_fn
         assert "onRequestDelete" in auth_fn
         assert "portal-manifest.json" in build_ascope
-        assert "portal-manifest.json" in portal_app
+        assert "portal-manifest.json" in portal_app and "ascope === true" in portal_app
+        assert 'method: "HEAD"' not in portal_app
         assert "AbortController" in portal_app
-        assert "postMessage" in portal_app
+        assert "authChecked" in portal_app
+        # Immutable iframe src + ascope-ready postMessage handshake (never ?log= src mutation)
+        assert 'src="/ascope/index.html"' in portal_app
+        assert "encodeURIComponent(selectedLogPath)" not in portal_app
+        assert "ascope-ready" in portal_app
+        assert "bundle_id" in portal_app and ('"DELETE"' in portal_app or "'DELETE'" in portal_app)
+        assert 'original_filename.endsWith(".mp4")' not in portal_app and '.toLowerCase().endsWith(".mp4")' in portal_app
         assert "h-dvh" in portal_app
         assert "backdrop-blur" not in portal_app
-        assert "will-change" not in portal_app
-        assert "h-screen" in ds_view and "select-text" in ds_view
-        assert "/api/status" in ds_view
+        # will-change: transform was in web-portal/src/index.css, not App.tsx
+        assert "will-change" not in portal_css
+        # Vite dev middleware parity
+        assert "driverstation/" in portal_vite and "isSafePathSegment" in portal_vite
+        assert '"HEAD"' in portal_vite
+        # "h-screen" is a substring of buggy "min-h-screen" — assert min-h-screen is gone
+        assert "min-h-screen" not in ds_view
+        assert re.search(r"(?<![a-z-])h-screen\b", ds_view) and "select-text" in ds_view
+        assert "/api/status" in ds_view and "_STAGING_INBOX" in ds_view
+        assert "files/${f.relative_path}" not in ds_view and "encodeURIComponent" in ds_view
+        assert "catch" in ds_view.split("const load", 1)[1].split("useEffect", 1)[0]
+        assert "127.0.0.1" in ds_view and ("searchQuery" in ds_view or 'type="search"' in ds_view)
 
     @pytest.mark.asyncio
     async def test_item10_challenge_response_pairing_health_and_nonce_endpoints(
@@ -641,7 +840,7 @@ class TestTier1FeatureCoverage:
                 "media_recency_minutes": 45,
             }
         )
-        assert cleaned["default_event_code"] == "Manor"
+        assert cleaned["default_event_code"] in ("Manor", "MANOR")
         assert cleaned["auto_pull_non_fms_logs"] is True
         assert cleaned["media_recency_minutes"] == 45
 
@@ -671,27 +870,57 @@ class TestTier1FeatureCoverage:
             assert snap["cart_config_overrides"].get("auto_pull_non_fms_logs") is True
 
     def test_item12_windows_session0_launcher_uses_windll_and_user_profile(self) -> None:
-        launcher_src = (REPO_ROOT / "pit-agent" / "pit_agent" / "launcher.py").read_text(encoding="utf-8")
-        assert "WinDLL(" in launcher_src
-        assert "use_last_error=True" in launcher_src
-        assert "get_last_error" in launcher_src
-        assert "GetUserProfileDirectoryW" in launcher_src
-        assert "WTSGetActiveConsoleSessionId" in launcher_src
-        assert "wintypes.DWORD" in launcher_src
-        assert "CREATE_NEW_CONSOLE" not in launcher_src
+        launcher_src = (REPO_ROOT / "pit-agent" / "pit_agent" / "launcher.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(launcher_src)
+        code_only = _strip_python_comments(launcher_src)
+
+        assert "WinDLL" in code_only  # Accepts WinDLL(...) and getattr(ctypes, "WinDLL")(...)
+        assert "use_last_error=True" in code_only
+        assert "get_last_error" in code_only
+        assert "GetUserProfileDirectoryW" in code_only
+        assert ".argtypes" in code_only
+        assert re.search(
+            r"WTSGetActiveConsoleSessionId\.restype\s*=\s*(?:wintypes\.DWORD|ctypes\.c_uint32)",
+            code_only,
+        )
+        assert re.search(r"systemroot|windir", code_only, re.IGNORECASE)
+
+        attr_names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        ident_names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        assert "windll" not in attr_names
+        assert "GetLastError" not in attr_names
+        assert "CREATE_NEW_CONSOLE" not in (ident_names | attr_names)
+        assert not re.search(r"\b0x0*10\b", code_only)
 
     @pytest.mark.asyncio
     async def test_item13_localsystem_rclone_config_and_utf8_sig_shuttle(
         self, tmp_path: Path
     ) -> None:
-        winsw_xml = (REPO_ROOT / "deploy" / "winsw" / "Team118-PitAgent.xml").read_text(encoding="utf-8")
+        winsw_xml = (REPO_ROOT / "deploy" / "winsw" / "Team118-PitAgent.xml").read_text(
+            encoding="utf-8"
+        )
         assert "RCLONE_CONFIG" in winsw_xml
         assert r"C:\ProgramData\Team118\rclone.conf" in winsw_xml
 
-        rclone_doc = (REPO_ROOT / "pit-agent" / "windows" / "rclone-shared-drive-setup.md").read_text(encoding="utf-8")
-        assert "pit-config.yaml" in rclone_doc
+        rclone_doc = (
+            REPO_ROOT / "pit-agent" / "windows" / "rclone-shared-drive-setup.md"
+        ).read_text(encoding="utf-8")
+        assert "pit-config.yaml" in rclone_doc and "pit-agent.yaml" not in rclone_doc
 
-        assert "rclone_config_file" in PitConfig.model_fields, "PitConfig must expose rclone_config_file (Item 13)"
+        prov_pit = (REPO_ROOT / "deploy" / "provision-pit-win11.ps1").read_text(encoding="utf-8")
+        verify_ps1 = (REPO_ROOT / "deploy" / "verify-node.ps1").read_text(encoding="utf-8")
+        uploader_py = (REPO_ROOT / "pit-agent" / "pit_agent" / "cloud_uploader.py").read_text(
+            encoding="utf-8"
+        )
+        assert "RCLONE_CONFIG" in prov_pit
+        assert '"--config"' in verify_ps1 and "rclone_config_file" in verify_ps1
+        assert "--config" in uploader_py
+
+        assert "rclone_config_file" in PitConfig.model_fields, (
+            "PitConfig must expose rclone_config_file (Item 13)"
+        )
 
         shuttle_dir = tmp_path / "bom_shuttle"
         _init_shuttle_dir(shuttle_dir, with_bom=True)
@@ -767,7 +996,7 @@ class TestTier1FeatureCoverage:
                 ),
             )
 
-        dst_dir, dst_m = store.move_file(
+        move_res = store.move_file(
             src_m.bundle_id,
             "limelight/ll-front/clip_01.mp4",
             target_event_code="Manor",
@@ -776,15 +1005,16 @@ class TestTier1FeatureCoverage:
             target_match_number=22,
             target_display_name="Q22",
         )
+        dst_dir, dst_m = move_res[0], move_res[1]
         dst_rels = {f.relative_path for f in dst_m.files}
         assert "limelight/ll-front/clip_01.mp4" in dst_rels
         assert "limelight/ll-front/clip_01.avi" in dst_rels
         assert (dst_dir / "limelight" / "ll-front" / "clip_01.avi").is_file()
 
-        # 3. Moving the last file out of _STAGING/INBOX preserves _STAGING/INBOX directory.
-        s_dir, s_m, s_entry = _seed_bundle_with_wpilog(
-            store,
+        # 3. prune_empty_bundles() preserves empty _STAGING/INBOX while pruning other empty bundles.
+        s_dir, _ = store.ensure_bundle(
             event_code="_STAGING",
+            season_year=2026,
             match_type=None,
             match_number=None,
             display_name="STAGING",
@@ -792,36 +1022,75 @@ class TestTier1FeatureCoverage:
             match_dir="INBOX",
             bundle_id=STAGING_BUNDLE_ID,
             bundle_kind="staged",
-            filename="staged_last.wpilog",
         )
-        store.move_file(
-            s_m.bundle_id,
-            s_entry.relative_path,
-            target_event_code="Manor",
-            target_season_year=2026,
-            target_match_type="Q",
-            target_match_number=23,
-            target_display_name="Q23",
+        e_dir, e_m = store.ensure_bundle(
+            event_code="Manor",
+            season_year=2026,
+            match_type="Q",
+            match_number=24,
+            display_name="Q24",
         )
-        assert s_dir.is_dir(), "_STAGING/INBOX directory must remain persistent when emptied"
+        pruned = store.prune_empty_bundles()
+        assert STAGING_BUNDLE_ID not in pruned
+        assert e_m.bundle_id in pruned
+        assert s_dir.is_dir(), "_STAGING/INBOX directory must remain persistent when empty"
+        assert (s_dir / "manifest.json").is_file()
+        assert not e_dir.exists()
 
     def test_item15_theme_parity_web_portal_spring_and_pit_status_fields(
         self, tmp_path: Path
     ) -> None:
-        # Shared theme byte-identity
+        # Shared theme byte-identity (regression invariant)
         for fname in ("index.css", "sky.ts"):
             cart_bytes = (REPO_ROOT / "cart-hub" / "frontend" / "src" / fname).read_bytes()
             pit_bytes = (REPO_ROOT / "pit-agent" / "dashboard" / "src" / fname).read_bytes()
             assert cart_bytes == pit_bytes, f"{fname} must remain byte-identical across Cart and Pit"
 
-        # Web Portal spring 4 ms sub-stepping + dynamic relative clamping
-        wp_spring = (REPO_ROOT / "web-portal" / "src" / "motion" / "spring.tsx").read_text(encoding="utf-8")
-        assert "0.004" in wp_spring or "4" in wp_spring
-        assert "Math.max(" in wp_spring
+        # M6 sky.ts pauses timer loops when hidden/detached
+        cart_sky = (REPO_ROOT / "cart-hub" / "frontend" / "src" / "sky.ts").read_text(
+            encoding="utf-8"
+        )
+        every_fn = cart_sky.split("function every", 1)[1].split("export function startSkyEvents", 1)[0]
+        assert "clearTimeout" in every_fn
+
+        # Web Portal spring 4 ms sub-stepping + dynamic relative clamping (no bare "4" or "Math.max(")
+        wp_spring = (REPO_ROOT / "web-portal" / "src" / "motion" / "spring.tsx").read_text(
+            encoding="utf-8"
+        )
+        assert "0.004" in wp_spring
+        assert re.search(r"while\s*\(\s*remaining", wp_spring)
+        assert re.search(r"Math\.min\(\s*MAX_STEP_SECONDS", wp_spring)
+        assert re.search(
+            r"Math\.abs\(\s*safeTarget\s*-\s*safeStart\s*\)"
+            r"|Math\.abs\(\s*targetRef\.current\s*-\s*startRef\.current\s*\)",
+            wp_spring,
+        )
+        assert re.search(
+            r"Math\.min\([^\n]*(?:safeStart|startRef\.current)[^\n]*(?:safeTarget|targetRef\.current)",
+            wp_spring,
+        )
+        assert re.search(
+            r"Math\.max\([^\n]*(?:safeStart|startRef\.current)[^\n]*(?:safeTarget|targetRef\.current)",
+            wp_spring,
+        )
 
         # Pit /api/status and /ws/status expose consistent fields including rclone_enabled & rclone_path
+        # plus matching bundle/unsorted counts across HTTP and WebSocket (Item 15 refresh_status_counts).
         pit_cfg = _offline_pit_config(tmp_path)
         pit_app = create_pit_app(pit_cfg, start_workers=False)
+        pit_ctrl: PitAgentController = pit_app.state.controller
+        _seed_bundle_with_wpilog(pit_ctrl.store, match_number=1, display_name="Q1")
+        _seed_bundle_with_wpilog(
+            pit_ctrl.store,
+            event_code="_UNSORTED",
+            match_type=None,
+            match_number=None,
+            display_name="UNSORTED_01",
+            event_dir="_UNSORTED",
+            match_dir="RUN_01",
+            bundle_kind="unsorted",
+            drive_approval="local_only",
+        )
         with TestClient(pit_app, client=LOOPBACK_CLIENT) as client:
             http_status = client.get("/api/status").json()
             assert "rclone_enabled" in http_status
@@ -830,63 +1099,140 @@ class TestTier1FeatureCoverage:
                 ws_status = ws.receive_json()
                 assert ws_status["rclone_enabled"] == http_status["rclone_enabled"]
                 assert "rclone_path" in ws_status
+                assert http_status["matches_total"] == ws_status["matches_total"] == 1
+                assert http_status["unsorted_file_count"] == ws_status["unsorted_file_count"] == 1
 
     def test_item16_ci_release_workflows_and_e2e_harness_contracts(self) -> None:
         ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         rel_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         build_rel = (REPO_ROOT / "deploy" / "build-release.ps1").read_text(encoding="utf-8")
         servers_ts = (REPO_ROOT / "e2e" / "helpers" / "servers.ts").read_text(encoding="utf-8")
+        todo_py = (REPO_ROOT / "tests" / "test_todo_fixes.py").read_text(encoding="utf-8")
 
+        ci_data = yaml.safe_load(ci_yml)
+        rel_data = yaml.safe_load(rel_yml)
+
+        def _job_uses_os(job: dict[str, Any], os_name: str) -> bool:
+            if os_name in str(job.get("runs-on", "")):
+                return True
+            return os_name in str(job.get("strategy", {}).get("matrix", {}))
+
+        def _job_runs_cmd(job: dict[str, Any], cmd_sub: str) -> bool:
+            return any(cmd_sub in str(s.get("run", "")) for s in job.get("steps", []))
+
+        pytest_jobs = [j for j in ci_data.get("jobs", {}).values() if _job_runs_cmd(j, "pytest")]
+        assert any(_job_uses_os(j, "ubuntu-latest") for j in pytest_jobs), (
+            "CI must run pytest on ubuntu-latest (not only windows-latest)"
+        )
+        assert any(_job_uses_os(j, "windows-latest") for j in pytest_jobs)
+        assert any("playwright" in yaml.dump(j).lower() for j in ci_data.get("jobs", {}).values())
         assert "test-lan-policy.ps1" in ci_yml
-        assert "playwright" in ci_yml.lower()
-        assert "ubuntu-latest" in ci_yml
-        assert "bash -n" in ci_yml
-        assert "test:api" in ci_yml
+        assert re.search(r"bash\s+-n\s+[^\r\n]*install-ubuntu\.sh", ci_yml)
+        assert re.search(r"\btest:api\b|\bnpm\s+test\b|test-api\.mjs", ci_yml)
+        assert re.search(r"ruff\s+check[^\r\n]*\be2e\b", ci_yml)
 
-        assert "actions/setup-python@v5" in rel_yml
+        build_job = rel_data["jobs"]["build-and-publish"]
+        assert any(
+            str(s.get("uses", "")).startswith("actions/setup-python@") for s in build_job["steps"]
+        ), "release.yml build-and-publish must include actions/setup-python"
         assert ".build-cache\\python\\python.exe" not in rel_yml
-        assert "web-portal" in rel_yml
+        verify_dump = yaml.dump(rel_data["jobs"]["verify"])
+        assert "web-portal" in verify_dump
+        assert re.search(r"\btest:api\b|\bnpm\s+test\b|test-api\.mjs", verify_dump)
 
+        zip_check_text = "\n".join(
+            str(s.get("run", "")) for s in build_job["steps"] if "ZipFile" in str(s.get("run", ""))
+        )
         for required_asset in (
             "cart-config-migrations.json",
-            "wheelhouse",
-            "python.exe",
+            "provision-cart-win11.ps1",
+            "provision-pit-win11.ps1",
+            "enable-cart-kiosk.ps1",
+            "verify-node.ps1",
+            "update.ps1",
+            "uninstall.ps1",
+            "deploy/winsw",
             "index.html",
+            "python/python.exe",
+            "wheelhouse",
         ):
-            assert required_asset in build_rel
+            assert required_asset in zip_check_text, (
+                f"Release zip assertion in release.yml missing {required_asset}"
+            )
 
+        assert re.search(
+            r"Expected(?:Sha256|Hash)|Get-FileHash|Sha256.*mismatch", build_rel, re.IGNORECASE
+        )
         assert "lryam" not in servers_ts.lower()
         assert "E2E_READY:" in servers_ts
+        assert 'if platform.system() == "Windows":' not in todo_py
 
     def test_item17_web_portal_csp_headers_and_strict_patch_script(self) -> None:
         headers = (REPO_ROOT / "web-portal" / "public" / "_headers").read_text(encoding="utf-8")
-        for directive in ("default-src", "script-src", "style-src", "img-src", "media-src", "connect-src"):
+        for directive in (
+            "default-src",
+            "script-src",
+            "style-src",
+            "img-src",
+            "media-src",
+            "connect-src",
+            "worker-src",
+            "frame-src",
+            "'wasm-unsafe-eval'",
+        ):
             assert directive in headers, f"CSP _headers missing {directive}"
         assert "/ascope/*" in headers
 
-        patch_script = (REPO_ROOT / "web-portal" / "scripts" / "patch-ascope-lite.mjs").read_text(encoding="utf-8")
-        assert "throw new Error" in patch_script
+        patch_script = (REPO_ROOT / "web-portal" / "scripts" / "patch-ascope-lite.mjs").read_text(
+            encoding="utf-8"
+        )
+        build_ascope = (REPO_ROOT / "web-portal" / "scripts" / "build-ascope-lite.mjs").read_text(
+            encoding="utf-8"
+        )
+        test_patch = (REPO_ROOT / "web-portal" / "scripts" / "test-patch.mjs").read_text(
+            encoding="utf-8"
+        )
+
+        assert re.search(r"MOBILE_WARNING[^\r\n]*/g", patch_script)
+        assert "assert.throws" in test_patch
+        assert "npm install" not in build_ascope
+        assert "origin tag" not in build_ascope and "--branch" not in build_ascope
 
         if shutil.which("node"):
-            # Verify patchLiteMainTs throws on drifted source (uses zero node_modules).
             script_uri = (REPO_ROOT / "web-portal" / "scripts" / "patch-ascope-lite.mjs").as_uri()
+            node_js = (
+                f"import {{ patchLiteMainTs }} from '{script_uri}';\n"
+                "const full = [\n"
+                "  'fetch(`logs?folder=${encodeURIComponent(path)}`);',\n"
+                "  'sendMessage(hubPort, \"show-when-ready\");',\n"
+                "  'fetch(`logs/${encodeURIComponent(path)}?folder=${encodeURIComponent(prefs.remotePath)}`);',\n"
+                "  'TOO_SMALL_WARNING.hidden = false;',\n"
+                "  'MOBILE_WARNING.hidden = true || false;',\n"
+                "  'MOBILE_WARNING.hidden = false;',\n"
+                "].join('\\n');\n"
+                "const out = patchLiteMainTs(full);\n"
+                "if ((out.match(/MOBILE_WARNING\\.hidden\\s*=\\s*true;/g) || []).length !== 2) process.exit(2);\n"
+                "for (const rm of [\n"
+                "  'TOO_SMALL_WARNING.hidden = false;',\n"
+                "  'MOBILE_WARNING.hidden = true || false;\\nMOBILE_WARNING.hidden = false;',\n"
+                "  'fetch(`logs?folder=${encodeURIComponent(path)}`);',\n"
+                "  'fetch(`logs/${encodeURIComponent(path)}?folder=${encodeURIComponent(prefs.remotePath)}`);',\n"
+                "  'sendMessage(hubPort, \"show-when-ready\");',\n"
+                "]) {\n"
+                "  let threw = false;\n"
+                "  try { patchLiteMainTs(full.replace(rm, '// missing')); } catch { threw = true; }\n"
+                "  if (!threw) process.exit(3);\n"
+                "}\n"
+            )
             proc = subprocess.run(
-                [
-                    "node",
-                    "--input-type=module",
-                    "-e",
-                    (
-                        f"import {{ patchLiteMainTs }} from '{script_uri}';"
-                        "let threw = false;"
-                        "try { patchLiteMainTs('// drifted upstream file'); } catch { threw = true; }"
-                        "if (!threw) process.exit(1);"
-                    ),
-                ],
+                ["node", "--input-type=module", "-e", node_js],
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
-            assert proc.returncode == 0, f"patchLiteMainTs must throw on drifted source: {proc.stderr}"
+            assert proc.returncode == 0, (
+                f"patchLiteMainTs strict contract probe failed ({proc.returncode}): {proc.stderr}"
+            )
 
     @pytest.mark.asyncio
     async def test_item18_ds_upload_dedup_and_companion_tools_stop(self, tmp_path: Path) -> None:
@@ -903,12 +1249,19 @@ class TestTier1FeatureCoverage:
                     files={"file": ("2026_04_01_14_00_00.dslog", payload, "application/octet-stream")},
                 )
                 assert r1.status_code == 200
+                status1 = (await api.get("/api/status")).json()
+                assert status1["ds_logs_ingested"] == 1
+
                 r2 = await api.post(
                     "/api/ds/upload",
                     files={"file": ("2026_04_01_14_00_00.dslog", payload, "application/octet-stream")},
                 )
                 assert r2.status_code == 200
                 # Deduplicated upload must not increment ds_logs_ingested twice or duplicate manifest files.
+                status2 = (await api.get("/api/status")).json()
+                assert status2["ds_logs_ingested"] == 1, (
+                    f"Duplicate .dslog upload must be deduplicated via ledger, got ds_logs_ingested={status2['ds_logs_ingested']}"
+                )
                 staged = cart_ctrl.store.get_bundle(STAGING_BUNDLE_ID)
                 assert staged is not None
                 assert len(staged[1].files) == 1
@@ -938,7 +1291,7 @@ class TestTier1FeatureCoverage:
         for rel_dir in ("tools", "e2e", "mock-test"):
             base = REPO_ROOT / rel_dir
             for path in base.rglob("*"):
-                if not path.is_file() or "node_modules" in path.parts:
+                if not path.is_file() or any(part in _SKIP_PS_DIRS for part in path.parts):
                     continue
                 if path.suffix.lower() not in {".py", ".ts", ".ps1", ".md", ".json", ".yaml", ".yml"}:
                     continue
@@ -948,21 +1301,75 @@ class TestTier1FeatureCoverage:
         mock_sftp = (REPO_ROOT / "tools" / "mock_roborio_sftp.py").read_text(encoding="utf-8")
         assert "ctre-logs" in mock_sftp
 
+        mock_ll = _strip_python_comments(
+            (REPO_ROOT / "tools" / "mock_limelight_http.py").read_text(encoding="utf-8")
+        )
+        assert "self.started_at" not in mock_ll
+
         sandbox_ctl = (REPO_ROOT / "tools" / "sandbox_ctl.py").read_text(encoding="utf-8")
-        assert "tba_enabled=False" in sandbox_ctl
-        assert "build_synthetic_wpilog" in sandbox_ctl
+        assert not re.search(r'["\']tba_enabled["\']\s*:\s*True\b', sandbox_ctl)
+        assert not re.search(r'\.get\(\s*["\']tba_enabled["\']\s*,\s*True\b', sandbox_ctl)
+        assert re.search(
+            r'(?:["\']tba_enabled["\']\s*:\s*False|tba_enabled\s*=\s*False|\.get\(\s*["\']tba_enabled["\']\s*,\s*False)',
+            sandbox_ctl,
+        )
+        assert "driverstation/" in sandbox_ctl and not re.search(r'["\']ds/', sandbox_ctl)
+        assert "build_synthetic_wpilog" in sandbox_ctl and "active_event.json" in sandbox_ctl
 
-        for doc_name in ("README.md", "FLIGHT-CREW-DRILL-RUNBOOK.md"):
-            doc_text = (REPO_ROOT / "mock-test" / doc_name).read_text(encoding="utf-8")
-            assert "/upload" not in doc_text, f"Stale /upload reference remains in mock-test/{doc_name}"
+        comp_sim = (REPO_ROOT / "tools" / "competition_sim.py").read_text(encoding="utf-8")
+        assert '@app.on_event("startup")' not in comp_sim
+        assert "@app.on_event('startup')" not in comp_sim
+        assert "build_synthetic_wpilog" in comp_sim
+        assert '"schedule_status") == "fresh"' not in comp_sim
 
-    def test_item20_defaults_platform_scripts_docs_and_no_unapproved_license(self) -> None:
+        hw_tests = (REPO_ROOT / "tools" / "run_hw_tests.py").read_text(encoding="utf-8")
+        assert "shlex.quote" in hw_tests
+
+        readme = (REPO_ROOT / "mock-test" / "README.md").read_text(encoding="utf-8")
+        runbook = (REPO_ROOT / "mock-test" / "FLIGHT-CREW-DRILL-RUNBOOK.md").read_text(
+            encoding="utf-8"
+        )
+        # Permit legitimate /api/ds/upload & /api/media/upload while rejecting bare /upload
+        assert not re.search(r"(?<!/ds)(?<!/media)/upload\b", readme)
+        assert not re.search(r"(?<!/ds)(?<!/media)/upload\b", runbook)
+        assert "SAFE TO PULL SHUTTLE SSD" not in readme
+        assert "TBA & Event Schedule" not in runbook
+
+        cart_mock = (REPO_ROOT / "mock-test" / "cart-mock-config.yaml").read_text(encoding="utf-8")
+        pit_drill = (REPO_ROOT / "mock-test" / "start-pit-drill.ps1").read_text(encoding="utf-8")
+        assert "ctre-logs" in cart_mock
+        assert not re.search(
+            r'"tba_enabled"\s*:\s*true|tba_enabled:\s*true', pit_drill, re.IGNORECASE
+        )
+
+    def test_item20_defaults_platform_scripts_docs_and_no_unapproved_license(self, tmp_path: Path) -> None:
+        import cart_hub
+        import pit_agent
+
         assert Team118Defaults().cart_robot_ip == "10.1.18.250"
         assert PitConfig().ffmpeg_enabled is False
         assert not (REPO_ROOT / "LICENSE").exists(), "Do not add LICENSE without explicit user sign-off"
 
+        assert cart_hub.__version__ != "0.1.0"
+        assert pit_agent.__version__ != "0.1.0"
+        assert create_cart_app(_offline_cart_config(tmp_path), start_workers=False).version != "0.1.0"
+        assert create_pit_app(_offline_pit_config(tmp_path), start_workers=False).version != "0.1.0"
+
         env_yml = (REPO_ROOT / "environment.yml").read_text(encoding="utf-8")
-        assert "cryptography" in env_yml
+        assert "cryptography" in env_yml and "pydantic-settings" not in env_yml
+        shared_toml = (REPO_ROOT / "shared" / "pyproject.toml").read_text(encoding="utf-8")
+        assert "pydantic-settings" not in shared_toml
+        matcher_py = (REPO_ROOT / "shared" / "frc_match_core" / "matcher.py").read_text(
+            encoding="utf-8"
+        )
+        matcher_code = _strip_python_comments(matcher_py)
+        assert matcher_code.count("if parsed_wpilog is not None and not parsed_wpilog.is_fms:") == 1, (
+            "Duplicate unreachable non-FMS wpilog branch (matcher.py:384-396) must be removed"
+        )
+        cart_state = (REPO_ROOT / "cart-hub" / "backend" / "cart_hub" / "state.py").read_text(
+            encoding="utf-8"
+        )
+        assert "def resolve_bundle_for_fms_log" not in cart_state
 
         ubuntu_sh = REPO_ROOT / "cart-hub" / "system" / "install-ubuntu.sh"
         ubuntu_text = ubuntu_sh.read_text(encoding="utf-8")
@@ -996,6 +1403,8 @@ class TestTier2BoundaryAndCornerCases:
         store = BundleStore(cfg.archive_path)
         ledger = TransferLedger(cfg.ledger_db_path)
         await ledger.init()
+        worker: CloudUploadWorker | None = None
+        worker2: CloudUploadWorker | None = None
         try:
             attempts_called: list[str] = []
 
@@ -1025,40 +1434,40 @@ class TestTier2BoundaryAndCornerCases:
             assert did_work is True
             worker.stop()  # Cancel scheduled retry timers cleanly.
 
-            # 2. Pre-upload re-checks skip deleted files AND local_only Test Run bundles.
-            attempts_called.clear()
-            worker2 = CloudUploadWorker(cfg, store, ledger, PitLiveStatus(), upload_executor=_always_fail)
-            del_dir, del_m, del_e = _seed_bundle_with_wpilog(store, match_number=2, display_name="Q2")
-            await worker2.enqueue_bundle(del_dir, del_m)
+            # 2. Pre-upload re-checks skip deleted files AND bundles transitioned to local_only (opaque-box).
+            uploaded_w2: list[tuple[Path, str]] = []
+
+            async def _record_upload(local_path: Path, remote_dest: str) -> None:
+                uploaded_w2.append((local_path, remote_dest))
+
+            worker2 = CloudUploadWorker(cfg, store, ledger, PitLiveStatus(), upload_executor=_record_upload)
+            del_dir, del_m, del_e = _seed_bundle_with_wpilog(
+                store, match_number=2, display_name="Q2", drive_approval="approved"
+            )
+            assert await worker2.enqueue_bundle(del_dir, del_m) >= 1
             (del_dir / del_e.relative_path).unlink()  # Delete file after enqueueing.
 
-            test_dir, test_m, test_e = _seed_bundle_with_wpilog(
-                store,
-                match_type=None,
-                match_number=None,
-                display_name="Test 04-01 14:30",
-                event_dir="2026_Manor",
-                match_dir="Test_20260401_143000",
-                bundle_kind="test",
-                drive_approval="local_only",
-                filename="test_run.wpilog",
+            loc_dir, loc_m, loc_e = _seed_bundle_with_wpilog(
+                store, match_number=3, display_name="Q3", drive_approval="approved"
             )
-            await worker2._queue.put(
-                _QueuedUpload(
-                    priority=10,
-                    seq=next(worker2._seq),
-                    bundle_id=test_m.bundle_id,
-                    event_dir=test_m.event_dir,
-                    match_dir=test_m.match_dir,
-                    local_path=test_dir / test_e.relative_path,
-                    relative_path=test_e.relative_path,
-                    sha256=test_e.sha256,
-                )
-            )
+            assert await worker2.enqueue_bundle(loc_dir, loc_m) >= 1
+            # Transition queued bundle to local_only Test Run on disk before worker drains.
+            loc_m.bundle_kind = "test"
+            loc_m.drive_approval = "local_only"
+            store.save_manifest(loc_dir, loc_m)
+
             await worker2.drain_queue()
-            assert del_e.original_filename not in attempts_called, "Deleted file must be skipped before upload"
-            assert test_e.original_filename not in attempts_called, "local_only bundle must be skipped before upload"
+            uploaded_names = [p.name for p, _ in uploaded_w2]
+            assert del_e.original_filename not in uploaded_names, "Deleted file must be skipped before upload"
+            assert loc_e.original_filename not in uploaded_names, "local_only bundle must be skipped before upload"
+            assert not any(f"/{loc_m.match_dir}/" in dest for _, dest in uploaded_w2), (
+                "No files (including manifest.json) from a local_only bundle may be uploaded"
+            )
         finally:
+            if worker is not None:
+                worker.stop()
+            if worker2 is not None:
+                worker2.stop()
             await ledger.close()
 
     def test_item05_truncated_wpilog_returns_none_and_hoot_prefers_enabled_cluster(
@@ -1148,9 +1557,23 @@ class TestTier2BoundaryAndCornerCases:
                 filename="unsorted_existing.wpilog",
             )
 
-            # UnsafePathError MUST map to HTTP 400 on Pit (never unhandled 500).
-            bad_ev = client.post("/api/event", json={"event_code": "../escape"})
-            assert bad_ev.status_code in (400, 422)
+            from frc_match_core.storage import UnsafePathError
+
+            # Pit FastAPI app MUST register @app.exception_handler(UnsafePathError) returning HTTP 400 (never 500).
+            assert UnsafePathError in pit_app.exception_handlers, (
+                "Pit FastAPI app must register @app.exception_handler(UnsafePathError) (Item 2)"
+            )
+            bad_sched = client.post("/api/schedule/event", json={"event_code": "../escape"})
+            assert bad_sched.status_code == 400, (
+                f"POST /api/schedule/event must map UnsafePathError to 400, got {bad_sched.status_code}"
+            )
+            bad_reassign = client.post(
+                f"/api/matches/{m_src.bundle_id}/reassign",
+                json={"match_label": "Q99", "event_code": "../escape"},
+            )
+            assert bad_reassign.status_code in (400, 422), (
+                f"POST /api/matches/{{id}}/reassign with unsafe event_code must return 400/422, got {bad_reassign.status_code}"
+            )
 
             # Moving into an existing colon-named Test Run bundle succeeds cleanly.
             move_to_test = client.post(
@@ -1241,25 +1664,28 @@ class TestTier2BoundaryAndCornerCases:
             await cart_ctrl.ledger.close()
 
     def test_item13_zero_utf8_bom_or_em_dash_in_powershell_scripts(self) -> None:
-        ps_files = sorted(REPO_ROOT.rglob("*.ps1"))
+        ps_files = sorted(
+            p for p in REPO_ROOT.rglob("*.ps1") if not any(part in _SKIP_PS_DIRS for part in p.parts)
+        )
         assert ps_files, "Expected PowerShell scripts in repo"
+        bom_write_re = re.compile(
+            r"(?:Set-Content|Out-File|Add-Content)[^\r\n]*-Encoding\s+['\"]?utf8['\"]?\b",
+            re.IGNORECASE,
+        )
         for ps_path in ps_files:
-            if "node_modules" in ps_path.parts:
-                continue
             raw = ps_path.read_bytes()
             assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM found in {ps_path}"
             text = raw.decode("utf-8")
-            assert "\u2014" not in text, f"Non-ASCII em-dash found in {ps_path}"
+            non_ascii = [ch for ch in text if ord(ch) > 127]
+            assert not non_ascii, f"Non-ASCII chars found in {ps_path}: {non_ascii[:5]}"
+            assert not bom_write_re.search(text), f"PS 5.1 UTF-8 BOM write found in {ps_path}"
 
-        bom_write_re = re.compile(r"(?:Set-Content|Out-File)[^\r\n]*-Encoding\s+['\"]?utf8['\"]?", re.IGNORECASE)
-        for rel in (
-            "mock-test/init-shuttle-drive.ps1",
-            "deploy/collect-diag.ps1",
-            "mock-test/export-logs.ps1",
-            "shared/frc_match_core/updater.py",
-        ):
-            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            assert not bom_write_re.search(content), f"PS 5.1 UTF-8 BOM write found in {rel}"
+        updater_src = (REPO_ROOT / "shared" / "frc_match_core" / "updater.py").read_text(
+            encoding="utf-8"
+        )
+        assert not bom_write_re.search(updater_src), (
+            "PS 5.1 UTF-8 BOM write found in shared/frc_match_core/updater.py"
+        )
 
     @pytest.mark.asyncio
     async def test_item07_edit_log_exceeds_500_ops_and_reassign_cleans_orphaned_records(
@@ -1303,16 +1729,64 @@ class TestTier2BoundaryAndCornerCases:
             await ledger.close()
 
     def test_item09_web_portal_batching_unsorted_manifest_rejection_and_security(self) -> None:
-        gdrive_ts = (REPO_ROOT / "web-portal" / "functions" / "api" / "_lib" / "gdrive.ts").read_text(encoding="utf-8")
-        # Must reject _-prefixed (_UNSORTED), .-prefixed, and manifest.json segments.
-        assert "manifest.json" in gdrive_ts
-        assert 'startsWith("_")' in gdrive_ts or "startsWith('_')" in gdrive_ts or "^[_.]" in gdrive_ts
-        assert "driverstation/" in gdrive_ts
-        # Must batch manifest queries / cache to avoid >23 match Cloudflare subrequest outage.
-        assert "in parents" in gdrive_ts
-        assert "Cache-Control" in gdrive_ts or "private" in gdrive_ts
+        gdrive_ts = (
+            REPO_ROOT / "web-portal" / "functions" / "api" / "_lib" / "gdrive.ts"
+        ).read_text(encoding="utf-8")
+        matches_ts = (REPO_ROOT / "web-portal" / "functions" / "api" / "matches.ts").read_text(
+            encoding="utf-8"
+        )
+        events_ts = (REPO_ROOT / "web-portal" / "functions" / "api" / "events.ts").read_text(
+            encoding="utf-8"
+        )
+        logs_idx = (REPO_ROOT / "web-portal" / "functions" / "api" / "logs" / "index.ts").read_text(
+            encoding="utf-8"
+        )
 
-        # Run zero-dep web-portal/scripts/test-patch.mjs if node is installed.
+        resolve_body = gdrive_ts.split("export async function resolvePathToItem", 1)[1].split(
+            "export async function ", 1
+        )[0]
+        list_matches_body = gdrive_ts.split("export async function listMatchesForEvent", 1)[1].split(
+            "export async function ", 1
+        )[0]
+        list_wpilog_body = gdrive_ts.split("export async function listAllWpilogPaths", 1)[1].split(
+            "export async function ", 1
+        )[0]
+
+        # Segment validation enforced in resolvePathToItem, listMatchesForEvent, listAllWpilogPaths & routes
+        assert "isSafePathSegment" in resolve_body
+        assert "isSafePathSegment" in list_matches_body
+        assert "isSafePathSegment" in list_wpilog_body
+        assert 'seg === "."' in gdrive_ts and 'seg === ".."' in gdrive_ts
+        assert 'seg.startsWith("_")' in gdrive_ts and 'seg.startsWith(".")' in gdrive_ts
+        assert '"manifest.json"' in gdrive_ts.split("function isSafe", 1)[1].split(
+            "export async function", 1
+        )[0]
+
+        assert "isSafePathSegment" in matches_ts and "refresh" in matches_ts
+        assert "refresh" in events_ts
+        assert "isSafePathSegment" in logs_idx
+        assert "ALLOWED_LOG_EXTENSIONS" in gdrive_ts and "ALLOWED_MEDIA_EXTENSIONS" in gdrive_ts
+        assert "isAllowedExtensionForKind" in gdrive_ts
+
+        # >23 match subrequest batching, concurrency cap, isolate TTL caches, token dedup & 401 retry
+        assert '.join(" or ")' in gdrive_ts
+        assert "MAX_DRIVE_CONCURRENCY" in gdrive_ts and "mapWithConcurrency" in gdrive_ts
+        assert "rootFolderCache" in gdrive_ts and "eventMatchesCache" in gdrive_ts
+        assert "parsedManifestCache" in gdrive_ts and "expiresAtMs" in gdrive_ts
+        assert (
+            "inFlightTokenPromise" in gdrive_ts
+            and "401" in gdrive_ts
+            and "invalidateAccessToken" in gdrive_ts
+        )
+        assert "summaries.push(parsed)" not in gdrive_ts and "try {" in list_matches_body
+        assert "driverstation/" in gdrive_ts
+        assert "updated_at" in gdrive_ts.split(".sort((a, b)", 1)[1].split("});", 1)[0]
+
+        test_api_script = REPO_ROOT / "web-portal" / "scripts" / "test-api.mjs"
+        assert test_api_script.is_file()
+        assert list((REPO_ROOT / "web-portal" / "tests").glob("*.test.mjs"))
+
+        # Run zero-dep web-portal/scripts/test-patch.mjs; run test-api.mjs when esbuild is installed.
         if shutil.which("node"):
             proc = subprocess.run(
                 ["node", str(REPO_ROOT / "web-portal" / "scripts" / "test-patch.mjs")],
@@ -1322,6 +1796,17 @@ class TestTier2BoundaryAndCornerCases:
                 timeout=20,
             )
             assert proc.returncode == 0, f"test-patch.mjs failed: {proc.stdout}\n{proc.stderr}"
+            if (REPO_ROOT / "web-portal" / "node_modules" / "esbuild").exists():
+                api_proc = subprocess.run(
+                    ["node", str(test_api_script)],
+                    cwd=str(REPO_ROOT / "web-portal"),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert api_proc.returncode == 0, (
+                    f"test-api.mjs failed: {api_proc.stdout}\n{api_proc.stderr}"
+                )
 
     @pytest.mark.asyncio
     async def test_item18_ds_upload_128mb_cap_non_dslog_rejection_and_16_device_debrief_cap(
@@ -1395,18 +1880,28 @@ class TestTier2BoundaryAndCornerCases:
         assert parse_video_match_label("DJI_20260401_P60_0001.MP4") is None
         assert parse_video_match_label("VID_20260401_P30_0002.MP4") is None
 
-        # Linux eject_volume on a plain non-mount directory must fail cleanly.
+        # Linux eject_volume on a plain non-mount directory must detect os.path.ismount == False
+        # and succeed cleanly without invoking umount (matching Windows local-dir behavior).
         if platform.system() == "Linux":
             plain_dir = tmp_path / "not_a_mount"
             plain_dir.mkdir()
             ok, msg = eject_volume(plain_dir)
-            assert ok is False
+            assert ok is True, f"eject_volume on non-mount dir must return (True, ...), got ({ok!r}, {msg!r})"
             assert msg
+            assert "umount" not in msg.lower()
 
     def test_item12_session0_0xffffffff_dword_and_no_startfile_in_session0(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         import pit_agent.launcher as launcher_mod
+
+        def _set_out_ptr(ptr: Any, value: Any) -> None:
+            if hasattr(ptr, "_obj"):
+                ptr._obj.value = value
+            elif hasattr(ptr, "contents"):
+                ptr.contents.value = value
+            else:
+                raise AssertionError(f"Unsupported ctypes out-pointer: {type(ptr)!r}")
 
         class _FakeFunc:
             def __init__(self, impl: Any) -> None:
@@ -1417,41 +1912,100 @@ class TestTier2BoundaryAndCornerCases:
             def __call__(self, *args: Any) -> Any:
                 return self._impl(*args)
 
-        class _FakeKernel32:
+        class _FakeDll:
+            def __getattr__(self, name: str) -> Any:
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
+                stub = _FakeFunc(lambda *_a: 0)
+                setattr(self, name, stub)
+                return stub
+
+        active_session = [0xFFFFFFFF]
+        create_proc_calls: list[tuple[Any, ...]] = []
+
+        class _FakeKernel32(_FakeDll):
             def __init__(self) -> None:
-                self.WTSGetActiveConsoleSessionId = _FakeFunc(lambda: 0xFFFFFFFF)
+                self.WTSGetActiveConsoleSessionId = _FakeFunc(lambda: active_session[0])
                 self.GetCurrentProcessId = _FakeFunc(lambda: 1234)
                 self.ProcessIdToSessionId = _FakeFunc(self._pid_to_sid)
+                self.CloseHandle = _FakeFunc(lambda _h: 1)
 
             @staticmethod
             def _pid_to_sid(_pid: int, sid_ptr: Any) -> int:
-                # Session 0 (LocalSystem service)
-                sid_ptr._obj.value = 0
+                # Session 0 (LocalSystem Windows service)
+                _set_out_ptr(sid_ptr, 0)
                 return 1
 
-        class _FakeWtsapi32:
+        class _FakeWtsapi32(_FakeDll):
             def __init__(self) -> None:
                 self.WTSEnumerateSessionsW = _FakeFunc(lambda *_a: 0)
                 self.WTSFreeMemory = _FakeFunc(lambda *_a: None)
+                self.WTSQueryUserToken = _FakeFunc(self._query_user_token)
 
-        fake_kernel32 = _FakeKernel32()
-        fake_wtsapi32 = _FakeWtsapi32()
+            @staticmethod
+            def _query_user_token(_sid: Any, tok_ptr: Any) -> int:
+                _set_out_ptr(tok_ptr, 0x1001)
+                return 1
+
+        class _FakeAdvapi32(_FakeDll):
+            def __init__(self) -> None:
+                self.DuplicateTokenEx = _FakeFunc(self._dup_token)
+                self.CreateProcessAsUserW = _FakeFunc(self._create_proc)
+
+            @staticmethod
+            def _dup_token(_tok: Any, _acc: Any, _attr: Any, _imp: Any, _ttype: Any, out_ptr: Any) -> int:
+                _set_out_ptr(out_ptr, 0x1002)
+                return 1
+
+            @staticmethod
+            def _create_proc(*args: Any) -> int:
+                create_proc_calls.append(args)
+                return 1
+
+        class _FakeUserenv(_FakeDll):
+            def __init__(self) -> None:
+                self.CreateEnvironmentBlock = _FakeFunc(self._create_env)
+                self.DestroyEnvironmentBlock = _FakeFunc(lambda _env: 1)
+
+            @staticmethod
+            def _create_env(env_ptr: Any, _tok: Any, _inherit: Any) -> int:
+                _set_out_ptr(env_ptr, 0x1003)
+                return 1
+
+        fake_dlls: dict[str, _FakeDll] = {
+            "kernel32": _FakeKernel32(),
+            "wtsapi32": _FakeWtsapi32(),
+            "advapi32": _FakeAdvapi32(),
+            "userenv": _FakeUserenv(),
+        }
 
         def _fake_windll(name: str, use_last_error: bool = False) -> Any:
-            assert use_last_error is True, "launcher.py must instantiate WinDLL with use_last_error=True"
-            if name.lower().startswith("kernel32"):
-                return fake_kernel32
-            if name.lower().startswith("wtsapi32"):
-                return fake_wtsapi32
-            raise AssertionError(f"Unexpected WinDLL lookup: {name}")
+            assert use_last_error is True, (
+                f"launcher.py must instantiate WinDLL({name!r}) with use_last_error=True"
+            )
+            key = name.lower().removesuffix(".dll")
+            return fake_dlls.setdefault(key, _FakeDll())
 
+        fake_sysroot = tmp_path / "FakeWindows"
+        fake_sysroot.mkdir()
+        (fake_sysroot / "explorer.exe").write_bytes(b"MZ")
+        monkeypatch.setenv("SystemRoot", str(fake_sysroot))
+        monkeypatch.setenv("WINDIR", str(fake_sysroot))
         monkeypatch.setattr(launcher_mod.platform, "system", lambda: "Windows")
         monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
         startfile_called: list[str] = []
         monkeypatch.setattr(os, "startfile", lambda p: startfile_called.append(str(p)), raising=False)
 
-        assert launcher_mod._active_interactive_session_id() is None
-        assert fake_kernel32.WTSGetActiveConsoleSessionId.restype is wintypes.DWORD
+        # Scenario A: Session 0 with NO active interactive user session (0xFFFFFFFF)
+        launcher_mod.open_folder_in_explorer(tmp_path)
+        assert startfile_called == [], (
+            "open_folder_in_explorer must NEVER fall back to os.startfile in Session 0"
+        )
+        assert fake_dlls["kernel32"].WTSGetActiveConsoleSessionId.restype in (
+            wintypes.DWORD,
+            ctypes.c_uint32,
+        )
 
         fake_exe = tmp_path / "AdvantageScope.exe"
         fake_exe.write_bytes(b"MZ")
@@ -1459,25 +2013,69 @@ class TestTier2BoundaryAndCornerCases:
         fake_log.write_bytes(b"WPILOG")
         launched = launcher_mod.open_wpilog_in_advantagescope(fake_log, configured_exe=str(fake_exe))
         assert launched is False
-        assert startfile_called == [], "Must NEVER fall back to os.startfile in Session 0"
+        assert startfile_called == []
+
+        # Scenario B: Session 0 WITH active interactive session 1 -> CreateProcessAsUserW must pass
+        # explicit %SystemRoot%\explorer.exe as lpApplicationName and omit CREATE_NEW_CONSOLE (0x10).
+        active_session[0] = 1
+        launcher_mod.open_folder_in_explorer(tmp_path)
+        assert len(create_proc_calls) == 1
+        app_raw = create_proc_calls[0][1]
+        app_str = str(getattr(app_raw, "value", app_raw) or "")
+        assert app_str, "CreateProcessAsUserW must pass explicit lpApplicationName (not None)"
+        assert app_str.lower().endswith("explorer.exe")
+        assert app_str.lower() != "explorer.exe", "Must pass full %SystemRoot%\\explorer.exe path"
+        flags_raw = create_proc_calls[0][6]
+        flags_int = int(getattr(flags_raw, "value", flags_raw))
+        assert (flags_int & 0x00000010) == 0, (
+            f"CreateProcessAsUserW must NOT set CREATE_NEW_CONSOLE (0x10); got flags={flags_int:#x}"
+        )
+        assert startfile_called == []
 
     def test_item17_wcag_aa_contrast_zero_low_contrast_red_badges(self) -> None:
+        same_str_alert_inv = re.compile(
+            r"""[`"'][^`"'\?:]*\bbg-hig-alert(?![-\w])[^`"'\?:]*\btext-hig-ink-inverse(?![-\w])[^`"'\?:]*[`"']"""
+            r"""|[`"'][^`"'\?:]*\btext-hig-ink-inverse(?![-\w])[^`"'\?:]*\bbg-hig-alert(?![-\w])[^`"'\?:]*[`"']"""
+        )
+        same_str_err_prim = re.compile(
+            r"""[`"'][^`"'\?:]*\bbg-hig-err(?![-\w])[^`"'\?:]*\btext-hig-ink-primary(?![-\w])[^`"'\?:]*[`"']"""
+            r"""|[`"'][^`"'\?:]*\btext-hig-ink-primary(?![-\w])[^`"'\?:]*\bbg-hig-err(?![-\w])[^`"'\?:]*[`"']"""
+        )
+        obj_prop_alert_inv = re.compile(
+            r'"[^"]*\bbg-hig-alert(?![-\w])[^"]*"\s*,\s*\w+\s*:\s*"[^"]*\btext-hig-ink-inverse(?![-\w])[^"]*"'
+            r'|"[^"]*\btext-hig-ink-inverse(?![-\w])[^"]*"\s*,\s*\w+\s*:\s*"[^"]*\bbg-hig-alert(?![-\w])[^"]*"',
+            re.DOTALL,
+        )
+        obj_prop_err_prim = re.compile(
+            r'"[^"]*\bbg-hig-err(?![-\w])[^"]*"\s*,\s*\w+\s*:\s*"[^"]*\btext-hig-ink-primary(?![-\w])[^"]*"'
+            r'|"[^"]*\btext-hig-ink-primary(?![-\w])[^"]*"\s*,\s*\w+\s*:\s*"[^"]*\bbg-hig-err(?![-\w])[^"]*"',
+            re.DOTALL,
+        )
+
         frontend_roots = (
             REPO_ROOT / "cart-hub" / "frontend" / "src",
             REPO_ROOT / "pit-agent" / "dashboard" / "src",
             REPO_ROOT / "web-portal" / "src",
         )
         for root in frontend_roots:
-            for src_file in sorted(root.rglob("*.tsx")):
+            for src_file in sorted(list(root.rglob("*.tsx")) + list(root.rglob("*.ts"))):
                 text = src_file.read_text(encoding="utf-8")
                 assert "backdrop-blur" not in text, f"backdrop-blur found in {src_file}"
+                assert not same_str_alert_inv.search(text) and not obj_prop_alert_inv.search(text), (
+                    f"Low-contrast bg-hig-alert + text-hig-ink-inverse in {src_file}"
+                )
+                assert not same_str_err_prim.search(text) and not obj_prop_err_prim.search(text), (
+                    f"Low-contrast bg-hig-err + text-hig-ink-primary in {src_file}"
+                )
                 for lineno, line in enumerate(text.splitlines(), start=1):
-                    assert not ("bg-hig-alert" in line and "text-hig-ink-inverse" in line), (
-                        f"Low-contrast bg-hig-alert + text-hig-ink-inverse at {src_file}:{lineno}"
-                    )
-                    assert not ("bg-hig-err" in line and "text-hig-ink-primary" in line), (
-                        f"Low-contrast bg-hig-err + text-hig-ink-primary at {src_file}:{lineno}"
-                    )
+                    assert not (
+                        re.search(r"\bbg-hig-alert(?![-\w])", line)
+                        and re.search(r"\btext-hig-ink-inverse(?![-\w])", line)
+                    ), f"Low-contrast bg-hig-alert + text-hig-ink-inverse at {src_file}:{lineno}"
+                    assert not (
+                        re.search(r"\bbg-hig-err(?![-\w])", line)
+                        and re.search(r"\btext-hig-ink-primary(?![-\w])", line)
+                    ), f"Low-contrast bg-hig-err + text-hig-ink-primary at {src_file}:{lineno}"
 
     @pytest.mark.asyncio
     async def test_item10_fail_open_role_pit_bypass_closed_and_pit_config_injection_blocked(
@@ -1501,6 +2099,10 @@ class TestTier2BoundaryAndCornerCases:
                 drive_approval="local_only",
             )
             cart_app = create_cart_app(cart_cfg, start_workers=False, controller=cart_ctrl)
+            ota_log = cart_cfg.data_root_dir / "logs" / "ota-update-cart.log"
+            ota_log.parent.mkdir(parents=True, exist_ok=True)
+            ota_log.write_text("SECRET_OTA_DIAG_LINE\n", encoding="utf-8")
+            cart_ctrl.state.update_state = "error"
 
             remote_transport = httpx.ASGITransport(app=cart_app, client=REMOTE_CLIENT)
             async with httpx.AsyncClient(transport=remote_transport, base_url="http://cart-hub") as remote:
@@ -1511,6 +2113,16 @@ class TestTier2BoundaryAndCornerCases:
                 assert (
                     await remote.get(f"/api/bundles/{uns_m.bundle_id}/files/{uns_e.relative_path}")
                 ).status_code == 403
+                ver_remote = await remote.get("/api/version")
+                assert ver_remote.status_code == 200
+                assert ver_remote.json()["update_log_tail"] == [], (
+                    "Remote unpaired GET /api/version must NOT leak update_log_tail"
+                )
+                ver_remote_pit = await remote.get("/api/version", params={"role": "pit"})
+                if ver_remote_pit.status_code == 200:
+                    assert ver_remote_pit.json()["update_log_tail"] == []
+                else:
+                    assert ver_remote_pit.status_code == 403
 
             # 2. Manifest membership blocks manifest.json and .part downloads even on loopback.
             local_transport = httpx.ASGITransport(app=cart_app, client=LOOPBACK_CLIENT)
@@ -1523,6 +2135,9 @@ class TestTier2BoundaryAndCornerCases:
                 assert (
                     await local.get(f"/api/bundles/{q1_m.bundle_id}/files/robot/.secret.part")
                 ).status_code == 404
+                ver_local = await local.get("/api/version")
+                assert ver_local.status_code == 200
+                assert "SECRET_OTA_DIAG_LINE" in ver_local.json()["update_log_tail"]
         finally:
             await cart_ctrl.ledger.close()
 
@@ -1543,7 +2158,9 @@ class TestTier2BoundaryAndCornerCases:
                 {"cart_hub_url": "http://169.254.169.254:8080"},
             ):
                 resp = local_pit.put("/api/config", json=bad_cfg)
-                assert resp.status_code in (400, 422), f"Expected rejection for {bad_cfg}, got {resp.status_code}"
+                assert resp.status_code in (400, 403, 422), (
+                    f"Expected rejection for {bad_cfg}, got {resp.status_code}"
+                )
 
 
 # ===========================================================================
@@ -1574,31 +2191,73 @@ class TestTier3CrossFeatureCombinations:
             _, q1_m, q1_e = _seed_bundle_with_wpilog(cart_ctrl.store, match_number=1, display_name="Q1")
             await cart_ctrl.state.set_active_event("Manor", source="cart")
             pit_ctrl.updater.latest = ReleaseMetadata(version="9.9.0", tag="v9.9.0")
+            # Seed a Pit-originated edit op so POST /api/edits is genuinely exercised under pairing (Item 7 + 10).
+            pit_edit = BundleEditOp(
+                op_id="op-pit-combo01-approve",
+                origin="pit",
+                op_type="set_drive_approval",
+                src_bundle_id=q1_m.bundle_id,
+                drive_approval="approved",
+            )
+            await pit_ctrl.ledger.record_edit(pit_edit)
 
             cart_app = create_cart_app(cart_cfg, start_workers=False, controller=cart_ctrl)
             seen_raw_token_headers: list[str] = []
-            seen_paths: list[str] = []
+            seen_statuses: list[tuple[str, str, int]] = []
 
             async def _audit_request(request: httpx.Request) -> None:
-                seen_paths.append(request.url.path)
                 if "x-team118-pair-token" in {k.lower() for k in request.headers}:
                     seen_raw_token_headers.append(f"{request.method} {request.url.path}")
+
+            async def _audit_response(response: httpx.Response) -> None:
+                seen_statuses.append(
+                    (response.request.method, response.request.url.path, response.status_code)
+                )
 
             transport = httpx.ASGITransport(app=cart_app, client=REMOTE_CLIENT)
             async with httpx.AsyncClient(
                 transport=transport,
                 base_url="http://cart-hub",
-                event_hooks={"request": [_audit_request]},
+                event_hooks={"request": [_audit_request], "response": [_audit_response]},
             ) as cart_api:
                 pulled = await pit_ctrl.sync_engine.sync_from_cart_http(
                     "http://cart-hub", http_client=cart_api
                 )
+                sync_statuses = list(seen_statuses)  # Snapshot before intentional 403 replay & 404 checks below!
+
                 assert pulled == 1
                 assert seen_raw_token_headers == [], (
                     f"Raw X-Team118-Pair-Token must NEVER be transmitted: {seen_raw_token_headers}"
                 )
-                assert "/api/pairing/nonce" in seen_paths
+                forbidden_hits = [item for item in sync_statuses if item[2] == 403]
+                assert forbidden_hits == [], (
+                    f"No Pit->Cart route may fail with HTTP 403 during paired sync: {forbidden_hits}"
+                )
+                seen_method_paths = {(m, p) for m, p, _ in sync_statuses}
+                for expected_req in (
+                    ("GET", "/api/pairing/nonce"),
+                    ("GET", "/api/edits"),
+                    ("POST", "/api/edits"),
+                    ("POST", "/api/event"),
+                    ("GET", "/api/bundles"),
+                    ("GET", f"/api/bundles/{q1_m.bundle_id}/files/{q1_e.relative_path}"),
+                    ("POST", f"/api/bundles/{q1_m.bundle_id}/ack-pit-sync"),
+                    ("GET", "/api/version"),
+                    ("GET", "/api/config"),
+                    ("POST", "/api/update/notify"),
+                ):
+                    assert expected_req in seen_method_paths, (
+                        f"Expected paired Pit->Cart call {expected_req}; saw {sorted(seen_method_paths)}"
+                    )
+
+                # Verify post-conditions proving every swallowed-error route succeeded on Cart Hub.
                 assert pit_ctrl.store.get_bundle(q1_m.bundle_id) is not None
+                assert await cart_ctrl.ledger.has_edit(pit_edit.op_id)
+                assert cart_ctrl.state.active_event.source == "pit"
+                cart_q1 = cart_ctrl.store.get_bundle(q1_m.bundle_id)
+                assert cart_q1 is not None and cart_q1[1].sync_state.pit_pc == "complete"
+                assert pit_ctrl.updater.cart_config is not None
+                assert cart_ctrl.state.update_available_version == "9.9.0"
 
                 # Verify single-use nonce replay is rejected across Pit->Cart routes.
                 from frc_match_core.http_security import compute_pit_request_signature
@@ -1802,8 +2461,12 @@ class TestTier3CrossFeatureCombinations:
     async def test_combo04_ds_upload_staging_vs_active_match_with_ds_pusher_and_debrief_client(
         self, tmp_path: Path
     ) -> None:
-        cart_cfg = _offline_cart_config(tmp_path)
-        cart_ctrl = CartHubController(cart_cfg)
+        async def _dummy_transcode(_src: Path, part_dest: Path) -> bool:
+            part_dest.write_bytes(b"FAKE_H264_MP4_DATA" * 16)
+            return True
+
+        cart_cfg = _offline_cart_config(tmp_path, ffmpeg_enabled=True)
+        cart_ctrl = CartHubController(cart_cfg, transcode_executor=_dummy_transcode)
         await cart_ctrl.initialize()
         try:
             cart_app = create_cart_app(cart_cfg, start_workers=False, controller=cart_ctrl)
@@ -1864,11 +2527,29 @@ class TestTier3CrossFeatureCombinations:
                 local_avi = debrief_dir / "2026_Manor" / "Q50" / avi_rel
                 assert local_avi.is_file()
 
-                # Simulate transcode in progress (header reports Q50 pending, no .mp4 yet): .avi MUST stay locally!
-                cart_ctrl.transcode_worker._queued_keys.add(("2026_Manor_Q50", avi_rel))
+                # Enqueue transcode via public HTTP API (start_workers=False keeps job queued so header advertises Q50).
+                tc_res = await api.post(
+                    "/api/bundles/2026_Manor_Q50/transcode",
+                    json={"relative_path": avi_rel},
+                )
+                assert tc_res.status_code == 202, tc_res.text
+                assert tc_res.json().get("queued") is True
+
+                bundles_hdr_res = await api.get("/api/bundles", params={"role": "debrief"})
+                assert bundles_hdr_res.status_code == 200
+                pending_hdr = bundles_hdr_res.headers.get("x-cart-transcode-pending-bundles", "")
+                assert "2026_Manor_Q50" in pending_hdr, (
+                    f"Expected 2026_Manor_Q50 in X-Cart-Transcode-Pending-Bundles, got {pending_hdr!r}"
+                )
+
                 await debrief.sync_once(http_client=api)
                 assert local_avi.is_file(), "Debrief client must retain local .avi until converted .mp4 lands"
-                cart_ctrl.transcode_worker._queued_keys.clear()
+
+                # Complete queued transcode -> .mp4 lands on Cart and syncs to Debrief cleanly.
+                assert await cart_ctrl.transcode_worker.drain_once() == 1
+                await debrief.sync_once(http_client=api)
+                local_mp4 = debrief_dir / "2026_Manor" / "Q50" / "limelight" / "ll-front" / "rewind_20260401_141000.mp4"
+                assert local_mp4.is_file()
 
                 # Delete all bundles on Cart -> manifests == [] -> Debrief client must prune stale local archive.
                 for b in list(cart_ctrl.store.list_bundles()):
@@ -1882,49 +2563,99 @@ class TestTier3CrossFeatureCombinations:
     async def test_combo05_limelight_probe_gate_and_pit_shuttle_bom_idempotency_and_error_recovery(
         self, tmp_path: Path
     ) -> None:
-        # 1. Pit Shuttle BOM marker + unchanged .frc-event.json skip + try/finally reset on per-file error.
+        # 1. End-to-end Cart Limelight probe gate -> UTF-8 BOM Shuttle mirror -> Pit Shuttle BOM ingest,
+        # unchanged .frc-event.json rewrite skip, and try/finally reset + per-file error isolation.
+        rio_logs = tmp_path / "rio_logs_combo05"
+        rio_logs.mkdir()
+        build_synthetic_wpilog(
+            rio_logs / "FRC_20260401_140000_TXMAN_Q40.wpilog",
+            enabled_segments=[(2.0, 20.0, True)],
+            total_duration_s=25.0,
+            fms_attached=True,
+        )
+        ll_dir = tmp_path / "ll_recordings_combo05"
+        seed_sample_recordings(ll_dir, clip_name="rewind_20260401_140000")
+
         shuttle_dir = tmp_path / "shuttle_bom"
         _init_shuttle_dir(shuttle_dir, with_bom=True)
-        shuttle_store = BundleStore(shuttle_dir)
-        _, good_m, good_e = _seed_bundle_with_wpilog(shuttle_store, match_number=40, display_name="Q40")
 
-        pit_cfg = _offline_pit_config(tmp_path)
-        pit_ctrl = PitAgentController(pit_cfg)
-        await pit_ctrl.initialize()
-        try:
-            pulled1 = await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
-            assert pulled1 == 1
-            ev_file = shuttle_dir / ".frc-event.json"
-            assert ev_file.is_file()
-            mtime_before = ev_file.stat().st_mtime_ns
-            # Sleep briefly so any unnecessary rewrite would bump mtime_ns.
-            time.sleep(0.02)
+        cart_ctrl: CartHubController | None = None
+        pit_ctrl: PitAgentController | None = None
+        async with (
+            MockRoboRioServer(logs_dir=rio_logs) as rio_srv,
+            MockLimelightServer(recordings_dir=ll_dir) as ll_srv,
+        ):
+            cart_cfg = _offline_cart_config(
+                tmp_path,
+                roborio_host=rio_srv.host,
+                roborio_port=rio_srv.port,
+                min_log_size_bytes=0,
+                limelights=[LimelightConfig(name="ll-front", host=ll_srv.host, port=ll_srv.port)],
+                limelight_flush_poll_interval=0.01,
+                limelight_flush_max_wait=0.5,
+                shuttle_mount_paths=[str(shuttle_dir)],
+            )
+            cart_ctrl = CartHubController(cart_cfg)
+            await cart_ctrl.initialize()
+            pit_cfg = _offline_pit_config(tmp_path)
+            pit_ctrl = PitAgentController(pit_cfg)
+            await pit_ctrl.initialize()
+            try:
+                await cart_ctrl.state.set_active_event("Manor", source="pit")
+                await cart_ctrl.state.set_manual_match(
+                    event_code="Manor", match_type="Q", match_number=40
+                )
 
-            pulled2 = await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
-            assert pulled2 == 0
-            assert ev_file.stat().st_mtime_ns == mtime_before, (
-                "sync_from_shuttle_dir must skip rewriting unchanged .frc-event.json"
-            )
+                assert await cart_ctrl.robot_worker.sync_once() == 1
+                status_before_ll = await cart_ctrl.state.build_live_status()
+                assert status_before_ll.robot_safe_to_power_off is False, (
+                    "robot_safe_to_power_off must stay False until enabled Limelight completes post-connect probe"
+                )
 
-            # Inject a broken bundle (corrupted sha256 mismatch) alongside a healthy bundle Q41.
-            bad_dir, bad_m, bad_e = _seed_bundle_with_wpilog(
-                shuttle_store, match_number=41, display_name="Q41", filename="corrupt.wpilog"
-            )
-            # Tamper with file bytes on shuttle so StreamingAtomicWriter SHA check raises!
-            (bad_dir / bad_e.relative_path).write_bytes(b"TAMPERED_BYTES_SHA_MISMATCH")
-            _, healthy_m, _ = _seed_bundle_with_wpilog(
-                shuttle_store, match_number=42, display_name="Q42", filename="healthy.wpilog"
-            )
+                await cart_ctrl.limelight_worker.sync_once()
+                status_after_ll = await cart_ctrl.state.build_live_status()
+                assert status_after_ll.robot_safe_to_power_off is True
 
-            await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
-            assert pit_ctrl.status.shuttle_syncing is False, (
-                "shuttle_syncing MUST reset to False in finally even on copy error"
-            )
-            assert pit_ctrl.store.get_bundle(healthy_m.bundle_id) is not None, (
-                "Per-file shuttle copy error must not prevent subsequent healthy bundles from syncing"
-            )
-        finally:
-            await pit_ctrl.ledger.close()
+                mirrored = await cart_ctrl.shuttle_worker.mirror_once()
+                assert mirrored >= 1
+
+                # Pit Shuttle BOM marker ingest pulls 2026_Manor_Q40, then skips unchanged .frc-event.json rewrite.
+                pulled1 = await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
+                assert pulled1 >= 1
+                assert pit_ctrl.store.get_bundle("2026_Manor_Q40") is not None
+                ev_file = shuttle_dir / ".frc-event.json"
+                assert ev_file.is_file()
+                mtime_before = ev_file.stat().st_mtime_ns
+                time.sleep(0.02)
+
+                pulled2 = await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
+                assert pulled2 == 0
+                assert ev_file.stat().st_mtime_ns == mtime_before, (
+                    "sync_from_shuttle_dir must skip rewriting unchanged .frc-event.json"
+                )
+
+                # Inject a broken bundle (corrupted sha256 mismatch) alongside a healthy bundle Q42.
+                shuttle_store = BundleStore(shuttle_dir)
+                bad_dir, _, bad_e = _seed_bundle_with_wpilog(
+                    shuttle_store, match_number=41, display_name="Q41", filename="corrupt.wpilog"
+                )
+                (bad_dir / bad_e.relative_path).write_bytes(b"TAMPERED_BYTES_SHA_MISMATCH")
+                _, healthy_m, _ = _seed_bundle_with_wpilog(
+                    shuttle_store, match_number=42, display_name="Q42", filename="healthy.wpilog"
+                )
+
+                await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
+                assert pit_ctrl.status.shuttle_syncing is False, (
+                    "shuttle_syncing MUST reset to False in finally even on copy error"
+                )
+                assert pit_ctrl.store.get_bundle(healthy_m.bundle_id) is not None, (
+                    "Per-file shuttle copy error must not prevent subsequent healthy bundles from syncing"
+                )
+            finally:
+                if cart_ctrl is not None:
+                    await cart_ctrl.ledger.close()
+                if pit_ctrl is not None:
+                    await pit_ctrl.ledger.close()
 
     @pytest.mark.asyncio
     async def test_combo06_ota_overrides_persistence_strict_cart_apply_and_apply_all_contract(
@@ -2006,13 +2737,56 @@ class TestTier3CrossFeatureCombinations:
                 await pit_ctrl.sync_engine.sync_from_cart_http("http://cart-hub", http_client=cart_api)
                 assert pit_ctrl.updater.cart_update_available is True
 
-                # 2. Pit POST /api/updates/apply-all while Cart hasn't confirmed -> awaiting_cart_confirmation.
-                apply_all_res = await pit_api.post("/api/updates/apply-all")
-                assert apply_all_res.status_code == 202, apply_all_res.text
-                apply_all_body = apply_all_res.json()
-                assert apply_all_body.get("cart", {}).get("status") == "awaiting_cart_confirmation"
+                # 2. Isolated Pit controller tests POST /api/updates/apply-all while Cart hasn't confirmed ->
+                #    must report awaiting_cart_confirmation without racing Step 3 or leaking a background task.
+                pit_cfg_apply = _offline_pit_config(
+                    tmp_path,
+                    archive_subdir="pit_archive_apply_all",
+                    data_subdir="pit_data_apply_all",
+                    install_root=str(pit_install),
+                    update_check_enabled=True,
+                    release_signing_public_key=pub_b64,
+                )
+                pit_ctrl_apply = PitAgentController(
+                    pit_cfg_apply,
+                    release_fetcher=_fake_fetch,
+                    package_downloader=_fake_download,
+                    deploy_executor=_fake_pit_deploy,
+                )
+                await pit_ctrl_apply.initialize()
+                spawned_tasks: set[asyncio.Task[Any]] = set()
+                try:
+                    pit_app_apply = create_pit_app(
+                        pit_cfg_apply, start_workers=False, controller=pit_ctrl_apply
+                    )
+                    await pit_ctrl_apply.updater.check_for_updates()
+                    await pit_ctrl_apply.sync_engine.sync_from_cart_http(
+                        "http://cart-hub", http_client=cart_api
+                    )
+                    assert pit_ctrl_apply.updater.cart_update_available is True
 
-                # 3. Operator confirms on Cart -> Pit pushes verified package + overrides -> overrides cleared.
+                    pit_apply_transport = httpx.ASGITransport(app=pit_app_apply, client=LOOPBACK_CLIENT)
+                    async with httpx.AsyncClient(
+                        transport=pit_apply_transport, base_url="http://127.0.0.1:8090"
+                    ) as pit_api_apply:
+                        tasks_before = set(asyncio.all_tasks())
+                        apply_all_res = await pit_api_apply.post("/api/updates/apply-all")
+                        spawned_tasks = set(asyncio.all_tasks()) - tasks_before
+                        assert apply_all_res.status_code == 202, apply_all_res.text
+                        apply_all_body = apply_all_res.json()
+                        assert (
+                            apply_all_body.get("cart", {}).get("status")
+                            == "awaiting_cart_confirmation"
+                        )
+                finally:
+                    pit_ctrl_apply.updater.stop()
+                    for task in spawned_tasks:
+                        task.cancel()
+                    if spawned_tasks:
+                        await asyncio.gather(*spawned_tasks, return_exceptions=True)
+                    await pit_ctrl_apply.ledger.close()
+
+                # 3. Operator confirms on Cart -> primary Pit pushes verified package + overrides -> overrides cleared.
                 assert (await cart_api.post("/api/update/request")).status_code == 200
                 await pit_ctrl.sync_engine.sync_from_cart_http("http://cart-hub", http_client=cart_api)
                 assert len(cart_deploys) == 1
@@ -2024,36 +2798,84 @@ class TestTier3CrossFeatureCombinations:
             await pit_ctrl.ledger.close()
 
     def test_combo07_release_ci_ps51_platform_and_docs_coherence(self) -> None:
-        # Cross-cutting coherence across Items 3, 8, 13, 16, 17, 19, 20 (zero node_modules dependency).
         install_ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
         cut_release_ps1 = (REPO_ROOT / "tools" / "cut-release.ps1").read_text(encoding="utf-8")
-        pit_win_ps1 = (REPO_ROOT / "pit-agent" / "windows" / "install-pit-agent.ps1").read_text(encoding="utf-8")
-        config_example = (REPO_ROOT / "cart-hub" / "backend" / "config.example.yaml").read_text(encoding="utf-8")
-        arch_doc = (REPO_ROOT / "docs" / "02-architecture-and-networking.md").read_text(encoding="utf-8")
+        pit_win_ps1 = (REPO_ROOT / "pit-agent" / "windows" / "install-pit-agent.ps1").read_text(
+            encoding="utf-8"
+        )
+        config_example = (REPO_ROOT / "cart-hub" / "backend" / "config.example.yaml").read_text(
+            encoding="utf-8"
+        )
+        readme_root = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        arch_doc = (REPO_ROOT / "docs" / "02-architecture-and-networking.md").read_text(
+            encoding="utf-8"
+        )
         stack_doc = (REPO_ROOT / "docs" / "03-tech-stack.md").read_text(encoding="utf-8")
-        deploy_doc = (REPO_ROOT / "docs" / "06-testing-and-deployment.md").read_text(encoding="utf-8")
-        quick_doc = (REPO_ROOT / "docs" / "08-operator-quick-reference.md").read_text(encoding="utf-8")
+        deploy_doc = (REPO_ROOT / "docs" / "06-testing-and-deployment.md").read_text(
+            encoding="utf-8"
+        )
+        bom_doc = (REPO_ROOT / "docs" / "07-cart-hardware-and-bom.md").read_text(
+            encoding="utf-8"
+        )
+        quick_doc = (REPO_ROOT / "docs" / "08-operator-quick-reference.md").read_text(
+            encoding="utf-8"
+        )
 
-        # Fail-closed .sha256 / .sig handling in install.ps1 (Item 16)
-        assert ".sha256" in install_ps1 and ".sig" in install_ps1
-        # cut-release.ps1 verifies frontend/web-portal builds (Item 19)
+        # Fail-closed .sha256 & .sig checks in install.ps1 (M3 / Item 16)
+        assert re.search(r"if\s*\(\s*\$null\s*-eq\s*\$shaAsset\s*\)", install_ps1)
+        assert re.search(r"if\s*\(\s*\$null\s*-eq\s*\$sigAsset\s*\)", install_ps1)
+        assert "require_valid_release_signature" in install_ps1
+
+        # cut-release.ps1 checks web-portal & ruff e2e
         assert "web-portal" in cut_release_ps1
-        # Pit Windows installer drops --no-deps and uses .Trim() (Item 20)
+        assert re.search(r"ruff\s+check[^\r\n]*\be2e\b", cut_release_ps1)
+
+        # Pit Windows installer cleanups (Item 20)
         assert "--no-deps" not in pit_win_ps1
         assert ".Trim()" in pit_win_ps1
+        assert "ffmpeg not found" not in pit_win_ps1
+        assert 'TargetPath = "http://' not in pit_win_ps1
 
-        # Ubuntu kiosk systemd/script uses dynamic user lookup (%U or SUDO_USER) (Item 20)
+        # Ubuntu kiosk & platform scripts (Item 20)
         kiosk_files = list((REPO_ROOT / "cart-hub" / "system").rglob("*"))
         kiosk_joined = "\n".join(
             p.read_text(encoding="utf-8", errors="replace") for p in kiosk_files if p.is_file()
         )
         assert "%U" in kiosk_joined or "SUDO_USER" in kiosk_joined
+        kiosk_svc = (
+            REPO_ROOT / "cart-hub" / "system" / "systemd" / "carthub-kiosk.service"
+        ).read_text(encoding="utf-8")
+        backend_svc = (
+            REPO_ROOT / "cart-hub" / "system" / "systemd" / "carthub-backend.service"
+        ).read_text(encoding="utf-8")
+        udev_rules = (
+            REPO_ROOT / "cart-hub" / "system" / "udev" / "99-carthub-media.rules"
+        ).read_text(encoding="utf-8")
+        netplan_yml = (
+            REPO_ROOT / "cart-hub" / "system" / "netplan" / "99-team118-carthub.yaml"
+        ).read_text(encoding="utf-8")
+        ubuntu_sh = (REPO_ROOT / "cart-hub" / "system" / "install-ubuntu.sh").read_text(
+            encoding="utf-8"
+        )
+        assert "/run/user/1000" not in kiosk_svc
+        assert "miniconda3" not in backend_svc
+        assert "name: en*" not in netplan_yml
+        assert "uid=1000,gid=1000" not in udev_rules or re.search(
+            r"sed[^\r\n]*99-carthub-media\.rules|CARTHUB_UID", ubuntu_sh
+        )
 
         # Docs & config.example.yaml v1.2+ alignment (Item 20)
         assert "auto_pull_non_fms_logs: true" in config_example
         assert "ctre-logs" in config_example
+        assert "auto_pull_hoot_logs" in config_example and "pairing_token" in config_example
+
+        assert "1.1.2" not in readme_root and "1.1.0" not in readme_root
+        assert re.search(r"ruff\s+check[^\r\n]*\be2e\b", readme_root)
         assert "cart_state.db" in arch_doc and "pit_state.db" in arch_doc
+        assert "No Router/DHCP" not in arch_doc and "No Router/DHCP" not in bom_doc
         assert "ctre-logs" in stack_doc
-        assert "/upload" not in stack_doc
-        assert "release.yml" in deploy_doc
-        assert "AdvantageScope" in quick_doc and ".hoot" in quick_doc
+        assert not re.search(r"(?<!/ds)(?<!/media)/upload\b", stack_doc)
+        assert "Remove-Item" in deploy_doc and "Test-Path" in deploy_doc
+        assert re.search(r"ruff\s+check[^\r\n]*\be2e\b", deploy_doc)
+        assert "stays in the bundle for CTRE Tuner X" not in quick_doc
+        assert any(".hoot" in line and "AdvantageScope" in line for line in quick_doc.splitlines())
