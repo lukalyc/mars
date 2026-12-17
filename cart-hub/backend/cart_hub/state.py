@@ -230,6 +230,9 @@ class CartRuntimeState:
         self.ledger = ledger
         self.session_lock = asyncio.Lock()
         self.shuttle_sync_event = asyncio.Event()
+        self.limelight_probe_event = asyncio.Event()
+        self.robot_connect_gen: int = 0
+        self.limelight_probed_gen: dict[str, int] = {}
 
         self.roborio_state = DeviceTransferState(
             id="roborio",
@@ -308,6 +311,18 @@ class CartRuntimeState:
     def set_broadcast_callback(self, cb: BroadcastFn) -> None:
         self._broadcast_cb = cb
 
+    def trigger_limelight_probe(self, *, bump_connect_gen: bool = False) -> None:
+        """Wake LimelightWorker immediately; optionally require a fresh post-connect probe."""
+        if bump_connect_gen:
+            self.robot_connect_gen += 1
+        self.limelight_probe_event.set()
+
+    def mark_limelight_probed(self, ll_name: str, probe_gen: int) -> None:
+        """Record that enabled Limelight ``ll_name`` completed a probe for ``probe_gen``."""
+        prev = self.limelight_probed_gen.get(ll_name, -1)
+        if probe_gen > prev:
+            self.limelight_probed_gen[ll_name] = probe_gen
+
     def rebuild_limelight_states(self) -> None:
         existing = self.limelight_states
         self.limelight_states = {
@@ -321,6 +336,10 @@ class CartRuntimeState:
                 ),
             )
             for ll in self.config.limelights
+        }
+        active_names = {ll.name for ll in self.config.limelights}
+        self.limelight_probed_gen = {
+            name: gen for name, gen in self.limelight_probed_gen.items() if name in active_names
         }
         self.roborio_state.name = f"roboRIO ({self.config.roborio_host})"
 
@@ -1376,7 +1395,17 @@ class CartRuntimeState:
         await self.notify(force=True)
 
     def _compute_robot_card(self) -> tuple[CardStatus, bool]:
-        devices = [self.roborio_state, *self.limelight_states.values()]
+        enabled_ll_names = (
+            [ll.name for ll in self.config.limelights]
+            if self.config.auto_pull_limelights
+            else []
+        )
+        ll_devices = [
+            self.limelight_states[name]
+            for name in enabled_ll_names
+            if name in self.limelight_states
+        ]
+        devices = [self.roborio_state, *ll_devices]
         statuses = {d.status for d in devices}
 
         if "error" in statuses:
@@ -1387,13 +1416,23 @@ class CartRuntimeState:
             return "attention", False
 
         rio_done = self.roborio_state.status == "complete"
-        ll_devices = list(self.limelight_states.values())
-        # Safe to power off once roboRIO completed AND every Limelight that connected finished (or none attached when auto-pulling)
-        ll_all_done_or_idle = all(d.status in ("complete", "idle") for d in ll_devices)
-        any_ll_complete = any(d.status == "complete" for d in ll_devices)
-        if rio_done and (ll_all_done_or_idle or any_ll_complete):
-            return "complete", True
+        if rio_done:
+            if not ll_devices:
+                return "complete", True
+            # Require EVERY enabled Limelight to complete a post-connect probe before claiming safe to power off
+            required_gen = self.robot_connect_gen
+            all_ll_probed = all(
+                self.limelight_probed_gen.get(name, -1) >= required_gen
+                for name in enabled_ll_names
+                if name in self.limelight_states
+            )
+            if not all_ll_probed:
+                return "transferring", False
+            if all(d.status in ("complete", "idle") for d in ll_devices):
+                return "complete", True
+            return "transferring", False
 
+        any_ll_complete = any(d.status == "complete" for d in ll_devices)
         if any_ll_complete and self.roborio_state.status == "idle":
             return "transferring", False
         return "idle", False

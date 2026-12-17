@@ -87,6 +87,12 @@ class LimelightWorker:
         prev_size = initial_size
         latest_entry: dict[str, Any] = {"video": video_name, "size": initial_size}
 
+        # Mark flushing BEFORE the initial sleep so safe-to-power-off cannot remain True while waiting
+        ll_state.status = "flushing"
+        ll_state.current_file = video_name
+        ll_state.detail = f"Flushing rewind buffer ({initial_size // (1024 * 1024)} MB)..."
+        await self.state.notify(force=True)
+
         # Check at least once across flush_poll_interval so actively flushing clips stabilize
         while time.monotonic() < deadline:
             await asyncio.sleep(cfg.limelight_flush_poll_interval)
@@ -238,6 +244,7 @@ class LimelightWorker:
         ll_state = self.state.limelight_states[ll_cfg.name]
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
         source_id = f"limelight:{ll_cfg.name}"
+        probe_gen = self.state.robot_connect_gen
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, read=60.0)) as client:
@@ -254,10 +261,17 @@ class LimelightWorker:
                     ll_state.error = None
 
                 if not recordings:
+                    prev_gen = self.state.limelight_probed_gen.get(ll_cfg.name, -1)
+                    changed = (
+                        ll_state.status != "complete"
+                        or ll_state.detail != "Connected · No recordings"
+                        or prev_gen < probe_gen
+                    )
                     ll_state.status = "complete"
                     ll_state.progress_pct = 100.0
                     ll_state.detail = "Connected · No recordings"
-                    await self.state.notify(force=False)
+                    self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                    await self.state.notify(force=changed)
                     return 0
 
                 unsynced_recs: list[tuple[dict[str, Any], str, int]] = []
@@ -333,26 +347,32 @@ class LimelightWorker:
                     if ll_state.files_completed > 0
                     else "Connected · Up to date"
                 )
+                prev_gen = self.state.limelight_probed_gen.get(ll_cfg.name, -1)
                 changed = (
                     pulled > 0
                     or ll_state.status != "complete"
                     or ll_state.detail != new_detail
                     or ll_state.error is not None
+                    or prev_gen < probe_gen
                 )
                 ll_state.status = "complete"
                 ll_state.progress_pct = 100.0
                 ll_state.eta_seconds = 0.0
                 ll_state.error = None
                 ll_state.detail = new_detail
+                self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
                 if changed:
                     await self.state.notify(force=True)
                 return pulled
 
         except (httpx.ConnectError, httpx.TimeoutException, OSError):
+            prev_gen = self.state.limelight_probed_gen.get(ll_cfg.name, -1)
+            self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
             if (
                 ll_state.connected
                 or ll_state.status != "idle"
                 or ll_state.detail != "Waiting for robot tether"
+                or prev_gen < probe_gen
             ):
                 ll_state.connected = False
                 ll_state.status = "idle"
@@ -384,16 +404,31 @@ class LimelightWorker:
 
     async def run(self) -> None:
         while not self._stop_event.is_set():
+            self.state.limelight_probe_event.clear()
             try:
                 await self.sync_once()
             except Exception as exc:
                 logger.exception("LimelightWorker error: %s", exc)
+            if self._stop_event.is_set():
+                break
+            if self.state.limelight_probe_event.is_set():
+                continue
+            stop_wait = asyncio.create_task(self._stop_event.wait())
+            probe_wait = asyncio.create_task(self.state.limelight_probe_event.wait())
             try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=self.state.config.probe_interval_seconds
+                _, pending = await asyncio.wait(
+                    {stop_wait, probe_wait},
+                    timeout=self.state.config.probe_interval_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-            except asyncio.TimeoutError:
-                pass
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                stop_wait.cancel()
+                probe_wait.cancel()
+                raise
 
     def stop(self) -> None:
         self._stop_event.set()

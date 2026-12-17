@@ -294,6 +294,7 @@ class RobotLogWorker:
             rio.connected = True
             if freshly_connected:
                 logger.info("roboRIO (%s) connected; scanning logs...", cfg.roborio_host)
+                self.state.trigger_limelight_probe(bump_connect_gen=True)
             if freshly_connected or rio.status == "idle":
                 rio.status = "connecting"
                 rio.files_completed = 0
