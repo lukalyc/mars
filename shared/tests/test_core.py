@@ -107,21 +107,21 @@ def test_streaming_atomic_writer_commit_and_abort(tmp_path: Path) -> None:
     payload = b"WPILOG_DATA_" * 1000
     with StreamingAtomicWriter(dest, expected_size=len(payload)) as writer:
         writer.write(payload[:4000])
-        assert (dest.parent / f".{dest.name}.part").exists()
+        assert writer.part_path.exists()
         assert not dest.exists()
         writer.write(payload[4000:])
 
     assert dest.is_file()
-    assert not (dest.parent / f".{dest.name}.part").exists()
+    assert not writer.part_path.exists()
     assert writer.sha256 == compute_file_sha256(dest)
 
     # Size mismatch aborts cleanly
     bad_dest = tmp_path / "nested" / "bad.wpilog"
     with pytest.raises(ValueError, match="Size mismatch"):
-        with StreamingAtomicWriter(bad_dest, expected_size=99999) as writer:
-            writer.write(b"short")
+        with StreamingAtomicWriter(bad_dest, expected_size=99999) as bad_writer:
+            bad_writer.write(b"short")
     assert not bad_dest.exists()
-    assert not (bad_dest.parent / f".{bad_dest.name}.part").exists()
+    assert not bad_writer.part_path.exists()
 
     # Cleanup orphaned .part files
     orphan = tmp_path / "nested" / ".orphan.part"

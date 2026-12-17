@@ -13,11 +13,22 @@ MatchType = Literal["P", "Q", "E"]
 
 WPILOG_REGEX = re.compile(
     r"^FRC_(?P<date>\d{8})_(?P<time>\d{6})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?\.wpilog$"
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog$"
+)
+_AKIT_COMPACT_REGEX = re.compile(
+    r"^akit_(?P<date>\d{8})_(?P<time>\d{6})"
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog$",
+    re.IGNORECASE,
+)
+_AKIT_DASH_REGEX = re.compile(
+    r"^akit_(?P<y>\d{2,4})-(?P<m>\d{2})-(?P<d>\d{2})_(?P<H>\d{2})-(?P<M>\d{2})-(?P<S>\d{2})"
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog$",
+    re.IGNORECASE,
 )
 
 _MANUAL_MATCH_REGEX = re.compile(r"^\s*(?P<match_type>[PQE])\s*(?P<match_num>\d+)\s*$", re.IGNORECASE)
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
+_VIDEO_FPS_PRACTICE_NUMS: frozenset[int] = frozenset({24, 25, 30, 48, 50, 60, 120})
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,18 +75,26 @@ class ParsedWpilog:
 
 
 def parse_wpilog_filename(filename: str) -> ParsedWpilog | None:
-    """Parse a WPILib DataLogManager .wpilog filename.
+    """Parse a WPILib DataLogManager or AdvantageKit `.wpilog` filename.
 
-    Supports both FMS match logs (`FRC_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog`)
-    and non-FMS logs (`FRC_YYYYMMDD_HHMMSS.wpilog`). Returns None if the name
-    does not match WPILib DataLogManager conventions.
+    Supports both FMS match logs (`FRC_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog`),
+    non-FMS logs (`FRC_YYYYMMDD_HHMMSS.wpilog`), collision-suffixed duplicates (`_1`),
+    and AdvantageKit logs (`akit_...`). Match number 0 is treated as non-FMS.
     """
-    match = WPILOG_REGEX.match(filename)
-    if not match:
-        return None
+    match = WPILOG_REGEX.match(filename) or _AKIT_COMPACT_REGEX.match(filename)
+    if match is not None:
+        date_str = match.group("date")
+        time_str = match.group("time")
+    else:
+        dmatch = _AKIT_DASH_REGEX.match(filename)
+        if dmatch is None:
+            return None
+        y_raw = dmatch.group("y")
+        year_full = f"{2000 + int(y_raw):04d}" if len(y_raw) == 2 else y_raw
+        date_str = f"{year_full}{dmatch.group('m')}{dmatch.group('d')}"
+        time_str = f"{dmatch.group('H')}{dmatch.group('M')}{dmatch.group('S')}"
+        match = dmatch
 
-    date_str = match.group("date")
-    time_str = match.group("time")
     try:
         started_at = datetime.strptime(f"{date_str}{time_str}", "%Y%m%d%H%M%S").replace(
             tzinfo=timezone.utc
@@ -87,16 +106,23 @@ def parse_wpilog_filename(filename: str) -> ParsedWpilog | None:
     raw_match_type = match.group("match_type")
     raw_match_num = match.group("match_num")
 
-    is_fms = event_code is not None and raw_match_type is not None and raw_match_num is not None
-    match_type: MatchType | None = raw_match_type if raw_match_type in ("P", "Q", "E") else None  # type: ignore[assignment]
-    match_number = int(raw_match_num) if raw_match_num is not None else None
+    parsed_num = int(raw_match_num) if raw_match_num is not None else None
+    norm_type = raw_match_type.upper() if raw_match_type else None
+    is_fms = (
+        event_code is not None
+        and norm_type in ("P", "Q", "E")
+        and parsed_num is not None
+        and parsed_num > 0
+    )
+    match_type: MatchType | None = norm_type if (is_fms and norm_type in ("P", "Q", "E")) else None  # type: ignore[assignment]
+    match_number = parsed_num if is_fms else None
 
     return ParsedWpilog(
         filename=filename,
         started_at_utc=started_at,
         season_year=started_at.year,
         is_fms=is_fms,
-        event_code=event_code.upper() if event_code else None,
+        event_code=event_code.upper() if (is_fms and event_code) else None,
         match_type=match_type,
         match_number=match_number,
         date_str=date_str,
@@ -208,16 +234,19 @@ def parse_video_match_label(
                 source="filename",
             )
 
-    m2 = _INLINE_MATCH_ONLY_REGEX.search(stem)
-    if m2:
+    for m2 in _INLINE_MATCH_ONLY_REGEX.finditer(stem):
+        mtype = m2.group("match_type").upper()
         mnum = int(m2.group("match_num"))
-        if mnum > 0:
-            return ParsedMatchHint(
-                match_type=m2.group("match_type").upper(),  # type: ignore[arg-type]
-                match_number=mnum,
-                event_code=fallback_ev,
-                source="filename",
-            )
+        if mnum <= 0:
+            continue
+        if mtype == "P" and mnum in _VIDEO_FPS_PRACTICE_NUMS:
+            continue
+        return ParsedMatchHint(
+            match_type=mtype,  # type: ignore[arg-type]
+            match_number=mnum,
+            event_code=fallback_ev,
+            source="filename",
+        )
 
     return None
 
@@ -226,7 +255,9 @@ _HOOT_TS_DASH_RE = re.compile(
     r"(?P<y>20\d{2})-(?P<m>\d{2})-(?P<d>\d{2})[T_ ](?P<H>\d{2})[-_](?P<M>\d{2})[-_](?P<S>\d{2})"
 )
 _HOOT_TS_COMPACT_RE = re.compile(r"(?P<date>20\d{6})_(?P<time>\d{6})")
-_LIMELIGHT_REWIND_RE = re.compile(r"rewind_(?P<date>20\d{6})_(?P<time>\d{6})", re.IGNORECASE)
+_LIMELIGHT_REWIND_RE = re.compile(
+    r"rewind_(?P<date>(?:19|20)\d{6})_(?P<time>\d{6})", re.IGNORECASE
+)
 _DS_TS_RE = re.compile(
     r"(?P<y>20\d{2})_(?P<m>\d{2})_(?P<d>\d{2})\s+(?P<H>\d{2})_(?P<M>\d{2})_(?P<S>\d{2})"
 )
@@ -296,9 +327,6 @@ def extract_capture_timestamp(
             if dt is not None:
                 return dt, "ds_filename"
 
-    if fallback_mtime_epoch is not None and fallback_mtime_epoch > 0:
-        return datetime.fromtimestamp(fallback_mtime_epoch, tz=timezone.utc), "mtime"
-
     m_vid = _VIDEO_TS_RE.search(Path(filename).stem)
     if m_vid:
         dt = _parse_ymd_hms(m_vid.group("date"), m_vid.group("time"))
@@ -310,6 +338,9 @@ def extract_capture_timestamp(
         dt = _parse_ymd_hms(m_generic.group("date"), m_generic.group("time"))
         if dt is not None:
             return dt, "limelight_filename" if lower.endswith((".avi", ".mp4")) else "filename"
+
+    if fallback_mtime_epoch is not None and fallback_mtime_epoch > 0:
+        return datetime.fromtimestamp(fallback_mtime_epoch, tz=timezone.utc), "mtime"
 
     return None, "none"
 

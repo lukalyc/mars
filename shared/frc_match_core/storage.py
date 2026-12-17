@@ -7,6 +7,9 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -197,10 +200,41 @@ def resolve_edit_op_target_dirs(
     return yr, ev_dir, m_dir, t_kind
 
 
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 5, delay_s: float = 0.05) -> None:
+    """Replace `dst` with `src`, retrying brief Windows AV/indexer PermissionError locks."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay_s * (attempt + 1))
+
+
+def _unique_dest_path(dest_file: Path) -> Path:
+    """Return a non-colliding sibling path while keeping compound suffixes (`.txt.gz`) intact."""
+    if not dest_file.exists():
+        return dest_file
+    lower_name = dest_file.name.lower()
+    if lower_name.endswith(".txt.gz"):
+        base = dest_file.name[:-len(".txt.gz")]
+        ext = dest_file.name[-len(".txt.gz"):]
+    else:
+        base = dest_file.stem
+        ext = dest_file.suffix
+    counter = 1
+    candidate = dest_file.with_name(f"{base}_{counter}{ext}")
+    while candidate.exists():
+        counter += 1
+        candidate = dest_file.with_name(f"{base}_{counter}{ext}")
+    return candidate
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically using a temporary file, fsync, close, and os.replace."""
+    """Write JSON atomically using a unique temp file, fsync, close, and retry replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.tmp"
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     serialized = json.dumps(payload, indent=2, default=str)
     try:
         with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
@@ -208,7 +242,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -253,7 +287,7 @@ class StreamingAtomicWriter:
         allow_larger: bool = False,
     ) -> None:
         self.dest = dest
-        self.part_path = dest.parent / f".{dest.name}.part"
+        self.part_path = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
         self.expected_size = expected_size
         self.expected_sha256 = expected_sha256
         self.allow_larger = allow_larger
@@ -308,7 +342,7 @@ class StreamingAtomicWriter:
                 f"SHA-256 mismatch for {self.dest.name}: got {digest}, expected {self.expected_sha256}"
             )
 
-        os.replace(self.part_path, self.dest)
+        _replace_with_retry(self.part_path, self.dest)
         self.sha256 = digest
         self._committed = True
         return digest
@@ -349,7 +383,11 @@ class BundleStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._manifest_cache: dict[Path, tuple[int, int, MatchManifest]] = {}
+
+    def _invalidate_bundle_cache(self, bundle_dir: Path) -> None:
+        self._manifest_cache.pop(bundle_dir / "manifest.json", None)
 
     def bundle_path(self, event_dir: str, match_dir: str) -> Path:
         """Return ``<root>/<event_dir>/<match_dir>``, rejecting names that escape the archive."""
@@ -362,37 +400,39 @@ class BundleStore:
         return safe_join(bundle_dir, relative_path)
 
     def load_manifest(self, bundle_dir: Path) -> MatchManifest | None:
-        manifest_path = bundle_dir / "manifest.json"
-        try:
-            st = manifest_path.stat()
-        except OSError:
-            self._manifest_cache.pop(manifest_path, None)
-            return None
-        cached = self._manifest_cache.get(manifest_path)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2].model_copy(deep=True)
-        try:
-            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest = MatchManifest.model_validate(raw)
-        except Exception:
-            self._manifest_cache.pop(manifest_path, None)
-            return None
-        self._manifest_cache[manifest_path] = (st.st_mtime_ns, st.st_size, manifest)
-        return manifest.model_copy(deep=True)
+        with self._lock:
+            manifest_path = bundle_dir / "manifest.json"
+            try:
+                st = manifest_path.stat()
+            except OSError:
+                self._manifest_cache.pop(manifest_path, None)
+                return None
+            cached = self._manifest_cache.get(manifest_path)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2].model_copy(deep=True)
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                manifest = MatchManifest.model_validate(raw)
+            except Exception:
+                self._manifest_cache.pop(manifest_path, None)
+                return None
+            self._manifest_cache[manifest_path] = (st.st_mtime_ns, st.st_size, manifest)
+            return manifest.model_copy(deep=True)
 
     def save_manifest(self, bundle_dir: Path, manifest: MatchManifest) -> None:
-        manifest.updated_at = utc_now()
-        manifest_path = bundle_dir / "manifest.json"
-        atomic_write_json(manifest_path, manifest.model_dump(mode="json"))
-        try:
-            st = manifest_path.stat()
-            self._manifest_cache[manifest_path] = (
-                st.st_mtime_ns,
-                st.st_size,
-                manifest.model_copy(deep=True),
-            )
-        except OSError:
-            self._manifest_cache.pop(manifest_path, None)
+        with self._lock:
+            manifest.updated_at = utc_now()
+            manifest_path = bundle_dir / "manifest.json"
+            atomic_write_json(manifest_path, manifest.model_dump(mode="json"))
+            try:
+                st = manifest_path.stat()
+                self._manifest_cache[manifest_path] = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    manifest.model_copy(deep=True),
+                )
+            except OSError:
+                self._manifest_cache.pop(manifest_path, None)
 
     def _iter_bundle_dirs(self) -> list[Path]:
         if not self.root.exists():
@@ -413,35 +453,37 @@ class BundleStore:
 
     def list_bundles(self) -> list[MatchManifest]:
         """List all valid match bundles under root, sorted newest/numerically."""
-        manifests: list[MatchManifest] = []
-        seen: set[Path] = set()
-        for bdir in self._iter_bundle_dirs():
-            manifest = self.load_manifest(bdir)
-            if manifest is not None:
-                manifests.append(manifest)
-                seen.add(bdir / "manifest.json")
-        if self._manifest_cache:
-            for stale in [p for p in self._manifest_cache if p not in seen]:
-                self._manifest_cache.pop(stale, None)
+        with self._lock:
+            manifests: list[MatchManifest] = []
+            seen: set[Path] = set()
+            for bdir in self._iter_bundle_dirs():
+                manifest = self.load_manifest(bdir)
+                if manifest is not None:
+                    manifests.append(manifest)
+                    seen.add(bdir / "manifest.json")
+            if self._manifest_cache:
+                for stale in [p for p in self._manifest_cache if p not in seen]:
+                    self._manifest_cache.pop(stale, None)
 
-        manifests.sort(
-            key=lambda m: (
-                m.updated_at.timestamp(),
-                m.season_year,
-                _MATCH_TYPE_ORDER.get(m.match_type, 3),
-                m.match_number or 0,
-            ),
-            reverse=True,
-        )
-        return manifests
+            manifests.sort(
+                key=lambda m: (
+                    m.updated_at.timestamp(),
+                    m.season_year,
+                    _MATCH_TYPE_ORDER.get(m.match_type, 3),
+                    m.match_number or 0,
+                ),
+                reverse=True,
+            )
+            return manifests
 
     def get_bundle(self, bundle_id: str) -> tuple[Path, MatchManifest] | None:
         """Find a bundle by its bundle_id."""
-        for bdir in self._iter_bundle_dirs():
-            manifest = self.load_manifest(bdir)
-            if manifest is not None and manifest.bundle_id == bundle_id:
-                return bdir, manifest
-        return None
+        with self._lock:
+            for bdir in self._iter_bundle_dirs():
+                manifest = self.load_manifest(bdir)
+                if manifest is not None and manifest.bundle_id == bundle_id:
+                    return bdir, manifest
+            return None
 
     def ensure_bundle(
         self,
@@ -459,56 +501,57 @@ class BundleStore:
         custom_label: str | None = None,
     ) -> tuple[Path, MatchManifest]:
         """Load an existing bundle or initialize a new bundle directory + manifest.json."""
-        validate_event_code(event_code)
-        if event_dir:
-            resolved_event_dir = event_dir
-        elif event_code in ("UNMATCHED", "_UNSORTED", "_STAGING"):
-            resolved_event_dir = event_code
-        else:
-            resolved_event_dir = f"{season_year}_{event_code}"
-        if match_dir:
-            resolved_match_dir = match_dir
-        elif match_type and match_number is not None:
-            resolved_match_dir = f"{match_type}{match_number}"
-        else:
-            resolved_match_dir = display_name
+        with self._lock:
+            validate_event_code(event_code)
+            if event_dir:
+                resolved_event_dir = event_dir
+            elif event_code in ("UNMATCHED", "_UNSORTED", "_STAGING"):
+                resolved_event_dir = event_code
+            else:
+                resolved_event_dir = f"{season_year}_{event_code}"
+            if match_dir:
+                resolved_match_dir = match_dir
+            elif match_type and match_number is not None:
+                resolved_match_dir = f"{match_type}{match_number}"
+            else:
+                resolved_match_dir = display_name
 
-        resolved_bundle_id = bundle_id or f"{resolved_event_dir}_{resolved_match_dir}"
-        bdir = self.bundle_path(resolved_event_dir, resolved_match_dir)
-        bdir.mkdir(parents=True, exist_ok=True)
+            resolved_bundle_id = bundle_id or f"{resolved_event_dir}_{resolved_match_dir}"
+            bdir = self.bundle_path(resolved_event_dir, resolved_match_dir)
+            bdir.mkdir(parents=True, exist_ok=True)
 
-        existing = self.load_manifest(bdir)
-        if existing is not None:
-            return bdir, existing
+            existing = self.load_manifest(bdir)
+            if existing is not None:
+                return bdir, existing
 
-        if bundle_kind is not None:
-            resolved_kind: BundleKind = bundle_kind
-        elif event_code == "_UNSORTED":
-            resolved_kind = "unsorted"
-        elif event_code == "_STAGING":
-            resolved_kind = "staged"
-        elif event_code == "UNMATCHED" and resolved_match_dir.startswith(("PROV_", "REVIEW_")):
-            resolved_kind = "pending"
-        elif event_code == "UNMATCHED":
-            resolved_kind = "test"
-        else:
-            resolved_kind = "match"
-        manifest = MatchManifest(
-            bundle_id=resolved_bundle_id,
-            event_code=event_code,
-            season_year=season_year,
-            match_type=match_type if match_type in ("P", "Q", "E") else None,  # type: ignore[arg-type]
-            match_number=match_number,
-            display_name=display_name,
-            event_dir=resolved_event_dir,
-            match_dir=resolved_match_dir,
-            sync_state=SyncState(cart_nvme="complete"),
-            bundle_kind=resolved_kind,
-            custom_label=custom_label,
-        )
-        manifest.drive_approval = drive_approval or compute_drive_approval(manifest)
-        self.save_manifest(bdir, manifest)
-        return bdir, manifest
+            if bundle_kind is not None:
+                resolved_kind: BundleKind = bundle_kind
+            elif event_code == "_UNSORTED":
+                resolved_kind = "unsorted"
+            elif event_code == "_STAGING":
+                resolved_kind = "staged"
+            elif event_code == "UNMATCHED" and resolved_match_dir.startswith(("PROV_", "REVIEW_")):
+                resolved_kind = "pending"
+            elif event_code == "UNMATCHED":
+                resolved_kind = "test"
+            else:
+                resolved_kind = "match"
+            manifest = MatchManifest(
+                bundle_id=resolved_bundle_id,
+                event_code=event_code,
+                season_year=season_year,
+                match_type=match_type if match_type in ("P", "Q", "E") else None,  # type: ignore[arg-type]
+                match_number=match_number,
+                display_name=display_name,
+                event_dir=resolved_event_dir,
+                match_dir=resolved_match_dir,
+                sync_state=SyncState(cart_nvme="complete"),
+                bundle_kind=resolved_kind,
+                custom_label=custom_label,
+            )
+            manifest.drive_approval = drive_approval or compute_drive_approval(manifest)
+            self.save_manifest(bdir, manifest)
+            return bdir, manifest
 
     def record_file(
         self,
@@ -518,50 +561,52 @@ class BundleStore:
         reset_downstream_sync: bool = True,
     ) -> MatchManifest:
         """Append or update a file entry by relative_path without overwriting other files."""
-        manifest = self.load_manifest(bundle_dir)
-        if manifest is None:
-            raise FileNotFoundError(f"Missing manifest.json in {bundle_dir}")
+        with self._lock:
+            manifest = self.load_manifest(bundle_dir)
+            if manifest is None:
+                raise FileNotFoundError(f"Missing manifest.json in {bundle_dir}")
 
-        normalized = entry.model_copy(update={"relative_path": entry.relative_path.replace("\\", "/")})
-        safe_join(bundle_dir, normalized.relative_path)
-        updated = False
-        changed = False
-        for idx, existing in enumerate(manifest.files):
-            if existing.relative_path == normalized.relative_path:
-                if (
-                    existing.sha256 != normalized.sha256
-                    or existing.size_bytes != normalized.size_bytes
-                ):
-                    changed = True
-                manifest.files[idx] = normalized
-                updated = True
-                break
-        if not updated:
-            manifest.files.append(normalized)
-            changed = True
+            normalized = entry.model_copy(update={"relative_path": entry.relative_path.replace("\\", "/")})
+            safe_join(bundle_dir, normalized.relative_path)
+            updated = False
+            changed = False
+            for idx, existing in enumerate(manifest.files):
+                if existing.relative_path == normalized.relative_path:
+                    if (
+                        existing.sha256 != normalized.sha256
+                        or existing.size_bytes != normalized.size_bytes
+                    ):
+                        changed = True
+                    manifest.files[idx] = normalized
+                    updated = True
+                    break
+            if not updated:
+                manifest.files.append(normalized)
+                changed = True
 
-        manifest.sync_state.cart_nvme = "complete"
-        manifest.drive_approval = compute_drive_approval(manifest)
-        if reset_downstream_sync and changed:
-            if manifest.sync_state.debrief_devices == "complete":
-                manifest.sync_state.debrief_devices = "pending"
-            if manifest.sync_state.shuttle_ssd == "complete":
-                manifest.sync_state.shuttle_ssd = "pending"
-            if manifest.sync_state.pit_pc == "complete":
-                manifest.sync_state.pit_pc = "pending"
-            if manifest.sync_state.google_drive == "complete":
-                manifest.sync_state.google_drive = "pending"
-        self.save_manifest(bundle_dir, manifest)
-        return manifest
+            manifest.sync_state.cart_nvme = "complete"
+            manifest.drive_approval = compute_drive_approval(manifest)
+            if reset_downstream_sync and changed:
+                if manifest.sync_state.debrief_devices == "complete":
+                    manifest.sync_state.debrief_devices = "pending"
+                if manifest.sync_state.shuttle_ssd == "complete":
+                    manifest.sync_state.shuttle_ssd = "pending"
+                if manifest.sync_state.pit_pc == "complete":
+                    manifest.sync_state.pit_pc = "pending"
+                if manifest.sync_state.google_drive == "complete":
+                    manifest.sync_state.google_drive = "pending"
+            self.save_manifest(bundle_dir, manifest)
+            return manifest
 
     def update_sync_state(self, bundle_id: str, **updates: str) -> MatchManifest | None:
-        found = self.get_bundle(bundle_id)
-        if found is None:
-            return None
-        bdir, manifest = found
-        manifest.sync_state = manifest.sync_state.model_copy(update=updates)
-        self.save_manifest(bdir, manifest)
-        return manifest
+        with self._lock:
+            found = self.get_bundle(bundle_id)
+            if found is None:
+                return None
+            bdir, manifest = found
+            manifest.sync_state = manifest.sync_state.model_copy(update=updates)
+            self.save_manifest(bdir, manifest)
+            return manifest
 
     def merge_bundle(
         self,
@@ -580,68 +625,64 @@ class BundleStore:
         upgrade_confidence: SortConfidence | None = None,
     ) -> tuple[Path, MatchManifest]:
         """Move all files from a provisional/unmatched bundle into a target bundle atomically."""
-        found = self.get_bundle(src_bundle_id)
-        if found is None:
-            raise FileNotFoundError(f"Source bundle not found: {src_bundle_id}")
-        src_dir, src_manifest = found
+        with self._lock:
+            found = self.get_bundle(src_bundle_id)
+            if found is None:
+                raise FileNotFoundError(f"Source bundle not found: {src_bundle_id}")
+            src_dir, src_manifest = found
 
-        target_dir, target_manifest = self.ensure_bundle(
-            event_code=target_event_code,
-            season_year=target_season_year,
-            match_type=target_match_type,
-            match_number=target_match_number,
-            display_name=target_display_name,
-            event_dir=target_event_dir,
-            match_dir=target_match_dir,
-            bundle_kind=target_bundle_kind,
-            drive_approval=target_drive_approval,
-            custom_label=custom_label,
-        )
+            target_dir, target_manifest = self.ensure_bundle(
+                event_code=target_event_code,
+                season_year=target_season_year,
+                match_type=target_match_type,
+                match_number=target_match_number,
+                display_name=target_display_name,
+                event_dir=target_event_dir,
+                match_dir=target_match_dir,
+                bundle_kind=target_bundle_kind,
+                drive_approval=target_drive_approval,
+                custom_label=custom_label,
+            )
 
-        if src_dir.resolve() == target_dir.resolve():
-            return target_dir, target_manifest
+            if src_dir.resolve() == target_dir.resolve():
+                return target_dir, target_manifest
 
-        for entry in src_manifest.files:
-            try:
-                src_file = safe_join(src_dir, entry.relative_path)
-                dest_rel = entry.relative_path.replace("\\", "/")
-                dest_file = safe_join(target_dir, dest_rel)
-            except UnsafePathError:
-                continue
-            if not src_file.is_file():
-                continue
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            if dest_file.exists():
-                stem = dest_file.stem
-                suffix = dest_file.suffix
-                counter = 1
-                while dest_file.exists():
-                    dest_file = dest_file.with_name(f"{stem}_{counter}{suffix}")
-                    counter += 1
+            for entry in src_manifest.files:
+                try:
+                    src_file = safe_join(src_dir, entry.relative_path)
+                    dest_rel = entry.relative_path.replace("\\", "/")
+                    dest_file = safe_join(target_dir, dest_rel)
+                except UnsafePathError:
+                    continue
+                if not src_file.is_file():
+                    continue
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                dest_file = _unique_dest_path(dest_file)
                 dest_rel = dest_file.relative_to(target_dir).as_posix()
 
-            shutil.move(str(src_file), str(dest_file))
-            updates: dict[str, Any] = {"relative_path": dest_rel, "ingested_at": utc_now()}
-            if upgrade_confidence is not None:
-                updates["sort_confidence"] = upgrade_confidence
-                updates["suggested_match_label"] = None
-                updates["suggested_event_code"] = None
-                updates["sort_reason"] = "Assigned to match"
-            moved_entry = entry.model_copy(update=updates)
-            target_manifest = self.record_file(target_dir, moved_entry)
+                shutil.move(str(src_file), str(dest_file))
+                updates: dict[str, Any] = {"relative_path": dest_rel, "ingested_at": utc_now()}
+                if upgrade_confidence is not None:
+                    updates["sort_confidence"] = upgrade_confidence
+                    updates["suggested_match_label"] = None
+                    updates["suggested_event_code"] = None
+                    updates["sort_reason"] = "Assigned to match"
+                moved_entry = entry.model_copy(update=updates)
+                target_manifest = self.record_file(target_dir, moved_entry)
 
-        if target_bundle_kind is not None:
-            target_manifest.bundle_kind = target_bundle_kind
-        if custom_label is not None:
-            target_manifest.custom_label = custom_label
-        target_manifest.drive_approval = target_drive_approval or compute_drive_approval(target_manifest)
-        self.save_manifest(target_dir, target_manifest)
+            if target_bundle_kind is not None:
+                target_manifest.bundle_kind = target_bundle_kind
+            if custom_label is not None:
+                target_manifest.custom_label = custom_label
+            target_manifest.drive_approval = target_drive_approval or compute_drive_approval(target_manifest)
+            self.save_manifest(target_dir, target_manifest)
 
-        shutil.rmtree(src_dir, ignore_errors=True)
-        if src_dir.parent.exists() and not any(src_dir.parent.iterdir()):
-            src_dir.parent.rmdir()
+            self._invalidate_bundle_cache(src_dir)
+            shutil.rmtree(src_dir, ignore_errors=True)
+            if src_dir.parent.exists() and not any(src_dir.parent.iterdir()):
+                src_dir.parent.rmdir()
 
-        return target_dir, target_manifest
+            return target_dir, target_manifest
 
     def move_file(
         self,
@@ -661,90 +702,87 @@ class BundleStore:
         include_limelight_siblings: bool = True,
     ) -> tuple[Path, MatchManifest, list[tuple[str, str]]]:
         """Move a single file (and optional Limelight siblings) to a target bundle."""
-        found = self.get_bundle(src_bundle_id)
-        if found is None:
-            raise FileNotFoundError(f"Source bundle not found: {src_bundle_id}")
-        src_dir, src_manifest = found
-        norm_rel = relative_path.replace("\\", "/")
+        with self._lock:
+            found = self.get_bundle(src_bundle_id)
+            if found is None:
+                raise FileNotFoundError(f"Source bundle not found: {src_bundle_id}")
+            src_dir, src_manifest = found
+            norm_rel = relative_path.replace("\\", "/")
 
-        primary = next((e for e in src_manifest.files if e.relative_path == norm_rel), None)
-        if primary is None:
-            raise FileNotFoundError(f"File not found in bundle {src_bundle_id}: {norm_rel}")
+            primary = next((e for e in src_manifest.files if e.relative_path == norm_rel), None)
+            if primary is None:
+                raise FileNotFoundError(f"File not found in bundle {src_bundle_id}: {norm_rel}")
 
-        to_move: list[BundleFileEntry] = [primary]
-        if include_limelight_siblings and primary.category == "limelight_video":
-            p_path = Path(norm_rel)
-            stem = p_path.stem
-            parent = p_path.parent.as_posix()
-            sibling_names = {
-                f"{parent}/{stem}.mp4",
-                f"{parent}/{stem}_manifest.jsonl",
-                f"{parent}/{stem}_bootlog.txt.gz",
-            }
-            for e in src_manifest.files:
-                if e.relative_path != norm_rel and e.relative_path in sibling_names:
-                    to_move.append(e)
+            to_move: list[BundleFileEntry] = [primary]
+            if include_limelight_siblings and primary.category == "limelight_video":
+                p_path = Path(norm_rel)
+                stem = p_path.stem
+                parent = p_path.parent.as_posix()
+                sibling_names = {
+                    f"{parent}/{stem}.avi",
+                    f"{parent}/{stem}.mp4",
+                    f"{parent}/{stem}_manifest.jsonl",
+                    f"{parent}/{stem}_bootlog.txt.gz",
+                }
+                for e in src_manifest.files:
+                    if e.relative_path != norm_rel and e.relative_path in sibling_names:
+                        to_move.append(e)
 
-        target_dir, target_manifest = self.ensure_bundle(
-            event_code=target_event_code,
-            season_year=target_season_year,
-            match_type=target_match_type,
-            match_number=target_match_number,
-            display_name=target_display_name,
-            event_dir=target_event_dir,
-            match_dir=target_match_dir,
-            bundle_kind=target_bundle_kind,
-        )
+            target_dir, target_manifest = self.ensure_bundle(
+                event_code=target_event_code,
+                season_year=target_season_year,
+                match_type=target_match_type,
+                match_number=target_match_number,
+                display_name=target_display_name,
+                event_dir=target_event_dir,
+                match_dir=target_match_dir,
+                bundle_kind=target_bundle_kind,
+            )
 
-        if src_dir.resolve() == target_dir.resolve():
-            return target_dir, target_manifest, []
+            if src_dir.resolve() == target_dir.resolve():
+                return target_dir, target_manifest, []
 
-        moved_pairs: list[tuple[str, str]] = []
-        moved_rels: set[str] = set()
-        for entry in to_move:
-            src_file = safe_join(src_dir, entry.relative_path)
-            dest_rel = entry.relative_path.replace("\\", "/")
-            dest_file = safe_join(target_dir, dest_rel)
-            if not src_file.is_file():
-                continue
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            if dest_file.exists():
-                stem_d = dest_file.stem
-                suffix_d = dest_file.suffix
-                counter = 1
-                while dest_file.exists():
-                    dest_file = dest_file.with_name(f"{stem_d}_{counter}{suffix_d}")
-                    counter += 1
+            moved_pairs: list[tuple[str, str]] = []
+            moved_rels: set[str] = set()
+            for entry in to_move:
+                src_file = safe_join(src_dir, entry.relative_path)
+                dest_rel = entry.relative_path.replace("\\", "/")
+                dest_file = safe_join(target_dir, dest_rel)
+                if not src_file.is_file():
+                    continue
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                dest_file = _unique_dest_path(dest_file)
                 dest_rel = dest_file.relative_to(target_dir).as_posix()
 
-            shutil.move(str(src_file), str(dest_file))
-            moved_entry = entry.model_copy(
-                update={
-                    "relative_path": dest_rel,
-                    "ingested_at": utc_now(),
-                    "sort_confidence": sort_confidence,
-                    "sort_reason": sort_reason,
-                    "suggested_match_label": None,
-                    "suggested_event_code": None,
-                }
-            )
-            target_manifest = self.record_file(target_dir, moved_entry)
-            moved_pairs.append((entry.relative_path, dest_rel))
-            moved_rels.add(entry.relative_path)
+                shutil.move(str(src_file), str(dest_file))
+                moved_entry = entry.model_copy(
+                    update={
+                        "relative_path": dest_rel,
+                        "ingested_at": utc_now(),
+                        "sort_confidence": sort_confidence,
+                        "sort_reason": sort_reason,
+                        "suggested_match_label": None,
+                        "suggested_event_code": None,
+                    }
+                )
+                target_manifest = self.record_file(target_dir, moved_entry)
+                moved_pairs.append((entry.relative_path, dest_rel))
+                moved_rels.add(entry.relative_path)
 
-        src_manifest.files = [f for f in src_manifest.files if f.relative_path not in moved_rels]
-        if not src_manifest.files:
-            shutil.rmtree(src_dir, ignore_errors=True)
-            if src_dir.parent.exists() and not any(src_dir.parent.iterdir()):
-                src_dir.parent.rmdir()
-        else:
-            src_manifest.drive_approval = compute_drive_approval(src_manifest)
-            self.save_manifest(src_dir, src_manifest)
+            src_manifest.files = [f for f in src_manifest.files if f.relative_path not in moved_rels]
+            if not src_manifest.files:
+                self._invalidate_bundle_cache(src_dir)
+                shutil.rmtree(src_dir, ignore_errors=True)
+                if src_dir.parent.exists() and not any(src_dir.parent.iterdir()):
+                    src_dir.parent.rmdir()
+            else:
+                src_manifest.drive_approval = compute_drive_approval(src_manifest)
+                self.save_manifest(src_dir, src_manifest)
 
-        target_manifest.bundle_kind = target_bundle_kind
-        target_manifest.drive_approval = compute_drive_approval(target_manifest)
-        self.save_manifest(target_dir, target_manifest)
-        return target_dir, target_manifest, moved_pairs
+            target_manifest.bundle_kind = target_bundle_kind
+            target_manifest.drive_approval = compute_drive_approval(target_manifest)
+            self.save_manifest(target_dir, target_manifest)
+            return target_dir, target_manifest, moved_pairs
 
     def move_files_batch(
         self,
@@ -764,97 +802,107 @@ class BundleStore:
         include_limelight_siblings: bool = True,
     ) -> tuple[Path, MatchManifest, list[tuple[str, str]]]:
         """Move multiple files from `src_bundle_id` into a target bundle atomically."""
-        all_moved: list[tuple[str, str]] = []
-        seen_src: set[str] = set()
-        target_dir: Path | None = None
-        target_manifest: MatchManifest | None = None
+        with self._lock:
+            all_moved: list[tuple[str, str]] = []
+            seen_src: set[str] = set()
+            target_dir: Path | None = None
+            target_manifest: MatchManifest | None = None
 
-        for raw_rel in relative_paths:
-            norm_rel = raw_rel.replace("\\", "/")
-            if norm_rel in seen_src:
-                continue
-            found = self.get_bundle(src_bundle_id)
-            if found is None:
-                break
-            if not any(f.relative_path == norm_rel for f in found[1].files):
-                continue
-            target_dir, target_manifest, moved_pairs = self.move_file(
-                src_bundle_id,
-                norm_rel,
-                target_event_code=target_event_code,
-                target_season_year=target_season_year,
-                target_match_type=target_match_type,
-                target_match_number=target_match_number,
-                target_display_name=target_display_name,
-                target_bundle_kind=target_bundle_kind,
-                target_event_dir=target_event_dir,
-                target_match_dir=target_match_dir,
-                sort_confidence=sort_confidence,
-                sort_reason=sort_reason,
-                include_limelight_siblings=include_limelight_siblings,
-            )
-            for s_rel, d_rel in moved_pairs:
-                seen_src.add(s_rel)
-                all_moved.append((s_rel, d_rel))
+            for raw_rel in relative_paths:
+                norm_rel = raw_rel.replace("\\", "/")
+                if norm_rel in seen_src:
+                    continue
+                found = self.get_bundle(src_bundle_id)
+                if found is None:
+                    break
+                if not any(f.relative_path == norm_rel for f in found[1].files):
+                    continue
+                target_dir, target_manifest, moved_pairs = self.move_file(
+                    src_bundle_id,
+                    norm_rel,
+                    target_event_code=target_event_code,
+                    target_season_year=target_season_year,
+                    target_match_type=target_match_type,
+                    target_match_number=target_match_number,
+                    target_display_name=target_display_name,
+                    target_bundle_kind=target_bundle_kind,
+                    target_event_dir=target_event_dir,
+                    target_match_dir=target_match_dir,
+                    sort_confidence=sort_confidence,
+                    sort_reason=sort_reason,
+                    include_limelight_siblings=include_limelight_siblings,
+                )
+                for s_rel, d_rel in moved_pairs:
+                    seen_src.add(s_rel)
+                    all_moved.append((s_rel, d_rel))
 
-        if target_dir is None or target_manifest is None:
-            target_dir, target_manifest = self.ensure_bundle(
-                event_code=target_event_code,
-                season_year=target_season_year,
-                match_type=target_match_type,
-                match_number=target_match_number,
-                display_name=target_display_name,
-                event_dir=target_event_dir,
-                match_dir=target_match_dir,
-                bundle_kind=target_bundle_kind,
-            )
-        return target_dir, target_manifest, all_moved
+            if target_dir is None or target_manifest is None:
+                target_dir, target_manifest = self.ensure_bundle(
+                    event_code=target_event_code,
+                    season_year=target_season_year,
+                    match_type=target_match_type,
+                    match_number=target_match_number,
+                    display_name=target_display_name,
+                    event_dir=target_event_dir,
+                    match_dir=target_match_dir,
+                    bundle_kind=target_bundle_kind,
+                )
+            return target_dir, target_manifest, all_moved
 
     def delete_file(self, bundle_id: str, relative_path: str) -> bool:
         """Delete a single file from a bundle; removes the bundle if it becomes empty."""
-        found = self.get_bundle(bundle_id)
-        if found is None:
-            return False
-        bdir, manifest = found
-        norm_rel = relative_path.replace("\\", "/")
-        remaining = [f for f in manifest.files if f.relative_path != norm_rel]
-        if len(remaining) == len(manifest.files):
-            return False
-        target = safe_join(bdir, norm_rel)
-        if target.is_file():
-            target.unlink(missing_ok=True)
-        manifest.files = remaining
-        if not manifest.files:
-            shutil.rmtree(bdir, ignore_errors=True)
-            if bdir.parent.exists() and not any(bdir.parent.iterdir()):
-                bdir.parent.rmdir()
-        else:
-            manifest.drive_approval = compute_drive_approval(manifest)
-            self.save_manifest(bdir, manifest)
-        return True
-
-    def delete_bundle(self, bundle_id: str) -> bool:
-        """Delete an entire bundle directory from disk."""
-        found = self.get_bundle(bundle_id)
-        if found is None:
-            return False
-        bdir, _ = found
-        shutil.rmtree(bdir, ignore_errors=True)
-        if bdir.parent.exists() and not any(bdir.parent.iterdir()):
-            bdir.parent.rmdir()
-        return True
-
-    def prune_empty_bundles(self) -> list[str]:
-        """Remove any bundle directories that contain zero files."""
-        removed: list[str] = []
-        if not self.root.exists():
-            return removed
-        for manifest_path in list(self.root.glob("*/*/manifest.json")):
-            bdir = manifest_path.parent
-            manifest = self.load_manifest(bdir)
-            if manifest is not None and not manifest.files:
-                removed.append(manifest.bundle_id)
+        with self._lock:
+            found = self.get_bundle(bundle_id)
+            if found is None:
+                return False
+            bdir, manifest = found
+            norm_rel = relative_path.replace("\\", "/")
+            remaining = [f for f in manifest.files if f.relative_path != norm_rel]
+            if len(remaining) == len(manifest.files):
+                return False
+            target = safe_join(bdir, norm_rel)
+            if target.is_file():
+                target.unlink(missing_ok=True)
+            manifest.files = remaining
+            if not manifest.files:
+                self._invalidate_bundle_cache(bdir)
                 shutil.rmtree(bdir, ignore_errors=True)
                 if bdir.parent.exists() and not any(bdir.parent.iterdir()):
                     bdir.parent.rmdir()
-        return removed
+            else:
+                manifest.drive_approval = compute_drive_approval(manifest)
+                self.save_manifest(bdir, manifest)
+            return True
+
+    def delete_bundle(self, bundle_id: str) -> bool:
+        """Delete an entire bundle directory from disk."""
+        with self._lock:
+            found = self.get_bundle(bundle_id)
+            if found is None:
+                return False
+            bdir, _ = found
+            self._invalidate_bundle_cache(bdir)
+            shutil.rmtree(bdir, ignore_errors=True)
+            if bdir.parent.exists() and not any(bdir.parent.iterdir()):
+                bdir.parent.rmdir()
+            return True
+
+    def prune_empty_bundles(self) -> list[str]:
+        """Remove any bundle directories that contain zero files (preserving `_STAGING`)."""
+        with self._lock:
+            removed: list[str] = []
+            if not self.root.exists():
+                return removed
+            for manifest_path in list(self.root.glob("*/*/manifest.json")):
+                bdir = manifest_path.parent
+                manifest = self.load_manifest(bdir)
+                if manifest is None or manifest.files:
+                    continue
+                if manifest.event_dir == "_STAGING" or manifest.bundle_kind == "staged":
+                    continue
+                removed.append(manifest.bundle_id)
+                self._invalidate_bundle_cache(bdir)
+                shutil.rmtree(bdir, ignore_errors=True)
+                if bdir.parent.exists() and not any(bdir.parent.iterdir()):
+                    bdir.parent.rmdir()
+            return removed
