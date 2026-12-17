@@ -125,7 +125,7 @@ export function PitEventPickerModal({
           >
             <div className="flex items-center gap-2.5">
               <Wrench className="h-4 w-4 shrink-0" />
-              <span className="text-[14px] font-semibold">Practice / Shop (TEST)</span>
+              <span className="text-[14px] font-semibold">Practice (TEST)</span>
             </div>
             {activeEventCode.toUpperCase() === "TEST" && <Check className="h-5 w-5 shrink-0" />}
           </PressableButton>
