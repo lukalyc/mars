@@ -12,10 +12,15 @@ This document defines the hardware requirements, port allocation, supporting per
 | **CPU / Memory** | 6-core x86-64 processor (capable of real-time H.264 FFmpeg transcoding) and **16 GB RAM** |
 | **Storage** | **512 GB+ NVMe SSD** (internal match bundle staging and transcoding) |
 | **Network Interface** | **1× Onboard Gigabit Ethernet (RJ45)** — single-NIC design eliminates USB Ethernet adapter failure points |
-| **Display & Touch I/O** | **1× HDMI** (video out) + **USB-A** (capacitive HID touch input) |
+| **Display & Touch I/O** | **1× HDMI** (video out) + **USB-A** (capacitive HID touch input; **headless/keyboardless** in competition via fullscreen kiosk UI) |
 | **Data I/O** | **3+ USB 3.2 ports** (Shuttle SSD, `MEDIA IN` field video pass-through, powered USB hub if needed) |
 | **Audio** | Integrated speaker or 3.5 mm / USB speaker for completion chimes |
 | **Wireless Compliance** | Built-in Wi-Fi & Bluetooth disabled in BIOS and OS (or internal M.2 wireless module removed) |
+
+> [!NOTE]
+> **v1.2+ Cart Processing & Keyboardless Operation:**
+> - **Limelight H.264 Transcoding on Cart Hub:** `CartTranscodeWorker` (`ffmpeg_enabled: true`) converts Limelight MJPEG `.avi` clips to browser/tablet-ready H.264 (`yuv420p`) `.mp4` directly on the Cart Hub so debrief tablets receive playable clips over Gigabit Ethernet immediately (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). `install.ps1` installs/resolves `ffmpeg.exe` into `C:\ProgramData\Team118\bin` (or WinGet) for the `Team118-CartHub` service.
+> - **Headless Touchscreen (No Keyboard Required):** Competition setup, Active Match selection (`MatchKeypadModal`), multi-run triage (`StagedTriageModal`), `_UNSORTED` recovery, and **Pit-to-Cart OTA bundle updates** are 100% touch-driven (`deploy/enable-cart-kiosk.ps1`). When docked at the Pit, the Pit PC downloads and verifies the signed release `.zip` (`.sha256` + Ed25519 `.sig`) and pushes the offline update bundle + any Pit-prepped Cart config overrides (`deploy/cart-config-migrations.json`) over `PIT UPLINK` once confirmed on the Cart touchscreen.
 
 > [!WARNING]
 > **FRC Radio Compliance (Mandatory Setup Step):**
@@ -36,7 +41,7 @@ This document defines the hardware requirements, port allocation, supporting per
 | **Rear USB-A 3.2 #1** | Cart Touchscreen Display (USB Touch) | Driverless capacitive touch input |
 | **Rear USB-A 3.2 Gen 2 #2** | Self-Powered USB 3.2 Gen 2 Hub *(if using USB-synced devices)* | High-speed data + charging for `MEDIA IN` and USB-docked peripherals |
 | **Rear USB-A 3.2 Gen 2 #3** | Detachable Shuttle SSD (`FRC_SHUTTLE`) | Dedicated host port for background mirroring |
-| **Front USB-C / USB-A** | `MEDIA IN` pass-through & maintenance keyboard/mouse | Quick access for field-side camera media or troubleshooting |
+| **Front USB-C / USB-A** | `MEDIA IN` pass-through (shop-only maintenance keyboard/mouse if needed) | Quick access for field-side camera media; competition operation and OTA updates require no keyboard |
 
 ---
 
@@ -230,4 +235,4 @@ flowchart LR
     GD --> WEB
 ```
 
-> **Single-PC Pit Variant:** If the pit uses **one** computer driving two monitors, omit `Pit PC #2` and connect both `Monitor 1` (HDMI) and `Monitor 2` (DisplayPort) directly to `Pit PC #1`.
+> **Single-PC Pit Variant & Shared-NIC Uplink:** If the pit uses **one** computer driving two monitors, omit `Pit PC #2` and connect both `Monitor 1` (HDMI) and `Monitor 2` (DisplayPort) directly to `Pit PC #1`. When the Pit Ethernet switch also carries venue/lab internet on that same wired cable, `deploy/lan-address.ps1` (`Set-TeamLanAddress`) keeps the gateway and DNS active (`pinned` / `alias` mode) so `rclone` uploads and Pit-to-Cart OTA release downloads continue working alongside `10.1.18.250` Cart sync and offline Cart bundle pushes.

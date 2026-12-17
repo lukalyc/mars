@@ -94,7 +94,9 @@ export function App() {
         if (data.matches.length > 0) {
           const first = data.matches[0];
           setSelectedMatch(first);
-          const firstLog = first.files.find((f) => f.category === "robot_log");
+          const firstLog = first.files.find(
+            (f) => f.original_filename.toLowerCase().endsWith(".wpilog") || (f.category === "robot_log" && !f.original_filename.toLowerCase().endsWith(".hoot"))
+          );
           setSelectedLogPath(
             firstLog ? `${first.event_dir}/${first.match_dir}/${firstLog.relative_path}` : ""
           );
@@ -124,7 +126,9 @@ export function App() {
   const handleSelectMatch = (match: PortalMatchSummary) => {
     setSelectedMatch(match);
     setDrawerOpen(false);
-    const logs = match.files.filter((f) => f.category === "robot_log");
+    const logs = match.files.filter(
+      (f) => f.original_filename.toLowerCase().endsWith(".wpilog") || (f.category === "robot_log" && !f.original_filename.toLowerCase().endsWith(".hoot"))
+    );
     const firstLog = logs[0];
     const logRel = firstLog
       ? `${match.event_dir}/${match.match_dir}/${firstLog.relative_path}`
@@ -169,7 +173,9 @@ export function App() {
     );
   }, [matches, search]);
 
-  const currentLogs = selectedMatch?.files.filter((f) => f.category === "robot_log") ?? [];
+  const currentLogs = selectedMatch?.files.filter(
+    (f) => f.original_filename.toLowerCase().endsWith(".wpilog") || (f.category === "robot_log" && !f.original_filename.toLowerCase().endsWith(".hoot"))
+  ) ?? [];
   const currentFieldVideos = selectedMatch?.files.filter((f) => f.category === "field_video") ?? [];
   const currentLimelights =
     selectedMatch?.files.filter((f) => f.category === "limelight_video") ?? [];
@@ -274,7 +280,7 @@ export function App() {
             {events.length === 0 && <option value="">No Events Found</option>}
             {events.map((ev) => (
               <option key={ev} value={ev}>
-                {ev}
+                {ev.replace(/_/g, " ")}
               </option>
             ))}
           </select>

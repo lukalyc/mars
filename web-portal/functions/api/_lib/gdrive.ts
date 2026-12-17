@@ -211,7 +211,11 @@ export async function listEvents(env: Env): Promise<string[]> {
     token,
     `'${escapeDriveQuery(rootId)}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false`
   );
-  return children.map((c) => c.name).sort().reverse();
+  return children
+    .map((c) => c.name)
+    .filter((name) => !name.startsWith("_") && !name.startsWith("."))
+    .sort()
+    .reverse();
 }
 
 async function listFolderTreeFiles(
@@ -232,9 +236,14 @@ async function listFolderTreeFiles(
       results.push(...(await listFolderTreeFiles(env, token, child.id, rel)));
     } else if (child.name !== "manifest.json" && !child.name.startsWith(".")) {
       let category = "other";
-      if (rel.startsWith("robot/") || child.name.endsWith(".wpilog")) category = "robot_log";
+      const lower = child.name.toLowerCase();
+      if (lower.endsWith(".wpilog")) category = "robot_log";
+      else if (lower.endsWith(".hoot")) category = "hoot_log";
+      else if (rel.startsWith("ds/") || lower.endsWith(".dslog") || lower.endsWith(".dsevents"))
+        category = "ds_log";
+      else if (rel.startsWith("robot/")) category = "robot_log";
       else if (rel.startsWith("video/")) category = "field_video";
-      else if (rel.startsWith("limelight/") && (child.name.endsWith(".mp4") || child.name.endsWith(".avi")))
+      else if (rel.startsWith("limelight/") && (lower.endsWith(".mp4") || lower.endsWith(".avi")))
         category = "limelight_video";
       results.push({
         relative_path: rel,
@@ -247,7 +256,7 @@ async function listFolderTreeFiles(
   return results;
 }
 
-const MATCH_ORDER: Record<string, number> = { P: 0, Q: 1, E: 2 };
+const MATCH_ORDER: Record<string, number> = { P: 1, Q: 2, E: 3 };
 
 export async function listMatchesForEvent(
   env: Env,
@@ -265,7 +274,9 @@ export async function listMatchesForEvent(
 
   const summaries: PortalMatchSummary[] = [];
   await Promise.all(
-    matchFolders.map(async (mf) => {
+    matchFolders
+      .filter((mf) => !mf.name.startsWith("_") && !mf.name.startsWith("."))
+      .map(async (mf) => {
       const topChildren = await driveQuery(
         env,
         token,
@@ -278,7 +289,17 @@ export async function listMatchesForEvent(
           { headers: { Authorization: `Bearer ${token}` } }
         );
         if (resp.ok) {
-          const parsed = (await resp.json()) as PortalMatchSummary;
+          const parsed = (await resp.json()) as PortalMatchSummary & { bundle_kind?: string };
+          if (parsed.bundle_kind === "staged" || parsed.bundle_kind === "unsorted") return;
+          if (!parsed.files?.length) return;
+          parsed.event_dir = parsed.event_dir || eventDir;
+          parsed.match_dir = parsed.match_dir || mf.name;
+          parsed.files = parsed.files.map((f) => {
+            const lower = f.original_filename.toLowerCase();
+            if (lower.endsWith(".hoot")) return { ...f, category: "hoot_log" };
+            if (lower.endsWith(".dslog") || lower.endsWith(".dsevents")) return { ...f, category: "ds_log" };
+            return f;
+          });
           summaries.push(parsed);
           return;
         }
@@ -301,8 +322,8 @@ export async function listMatchesForEvent(
   );
 
   summaries.sort((a, b) => {
-    const ta = MATCH_ORDER[a.match_type ?? "Z"] ?? 9;
-    const tb = MATCH_ORDER[b.match_type ?? "Z"] ?? 9;
+    const ta = MATCH_ORDER[a.match_type ?? ""] ?? 0;
+    const tb = MATCH_ORDER[b.match_type ?? ""] ?? 0;
     if (ta !== tb) return tb - ta;
     return (b.match_number ?? 0) - (a.match_number ?? 0);
   });
@@ -317,7 +338,10 @@ export async function listAllWpilogPaths(env: Env, folderFilter?: string): Promi
     const matches = await listMatchesForEvent(env, ev);
     for (const m of matches) {
       for (const f of m.files) {
-        if (f.category === "robot_log" || f.original_filename.endsWith(".wpilog")) {
+        if (
+        f.original_filename.toLowerCase().endsWith(".wpilog") ||
+        (f.category === "robot_log" && !f.original_filename.toLowerCase().endsWith(".hoot"))
+      ) {
           paths.push(`${m.event_dir}/${m.match_dir}/${f.relative_path}`);
         }
       }

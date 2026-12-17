@@ -65,6 +65,13 @@ jobs:
           npm ci
           npm run build
 
+      - name: Build Web Portal
+        working-directory: web-portal
+        run: |
+          npm ci
+          npm run test:patch
+          npm run build
+
   powershell-syntax:
     name: PowerShell 5.1 Script Syntax Validation
     runs-on: windows-latest

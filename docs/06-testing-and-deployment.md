@@ -1,37 +1,79 @@
 # 06 — Testing, Hardware Rehearsal & Windows 11 Deployment
 
-This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal**, to **failure-tolerant production deployment on Windows 11 Cart Hub and Pit Station machines**.
+This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal**, to **failure-tolerant production deployment and Pit-driven OTA updates on Windows 11 Cart Hub and Pit Station machines**.
 
 ---
 
 ## Stage 1 — Pure Software Verification (Dev Laptop, Zero Hardware)
 
-### 1.1 Automated Unit, Integration & Competition Chaos Suite
-Run the full automated test suite and linter:
+### 1.1 Automated Python Lint, Unit, Chaos & Scale Suites (`ruff` & `pytest`)
+Run the full Python linter and test suite (matches `.github/workflows/ci.yml`):
 
 ```powershell
-conda run -n mars pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
 conda run -n mars ruff check shared cart-hub/backend pit-agent tools tests
+conda run -n mars pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
 ```
 
-`tests/test_chaos_and_windows.py` explicitly verifies competition failure modes:
-- **Mid-transfer cable yank:** Drops an SFTP stream halfway through, ensures no corrupt file or `.part` stub survives, and verifies clean SHA-256 recovery on reconnect.
-- **Multi-match state reset:** Ensures `robot_safe_to_power_off` and `media_safe_to_unplug` reset cleanly upon disconnect so Match 2 never flashes green from Match 1.
-- **Late-arriving field video:** Verifies `BundleStore.record_file()` resets `pit_pc` / `shuttle_ssd` sync state back to `pending` so Pit Agent pulls late media incrementally without duplicating logs.
-- **Newest-first FMS pull + age cutoff:** Ensures recent matches pull immediately while stale regional logs older than `fms_log_max_age_days` are skipped automatically.
-- **Android ADB staging + Windows drive scanning:** Regression tests `AndroidAdbAdapter.pull_clip()`, Windows drive-letter Shuttle/media isolation, single-NIC mDNS filtering, and `/api/diagnostics/bundle`.
+Key test suites covering competition failure modes, operator routing, and scale:
+- **`tests/test_chaos_and_windows.py`:**
+  - **Mid-transfer cable yank:** Drops an SFTP stream halfway through, ensures no corrupt file or `.part` stub survives, and verifies clean SHA-256 recovery on reconnect.
+  - **Multi-match state reset:** Ensures `robot_safe_to_power_off` and `media_safe_to_unplug` reset cleanly upon disconnect so Match 2 never flashes green from Match 1.
+  - **Late-arriving field video:** Verifies `BundleStore.record_file()` resets `pit_pc` / `shuttle_ssd` sync state back to `pending` so Pit Agent pulls late media incrementally without duplicating logs.
+  - **Newest-first FMS pull + age cutoff:** Ensures recent matches pull immediately while stale logs older than `fms_log_max_age_days` are skipped automatically.
+  - **Android ADB staging + Windows drive scanning:** Regression tests `AndroidAdbAdapter.pull_clip()`, Windows drive-letter Shuttle/media isolation, single-NIC mDNS filtering, and `/api/diagnostics/bundle`.
+- **`tests/test_chaos_stress.py`:**
+  - **Corrupt / truncated log resilience:** Verifies `inspect_wpilog()` and `RobotLogWorker` never crash on empty, malformed, or truncated `.wpilog` / `.hoot` files, and `group_staged_runs()` clusters skewed/missing timestamps deterministically.
+  - **Concurrent multi-source fault injection:** Simulates failures across roboRIO, Limelight HTTP, and Shuttle SSD (`OSError` on write), confirming zero leftover `.part` files and clean recovery.
+  - **Offline `_UNSORTED` convergence:** Verifies moving `_UNSORTED` files on Pit while the Cart is at the field converges back to Cart on reconnect without Shuttle SSD re-scans resurrecting the moved files.
+  - **Debrief sync isolation & pruning:** Confirms `DebriefSyncClient` excludes `_STAGING_INBOX` and `_UNSORTED` and prunes stale files/bundles after operator moves.
+  - **200-bundle (800-file) scale benchmark:** Validates sub-2s `/api/bundles`, `/api/matches`, and `/api/status` response latency with persistent SQLite `TransferLedger` connections (`connect_calls == 2`).
+- **`tests/test_sandbox_tba_seed.py`:**
+  - Verifies `seed_sandbox_from_tba()` against mocked TBA responses: played vs. unplayed match filtering, test-run and `pending_review` edge cases, schedule & ledger seeding across Cart/Pit/Shuttle, API key exclusion from `tba_seed.json`, preservation across `init_sandbox()`, and Pit sync timestamp preservation for unchanged bundles.
+- **`tests/test_e2e_workflow.py`, `tests/test_operator_routing_and_triage.py` & `tests/test_ota_updates.py`:**
+  - End-to-end pipeline verification (mock roboRIO + Limelight + Media → Cart → Shuttle → Pit → Cloud queue), operator-driven routing & `StagedTriageModal` grouping, and Ed25519-signed Pit-to-Cart OTA handshakes.
 
-### 1.2 Interactive 4-Service Local Sandbox
-Use `tools/run_sandbox.ps1` to launch all four services locally against sample `.wpilog` files (synthetic payloads generated automatically, or copied from `-RealLogsDir` if provided):
+### 1.2 Frontend Builds, Web Portal Patch Tests, PowerShell AST & Playwright E2E
+Build all three TypeScript/React frontends and run the Web Portal patch test suite (matching `.github/workflows/ci.yml`):
+
+```powershell
+# Cart Hub & Pit Agent frontends
+Push-Location cart-hub/frontend; npm ci; npm run build; Pop-Location
+Push-Location pit-agent/dashboard; npm ci; npm run build; Pop-Location
+
+# Web Portal (AdvantageScope Lite patch verification + production build)
+Push-Location web-portal; npm ci; npm run test:patch; npm run build; Pop-Location
+```
+
+- **`web-portal` (`npm run test:patch && npm run build`):** `scripts/test-patch.mjs` tests `patchLiteMainTs()` idempotency, endpoint rewriting (`/api/logs`), `?log=` auto-loading, and `postMessage` origin checks before TypeScript compilation and Vite bundling.
+- **Playwright Browser E2E (`e2e/`):** When running the browser E2E suite in `e2e/` against the live UI:
+  ```powershell
+  Push-Location e2e; npm ci; npx playwright test; Pop-Location
+  ```
+- **PowerShell 5.1 AST Syntax Validation:** CI parses every `.ps1` file with `[System.Management.Automation.Language.Parser]::ParseFile(...)` to enforce Windows PowerShell 5.1 compatibility.
+
+### 1.3 Interactive 4-Service Local Sandbox (`tools/run_sandbox.ps1` & `tools/sandbox_ctl.py`)
+Use `tools/run_sandbox.ps1` to launch all four services locally (auto-rebuilding stale frontend `dist/` bundles unless `-SkipFrontendBuild` is passed, with synthetic `.wpilog` payloads or logs copied from `-RealLogsDir`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\run_sandbox.ps1
 ```
 
-In a second terminal, simulate new matches landing on the cart after the buzzer:
+Optional sandbox flags on `run_sandbox.ps1`:
+- `-Reset` — wipe and recreate `.\data\sandbox` before starting.
+- `-FlushSeconds <n>` — simulate Limelight rewind flush duration (default `6.0`).
+- `-SkipFrontendBuild` — skip rebuilding `cart-hub/frontend` and `pit-agent/dashboard`.
+- `-TbaKey <key> -TbaEvent <code|key> -TbaYear 2026 [-AllEvents]` — optionally pre-seed realistic season bundles via `tools.sandbox_ctl seed-tba`.
+
+In a second terminal, use `tools/sandbox_ctl.py` to simulate post-match arrivals and inspect/reset sandbox state:
 
 ```powershell
+# Simulate a completed match on mock roboRIO + field video + Limelight
 conda run -n mars python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight
+
+# Other sandbox_ctl.py subcommands:
+conda run -n mars python -m tools.sandbox_ctl drop-video --size-mb 2.0
+conda run -n mars python -m tools.sandbox_ctl init
+conda run -n mars python -m tools.sandbox_ctl reset
 ```
 
 Open:
@@ -48,7 +90,7 @@ You can validate the full physical workflow on a bench using a Pit PC, a Windows
 | Production Hardware | Mock Stand-In | What It Verifies |
 | :--- | :--- | :--- |
 | **Windows 11 Pit PC** | **Pit PC** | Real `pit-agent`, `rclone` → Google Shared Drive (`FRC_MatchData_TEST`), Desktop AdvantageScope launch. |
-| **Cart Computing Hub (Win 11)** | **Windows 11 Laptop** | Single-NIC static `10.1.18.250/24` (no gateway), Windows drive-letter Shuttle/SD detection, ADB offload, Edge `--kiosk`. |
+| **Cart Computing Hub (Win 11)** | **Windows 11 Laptop** | Single-NIC static `10.1.18.250/24` (no gateway), Windows drive-letter Shuttle/SD detection, ADB offload, Cart FFmpeg `.avi` → `.mp4` transcoding, Edge `--kiosk`. |
 | **Robot (roboRIO + Limelights)** | **Raspberry Pi** with IP aliases `10.1.18.2`, `.11`, `.12` | Runs `mock_roborio_sftp.py` + `mock_limelight_http.py`. Optionally throttle `eth0` to 100 Mbps (`tc qdisc ... rate 100mbit`) to match real roboRIO SFTP throughput (~8–10 MB/s). |
 | **Field Video Rig** | Spare **Android phone** (pre-authorized ADB) or **SD card** | Zero-tap ADB offload (even with screen locked/off) and SD card auto-ingest. |
 | **Shuttle SSD** | Spare **USB 3.0 flash drive / SSD** formatted exFAT with `.frc-shuttle.json` | Cart mirror, Windows safe eject, physical handoff to Pit PC, zero-duplicate ingest. |
@@ -67,38 +109,38 @@ python3 -m tools.mock_limelight_http --host 10.1.18.12 --port 5801 --simulate-fl
 ```
 
 ### 10-Minute Bench Walkthrough
-1. **Hallway Offload:** Plug the Mock Robot (Pi) into the Mock Cart switch. Watch the kiosk transition **Active transfer (Gold top cap) → Limelight flushing → Solid Gold `SAFE TO POWER OFF` + Green lamp + Chime**.
-2. **Zero-Tap Media:** Plug in the Android phone or SD card with zero taps; confirm **Green (`Safe to unplug media`)**.
-3. **Normal Pit Dock:** Plug the Cart Switch `PIT UPLINK` cable into the Pit Switch; watch the real Pit PC (`10.1.18.240`) auto-discover the Cart Hub (`10.1.18.250`), pull the match, open in AdvantageScope, and sync to Google Shared Drive when online.
+1. **Hallway Offload:** Set the match on the Cart touchscreen (`SET MATCH` → `Q42`), then plug the Mock Robot (Pi) into the Mock Cart switch. Watch the kiosk transition **Hold robot power (Active transfer) → Limelight flushing → Solid Gold `Safe to power off robot` + Green lamp + Chime**.
+2. **Zero-Tap Media:** Plug in the Android phone or SD card with zero taps; confirm **`Unplug media tablet`**.
+3. **Normal Pit Dock:** Plug the Cart Switch `PIT UPLINK` cable into the Pit Switch; watch the real Pit PC (`10.1.18.240`) auto-discover the Cart Hub (`10.1.18.250`), push its Active Event, pull the match, open in AdvantageScope, and sync to Google Shared Drive when online.
 4. **Shuttle Fast Turnaround:** Drop a second match, tap **Eject Shuttle SSD**, walk the USB drive to the Pit PC, and confirm automatic deduplicated ingest.
 5. **Cable Yank Test:** Unplug Ethernet mid-transfer and reconnect to prove zero corrupt files.
 
 ---
 
-## Stage 3 — Official GitHub Releases & 1-Command Windows 11 Deployment
+## Stage 3 — Official GitHub Releases, `install.ps1` & Pit-Driven OTA Deployment
 
 All production scripts live in `install.ps1` and `deploy/` and are **Windows PowerShell 5.1 compatible**.
 
 ### 3.1 Cut an Official Release (CI/CD + GitHub Releases)
 Official releases are built automatically on `windows-latest` by `.github/workflows/release.yml`:
 1. Runs `ruff`, `pytest`, and PowerShell 5.1 AST syntax validation.
-2. Builds both React frontends (`cart-hub/frontend` and `pit-agent/dashboard`).
+2. Builds all React frontends (`cart-hub/frontend`, `pit-agent/dashboard`, and `web-portal`).
 3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`) and **WinSW v2.12.0**, builds a 100% ABI-matched offline `wheelhouse/`, packs `team118-mars-<version>.zip` + `.sha256`, and signs the release with Ed25519 (`.sig`).
 4. Runs an automated **end-to-end smoke test** booting both `pit-agent` and `cart-hub` from the freshly built zip using the bundled Python runtime.
 5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, `.sig`, and `install.ps1`.
 
 To cut a release from your dev machine:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.2.0
 ```
 Or trigger **Actions → Build & Publish Official Release → Run workflow** directly in GitHub.
 
 To build the exact same self-contained archive locally without pushing a tag:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.0.0 -DownloadTools
+powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.2.0 -DownloadTools
 ```
 
-### 3.2 One-Command Interactive Setup Wizard (Pit PC or Cart PC)
+### 3.2 One-Command Interactive Setup Wizard (`install.ps1`)
 On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), open **PowerShell as Administrator** and run:
 
 ```powershell
@@ -106,25 +148,33 @@ On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), op
 $p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
 
 # Option B — 100% Offline USB Install:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.0.0.zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
 ```
 
-The wizard handles everything in the correct order:
-- Downloads & SHA-256 verifies the latest release from GitHub Releases.
-- Prompts for Role (**Pit** or **Cart**), Team Number, Archive path, wired Ethernet NIC from a numbered list (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart, no gateway), Google Shared Drive (`rclone`), and optional `winget` installation of `rclone` / `ffmpeg`.
-- Installs the isolated bundled Python 3.12 venv into `C:\Team118\releases\<version>` and activates `C:\Team118\current`.
-- Registers the WinSW Windows Service (or logon Scheduled Task if non-Admin) and creates Desktop & Start Menu shortcuts (**Dashboard**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).
-- Starts the service, waits for `/api/health`, and runs `deploy\verify-node.ps1` (separating critical service health from optional tool warnings).
+The wizard handles everything in order:
+- Downloads & SHA-256 verifies the latest release from GitHub Releases (or consumes a local `-Package` zip).
+- Prompts for Role (**Pit** or **Cart**), Team Number, Archive path, wired Ethernet NIC (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart via `deploy/lan-address.ps1` `Set-TeamLanAddress` — preserving internet routes via `alias`/`repaired`/`pinned` modes recorded in `C:\ProgramData\Team118\network-state.json`), Google Shared Drive (`rclone`), AdvantageScope Desktop path, and optional `ffmpeg` / Android `platform-tools` (`adb`) installation.
+- Installs the isolated bundled Python 3.12 venv into `C:\Team118\releases\<version>`, updates the `C:\Team118\current` junction, and records `C:\ProgramData\Team118\install-meta.json`.
+- Registers the WinSW Windows Service (`Team118-CartHub` or `Team118-PitAgent`, with Scheduled Task fallback) and creates Desktop & Start Menu shortcuts (**Dashboard**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).
+- Starts the service, waits for `/api/health`, runs `deploy/verify-node.ps1`, and optionally enables full Cart boot kiosk mode (`deploy/enable-cart-kiosk.ps1`).
 
-> **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub) and `10.1.18.240` (Pit PC) with **no default gateway** keeps both clear of DHCP collisions and lets the Pit PC route Google Drive traffic over Wi-Fi/cellular.
+> **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub) and `10.1.18.240` (Pit PC) keeps both clear of DHCP collisions; if the same wired NIC also carries venue/lab internet, `Set-TeamLanAddress` keeps the default gateway and DNS alive.
 
-### 3.3 One-Click Updates, Remote SSH Deploy & 3-Second Rollback
-- **One-click update on the PC:** Open **Start Menu → Team 118 MARS → Update to Latest Release** (or run `install.ps1 -UpdateOnly`). Keeps all configs, SQLite ledgers, and match archives untouched.
+### 3.3 Pit-Driven OTA Updates & Cart Offline Bundle Push
+Because the Cart Hub has **no internet access** (Wi-Fi/Bluetooth disabled) and **no keyboard** in competition, `pit-agent` acts as the single OTA coordinator:
+
+1. **Release Discovery & Cached Verification (Pit PC):** `PitUpdateManager` checks GitHub Releases, downloads the official `.zip` + `.sha256` + Ed25519 `.sig` into `C:\ProgramData\Team118\updates\cache\`, and verifies the Ed25519 signature against `RELEASE_SIGNING_PUBLIC_KEY_B64`.
+2. **Offer & Touchscreen Confirmation (No Cart Keyboard):** When the Cart docks over Pit Ethernet, Pit queries `/api/version` and notifies Cart via `POST /api/update/notify`. Cart refuses unconfirmed installs (`HTTP 409` on `POST /api/update/apply`) until an operator taps **`Update Cart Now`** (`POST /api/update/request`) on the Cart touchscreen.
+3. **Offline Package + Pre-Staged Cart Config Push:** Once confirmed on the Cart touchscreen, Pit pushes the cached release `.zip` over the wired `10.1.18.0/24` link to `POST /api/update/apply` — along with any Pit-prepped `config_overrides` (configured in the Pit UI's *"Pre-configure Cart settings for update"* panel against `deploy/cart-config-migrations.json` and validated by `SAFE_REMOTE_CART_CONFIG_KEYS`).
+4. **WinSW Job-Object Escape & `install.ps1` Reuse:** Both Pit and Cart run updates through `launch_detached_deploy()` (`shared/frc_match_core/updater.py`), which escapes the WinSW Windows Job Object (via WMI `Win32_Process.Create`, `schtasks`, or `CREATE_BREAKAWAY_FROM_JOB`), extracts `deploy/*` from the new zip, and runs `install.ps1 -UpdateOnly -NonInteractive -ProgressFile ... [-ConfigOverridesJson ...]`. Both dashboards stream live progress and installer log output (`/api/update/log` and `/api/updates/log`).
+5. **Manual Update Fallback:** On any machine, run **Start Menu → Team 118 MARS → Update to Latest Release** (`deploy/update.ps1`, which calls `install.ps1 -UpdateOnly`). Configs, SQLite ledgers, and match archives remain untouched.
+
+### 3.4 Remote SSH Deploy, 3-Second Rollback & Diagnostics
 - **Deploy or rollback locally / over wired SSH (`-SshTarget`):**
 
 ```powershell
 # Deploy a local zip to Cart or Pit over wired SSH:
-powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-mars-1.0.0.zip -SshTarget carthub@10.1.18.250
+powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-mars-1.2.0.zip -SshTarget carthub@10.1.18.250
 
 # Instant 3-second rollback if an issue appears at competition:
 powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollback -SshTarget carthub@10.1.18.250
@@ -133,11 +183,8 @@ powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollbac
 powershell -ExecutionPolicy Bypass -File C:\Team118\current\deploy\uninstall.ps1
 ```
 
-### 3.4 Remote Diagnostics Over Wired SSH
-When diagnosing an issue on a deployed machine over wired Pit/Cart Ethernet:
-
+- **Remote Diagnostics Over Wired SSH:**
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\deploy\collect-diag.ps1 -Role Cart -SshTarget carthub@10.1.18.250 -OutputPath .\diag-cart.json
 ```
-
-This gathers `/api/diagnostics/bundle` (live status, sanitized config, SQLite error summary, last 200 log lines) alongside Windows service state, IP routes, firewall rules, wireless compliance state, and `adb devices` in one JSON snapshot. Fix issues in Git on the dev laptop, re-run `pytest`, and re-deploy via `deploy.ps1`.
+This gathers `/api/diagnostics/bundle` (live status, sanitized config, SQLite error summary, last 200 log lines) alongside Windows service state, IP routes, firewall rules, wireless compliance state, and `adb devices` in one JSON snapshot.

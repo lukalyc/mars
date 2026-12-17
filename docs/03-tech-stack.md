@@ -11,17 +11,17 @@ This stack optimizes for **competition reliability**, **fast transfers**, **low 
 | **Cart Hardware** | **Compact Windows 11 Pro Mini-PC** (x86-64, 16 GB RAM, 512 GB SSD, Single Onboard GbE `10.1.18.250`) + 1080p Capacitive Touchscreen | Single onboard RJ45 eliminates USB NIC failure points. See [07 — Cart Hardware Requirements & Cabling](07-cart-hardware-and-bom.md). |
 | **Cart OS & Kiosk** | **Windows 11 Pro** (`install.ps1` + WinSW + Edge `--kiosk`) primary; **Ubuntu 24.04 LTS Server** (`cart-hub/system/` + Cage + Chromium) alternative | Matches the Windows 11 Pit PC ecosystem while keeping Linux kiosk provisioning available in `cart-hub/system/`; Wi-Fi & Bluetooth disabled in BIOS/OS. |
 | **Cart Backend Daemon** | **Python 3.12+ (`FastAPI` + `uvicorn` + `asyncio` + `SQLite`)** | Async concurrency handles Robot SFTP, Limelight HTTP, Media USB/SD, FFmpeg transcoding, Shuttle mirroring, and WebSocket UI updates simultaneously. |
-| **Cart & Pit Frontend UI** | **React + TypeScript + Vite + Tailwind CSS** | Responsive touch UI (`1024×600` to `1920×1080`) served by FastAPI over localhost and accessible from the Driver Station browser (`http://10.1.18.250:8080`). |
+| **Cart & Pit Frontend UI** | **React + TypeScript + Vite + Tailwind CSS** | Responsive High-Contrast Starfield UI (`1024×600` to `1920×1080`) with viewport-locked split-pane **Matches** / **Archive** browsers (`useSmartScroll`), `StagedTriageModal`, `EventPickerModal` / `PitEventPickerModal`, `UnsortedVaultModal` / `PitUnsortedVaultModal`, and `PitSettingsModal`; served by FastAPI and accessible from Driver Station (`http://10.1.18.250:8080/ds`). |
 | **Robot Log Pull** | **`asyncssh` (SFTP)** over Cart LAN (`lvuser@10.1.18.2`) | Native non-blocking Python SFTP pulling WPILib `.wpilog` and CTRE `.hoot` files from `/U/logs`, `/media/sda1/logs`, and `/home/lvuser/logs`. |
 | **Limelight Pull** | **`httpx` (Async HTTP streaming)** to Limelight REST API (`:5801`) | Streams `/recording-list` and `/recording/<file>` directly from all configured Limelights in parallel. |
 | **Media Transcoding (Cart Hub)** | **FFmpeg** (`CartTranscodeWorker`, `ffmpeg_enabled: true`) | Transcodes Limelight MJPEG `.avi` → browser/tablet-friendly H.264 (`yuv420p`) `.mp4` right on the Cart Hub (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). Per-bundle manual conversion is available via `POST /api/bundles/{id}/transcode` / the Cart archive file list; the Pit dashboard has no transcode UI. |
 | **Field Video Ingest** | **Pluggable `MediaIngestAdapter` Layer**: Android Pre-Authorized ADB + Mass Storage/SD + iOS (`libimobiledevice`/`ifuse`) + HTTP Upload | Keeps multiple hardware paths supported cleanly while Android ADB & SD/SSD deliver **zero-tap** operation. |
 | **Shuttle SSD** | **Rugged USB 3.2 Gen 2 NVMe SSD** formatted **exFAT**, labeled `FRC_SHUTTLE` | Cross-platform (Cart ↔ Windows 11 Pit PC), high-speed transfers, zero driver setup. |
-| **Pit PC Sync Agent** | **Python (`pit-agent` — Windows 11 First-Class)** + local web status dashboard (`http://localhost:8090`) | Built natively for **Windows 11**: mDNS/HTTP Cart sync, drive-letter `FRC_SHUTTLE` auto-ingest, WinSW service auto-start, and 1-click AdvantageScope launch. |
-| **Google Shared Drive Upload** | **`rclone.exe`** (configured with native `team_drive` Shared Drive support) | Resumable uploads to the team's **Google Shared Drive** with 3-tier priority ordering (`.wpilog` first, field video second, Limelight clips third). |
+| **Pit PC Sync Agent** | **Python (`pit-agent` — Windows 11 First-Class)** + local web status dashboard (`http://127.0.0.1:8090`) | Built natively for **Windows 11**: mDNS/HTTP Cart sync, drive-letter `FRC_SHUTTLE` auto-ingest, authoritative Active Event ownership, WinSW service auto-start, Session 0 → active-desktop **AdvantageScope** launcher, and Pit-managed OTA updates (`PitUpdateManager`) pushing signed offline bundles to Cart. |
+| **Google Shared Drive Upload** | **`rclone.exe`** (configured with native `team_drive` Shared Drive support) | Resumable uploads of approved match bundles to the team's **Google Shared Drive** with 3-tier priority ordering (`.wpilog` first, field video second, Limelight clips third); local-only `Test_*` and `_UNSORTED` bundles are excluded. |
 | **Driver Station Log Ingest** | `tools/ds_log_pusher.py` + `POST /api/ds/upload` over Cart LAN | Watches `C:\Users\Public\Documents\FRC\Log Files\` for `.dslog` / `.dsevents` and pushes them to Cart Hub into the matching bundle. |
 | **Robot `.hoot` Logs** | Same SFTP worker as `.wpilog` (`auto_pull_hoot_logs: true`) | Pulls every available robot log source into `robot/`. |
-| **Field Video Match Tagging** | Tagged filenames (`TXMAN_Q42_...mp4`) or `<clip>.match.json` sidecar + Active Match Session fallback | Lets the Cart Hub file incoming video straight into the matching bundle without manual re-sorting. |
+| **Field Video Match Tagging** | Tagged filenames (`TXMAN_Q42_...mp4`) or `<clip>.match.json` sidecar + operator-set **Active Match** (`P`/`Q`/`E` + `#`) | Lets the Cart Hub file incoming video straight into the matching bundle without TBA schedule lookups; stages ambiguous or `UNSET` runs in `StagedTriageModal`. |
 | **Cart Debrief Devices** | 2–3 Windows 11 x86-64 (via `tools/debrief_sync_client.py`) or Android tablets | Flight crew post-match debrief offline using Desktop AdvantageScope + synced video. |
 | **Web/Mobile AdvantageScope** | **AdvantageScope Lite (`ASCOPE_DISTRIBUTION=LITE`)** + Match Portal Wrapper on **Cloudflare Pages + Workers**, attached to a **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`) | Serverless static + edge deployment compatible with Wix domains, native `.wpilog` playback + HTML5 video player, and self-contained [SETUP.md](../web-portal/SETUP.md) guide. |
 
@@ -41,10 +41,11 @@ Built in **Python 3.12+** using `asyncio` so every I/O pipeline runs concurrentl
 - **API & Realtime State:** `FastAPI` + WebSocket (`/ws/status`) broadcasting live transfer percentages, speeds (MB/s), ETAs, and device states at ~5–10 Hz to the touchscreen (and to any connected Driver Station browser).
 - **Persistence:** `SQLite` (`aiosqlite`) storing:
   - Ingested file ledger (source ID, original filename, size, mtime, SHA-256) to guarantee zero duplicate downloads.
-  - Active Event & Match Sessions.
-  - Shuttle SSD & Pit sync queues.
+  - Active Event (`active_event.json`, inherited from Pit PC via `POST /api/event` or Shuttle `.frc-event.json`) and operator-selected Active Match (`UNSET` on boot; no "Start New Session" button).
+  - Bidirectional `BundleEditOp` log (`/api/edits`), Shuttle SSD queues, and Pit sync state.
+- **Deterministic Staging & Vault APIs:** `_STAGING/INBOX` grouping (`shared/frc_match_core/clustering.py` → `group_staged_runs`) powering `StagedTriageModal`, plus `_UNSORTED` vault listing (`GET /api/unsorted`) in the Cart **System** tab.
 - **Network Advertisement:** `zeroconf` advertises `_frc-carthub._tcp.local.` on the Cart Hub's wired interface (`10.1.18.250`) so the Pit PC discovers the cart automatically within 1–2 seconds of plugging in Pit Ethernet (with static `10.1.18.250:8080` direct fallback).
-- **Sync Server Endpoint:** Exposes a high-speed HTTP bundle API (`GET /api/bundles`, `GET /api/bundles/{id}/files/{path}`) with HTTP Range support so the Pit PC, Ethernet-docked debrief tablets, and Driver Station can pull match bundles at full Gigabit speed (~100 MB/s) over the shared `10.1.18.0/24` wired switch.
+- **Sync & OTA Endpoints:** Exposes a high-speed HTTP bundle API (`GET /api/bundles`, `GET /api/bundles/{id}/files/{path}`) with HTTP Range support so the Pit PC, Ethernet-docked debrief tablets, and Driver Station can pull match bundles at full Gigabit speed (~100 MB/s) over `10.1.18.0/24`, alongside signed Cart OTA endpoints (`/api/update/notify`, `/api/update/request`, `/api/update/apply`, `/api/update/log`).
 
 ---
 
@@ -60,7 +61,11 @@ Built in **Python 3.12+** using `asyncio` so every I/O pipeline runs concurrentl
     - **With FMS:** `FRC_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog` (e.g., `FRC_20260329_143001_TXMAN_Q42.wpilog`, `FRC_20260321_195500_TXHOU_E11.wpilog`, `FRC_20260409_190741_CODE_P6.wpilog`).
     - **Without FMS:** `FRC_YYYYMMDD_HHMMSS.wpilog` (e.g., `FRC_20260320_140215.wpilog`).
   - Filters out tiny incomplete boot stubs (< 50 KB) unless manually selected. Real match logs are typically **25–245 MB**.
-  - Sorts by modification time (newest first), skips files already verified in the SQLite ledger, and auto-downloads **all unsynced FMS match logs** from the current competition day — including **multiple logs sharing the same match ID** (e.g., `FRC_20260626_213946_TXHOU1_Q23.wpilog` + `FRC_20260626_214023_TXHOU1_Q23.wpilog` after a mid-match reboot!).
+  - Sorts newest-first (prioritizing FMS `.wpilog` files matching the Active Match), skips files already verified in the SQLite ledger, and streams every downloaded `.wpilog` through `shared/frc_match_core/wpilog_inspector.py` (`inspect_wpilog`) to extract DS enabled/auto/teleop/FMS state:
+    - **Disabled-only (`0s` enabled) runs** auto-park in `_UNSORTED`.
+    - **Enabled non-FMS runs** auto-route to local-only `Test_<stamp>` bundles under the Active Event.
+    - **Single FMS run matching Active Match** routes directly to the Active Match bundle (preserving multiple logs sharing a match ID, e.g., after a mid-match reboot).
+    - **Multiple runs, FMS mismatches, or `UNSET` Active Match** stay in `_STAGING/INBOX` for `StagedTriageModal` Run Card assignment.
   - **Future-Proofing:** Structured behind a `RobotLogAdapter` interface so adding **WPILib Systemcore** (2027+) later is just a new adapter class.
 
 #### B. Limelight Worker (`httpx`)
@@ -69,6 +74,7 @@ Built in **Python 3.12+** using `asyncio` so every I/O pipeline runs concurrentl
   1. Polls `GET /recording-list` (with fallback to `GET /videolist`).
   2. **Flush-Stability Check:** Right after a match ends, a Limelight may still be flushing its RAM rewind buffer to disk. If the newest recording's byte size is still increasing across two consecutive 1.5s polls (or within a short post-connect grace window), the worker waits until the size stabilizes before downloading.
   3. Downloads `.avi`, `_manifest.jsonl`, and optional `_bootlog.txt.gz` via `GET /recording/<filename>` concurrently across Limelights — **in parallel** with the roboRIO `.wpilog` SFTP transfer.
+  4. **Clock-Skew Resilience:** Because Limelights lack a battery-backed RTC (see [TBA Deprecation & Hardware Notes](tba-deprecation-and-hardware-notes.md)), a single clip with Active Match set routes directly regardless of filename year; multiple or ambiguous clips stage under **Unstamped Limelight Clips** in `StagedTriageModal`.
 
 ---
 
@@ -107,16 +113,25 @@ All four ingestion adapters are supported cleanly behind a unified `MediaIngestA
 ### 6. Windows 11 Pit Computer Stack (`pit-agent`)
 Built first-class for **Windows 11**:
 - **Service:** Python background service installed as a **WinSW Windows Service** (`Team118-PitAgent`, with a non-Admin Scheduled Task fallback), serving the Pit Dashboard at `http://127.0.0.1:8090`.
+- **Operator-Driven Event Ownership (TBA Deprecated):** Pit owns the authoritative Active Event (`active_event.json`, set via `PitEventPickerModal` in `YYYY_<EventCode>` format) and pushes it to Cart over Ethernet (`POST /api/event`) and Shuttle SSD (`.frc-event.json`). TBA modules (`shared/frc_match_core/tba.py`, `pit_agent/tba_client.py`) remain dormant (`tba_enabled: false`) and unwired from both UIs.
 - **Dual Input Sources:**
-  1. **Ethernet Cart Sync:** Listens for `_frc-carthub._tcp.local.` via mDNS (`zeroconf`) (or connects directly to `http://10.1.18.250:8080`) on the flat `10.1.18.0/24` wired switch and pulls new bundles into `C:\FRC_MatchData\`.
+  1. **Ethernet Cart Sync:** Listens for `_frc-carthub._tcp.local.` via mDNS (`zeroconf`) (or connects directly to `http://10.1.18.250:8080`) on the flat `10.1.18.0/24` wired switch, exchanges `BundleEditOp` records, and pulls new match, `Test_*`, and `_UNSORTED` bundles into `C:\FRC_MatchData\`.
   2. **Shuttle SSD Sync:** Monitors Windows logical drives (`D:\`–`Z:\`) for `.frc-shuttle.json` and pulls missing bundles immediately on plug-in.
 - **Media Normalization (Cart Hub Primary, Pit Opt-In Fallback):**
   - **Limelight `.avi` → `.mp4`:** Runs `ffmpeg -i input.avi -c:v libx264 -pix_fmt yuv420p -preset veryfast -crf 23 -movflags +faststart output.mp4` on **Cart Hub** (`ffmpeg_enabled: true`) so debrief tablets and web browsers receive playable clips immediately. `pit-agent` leaves `ffmpeg_enabled: false` by default as an opt-in fallback.
   - **Manual per-bundle recovery:** a clip that slipped past the worker can be converted on demand via `POST /api/bundles/{id}/transcode` / the Cart archive file list; the Pit dashboard has no transcode UI.
 - **Google Shared Drive Sync (`rclone.exe`):**
   - Uses `rclone copy` pointed at your team's **Google Shared Drive** (`team_drive = <SHARED_DRIVE_ID>` configured once via `rclone config` OAuth2 or Service Account).
-  - Enforces a **3-tier upload priority queue**: `.wpilog` + `manifest.json` first → Field Video → Limelight clips.
-- **Local AdvantageScope:** Standard Desktop AdvantageScope installed on Windows 11; the Pit Dashboard includes 1-click **"Open Match Folder"** and **"Open `.wpilog` in AdvantageScope"** buttons for every synced match, plus live online/offline status, queue depth, and OTA update controls.
+  - Enforces a **3-tier upload priority queue**: `.wpilog` + `manifest.json` first → Field Video → Limelight clips. `should_upload_to_drive()` excludes `_STAGING`, `_UNSORTED`, and `local_only` (`Test_*`) bundles unless explicitly approved.
+- **Split-Pane Matches Browser & Pit Settings (`pit-agent/dashboard`):**
+  - **Matches view (`MatchesView`):** Viewport-locked split-pane browser where the left match list and right inspector scroll independently only on overflow (`useSmartScroll.ts`), with `All` / `Matches` / `Needs Review` / `Test Runs` filter pills and multi-file move/reassign tools.
+  - **Pit Settings modal (`PitSettingsModal`):** Per-browser starfield parallax and shooting-stars/satellites toggles (`sky.ts`), AdvantageScope executable path & auto-detect, Cart URL / `rclone` configuration, **Unsorted vault** modal (`PitUnsortedVaultModal`), and Pit Agent restart.
+- **Session 0 AdvantageScope Launcher (`pit_agent/launcher.py`):**
+  - Detects when `Team118-PitAgent` runs as `LocalSystem` in Windows Session 0 and spawns Desktop AdvantageScope (and Windows Explorer) visibly into the active user's desktop session (`WTSGetActiveConsoleSessionId` / `WTSEnumerateSessionsW` → `WTSQueryUserToken` → `CreateProcessAsUserW` on `winsta0\default`), scanning per-user `AppData\Local\Programs\AdvantageScope` and `C:\Users\Public\wpilib\*\AdvantageScope` installs.
+  - Bundle-level launch (`POST /api/matches/{id}/open-advantagescope`) selects `.wpilog` (`robot_log`) first (falling back to largest `.hoot` if no `.wpilog` exists); launch buttons are disabled in the UI whenever `advantagescope_available` is `false`.
+- **Pit-Managed OTA Updates (`pit_agent/updater.py` & `shared/frc_match_core/updater.py`):**
+  - Checks GitHub Releases (`GET /api/updates`, `POST /api/updates/check` in the top-bar Software Updates popover and **Sync pipeline** tab), verifies SHA-256 + Ed25519 signatures, supports pre-staging Cart settings overrides (`deploy/cart-config-migrations.json`), and pushes offline signed release zips to the connected Cart Hub over Pit Ethernet once confirmed on the Cart touchscreen.
+  - Both Pit and Cart escape WinSW's Windows Job Object (via WMI `Win32_Process.Create` / one-shot `schtasks.exe` / `CREATE_BREAKAWAY_FROM_JOB`) and reuse `install.ps1 -UpdateOnly -NonInteractive` from inside the release zip (with `deploy/deploy.ps1` fallback), streaming live progress and log tails back to the UI.
 
 ---
 
