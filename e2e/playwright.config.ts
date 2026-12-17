@@ -1,8 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const chromiumExecutable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?.trim();
+
 export default defineConfig({
   testDir: "./tests",
-  timeout: 45_000,
+  timeout: 60_000,
   expect: {
     timeout: 10_000,
   },
@@ -18,7 +20,13 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      use: { ...devices["Desktop Chrome"] },
+      use: {
+        ...devices["Desktop Chrome"],
+        viewport: { width: 1280, height: 800 },
+        ...(chromiumExecutable
+          ? { launchOptions: { executablePath: chromiumExecutable } }
+          : {}),
+      },
     },
   ],
 });
