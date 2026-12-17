@@ -12,6 +12,13 @@ import httpx
 import pytest
 from cart_hub.app import create_app as create_cart_app
 from cart_hub.config import CartConfig
+from frc_match_core import (
+    ActiveEventState,
+    BundleEditOp,
+    BundleFileEntry,
+    EventScheduleSnapshot,
+    compute_file_sha256,
+)
 from frc_match_core import updater as updater_mod
 from frc_match_core.http_security import (
     PairingNonceStore,
@@ -20,6 +27,7 @@ from frc_match_core.http_security import (
     is_loopback_host,
     origin_allowed,
 )
+from frc_match_core.models import utc_now
 from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.config import PitConfig
@@ -515,3 +523,377 @@ def test_read_local_github_token_does_not_call_gh_cli_by_default(monkeypatch: py
     assert calls == []
     assert updater_mod.read_local_github_token(tmp_path / "missing.txt", allow_gh_cli=True) == "gho_should_not_be_used"
     assert calls == [["gh", "auth", "token"]]
+
+
+@pytest.mark.asyncio
+async def test_cart_requires_signed_requests_on_all_post_pr5_pit_routes(tmp_path: Path) -> None:
+    """Every Pit->Cart endpoint (including post-PR #5 routes) must accept signed Pit requests and block unsigned ones."""
+    app = _paired_cart_app(tmp_path)
+    ctrl = app.state.controller
+    await ctrl.initialize()
+
+    bdir, _ = ctrl.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=2026,
+        match_type="Q",
+        match_number=1,
+        display_name="Q1",
+        event_dir="2026_TXHOU",
+        match_dir="Q1",
+    )
+    udir, _ = ctrl.store.ensure_bundle(
+        event_code="_UNSORTED",
+        season_year=2026,
+        match_type=None,
+        match_number=None,
+        display_name="Unsorted",
+        event_dir="_UNSORTED",
+        match_dir="UNSORTED_1",
+        bundle_kind="unsorted",
+    )
+    (udir / "robot").mkdir(parents=True, exist_ok=True)
+    unsorted_bytes = b"unsorted-log"
+    (udir / "robot" / "u.wpilog").write_bytes(unsorted_bytes)
+    ctrl.store.record_file(
+        udir,
+        BundleFileEntry(
+            relative_path="robot/u.wpilog",
+            category="robot_log",
+            source_device="roborio",
+            original_filename="u.wpilog",
+            size_bytes=len(unsorted_bytes),
+            sha256=compute_file_sha256(udir / "robot" / "u.wpilog"),
+            ingested_at=utc_now(),
+        ),
+    )
+
+    q1_id = next(b.bundle_id for b in ctrl.store.list_bundles() if b.match_dir == "Q1")
+    u_id = next(b.bundle_id for b in ctrl.store.list_bundles() if b.bundle_kind == "unsorted")
+    base = "http://10.1.18.250:8080"
+    ev_payload = ActiveEventState(event_code="TXHOU", season_year=2026, source="pit").model_dump(mode="json")
+    sched_payload = EventScheduleSnapshot(team_number=118, active_event_code="TXHOU").model_dump(mode="json")
+    edit_payload = [
+        BundleEditOp(
+            op_id="op-sec-1",
+            origin="pit",
+            op_type="set_drive_approval",
+            src_bundle_id=q1_id,
+            drive_approval="approved",
+        ).model_dump(mode="json")
+    ]
+
+    async with _client(app, peer="10.1.18.240", base_url=base) as api:
+        # Unsigned Pit requests must all be rejected with 403
+        assert (await api.post("/api/event", json=ev_payload)).status_code == 403
+        assert (await api.post("/api/schedule", json=sched_payload)).status_code == 403
+        assert (await api.get("/api/edits", params={"role": "pit"})).status_code == 403
+        assert (await api.post("/api/edits", json=edit_payload)).status_code == 403
+        assert (await api.get("/api/config", params={"role": "pit"})).status_code == 403
+        assert (await api.get("/api/version", params={"role": "pit"})).status_code == 403
+        assert (await api.get(f"/api/bundles/{u_id}/files/robot/u.wpilog", params={"role": "pit"})).status_code == 403
+        assert (await api.post(f"/api/bundles/{q1_id}/ack-pit-sync")).status_code == 403
+        assert (await api.post("/api/update/notify", json={"latest_version": "9.9.9"})).status_code == 403
+        assert (
+            await api.post(
+                "/api/update/apply",
+                data={"version": "9.9.9", "sha256": "a" * 64, "signature": "x"},
+                files={"package": ("x.zip", b"PK\x05\x06" + b"\x00" * 18, "application/zip")},
+            )
+        ).status_code == 403
+
+        # Properly signed requests succeed (and /api/update/apply reaches signature validation -> 400)
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "POST", f"{base}/api/event", json=ev_payload)).status_code == 200
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "POST", f"{base}/api/schedule", json=sched_payload)).status_code == 200
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "GET", f"{base}/api/edits", params={"role": "pit"})).status_code == 200
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "POST", f"{base}/api/edits", json=edit_payload)).status_code == 200
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "GET", f"{base}/api/config", params={"role": "pit"})).status_code == 200
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "GET", f"{base}/api/version", params={"role": "pit"})).status_code == 200
+        u_dl = await send_signed_cart_request(
+            api, base, PAIR_TOKEN, "GET", f"{base}/api/bundles/{u_id}/files/robot/u.wpilog", params={"role": "pit"}
+        )
+        assert u_dl.status_code == 200 and u_dl.content == unsorted_bytes
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "POST", f"{base}/api/bundles/{q1_id}/ack-pit-sync")).status_code == 200
+        assert (await send_signed_cart_request(api, base, PAIR_TOKEN, "POST", f"{base}/api/update/notify", json={"latest_version": "9.9.9"})).status_code == 200
+        apply_res = await send_signed_cart_request(
+            api,
+            base,
+            PAIR_TOKEN,
+            "POST",
+            f"{base}/api/update/apply",
+            data={"version": "9.9.9", "sha256": "a" * 64, "signature": "x"},
+            files={"package": ("x.zip", b"PK\x05\x06" + b"\x00" * 18, "application/zip")},
+        )
+        assert apply_res.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_cart_closes_unpaired_role_pit_vault_and_log_bypasses(tmp_path: Path) -> None:
+    """When pairing_token is empty, ?role=pit must not bypass kiosk auth, leak vaults, or expose OTA logs."""
+    app = _cart_app(tmp_path)
+    ctrl = app.state.controller
+    await ctrl.initialize()
+
+    # Seed normal, unsorted, and staged bundles + an active OTA log
+    for kind, ev_dir, m_dir in [
+        ("match", "2026_TXHOU", "Q1"),
+        ("unsorted", "_UNSORTED", "UNSORTED_1"),
+        ("staged", "_STAGING", "INBOX"),
+    ]:
+        bdir, _ = ctrl.store.ensure_bundle(
+            event_code="TXHOU" if kind == "match" else ev_dir,
+            season_year=2026,
+            match_type="Q" if kind == "match" else None,
+            match_number=1 if kind == "match" else None,
+            display_name=m_dir,
+            event_dir=ev_dir,
+            match_dir=m_dir,
+            bundle_kind=kind,  # type: ignore[arg-type]
+        )
+        (bdir / "robot").mkdir(parents=True, exist_ok=True)
+        payload = f"{kind}-payload".encode()
+        (bdir / "robot" / "a.wpilog").write_bytes(payload)
+        ctrl.store.record_file(
+            bdir,
+            BundleFileEntry(
+                relative_path="robot/a.wpilog",
+                category="robot_log",
+                source_device="roborio",
+                original_filename="a.wpilog",
+                size_bytes=len(payload),
+                sha256=compute_file_sha256(bdir / "robot" / "a.wpilog"),
+                ingested_at=utc_now(),
+            ),
+        )
+
+    ctrl.state.update_state = "installing"
+    log_dir = ctrl.config.data_root_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "ota-update-cart.log").write_text("SECRET_OTA_STEP\n", encoding="utf-8")
+
+    match_id = next(b.bundle_id for b in ctrl.store.list_bundles() if b.bundle_kind == "match")
+    unsorted_id = next(b.bundle_id for b in ctrl.store.list_bundles() if b.bundle_kind == "unsorted")
+    staged_id = next(b.bundle_id for b in ctrl.store.list_bundles() if b.bundle_kind == "staged")
+
+    async with _client(app, peer="10.1.18.66") as remote, _client(app, peer="127.0.0.1") as kiosk:
+        assert (await remote.get("/api/config", params={"role": "pit"})).status_code == 403
+        assert (await remote.get("/api/edits", params={"role": "pit"})).status_code == 403
+        assert (await remote.get("/api/bundles", params={"include_unsorted": "true"})).status_code == 403
+
+        for vid in (unsorted_id, staged_id):
+            assert (await remote.get(f"/api/bundles/{vid}")).status_code == 403
+            assert (await remote.get(f"/api/bundles/{vid}", params={"role": "pit"})).status_code == 403
+            assert (await remote.get(f"/api/bundles/{vid}/files/robot/a.wpilog")).status_code == 403
+            assert (await remote.get(f"/api/bundles/{vid}/files/robot/a.wpilog", params={"role": "pit"})).status_code == 403
+
+        listed = await remote.get("/api/bundles", params={"role": "pit"})
+        assert listed.status_code == 200
+        assert [b["bundle_id"] for b in listed.json()] == [match_id]
+
+        ver_remote = await remote.get("/api/version", params={"role": "pit"})
+        assert ver_remote.status_code == 200 and ver_remote.json()["update_log_tail"] == []
+
+        ver_kiosk = await kiosk.get("/api/version")
+        assert ver_kiosk.status_code == 200 and ver_kiosk.json()["update_log_tail"] == ["SECRET_OTA_STEP"]
+
+    # When pairing IS enabled, only a cryptographically signed Pit request receives update_log_tail remotely
+    paired_app = _paired_cart_app(tmp_path / "paired")
+    paired_ctrl = paired_app.state.controller
+    await paired_ctrl.initialize()
+    paired_ctrl.state.update_state = "installing"
+    plog = paired_ctrl.config.data_root_dir / "logs"
+    plog.mkdir(parents=True, exist_ok=True)
+    (plog / "ota-update-cart.log").write_text("PAIRED_LOG_LINE\n", encoding="utf-8")
+    base = "http://10.1.18.250:8080"
+    async with _client(paired_app, peer="10.1.18.240", base_url=base) as api:
+        assert (await api.get("/api/version", params={"role": "pit"})).status_code == 403
+        assert (await api.get("/api/version")).json()["update_log_tail"] == []
+        signed_ver = await send_signed_cart_request(
+            api, base, PAIR_TOKEN, "GET", f"{base}/api/version", params={"role": "pit"}
+        )
+        assert signed_ver.status_code == 200
+        assert signed_ver.json()["update_log_tail"] == ["PAIRED_LOG_LINE"]
+
+
+@pytest.mark.asyncio
+async def test_pit_require_local_pit_blocks_remote_mutating_and_privileged_routes(tmp_path: Path) -> None:
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+    )
+    app = create_pit_app(pit_cfg, start_workers=False)
+    await app.state.controller.initialize()
+
+    async with _client(app, peer="10.1.18.66", base_url="http://127.0.0.1:8081") as remote:
+        assert (await remote.get("/api/health")).status_code == 200
+        for method, path, body in [
+            ("GET", "/api/config", None),
+            ("PUT", "/api/config", {"tba_enabled": False}),
+            ("POST", "/api/event", {"event_code": "TXHOU", "season_year": 2026}),
+            ("POST", "/api/system/restart", None),
+            ("GET", "/api/diagnostics", None),
+            ("GET", "/api/diagnostics/bundle", None),
+            ("POST", "/api/diagnostics/recheck", None),
+            ("GET", "/api/updates/log", None),
+            ("POST", "/api/updates/check", None),
+            ("POST", "/api/sync/cart", None),
+            ("POST", "/api/sync/shuttle", None),
+            ("POST", "/api/upload/retry", None),
+            ("DELETE", "/api/matches/nonexistent", None),
+        ]:
+            resp = await remote.request(method, path, json=body)
+            assert resp.status_code == 403, f"Expected 403 on {method} {path}, got {resp.status_code}"
+
+    async with _client(app, peer="127.0.0.1", base_url="http://127.0.0.1:8081") as local:
+        assert (await local.get("/api/config")).status_code == 200
+        assert (await local.get("/api/diagnostics")).status_code == 200
+        assert (await local.get("/api/diagnostics/bundle")).status_code == 200
+        assert (await local.get("/api/updates/log")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_pit_config_validation_and_allowed_cart_hosts_non_bypass(tmp_path: Path) -> None:
+    # PitConfig constructor still allows local: for tests; only HTTP PUT /api/config rejects it
+    assert PitConfig(rclone_remote="local:/tmp/drive").rclone_remote == "local:/tmp/drive"
+
+    real_dir = tmp_path / "ascope"
+    real_dir.mkdir()
+    real_exe = real_dir / "AdvantageScope.exe"
+    real_exe.write_text("exe", encoding="utf-8")
+    other_exe = tmp_path / "powershell.exe"
+    other_exe.write_text("ps", encoding="utf-8")
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    sym_exe = tmp_path / "symlink_dir" / "AdvantageScope.exe"
+    sym_exe.parent.mkdir()
+    sym_exe.symlink_to(other_exe)
+
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+        allowed_cart_hosts=["10.1.18.250"],
+        cart_hub_url="http://10.1.18.66:8080",
+        rclone_remote="team118init:",
+    )
+    app = create_pit_app(pit_cfg, start_workers=False)
+    ctrl = app.state.controller
+    await ctrl.initialize()
+
+    # allowed_cart_hosts must NOT be bypassed by cart_hub_url
+    assert ctrl.sync_engine.is_cart_url_allowed("http://10.1.18.66:8080") is False
+    async with httpx.AsyncClient() as dummy_client:
+        with pytest.raises(PermissionError, match="allowed_cart_hosts"):
+            await ctrl.updater._verify_cart_trust("http://10.1.18.66:8080", dummy_client)
+
+    async with _client(app, peer="127.0.0.1", base_url="http://127.0.0.1:8081") as local:
+        for bad_payload in [
+            {"advantagescope_exe": str(other_exe)},
+            {"advantagescope_exe": str(tmp_path / "missing" / "AdvantageScope.exe")},
+            {"advantagescope_exe": str(sym_exe)},
+            {"advantagescope_exe": str(empty_dir)},
+            {"advantagescope_exe": r"\\server\share\AdvantageScope.exe"},
+            {"advantagescope_exe": "//server/share/AdvantageScope.exe"},
+            {"advantagescope_exe": f"{real_exe}\x00"},
+            {"cart_hub_url": "ftp://10.1.18.250:8080"},
+            {"cart_hub_url": "http://10.1.18.250:8080/sub"},
+            {"cart_hub_url": "http://10.1.18.250:8080?x=1"},
+            {"cart_hub_url": "http://10.1.18.250:8080#frag"},
+            {"cart_hub_url": "http://user:pass@10.1.18.250:8080"},
+            {"cart_hub_url": "http://10.1.18.66:8080"},
+            {"rclone_remote": "team118"},
+            {"rclone_remote": "-flag:"},
+            {"rclone_remote": "local:"},
+            {"rclone_remote": "LOCAL:"},
+            {"rclone_remote": "team118:sub"},
+            {"rclone_root_folder": "../evil"},
+            {"rclone_root_folder": "a/../b"},
+            {"rclone_root_folder": "a\\b"},
+            {"rclone_root_folder": "-dash"},
+            {"rclone_root_folder": "   "},
+            {"rclone_root_folder": "/"},
+            {"rclone_root_folder": "CON"},
+            {"rclone_remote": "validremote:", "rclone_root_folder": "../evil"},
+        ]:
+            res = await local.put("/api/config", json=bad_payload)
+            assert res.status_code == 400, f"Expected 400 for {bad_payload}, got {res.status_code}: {res.text}"
+        # Partial multi-field failure must NOT mutate earlier keys
+        assert ctrl.config.rclone_remote == "team118init:"
+
+        ok_res = await local.put(
+            "/api/config",
+            json={
+                "advantagescope_exe": str(real_dir),
+                "cart_hub_url": "http://10.1.18.250:8080/",
+                "rclone_remote": "team118drive:",
+                "rclone_root_folder": "FRC_MatchData/2026",
+            },
+        )
+        assert ok_res.status_code == 200
+        data = ok_res.json()
+        assert data["advantagescope_exe"] == str(real_exe)
+        assert data["cart_hub_url"] == "http://10.1.18.250:8080"
+        assert data["rclone_remote"] == "team118drive:"
+        assert data["rclone_root_folder"] == "FRC_MatchData/2026"
+        assert (await local.put("/api/config", json={"advantagescope_exe": "", "cart_hub_url": ""})).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_cloud_uploader_passes_end_of_options_marker_to_rclone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=True,
+        rclone_remote="team118drive:",
+        scan_system_drives=False,
+    )
+    ctrl = PitAgentController(pit_cfg)
+    recorded_cmds: list[tuple[Any, ...]] = []
+
+    class _EmptyStream:
+        async def readline(self) -> bytes:
+            return b""
+
+    class _FakeProc:
+        returncode = 0
+        stderr = _EmptyStream()
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+        async def wait(self) -> int:
+            return 0
+
+    async def fake_exec(*args: Any, **_kwargs: Any) -> _FakeProc:
+        recorded_cmds.append(args)
+        return _FakeProc()
+
+    monkeypatch.setattr("pit_agent.cloud_uploader.shutil.which", lambda _exe: "/usr/bin/rclone")
+    monkeypatch.setattr("pit_agent.cloud_uploader.asyncio.create_subprocess_exec", fake_exec)
+
+    local_file = tmp_path / "sample.wpilog"
+    local_file.write_bytes(b"data")
+    remote_file = "team118drive:FRC_MatchData/2026_TXHOU/Q1/robot/-weird.wpilog"
+    await ctrl.cloud_uploader._run_rclone_copyto(local_file, remote_file)
+    await ctrl.cloud_uploader._run_rclone_delete(remote_file, is_dir=False)
+
+    assert len(recorded_cmds) == 2
+    copy_cmd = list(recorded_cmds[0])
+    del_cmd = list(recorded_cmds[1])
+    assert "--" in copy_cmd
+    copy_sep = copy_cmd.index("--")
+    assert copy_cmd[copy_sep + 1 :] == [str(local_file), remote_file]
+    assert "--" in del_cmd
+    del_sep = del_cmd.index("--")
+    assert del_cmd[del_sep + 1 :] == [remote_file]
+

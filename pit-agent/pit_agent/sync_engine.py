@@ -286,8 +286,6 @@ class PitSyncEngine:
         allowed = {split_host(h) for h in self.config.allowed_cart_hosts if h.strip()}
         if not allowed:
             return True
-        if self.config.cart_hub_url:
-            allowed.add(split_host(urlsplit(self.config.cart_hub_url).netloc))
         host = split_host(urlsplit(base_url).netloc)
         return bool(host) and host in allowed
 

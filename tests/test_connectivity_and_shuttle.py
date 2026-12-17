@@ -288,7 +288,7 @@ async def test_pit_manual_sync_endpoint_uses_discovery_and_handles_explicit_erro
     ctrl.status.cart_url = "http://127.0.0.1:59999"
 
     app = create_pit_app(controller=ctrl, start_workers=False)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         # Without explicit cart_url, always calls poll_once()
         r1 = client.post("/api/sync/cart", json={"cart_url": None})
         assert r1.status_code == 200

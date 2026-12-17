@@ -150,3 +150,53 @@ async def test_pit_ignores_malicious_cart_manifest_paths(tmp_path: Path) -> None
     assert (tmp_path / "pit" / "archive" / "2026_TXHOU" / "Q1" / "robot" / "ok.wpilog").read_bytes() == payload
     assert not any(p.name == "escaped.wpilog" for p in tmp_path.rglob("*"))
     assert not (tmp_path / "pit" / "manifest.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_cart_download_blocks_manifest_and_part_files(tmp_path: Path) -> None:
+    """download_bundle_file must only serve files recorded in manifest.files (never manifest.json or .part)."""
+    import hashlib
+
+    cfg = CartConfig(data_dir=str(tmp_path / "cart_data"), enable_mdns=False, scan_system_drives=False)
+    app = create_cart_app(cfg, start_workers=False)
+    ctrl = app.state.controller
+    await ctrl.initialize()
+
+    bdir, _ = ctrl.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=2026,
+        match_type="Q",
+        match_number=1,
+        display_name="Q1",
+        event_dir="2026_TXHOU",
+        match_dir="Q1",
+    )
+    ok_dir = bdir / "robot"
+    ok_dir.mkdir(parents=True, exist_ok=True)
+    ok_bytes = b"valid-wpilog"
+    (ok_dir / "ok.wpilog").write_bytes(ok_bytes)
+    (bdir / ".hidden.part").write_bytes(b"partial-temp")
+    (bdir / "unlisted.txt").write_bytes(b"not-in-manifest")
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="robot/ok.wpilog",
+            category="robot_log",
+            source_device="roborio",
+            original_filename="ok.wpilog",
+            size_bytes=len(ok_bytes),
+            sha256=hashlib.sha256(ok_bytes).hexdigest(),
+            ingested_at=utc_now(),
+        ),
+    )
+
+    bundle_id = ctrl.store.list_bundles()[0].bundle_id
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+        base_url="http://127.0.0.1",
+    ) as api:
+        assert (await api.get(f"/api/bundles/{bundle_id}/files/robot/ok.wpilog")).status_code == 200
+        assert (await api.get(f"/api/bundles/{bundle_id}/files/manifest.json")).status_code == 404
+        assert (await api.get(f"/api/bundles/{bundle_id}/files/.hidden.part")).status_code == 404
+        assert (await api.get(f"/api/bundles/{bundle_id}/files/unlisted.txt")).status_code == 404
+

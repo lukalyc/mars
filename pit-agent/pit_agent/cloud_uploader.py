@@ -309,6 +309,7 @@ class CloudUploadWorker:
             subcmd,
             "--contimeout=15s",
             "--timeout=60s",
+            "--",
             remote_dest,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -479,8 +480,6 @@ class CloudUploadWorker:
         proc = await asyncio.create_subprocess_exec(
             rclone_bin,
             "copyto",
-            str(local_path),
-            remote_dest,
             "--transfers=2",
             "--retries=2",
             "--contimeout=15s",
@@ -488,6 +487,9 @@ class CloudUploadWorker:
             "--tpslimit=4",
             "--stats=1s",
             "--stats-one-line",
+            "--",
+            str(local_path),
+            remote_dest,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )

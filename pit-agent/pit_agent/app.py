@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import platform
+import re
 import shutil
 import socket
 import uuid
@@ -14,10 +15,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import (
@@ -44,9 +46,14 @@ from frc_match_core import (
     tail_log_file,
     validate_event_code,
 )
-from frc_match_core.http_security import RequestGuardMiddleware
+from frc_match_core.http_security import RequestGuardMiddleware, is_loopback_client, split_host
 from frc_match_core.models import utc_now
-from frc_match_core.storage import _SPECIAL_EVENT_DIRS, UnsafePathError, safe_join
+from frc_match_core.storage import (
+    _SPECIAL_EVENT_DIRS,
+    UnsafePathError,
+    safe_join,
+    safe_path_segment,
+)
 from pydantic import BaseModel, Field
 
 from .cart_discovery import CartDiscoveryWatcher
@@ -573,6 +580,14 @@ def create_app(
     # and DNS rebinding from driving updates, syncs or AdvantageScope launches.
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
+    def require_local_pit(request: Request) -> None:
+        """Restrict mutating and sensitive Pit routes to loopback clients on the Pit PC."""
+        client = request.client.host if request.client else None
+        if not is_loopback_client(client):
+            raise HTTPException(status_code=403, detail="Only available locally on the Pit PC")
+
+    local_pit_only = [Depends(require_local_pit)]
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         return {
@@ -585,17 +600,17 @@ def create_app(
     async def get_updates() -> dict[str, Any]:
         return ctrl.updater.build_snapshot().model_dump(mode="json")
 
-    @app.post("/api/updates/check")
+    @app.post("/api/updates/check", dependencies=local_pit_only)
     async def check_updates_now() -> dict[str, Any]:
         snap = await ctrl.updater.check_for_updates()
         return snap.model_dump(mode="json")
 
-    @app.post("/api/updates/dismiss")
+    @app.post("/api/updates/dismiss", dependencies=local_pit_only)
     async def dismiss_updates() -> dict[str, Any]:
         snap = await ctrl.updater.dismiss_current_update()
         return snap.model_dump(mode="json")
 
-    @app.post("/api/updates/apply-pit", status_code=202)
+    @app.post("/api/updates/apply-pit", status_code=202, dependencies=local_pit_only)
     async def apply_pit_update() -> dict[str, Any]:
         if ctrl.updater.latest is None:
             await ctrl.updater.check_for_updates()
@@ -621,7 +636,7 @@ def create_app(
         asyncio.create_task(_run())
         return {"status": "started", "version": ctrl.updater.latest.version}
 
-    @app.post("/api/updates/apply-cart", status_code=202)
+    @app.post("/api/updates/apply-cart", status_code=202, dependencies=local_pit_only)
     async def apply_cart_update() -> dict[str, Any]:
         if not ctrl.status.cart_connected:
             raise HTTPException(
@@ -652,7 +667,7 @@ def create_app(
         asyncio.create_task(_run())
         return {"status": "started", "version": ctrl.updater.latest.version}
 
-    @app.post("/api/updates/apply-all", status_code=202)
+    @app.post("/api/updates/apply-all", status_code=202, dependencies=local_pit_only)
     async def apply_all_updates() -> dict[str, Any]:
         if ctrl.updater.latest is None:
             await ctrl.updater.check_for_updates()
@@ -678,7 +693,7 @@ def create_app(
         asyncio.create_task(_run())
         return {"status": "started", "version": ctrl.updater.latest.version}
 
-    @app.get("/api/updates/log")
+    @app.get("/api/updates/log", dependencies=local_pit_only)
     async def get_update_log() -> dict[str, Any]:
         prog = read_ota_progress(ctrl.config.data_root_dir, "Pit")
         lines = read_ota_log_tail(ctrl.config.data_root_dir, "Pit", max_lines=120)
@@ -692,7 +707,7 @@ def create_app(
             "lines": lines or snap.log_tail,
         }
 
-    @app.post("/api/updates/cart-config-overrides")
+    @app.post("/api/updates/cart-config-overrides", dependencies=local_pit_only)
     async def set_cart_config_overrides(body: CartConfigOverridesRequest) -> dict[str, Any]:
         try:
             ctrl.updater.set_cart_config_overrides(body.overrides)
@@ -700,7 +715,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return ctrl.updater.build_snapshot().model_dump(mode="json")
 
-    @app.post("/api/system/restart", status_code=202)
+    @app.post("/api/system/restart", status_code=202, dependencies=local_pit_only)
     async def restart_system() -> dict[str, str]:
         try:
             ctrl.restart_executor("Pit", ctrl.config.install_root)
@@ -757,7 +772,7 @@ def create_app(
     async def get_pit_event() -> dict[str, Any]:
         return ctrl.get_active_event().model_dump(mode="json")
 
-    @app.post("/api/event")
+    @app.post("/api/event", dependencies=local_pit_only)
     async def set_pit_event(body: PitSetEventRequest) -> dict[str, Any]:
         try:
             ev_state = await ctrl.set_active_event(
@@ -767,7 +782,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return ev_state.model_dump(mode="json")
 
-    @app.get("/api/config")
+    @app.get("/api/config", dependencies=local_pit_only)
     async def get_pit_config() -> dict[str, Any]:
         ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
         return {
@@ -775,9 +790,10 @@ def create_app(
             "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
         }
 
-    @app.put("/api/config")
+    @app.put("/api/config", dependencies=local_pit_only)
     async def update_pit_config(body: PitConfigUpdateRequest) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
+        validated: dict[str, Any] = {}
         for key, value in updates.items():
             if key == "active_event_code" and isinstance(value, str):
                 value = validate_event_code(value.upper()) if value.strip() else None
@@ -786,24 +802,109 @@ def create_app(
                 if not cleaned:
                     value = None
                 else:
+                    if any(ord(ch) < 32 for ch in cleaned) or cleaned.startswith(("\\\\", "//")):
+                        raise HTTPException(status_code=400, detail="Invalid AdvantageScope path")
                     cand = Path(cleaned)
-                    if cand.is_dir() and (cand / "AdvantageScope.exe").is_file():
-                        value = str(cand / "AdvantageScope.exe")
-                    else:
-                        value = str(cand)
+                    if cand.is_dir():
+                        resolved_exe = None
+                        for candidate_name in ("AdvantageScope.exe", "advantagescope"):
+                            if (cand / candidate_name).is_file():
+                                resolved_exe = cand / candidate_name
+                                break
+                        if resolved_exe is None:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="AdvantageScope executable not found in directory",
+                            )
+                        cand = resolved_exe
+                    elif not cand.is_file():
+                        raise HTTPException(
+                            status_code=400,
+                            detail="AdvantageScope executable does not exist",
+                        )
+                    allowed_names = {"advantagescope.exe", "advantagescope"}
+                    if (
+                        cand.name.lower() not in allowed_names
+                        or cand.resolve().name.lower() not in allowed_names
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Executable must be AdvantageScope",
+                        )
+                    value = str(cand)
             elif key == "cart_hub_url" and isinstance(value, str):
-                value = value.strip().rstrip("/") or None
-            elif key in ("rclone_remote", "rclone_root_folder") and isinstance(value, str):
-                value = value.strip()
+                cleaned = value.strip().rstrip("/")
+                if not cleaned:
+                    value = None
+                else:
+                    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+                        raise HTTPException(status_code=400, detail="Invalid Cart Hub URL")
+                    parsed = urlsplit(cleaned)
+                    try:
+                        _ = parsed.port
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail="Invalid Cart Hub URL port") from exc
+                    if (
+                        parsed.scheme.lower() not in ("http", "https")
+                        or not parsed.hostname
+                        or parsed.username is not None
+                        or parsed.password is not None
+                        or parsed.path not in ("", "/")
+                        or parsed.query != ""
+                        or parsed.fragment != ""
+                    ):
+                        raise HTTPException(status_code=400, detail="Invalid Cart Hub URL")
+                    allowed_hosts = {
+                        split_host(h) for h in ctrl.config.allowed_cart_hosts if h.strip()
+                    }
+                    if allowed_hosts and split_host(parsed.netloc) not in allowed_hosts:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Cart Hub URL host is not in allowed_cart_hosts",
+                        )
+                    value = cleaned
+            elif key == "rclone_remote" and isinstance(value, str):
+                cleaned = value.strip()
+                if (
+                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:", cleaned)
+                    or cleaned.lower() == "local:"
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="rclone_remote must be a named remote ending with ':' (e.g. 'team118drive:')",
+                    )
+                value = cleaned
+            elif key == "rclone_root_folder" and isinstance(value, str):
+                cleaned = value.strip()
+                if (
+                    not cleaned
+                    or "\\" in cleaned
+                    or cleaned.startswith("-")
+                    or any(ord(ch) < 32 for ch in cleaned)
+                ):
+                    raise HTTPException(status_code=400, detail="Invalid rclone_root_folder")
+                trimmed = cleaned.strip("/")
+                if not trimmed:
+                    raise HTTPException(status_code=400, detail="Invalid rclone_root_folder")
+                for seg in trimmed.split("/"):
+                    try:
+                        safe_path_segment(seg)
+                    except UnsafePathError as exc:
+                        raise HTTPException(
+                            status_code=400, detail="Invalid rclone_root_folder segment"
+                        ) from exc
+                value = trimmed
+            validated[key] = value
+        for key, value in validated.items():
             setattr(ctrl.config, key, value)
         if ctrl.config_path is not None:
             save_pit_config(ctrl.config_path, ctrl.config)
         if any(
-            k in updates
+            k in validated
             for k in ("tba_api_key", "tba_base_url", "tba_enabled", "active_event_code", "active_event_year")
         ):
             await ctrl.tba_worker.refresh_once()
-        if any(k in updates for k in ("rclone_enabled", "rclone_remote", "rclone_root_folder")):
+        if any(k in validated for k in ("rclone_enabled", "rclone_remote", "rclone_root_folder")):
             await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
         ctrl.refresh_advantagescope_available()
         await ctrl.broadcast_status()
@@ -817,12 +918,12 @@ def create_app(
     async def get_schedule() -> dict[str, Any]:
         return ctrl.tba_worker.get_snapshot().model_dump(mode="json")
 
-    @app.post("/api/schedule/refresh")
+    @app.post("/api/schedule/refresh", dependencies=local_pit_only)
     async def refresh_schedule() -> dict[str, Any]:
         snap = await ctrl.tba_worker.refresh_once()
         return snap.model_dump(mode="json")
 
-    @app.post("/api/schedule/event")
+    @app.post("/api/schedule/event", dependencies=local_pit_only)
     async def set_schedule_event(body: SetPitEventRequest) -> dict[str, Any]:
         ev = validate_event_code(body.event_code.upper()) if body.event_code else None
         snap = await ctrl.tba_worker.set_active_event(
@@ -905,7 +1006,7 @@ def create_app(
         m_dir = f"{mtype}{mnum}"
         return ev, yr, mtype, mnum, m_dir, "match", f"{yr}_{ev}", m_dir
 
-    @app.post("/api/matches/{bundle_id}/reassign")
+    @app.post("/api/matches/{bundle_id}/reassign", dependencies=local_pit_only)
     async def reassign_match(bundle_id: str, body: PitReassignRequest) -> dict[str, Any]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
@@ -958,7 +1059,7 @@ def create_app(
             return refreshed[1].model_dump(mode="json")
         return {"status": "reassigned", "target_bundle_id": target_id}
 
-    @app.post("/api/matches/{bundle_id}/move-file")
+    @app.post("/api/matches/{bundle_id}/move-file", dependencies=local_pit_only)
     async def move_match_file(bundle_id: str, body: PitMoveFileRequest) -> dict[str, Any]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
@@ -1016,7 +1117,7 @@ def create_app(
             return refreshed[1].model_dump(mode="json")
         return {"status": "moved", "target_bundle_id": target_id}
 
-    @app.post("/api/matches/{bundle_id}/move-files")
+    @app.post("/api/matches/{bundle_id}/move-files", dependencies=local_pit_only)
     async def move_match_files_batch(
         bundle_id: str, body: PitMoveFilesBatchRequest
     ) -> dict[str, Any]:
@@ -1081,7 +1182,7 @@ def create_app(
             return refreshed[1].model_dump(mode="json")
         return {"status": "moved", "target_bundle_id": target_id}
 
-    @app.post("/api/matches/{bundle_id}/approve-drive")
+    @app.post("/api/matches/{bundle_id}/approve-drive", dependencies=local_pit_only)
     async def approve_drive_upload(
         bundle_id: str, body: PitApproveDriveRequest | None = None
     ) -> dict[str, Any]:
@@ -1100,7 +1201,7 @@ def create_app(
         assert refreshed is not None
         return refreshed[1].model_dump(mode="json")
 
-    @app.delete("/api/matches/{bundle_id}")
+    @app.delete("/api/matches/{bundle_id}", dependencies=local_pit_only)
     async def delete_match_bundle(bundle_id: str) -> dict[str, str]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
@@ -1114,7 +1215,7 @@ def create_app(
         await ctrl.apply_edit_op(op)
         return {"status": "deleted", "bundle_id": bundle_id}
 
-    @app.post("/api/sync/cart")
+    @app.post("/api/sync/cart", dependencies=local_pit_only)
     async def sync_cart_now(body: ManualCartSyncRequest | None = None) -> dict[str, int]:
         explicit_url = body.cart_url.strip() if body and body.cart_url and body.cart_url.strip() else None
         if not explicit_url:
@@ -1135,17 +1236,17 @@ def create_app(
             ) from exc
         return {"pulled": pulled}
 
-    @app.post("/api/sync/shuttle")
+    @app.post("/api/sync/shuttle", dependencies=local_pit_only)
     async def sync_shuttle_now() -> dict[str, int]:
         pulled = await ctrl.shuttle_watcher.scan_once()
         return {"pulled": pulled}
 
-    @app.post("/api/upload/retry")
+    @app.post("/api/upload/retry", dependencies=local_pit_only)
     async def retry_uploads() -> dict[str, int]:
         added = await ctrl.cloud_uploader.enqueue_all_pending()
         return {"queued": added}
 
-    @app.post("/api/matches/{bundle_id}/open-folder")
+    @app.post("/api/matches/{bundle_id}/open-folder", dependencies=local_pit_only)
     async def open_match_folder(bundle_id: str) -> dict[str, str]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
@@ -1153,7 +1254,7 @@ def create_app(
         open_folder_in_explorer(found[0])
         return {"status": "opened", "path": str(found[0])}
 
-    @app.post("/api/matches/{bundle_id}/open-advantagescope")
+    @app.post("/api/matches/{bundle_id}/open-advantagescope", dependencies=local_pit_only)
     async def open_advantagescope(
         bundle_id: str,
         body: OpenAdvantageScopeRequest | None = None,
@@ -1189,7 +1290,7 @@ def create_app(
             )
         return {"status": "launched", "file": str(target_log), "filename": target_log.name}
 
-    @app.get("/api/diagnostics")
+    @app.get("/api/diagnostics", dependencies=local_pit_only)
     async def diagnostics() -> dict[str, Any]:
         ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
         return {
@@ -1200,7 +1301,7 @@ def create_app(
             "archive_root": str(ctrl.config.archive_path.resolve()),
         }
 
-    @app.post("/api/diagnostics/recheck")
+    @app.post("/api/diagnostics/recheck", dependencies=local_pit_only)
     async def recheck_diagnostics() -> dict[str, Any]:
         await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
         if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
@@ -1215,7 +1316,7 @@ def create_app(
             "upload_pending_count": ctrl.status.upload_pending_count,
         }
 
-    @app.get("/api/diagnostics/bundle")
+    @app.get("/api/diagnostics/bundle", dependencies=local_pit_only)
     async def diagnostics_bundle() -> dict[str, Any]:
         ctrl.status.matches_total = len(ctrl.store.list_bundles())
         diag = await diagnostics()

@@ -520,8 +520,6 @@ class PitUpdateManager:
         base = base_url.rstrip("/")
         allowed = {split_host(h) for h in self.config.allowed_cart_hosts if h.strip()}
         if allowed:
-            if self.config.cart_hub_url:
-                allowed.add(split_host(urlsplit(self.config.cart_hub_url).netloc))
             host = split_host(urlsplit(base).netloc)
             if not host or host not in allowed:
                 raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
