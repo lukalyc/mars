@@ -529,11 +529,12 @@ def _resolve_dashboard_dist(config: PitConfig) -> Path | None:
 def create_app(
     config: PitConfig | None = None,
     *,
+    config_path: Path | None = None,
     start_workers: bool = True,
     controller: PitAgentController | None = None,
 ) -> FastAPI:
     cfg = config or PitConfig()
-    ctrl = controller or PitAgentController(cfg)
+    ctrl = controller or PitAgentController(cfg, config_path=config_path)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -1184,7 +1185,7 @@ def main() -> None:
 
     configure_logging("pit-agent", Path(cfg.log_dir) if cfg.log_dir else None)
 
-    app = create_app(cfg, start_workers=True)
+    app = create_app(cfg, config_path=args.config, start_workers=True)
     uvicorn.run(app, host=cfg.dashboard_host, port=cfg.dashboard_port, log_level="info", log_config=None)
 
 

@@ -127,3 +127,105 @@ async def test_pit_agent_syncs_cart_and_shuttle_without_duplicates_and_prioritiz
             assert wpilog_indices and field_indices and ll_indices
             assert max(wpilog_indices) < min(field_indices)
             assert max(field_indices) < min(ll_indices)
+
+
+def test_pit_config_and_active_event_persist_across_restart(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from pit_agent.app import create_app as create_pit_app
+    from pit_agent.config import load_pit_config, save_pit_config
+
+    cfg_path = tmp_path / "pit-config.yaml"
+    initial_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        tba_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+    )
+    save_pit_config(cfg_path, initial_cfg)
+
+    loaded_before = load_pit_config(cfg_path)
+    app = create_pit_app(loaded_before, config_path=cfg_path, start_workers=False)
+    assert app.state.controller.config_path == cfg_path
+    assert app.state.controller.tba_worker.config_path == cfg_path
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        put_resp = client.put(
+            "/api/config",
+            json={
+                "rclone_remote": "team118drive:",
+                "rclone_root_folder": "2026_Archives",
+                "cart_hub_url": "http://10.1.18.250:8080/",
+                "rclone_enabled": True,
+            },
+        )
+        assert put_resp.status_code == 200
+        assert put_resp.json()["rclone_remote"] == "team118drive:"
+        assert put_resp.json()["rclone_root_folder"] == "2026_Archives"
+        assert put_resp.json()["cart_hub_url"] == "http://10.1.18.250:8080"
+
+        ev_resp = client.post("/api/event", json={"event_code": "TXHOU", "season_year": 2026})
+        assert ev_resp.status_code == 200
+        assert ev_resp.json()["event_code"] == "TXHOU"
+
+    # Simulate restart by loading directly from YAML on disk
+    reloaded = load_pit_config(cfg_path)
+    assert reloaded.rclone_remote == "team118drive:"
+    assert reloaded.rclone_root_folder == "2026_Archives"
+    assert reloaded.cart_hub_url == "http://10.1.18.250:8080"
+    assert reloaded.rclone_enabled is True
+    assert reloaded.active_event_code == "TXHOU"
+    assert reloaded.active_event_year == 2026
+
+    app_restarted = create_pit_app(reloaded, config_path=cfg_path, start_workers=False)
+    with TestClient(app_restarted, client=("127.0.0.1", 50000)) as client2:
+        get_resp = client2.get("/api/config")
+        assert get_resp.status_code == 200
+        body = get_resp.json()
+        assert body["rclone_remote"] == "team118drive:"
+        assert body["rclone_root_folder"] == "2026_Archives"
+        assert body["cart_hub_url"] == "http://10.1.18.250:8080"
+        assert body["active_event_code"] == "TXHOU"
+
+
+def test_pit_main_forwards_config_path_to_create_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    import pit_agent.app as pit_app_mod
+    from pit_agent.config import save_pit_config
+
+    cfg_path = tmp_path / "pit-config.yaml"
+    save_pit_config(
+        cfg_path,
+        PitConfig(
+            archive_root=str(tmp_path / "pit_archive"),
+            data_dir=str(tmp_path / "pit_data"),
+            log_dir=str(tmp_path / "logs"),
+            enable_mdns=False,
+        ),
+    )
+
+    captured: dict[str, object] = {}
+
+    def fake_create_app(cfg, *, config_path=None, start_workers=True, controller=None):
+        captured["cfg"] = cfg
+        captured["config_path"] = config_path
+        captured["start_workers"] = start_workers
+        return "FAKE_APP"
+
+    def fake_uvicorn_run(app, **kwargs):
+        captured["uvicorn_app"] = app
+
+    monkeypatch.setattr(sys, "argv", ["pit-agent", "--config", str(cfg_path)])
+    monkeypatch.setattr(pit_app_mod, "create_app", fake_create_app)
+    monkeypatch.setattr(pit_app_mod.uvicorn, "run", fake_uvicorn_run)
+
+    pit_app_mod.main()
+
+    assert captured["config_path"] == cfg_path
+    assert captured["start_workers"] is True
+    assert captured["uvicorn_app"] == "FAKE_APP"
+
