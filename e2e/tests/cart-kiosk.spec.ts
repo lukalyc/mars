@@ -219,7 +219,9 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await expect(vault.getByText(/FRC_UNSORTED_CART_02\.wpilog/)).toBeVisible();
 
     // 1. Recover UNSORTED_CART_01 by assigning it to P9 via MatchKeypadModal.
-    const card1 = vault.locator("div.rounded-hig-tile", { hasText: "UNSORTED_CART_01" }).first();
+    const card1 = vault.locator("div.rounded-hig-tile.bg-hig-surface-raised", {
+      hasText: "UNSORTED_CART_01",
+    });
     await card1.getByRole("button", { name: /^Assign/i }).click();
 
     const moveModal = page.locator(".hig-modal-sheet", {
@@ -237,17 +239,19 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await expect(vault).toBeVisible();
     await expect(vault.getByText(/FRC_UNSORTED_CART_01\.wpilog/)).toHaveCount(0);
 
-    // 2. Verify 2-step delete confirmation on UNSORTED_CART_02 + touch target height >= 44px.
-    const card2 = vault.locator("div.rounded-hig-tile", { hasText: "UNSORTED_CART_02" }).first();
+    // 2. Verify 2-step delete confirmation on UNSORTED_CART_02 + touch target height >= 48px.
+    const card2 = vault.locator("div.rounded-hig-tile.bg-hig-surface-raised", {
+      hasText: "UNSORTED_CART_02",
+    });
     await expect(card2).toBeVisible();
 
     const deleteTrigger = card2
-      .getByRole("button", { name: /Delete.*UNSORTED_CART_02|^Delete$/i })
+      .getByRole("button", { name: /^(?!.*cancel).*delete/i })
       .first();
     await expect(deleteTrigger).toBeVisible();
     const delBox = await deleteTrigger.boundingBox();
     expect(delBox).not.toBeNull();
-    expect(delBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+    expect(delBox?.height ?? 0).toBeGreaterThanOrEqual(48);
 
     // First click opens inline confirmation without firing DELETE.
     await deleteTrigger.click();
@@ -266,9 +270,8 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await deleteTrigger.click();
     await expect(cancelBtn).toBeVisible();
     const confirmBtn = card2
-      .getByRole("button", { name: /Confirm|Delete/i })
-      .filter({ hasNotText: /Cancel/i })
-      .first();
+      .getByRole("button", { name: /^(?!.*cancel).*(confirm|delete)/i })
+      .last();
     await expect(confirmBtn).toBeVisible();
 
     const [delResponse] = await Promise.all([
@@ -278,6 +281,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
       confirmBtn.click(),
     ]);
     expect(delResponse.status()).toBe(200);
+    await expect(card2).toHaveCount(0);
     await expect(vault.getByText(/FRC_UNSORTED_CART_02\.wpilog/)).toHaveCount(0);
 
     await vault.getByLabel("Close unsorted vault").click();
@@ -384,14 +388,21 @@ test.describe("Cart Hub Kiosk E2E", () => {
       el.scrollTop = 0;
     });
 
-    // 2. Active Event & UNSET Active Match displayed from /api/status, plus loopback Back to kiosk link.
-    await expect(page.getByText(/Manor/)).toBeVisible();
-    await expect(page.getByRole("link", { name: /Back to kiosk/i })).toBeVisible();
+    // 2. Active Event & UNSET Active Match displayed in the /ds header card from /api/status,
+    // plus loopback Back to kiosk link (scoped so it never matches the 110 seeded match cards below).
+    const headerCard = page.locator(".rounded-hig-card", {
+      has: page.getByRole("heading", { name: "Driver Station Hub" }),
+    });
+    await expect(headerCard).toBeVisible();
+    await expect(headerCard.getByText(/Manor/).first()).toBeVisible();
+    await expect(headerCard).not.toContainText(/Q42/);
+    await expect(headerCard.getByRole("link", { name: /Back to kiosk/i })).toBeVisible();
 
     // 3. Match/event filter narrows visible cards and restores when cleared.
     const filterInput = page.getByRole("searchbox").or(page.getByRole("textbox")).first();
     await expect(filterInput).toBeVisible();
     const downloadLinks = page.getByRole("link", { name: /Download log/i });
+    await expect(downloadLinks.first()).toBeVisible();
     const totalBeforeFilter = await downloadLinks.count();
     expect(totalBeforeFilter).toBeGreaterThanOrEqual(110);
 
@@ -421,8 +432,8 @@ test.describe("Cart Hub Kiosk E2E", () => {
     expect(stagedUploadResp.status()).toBe(200);
     const stagedUploadJson = await stagedUploadResp.json();
     expect(stagedUploadJson.bundle_id).toBe("_STAGING_INBOX");
-    await expect(page.getByText(/stag|inbox|triage/i).first()).toBeVisible();
-    await expect(page.getByText(/to active match/i)).toHaveCount(0);
+    await expect(headerCard.getByText(/Uploaded.*(stag|inbox|triage)/i).first()).toBeVisible();
+    await expect(headerCard.getByText(/to active match/i)).toHaveCount(0);
 
     // 5. Park pending staged runs and set Active Match to Q42 on real Cart backend, then reload /ds.
     const parkResp = await page.request.post(`${ctx.cartUrl}/api/staging/park-remaining`);
@@ -435,8 +446,10 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: "Driver Station Hub" })).toBeVisible();
     await expect(page.getByText("Loading cached matches...")).toBeHidden();
-    // Active Match Q42 should be surfaced in the /ds header/status banner.
-    await expect(page.getByText(/Active.*Q42|Q42/i).first()).toBeVisible();
+    // Active Event Manor and Active Match Q42 must be surfaced inside the /ds top header card.
+    await expect(headerCard).toBeVisible();
+    await expect(headerCard.getByText(/Manor/).first()).toBeVisible();
+    await expect(headerCard.getByText(/Q42/).first()).toBeVisible();
 
     const [activeUploadResp] = await Promise.all([
       page.waitForResponse(
@@ -451,7 +464,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
     expect(activeUploadResp.status()).toBe(200);
     const activeUploadJson = await activeUploadResp.json();
     expect(activeUploadJson.bundle_id).toBe("2026_Manor_Q42");
-    await expect(page.getByText(/Uploaded.*(Q42|active match)/i).first()).toBeVisible();
+    await expect(headerCard.getByText(/Uploaded.*(Q42|active match)/i).first()).toBeVisible();
 
     // Assert zero console errors across all happy-path interactions before testing 4xx rejection UX.
     expect(consoleErrors).toEqual([]);

@@ -1,8 +1,29 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const E2E_READY_PREFIX = "E2E_READY:";
+
+function isSafeE2ETempDir(dirPath: string): boolean {
+  const resolved = path.resolve(dirPath);
+  if (!path.basename(resolved).startsWith("mars_e2e_")) {
+    return false;
+  }
+  const tmpBase = path.resolve(os.tmpdir());
+  const rel = path.relative(tmpBase, resolved);
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return true;
+  }
+  try {
+    const realTmp = fs.realpathSync(tmpBase);
+    const realTarget = fs.realpathSync(resolved);
+    const realRel = path.relative(realTmp, realTarget);
+    return Boolean(realRel && !realRel.startsWith("..") && !path.isAbsolute(realRel));
+  } catch {
+    return false;
+  }
+}
 
 export interface StartE2EOptions {
   activeMatch?: string;
@@ -82,13 +103,15 @@ export async function startE2EServers(
       clearTimeout(timer);
       child.stdout?.off("data", onStdoutData);
       child.off("error", onError);
-      child.off("exit", onEarlyExit);
+      child.off("close", onEarlyExit);
     };
 
     const finishResolve = (payload: ReadyPayload) => {
       if (settled) return;
       settled = true;
       cleanupStartupListeners();
+      // Keep draining stdout after startup so the child never blocks on a full pipe buffer.
+      child.stdout?.resume();
       resolve(payload);
     };
 
@@ -165,9 +188,8 @@ export async function startE2EServers(
 
     const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (stdoutPending.trim()) {
-        processLine(stdoutPending);
+        pushDiagLine(stdoutPending.trim());
         stdoutPending = "";
-        if (settled) return;
       }
       finishReject(
         new Error(
@@ -178,56 +200,59 @@ export async function startE2EServers(
 
     child.stdout?.on("data", onStdoutData);
     child.on("error", onError);
-    child.on("exit", onEarlyExit);
+    child.on("close", onEarlyExit);
   });
 
-  let stopped = false;
-  const stop = async () => {
-    if (stopped) return;
-    stopped = true;
+  let stopPromise: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          let killTimer: ReturnType<typeof setTimeout> | undefined;
+          const onExit = () => {
+            clearTimeout(termTimer);
+            if (killTimer) clearTimeout(killTimer);
+            resolve();
+          };
+          child.once("exit", onExit);
 
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolve) => {
-        let killTimer: ReturnType<typeof setTimeout> | undefined;
-        const onExit = () => {
-          clearTimeout(termTimer);
-          if (killTimer) clearTimeout(killTimer);
-          resolve();
-        };
-        child.once("exit", onExit);
-
-        const termTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Ignore if child already exited.
-            }
-            killTimer = setTimeout(() => {
+          const termTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // Ignore if child already exited.
+              }
+              killTimer = setTimeout(() => {
+                child.off("exit", onExit);
+                resolve();
+              }, 1_000);
+            } else {
               child.off("exit", onExit);
               resolve();
-            }, 1_000);
-          } else {
+            }
+          }, 5_000);
+
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            clearTimeout(termTimer);
             child.off("exit", onExit);
             resolve();
           }
-        }, 5_000);
+        });
+      }
 
+      if (isSafeE2ETempDir(info.tempDir)) {
         try {
-          child.kill("SIGTERM");
+          fs.rmSync(info.tempDir, { recursive: true, force: true });
         } catch {
-          clearTimeout(termTimer);
-          child.off("exit", onExit);
-          resolve();
+          // Best-effort belt-and-suspenders temp directory cleanup.
         }
-      });
-    }
-
-    try {
-      fs.rmSync(info.tempDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort belt-and-suspenders temp directory cleanup.
-    }
+      }
+    })();
+    return stopPromise;
   };
 
   return { ...info, stop };
