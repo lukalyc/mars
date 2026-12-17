@@ -75,6 +75,7 @@ export interface PitLiveStatus {
   shuttle_safe_to_remove: boolean;
   shuttle_detail: string;
   rclone_available: boolean;
+  advantagescope_available?: boolean;
   upload_active_file: string | null;
   upload_active_pct?: number | null;
   upload_pending_count: number;

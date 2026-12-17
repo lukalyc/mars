@@ -187,6 +187,7 @@ class PitAgentController:
         self.status = PitLiveStatus(
             team_number=config.team_number,
             archive_root=str(config.archive_path.resolve()),
+            advantagescope_available=find_advantagescope_executable(config.advantagescope_exe) is not None,
         )
         self.ws_hub = WebSocketHub()
 
@@ -301,6 +302,11 @@ class PitAgentController:
 
     async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
         await self.updater.sync_with_cart(cart_url, http_client=client)
+
+    def refresh_advantagescope_available(self) -> bool:
+        available = find_advantagescope_executable(self.config.advantagescope_exe) is not None
+        self.status.advantagescope_available = available
+        return available
 
     async def broadcast_status(self) -> None:
         all_bundles = [m for m in self.store.list_bundles() if m.files]
@@ -691,6 +697,7 @@ def create_app(
         ctrl.status.unsorted_file_count = sum(
             len(m.files) for m in all_bundles if m.bundle_kind == "unsorted"
         )
+        ctrl.refresh_advantagescope_available()
         return ctrl.status.model_dump(mode="json")
 
     @app.websocket("/ws/status")
@@ -778,6 +785,7 @@ def create_app(
             await ctrl.tba_worker.refresh_once()
         if any(k in updates for k in ("rclone_enabled", "rclone_remote", "rclone_root_folder")):
             await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
+        ctrl.refresh_advantagescope_available()
         await ctrl.broadcast_status()
         ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
         return {
@@ -1110,6 +1118,7 @@ def create_app(
         await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
         if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
             ctrl.status.ffmpeg_available = ctrl.postprocess.is_ffmpeg_available()
+        ctrl.refresh_advantagescope_available()
         await ctrl.broadcast_status()
         diag = await diagnostics()
         return {

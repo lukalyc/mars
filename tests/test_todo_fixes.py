@@ -148,6 +148,21 @@ async def test_pit_open_advantagescope_picks_largest_hoot_or_explicit_file(
         assert put_res.json()["advantagescope_exe"] == str(ascope_exe)
         assert put_res.json()["cart_hub_url"] == "http://10.1.18.250:8080"
 
+        # Status reflects advantagescope_available=False when missing, True when present
+        monkeypatch.setattr(
+            "pit_agent.app.find_advantagescope_executable",
+            lambda cfg=None: ascope_exe if cfg else None,
+        )
+        pit_ctrl.config.advantagescope_exe = None
+        st_missing = await api.get("/api/status")
+        assert st_missing.status_code == 200
+        assert st_missing.json()["advantagescope_available"] is False
+
+        await api.put("/api/config", json={"advantagescope_exe": str(ascope_dir)})
+        st_ready = await api.get("/api/status")
+        assert st_ready.status_code == 200
+        assert st_ready.json()["advantagescope_available"] is True
+
 
 @pytest.mark.asyncio
 async def test_ota_cart_config_overrides_and_progress_helpers(

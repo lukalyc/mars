@@ -38,6 +38,7 @@ interface MatchesViewProps {
   archiveRoot: string;
   totalMatchesCount: number;
   syncingCart?: boolean;
+  advantagescopeAvailable?: boolean;
 }
 
 function summarizePitBundle(m: MatchManifest): string {
@@ -84,6 +85,7 @@ export function MatchesView({
   archiveRoot,
   totalMatchesCount,
   syncingCart = false,
+  advantagescopeAvailable = true,
 }: MatchesViewProps) {
   const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -136,6 +138,7 @@ export function MatchesView({
       (f) => f.category === "robot_log" || f.category === "hoot_log"
     )
   );
+  const ascopeDisabled = !canOpenAScope || !advantagescopeAvailable;
   const driveUploaded = selected?.sync_state.google_drive === "complete";
   const selectedNeedsReview = selected ? isBundleReview(selected) : false;
   const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
@@ -506,9 +509,19 @@ export function MatchesView({
                           </span>
                           {isLogFile && (
                             <PressableButton
+                              disabled={!advantagescopeAvailable}
                               onClick={() => onOpenAdvantageScope(selected.bundle_id, f.relative_path)}
                               aria-label={`Open ${f.original_filename} in AdvantageScope`}
-                              className="flex h-8 w-8 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                              title={
+                                !advantagescopeAvailable
+                                  ? "AdvantageScope not found — configure path in Pit Settings"
+                                  : "Open in AdvantageScope"
+                              }
+                              className={`flex h-8 w-8 items-center justify-center rounded-hig-control border ${
+                                !advantagescopeAvailable
+                                  ? "cursor-not-allowed border-hig-sep-hairline bg-disabled-bg text-disabled-fg"
+                                  : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                              }`}
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
                             </PressableButton>
@@ -543,19 +556,33 @@ export function MatchesView({
                   )}
 
                 <PressableButton
-                  disabled={!canOpenAScope}
+                  disabled={ascopeDisabled}
                   onClick={() => onOpenAdvantageScope(selected.bundle_id)}
                   data-testid="pit-open-advantagescope"
+                  title={
+                    !advantagescopeAvailable
+                      ? "AdvantageScope not found — configure path in Pit Settings"
+                      : !canOpenAScope
+                        ? "No .wpilog or .hoot file in this bundle"
+                        : undefined
+                  }
                   className={`flex h-[52px] w-full items-center justify-center gap-2.5 rounded-hig-control text-[15px] ${
-                    (selectedNeedsReview || selectedLocalOnly) &&
-                    selected.event_code !== "UNMATCHED"
-                      ? "bg-hig-surface-raised font-semibold text-hig-ink-primary hig-hover-surface"
-                      : "hig-btn-primary"
+                    ascopeDisabled
+                      ? "cursor-not-allowed border border-hig-sep-hairline bg-disabled-bg font-semibold text-disabled-fg"
+                      : (selectedNeedsReview || selectedLocalOnly) &&
+                          selected.event_code !== "UNMATCHED"
+                        ? "bg-hig-surface-raised font-semibold text-hig-ink-primary hig-hover-surface"
+                        : "hig-btn-primary"
                   }`}
                 >
                   <ExternalLink className="h-5 w-5" />
                   <span>Open {selected.display_name} in AdvantageScope</span>
                 </PressableButton>
+                {!advantagescopeAvailable && (
+                  <p className="text-center text-[12px] text-hig-ink-tertiary">
+                    AdvantageScope not found — set path in Settings
+                  </p>
+                )}
 
                 <div className="flex items-center gap-2.5">
                   {onReassignBundle && (

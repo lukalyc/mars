@@ -795,6 +795,9 @@ export function App() {
             archiveRoot={status?.archive_root ?? "C:\\FRC_MatchData"}
             totalMatchesCount={totalCount}
             syncingCart={syncingCart}
+            advantagescopeAvailable={
+              isDemo ? true : Boolean(status?.advantagescope_available)
+            }
           />
         ) : (
           <PipelineView
@@ -841,6 +844,9 @@ export function App() {
           onOpenAdvantageScope={openAdvantageScope}
           onOpenFolder={openFolder}
           onDeleteBundle={handleDeleteBundle}
+          advantagescopeAvailable={
+            isDemo ? true : Boolean(status?.advantagescope_available)
+          }
         />
       )}
 
