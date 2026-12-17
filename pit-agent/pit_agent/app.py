@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import socket
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -71,6 +72,7 @@ from .tba_client import TbaScheduleWorker
 from .updater import DeployExecutor, PackageDownloader, PitUpdateManager, ReleaseFetcher
 
 logger = logging.getLogger(__name__)
+_ASCOPE_PROBE_TTL_SECONDS = 30.0
 
 
 class WebSocketHub:
@@ -260,6 +262,10 @@ class PitAgentController:
         self._initialized = False
         self._edit_lock = asyncio.Lock()
         self._last_broadcast_payload: dict[str, Any] | None = None
+        self._ascope_cache_mono: float | None = None
+        self._ascope_cache_value: bool = False
+        self._ascope_cache_exe: str | None = None
+        self._ascope_cache_path: Path | None = None
 
     def _load_active_event(self) -> ActiveEventState:
         if self._active_event_path.is_file():
@@ -321,12 +327,30 @@ class PitAgentController:
     async def _handle_cart_connected(self, cart_url: str, client: Any) -> None:
         await self.updater.sync_with_cart(cart_url, http_client=client)
 
-    def refresh_advantagescope_available(self) -> bool:
-        available = find_advantagescope_executable(self.config.advantagescope_exe) is not None
+    def resolve_advantagescope_executable(self, force: bool = False) -> Path | None:
+        now = time.monotonic()
+        configured = self.config.advantagescope_exe
+        if (
+            not force
+            and self._ascope_cache_mono is not None
+            and self._ascope_cache_exe == configured
+            and (now - self._ascope_cache_mono) < _ASCOPE_PROBE_TTL_SECONDS
+        ):
+            self.status.advantagescope_available = self._ascope_cache_value
+            return self._ascope_cache_path
+        found = find_advantagescope_executable(configured)
+        available = found is not None
+        self._ascope_cache_mono = now
+        self._ascope_cache_exe = configured
+        self._ascope_cache_path = found
+        self._ascope_cache_value = available
         self.status.advantagescope_available = available
-        return available
+        return found
 
-    async def broadcast_status(self) -> None:
+    def refresh_advantagescope_available(self, force: bool = False) -> bool:
+        return self.resolve_advantagescope_executable(force=force) is not None
+
+    def refresh_status_counts(self) -> None:
         all_bundles = [m for m in self.store.list_bundles() if m.files]
         self.status.matches_total = sum(
             1 for m in all_bundles if m.bundle_kind not in ("staged", "unsorted")
@@ -334,7 +358,10 @@ class PitAgentController:
         self.status.unsorted_file_count = sum(
             len(m.files) for m in all_bundles if m.bundle_kind == "unsorted"
         )
-        self.cloud_uploader.refresh_review_counts()
+        self.cloud_uploader.refresh_review_counts(all_bundles)
+
+    async def broadcast_status(self) -> None:
+        self.refresh_status_counts()
         payload = self.status.model_dump(mode="json")
         comparable = {k: v for k, v in payload.items() if k != "updated_at"}
         if self._last_broadcast_payload == comparable:
@@ -394,16 +421,20 @@ class PitAgentController:
                             sort_reason="Moved by operator",
                         )
                         moved_src_rels = [src_rel for src_rel, _ in moved_pairs]
-                        await self.cloud_uploader.cleanup_moved_or_deleted(
-                            old_manifest, moved_paths=moved_src_rels
+                        src_emptied = (
+                            bool(moved_pairs) and self.store.get_bundle(op.src_bundle_id) is None
                         )
+                        if src_emptied:
+                            await self.cloud_uploader.cleanup_moved_or_deleted(
+                                old_manifest, deleted_bundle=True
+                            )
+                        elif moved_src_rels:
+                            await self.cloud_uploader.cleanup_moved_or_deleted(
+                                old_manifest, moved_paths=moved_src_rels
+                            )
                         for src_rel, dst_rel in moved_pairs:
                             await self.ledger.move_file_records(
                                 op.src_bundle_id, src_rel, target_manifest.bundle_id, dst_rel
-                            )
-                        if self.store.get_bundle(op.src_bundle_id) is None:
-                            await self.cloud_uploader.cleanup_moved_or_deleted(
-                                old_manifest, deleted_bundle=True
                             )
                         if should_upload_to_drive(target_manifest):
                             await self.cloud_uploader.enqueue_bundle(target_dir, target_manifest)
@@ -456,14 +487,15 @@ class PitAgentController:
                 found = self.store.get_bundle(op.src_bundle_id)
                 if found is not None:
                     old_manifest = found[1]
-                    self.store.delete_file(op.src_bundle_id, op.src_relative_path)
-                    await self.cloud_uploader.cleanup_moved_or_deleted(
-                        old_manifest, moved_paths=[op.src_relative_path]
-                    )
-                    if self.store.get_bundle(op.src_bundle_id) is None:
-                        await self.cloud_uploader.cleanup_moved_or_deleted(
-                            old_manifest, deleted_bundle=True
-                        )
+                    if self.store.delete_file(op.src_bundle_id, op.src_relative_path):
+                        if self.store.get_bundle(op.src_bundle_id) is None:
+                            await self.cloud_uploader.cleanup_moved_or_deleted(
+                                old_manifest, deleted_bundle=True
+                            )
+                        else:
+                            await self.cloud_uploader.cleanup_moved_or_deleted(
+                                old_manifest, moved_paths=[op.src_relative_path]
+                            )
 
             elif op.op_type == "set_drive_approval":
                 found = self.store.get_bundle(op.src_bundle_id)
@@ -508,8 +540,7 @@ class PitAgentController:
         cleanup_part_files(self.config.archive_path)
         self.store.prune_empty_bundles()
         await self.ledger.init()
-        self.status.matches_total = sum(1 for m in self.store.list_bundles() if m.files)
-        self.cloud_uploader.refresh_review_counts()
+        self.refresh_status_counts()
         self._initialized = True
 
     async def start_background_workers(self) -> None:
@@ -571,6 +602,7 @@ def create_app(
         finally:
             if start_workers:
                 await ctrl.stop_background_workers()
+            await ctrl.ledger.close()
 
     app = FastAPI(title="Team 118 MARS Pit Agent API", version="0.1.0", lifespan=lifespan)
     app.state.controller = ctrl
@@ -736,13 +768,7 @@ def create_app(
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
-        all_bundles = [m for m in ctrl.store.list_bundles() if m.files]
-        ctrl.status.matches_total = sum(
-            1 for m in all_bundles if m.bundle_kind not in ("staged", "unsorted")
-        )
-        ctrl.status.unsorted_file_count = sum(
-            len(m.files) for m in all_bundles if m.bundle_kind == "unsorted"
-        )
+        ctrl.refresh_status_counts()
         ctrl.refresh_advantagescope_available()
         return ctrl.status.model_dump(mode="json")
 
@@ -750,7 +776,8 @@ def create_app(
     async def ws_status(ws: WebSocket) -> None:
         await ctrl.ws_hub.connect(ws)
         try:
-            ctrl.status.matches_total = len(ctrl.store.list_bundles())
+            ctrl.refresh_status_counts()
+            ctrl.refresh_advantagescope_available()
             await ws.send_json(ctrl.status.model_dump(mode="json"))
             while True:
                 msg = await ws.receive_text()
@@ -795,7 +822,7 @@ def create_app(
 
     @app.get("/api/config", dependencies=local_pit_only)
     async def get_pit_config() -> dict[str, Any]:
-        ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
+        ascope_exe = ctrl.resolve_advantagescope_executable()
         return {
             **ctrl.config.to_public_dict(),
             "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
@@ -805,9 +832,23 @@ def create_app(
     async def update_pit_config(body: PitConfigUpdateRequest) -> dict[str, Any]:
         updates = body.model_dump(exclude_none=True)
         validated: dict[str, Any] = {}
+        yr_hint = updates.get("active_event_year")
+        yr_norm = (
+            yr_hint
+            if isinstance(yr_hint, int)
+            else (ctrl.config.active_event_year or ctrl.active_event.season_year)
+        )
         for key, value in updates.items():
             if key == "active_event_code" and isinstance(value, str):
-                value = validate_event_code(value.upper()) if value.strip() else None
+                if not value.strip():
+                    value = None
+                else:
+                    cleaned_ev = normalize_event_name(value, season_year=yr_norm)
+                    if cleaned_ev in _SPECIAL_EVENT_DIRS:
+                        raise HTTPException(
+                            status_code=400, detail="Reserved event directory name"
+                        )
+                    value = cleaned_ev
             elif key == "advantagescope_exe" and isinstance(value, str):
                 cleaned = value.strip().strip('"').strip("'").strip()
                 if not cleaned:
@@ -915,11 +956,39 @@ def create_app(
             for k in ("tba_api_key", "tba_base_url", "tba_enabled", "active_event_code", "active_event_year")
         ):
             await ctrl.tba_worker.refresh_once()
+        if validated.get("active_event_code"):
+            await ctrl.set_active_event(
+                validated["active_event_code"],
+                season_year=validated.get("active_event_year") or ctrl.config.active_event_year,
+            )
+        elif "active_event_year" in validated and ctrl.config.active_event_code:
+            await ctrl.set_active_event(
+                ctrl.config.active_event_code,
+                season_year=validated["active_event_year"],
+            )
+        elif "active_event_code" in validated and validated["active_event_code"] is None:
+            fallback_code = ctrl.tba_worker.snapshot.active_event_code or "TEST"
+            fallback_yr = (
+                ctrl.tba_worker.snapshot.season_year
+                or ctrl.config.active_event_year
+                or ctrl.active_event.season_year
+            )
+            ctrl.active_event = ActiveEventState(
+                event_code=fallback_code,
+                season_year=fallback_yr,
+                updated_at=utc_now(),
+                source="pit",
+            )
+            ctrl._active_event_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                ctrl._active_event_path, ctrl.active_event.model_dump(mode="json")
+            )
+            ctrl.status.active_event_code = fallback_code
         if any(k in validated for k in ("rclone_enabled", "rclone_remote", "rclone_root_folder")):
             await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
-        ctrl.refresh_advantagescope_available()
+        ctrl.refresh_advantagescope_available(force=True)
         await ctrl.broadcast_status()
-        ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
+        ascope_exe = ctrl.resolve_advantagescope_executable()
         return {
             **ctrl.config.to_public_dict(),
             "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
@@ -1209,7 +1278,8 @@ def create_app(
         )
         await ctrl.apply_edit_op(op)
         refreshed = ctrl.store.get_bundle(bundle_id)
-        assert refreshed is not None
+        if refreshed is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
         return refreshed[1].model_dump(mode="json")
 
     @app.delete("/api/matches/{bundle_id}", dependencies=local_pit_only)
@@ -1303,7 +1373,7 @@ def create_app(
 
     @app.get("/api/diagnostics", dependencies=local_pit_only)
     async def diagnostics() -> dict[str, Any]:
-        ascope_exe = find_advantagescope_executable(ctrl.config.advantagescope_exe)
+        ascope_exe = ctrl.resolve_advantagescope_executable()
         return {
             "hostname": socket.gethostname(),
             "rclone_path": shutil.which(ctrl.config.rclone_executable),
@@ -1317,7 +1387,7 @@ def create_app(
         await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
         if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
             ctrl.status.ffmpeg_available = ctrl.postprocess.is_ffmpeg_available()
-        ctrl.refresh_advantagescope_available()
+        ctrl.refresh_advantagescope_available(force=True)
         await ctrl.broadcast_status()
         diag = await diagnostics()
         return {
@@ -1329,7 +1399,8 @@ def create_app(
 
     @app.get("/api/diagnostics/bundle", dependencies=local_pit_only)
     async def diagnostics_bundle() -> dict[str, Any]:
-        ctrl.status.matches_total = len(ctrl.store.list_bundles())
+        ctrl.refresh_status_counts()
+        ctrl.refresh_advantagescope_available()
         diag = await diagnostics()
         ledger_summary = await ctrl.ledger.summary()
         usage = shutil.disk_usage(ctrl.config.archive_path)

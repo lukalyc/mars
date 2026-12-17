@@ -98,6 +98,8 @@ class CloudUploadWorker:
         self._cooldown_until_mono: float = 0.0
         self._seq = itertools.count()
         self._stop_event = asyncio.Event()
+        self.status.rclone_enabled = self.config.rclone_enabled
+        self.status.rclone_path = self.resolved_rclone_path()
         self.status.rclone_available = self.is_rclone_available()
 
     def _compute_backoff(self, attempt: int) -> float:
@@ -178,8 +180,14 @@ class CloudUploadWorker:
         )
 
     async def recheck_rclone(self, *, force_notify: bool = False) -> bool:
+        now_enabled = self.config.rclone_enabled
+        now_path = self.resolved_rclone_path()
         now_avail = self.is_rclone_available()
         prev = self.status.rclone_available
+        prev_enabled = self.status.rclone_enabled
+        prev_path = self.status.rclone_path
+        self.status.rclone_enabled = now_enabled
+        self.status.rclone_path = now_path
         self.status.rclone_available = now_avail
         self._last_reprobe_mono = time.monotonic()
         if not prev and now_avail:
@@ -188,10 +196,10 @@ class CloudUploadWorker:
             queued = await self.enqueue_all_pending()
             logger.info(
                 "rclone became available: rclone_path=%s queued=%d",
-                self.resolved_rclone_path(),
+                now_path,
                 queued,
             )
-        if now_avail != prev or force_notify:
+        if now_avail != prev or now_enabled != prev_enabled or now_path != prev_path or force_notify:
             if self._on_status_change:
                 await self._on_status_change()
         return now_avail
@@ -207,16 +215,17 @@ class CloudUploadWorker:
             return f"{remote}/{root}/{event_dir}/{match_dir}/{rel}"
         return f"{remote}/{event_dir}/{match_dir}/{rel}"
 
-    def refresh_review_counts(self) -> None:
-        bundles = [m for m in self.store.list_bundles() if m.files]
+    def refresh_review_counts(self, bundles: list[MatchManifest] | None = None) -> None:
+        source_bundles = bundles if bundles is not None else self.store.list_bundles()
+        active = [m for m in source_bundles if m.files]
         self.status.needs_review_count = sum(
             1
-            for m in bundles
+            for m in active
             if m.drive_approval == "pending_review"
             or any(f.sort_confidence == "needs_review" for f in m.files)
         )
         self.status.local_only_count = sum(
-            1 for m in bundles if m.drive_approval == "local_only" or m.bundle_kind == "test"
+            1 for m in active if m.drive_approval == "local_only" or m.bundle_kind == "test"
         )
 
     async def enqueue_bundle(self, bundle_dir: Path, manifest: MatchManifest) -> int:
@@ -438,18 +447,14 @@ class CloudUploadWorker:
                 ek for ek in self._enqueued_keys if ek[0] != old_manifest.bundle_id
             }
             self.status.upload_failed_count = len(self._failed_keys)
-            for entry in old_manifest.files:
-                if await self.ledger.is_synced(
-                    old_manifest.bundle_id, entry.relative_path, "google_drive", entry.sha256
-                ):
-                    try:
-                        remote_dir = self.remote_bundle_dir_path(
-                            old_manifest.event_dir, old_manifest.match_dir
-                        )
-                        await self._run_rclone_delete(remote_dir, is_dir=True)
-                    except Exception as exc:
-                        logger.debug("Remote bundle purge skipped: %s", exc)
-                    break
+            if await self.ledger.has_any_synced(old_manifest.bundle_id, "google_drive"):
+                try:
+                    remote_dir = self.remote_bundle_dir_path(
+                        old_manifest.event_dir, old_manifest.match_dir
+                    )
+                    await self._run_rclone_delete(remote_dir, is_dir=True)
+                except Exception as exc:
+                    logger.debug("Remote bundle purge skipped: %s", exc)
             await self.ledger.delete_bundle_records(old_manifest.bundle_id)
             self.refresh_review_counts()
             return
@@ -697,9 +702,11 @@ class CloudUploadWorker:
 
     async def run(self) -> None:
         queued = await self.enqueue_all_pending()
+        rclone_path = self.resolved_rclone_path()
+        self.status.rclone_enabled = self.config.rclone_enabled
+        self.status.rclone_path = rclone_path
         self.status.rclone_available = self.is_rclone_available()
         self._last_reprobe_mono = time.monotonic()
-        rclone_path = self.resolved_rclone_path()
         log_fn = (
             logger.warning
             if self.config.rclone_enabled and not self.status.rclone_available

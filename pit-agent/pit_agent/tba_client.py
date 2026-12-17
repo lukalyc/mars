@@ -67,7 +67,7 @@ class TbaScheduleWorker:
         return EventScheduleSnapshot(
             team_number=self.config.team_number,
             season_year=self.config.active_event_year or datetime.now(timezone.utc).year,
-            active_event_code=(self.config.active_event_code or "TEST").upper(),
+            active_event_code=(self.config.active_event_code or "TEST"),
             active_event_source="manual" if self.config.active_event_code else "default",
             tba_configured=bool(self.config.tba_api_key.strip()),
         )
@@ -178,16 +178,18 @@ class TbaScheduleWorker:
 
         chosen_event = self._resolve_active_event(events, today_d, year)
         if self.config.active_event_code:
-            active_code = self.config.active_event_code.strip().upper()
+            active_code = self.config.active_event_code.strip()
             active_source: Any = "manual"
-            ev_match = next((e for e in events if e.event_code == active_code), None)
+            ev_match = next(
+                (e for e in events if e.event_code.upper() == active_code.upper()), None
+            )
             active_key = ev_match.event_key if ev_match else None
             active_name = (
                 ev_match.name
                 if ev_match
-                else ("Practice" if active_code == "TEST" else active_code)
+                else ("Practice" if active_code.upper() == "TEST" else active_code)
             )
-            if active_code == "TEST":
+            if active_code.upper() == "TEST":
                 matches = []
         elif chosen_event is not None:
             active_code = chosen_event.event_code
@@ -236,9 +238,9 @@ class TbaScheduleWorker:
     ) -> TbaEventSummary | None:
         if self.config.active_event_code:
             code = self.config.active_event_code.strip().upper()
-            return next((e for e in events if e.event_code == code and e.year == year), None) or next(
-                (e for e in events if e.event_code == code), None
-            )
+            return next(
+                (e for e in events if e.event_code.upper() == code and e.year == year), None
+            ) or next((e for e in events if e.event_code.upper() == code), None)
         return select_active_event_from_tba(events, today_d)
 
     def _latest_today_fms_event(self, today_d: date) -> str | None:

@@ -335,6 +335,24 @@ class TransferLedger:
 
         await asyncio.to_thread(_write)
 
+    async def has_any_synced(self, bundle_id: str, target: str) -> bool:
+        """Return True iff at least one record for bundle_id and target reached 'complete'."""
+
+        def _query() -> bool:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT 1 FROM sync_records
+                    WHERE bundle_id = ? AND target = ? AND status = 'complete'
+                    LIMIT 1
+                    """,
+                    (bundle_id, target),
+                ).fetchone()
+                return row is not None
+
+        return await asyncio.to_thread(_query)
+
     async def record_edit(self, op: BundleEditOp) -> bool:
         """Insert a BundleEditOp into edit_log if not already present. Returns True if inserted."""
         op_json = op.model_dump_json()

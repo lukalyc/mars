@@ -261,7 +261,9 @@ class PitLiveStatus(BaseModel):
     ffmpeg_active_file: str | None = None
     ffmpeg_pending_count: int = 0
 
+    rclone_enabled: bool = True
     rclone_available: bool = False
+    rclone_path: str | None = None
     advantagescope_available: bool = False
     upload_active_file: str | None = None
     upload_active_pct: float | None = None
@@ -475,6 +477,7 @@ class PitSyncEngine:
                     self.status.cart_detail = f"Connected ({len(remote_manifests)} bundles)"
                     await self._notify()
 
+                any_bundle_error = False
                 for rmanifest in remote_manifests:
                     if not rmanifest.files:
                         continue
@@ -515,6 +518,7 @@ class PitSyncEngine:
                         continue
 
                     newly_added: list[BundleFileEntry] = []
+                    bundle_had_error = False
                     for entry in active_remote_files:
                         try:
                             dest = safe_join(bdir, entry.relative_path)
@@ -547,20 +551,31 @@ class PitSyncEngine:
                             entry.size_bytes / (1024 * 1024),
                         )
 
-                        encoded_rel = quote(entry.relative_path.replace("\\", "/"), safe="/")
-                        file_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
-                        dl_headers, _ = await self.signed_cart_headers(
-                            client, base, "GET", file_url, params={"role": "pit"}
-                        )
-                        async with StreamingAtomicWriter(
-                            dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
-                        ) as writer:
-                            async with client.stream(
-                                "GET", file_url, params={"role": "pit"}, headers=dl_headers
-                            ) as stream_resp:
-                                stream_resp.raise_for_status()
-                                async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
-                                    writer.write(chunk)
+                        try:
+                            encoded_rel = quote(entry.relative_path.replace("\\", "/"), safe="/")
+                            file_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
+                            dl_headers, _ = await self.signed_cart_headers(
+                                client, base, "GET", file_url, params={"role": "pit"}
+                            )
+                            async with StreamingAtomicWriter(
+                                dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
+                            ) as writer:
+                                async with client.stream(
+                                    "GET", file_url, params={"role": "pit"}, headers=dl_headers
+                                ) as stream_resp:
+                                    stream_resp.raise_for_status()
+                                    async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
+                                        writer.write(chunk)
+                        except Exception as exc:
+                            bundle_had_error = True
+                            any_bundle_error = True
+                            logger.warning(
+                                "Failed pulling Cart file %s/%s: %s",
+                                rmanifest.bundle_id,
+                                entry.relative_path,
+                                exc,
+                            )
+                            continue
 
                         self.store.record_file(bdir, entry)
                         await self.ledger.mark_sync_status(
@@ -580,16 +595,38 @@ class PitSyncEngine:
                         )
 
                     local_manifest = self.store.load_manifest(bdir) or existing_local
+                    if bundle_had_error and local_manifest is not None and not local_manifest.files:
+                        self.store.delete_bundle(rmanifest.bundle_id)
+                        continue
                     if local_manifest is not None:
-                        target_approval = (
-                            local_manifest.drive_approval
-                            if local_manifest.drive_approval == "approved"
-                            else (
-                                rmanifest.drive_approval
-                                if rmanifest.drive_approval == "approved"
-                                else compute_drive_approval(local_manifest)
+                        candidate_approval = compute_drive_approval(
+                            local_manifest.model_copy(
+                                update={"bundle_kind": rmanifest.bundle_kind}
                             )
                         )
+                        if local_manifest.bundle_kind == rmanifest.bundle_kind:
+                            preserved_local = (
+                                "local_only"
+                                if existing_local is not None
+                                and existing_local.bundle_kind == rmanifest.bundle_kind
+                                and existing_local.drive_approval == "local_only"
+                                else local_manifest.drive_approval
+                            )
+                            target_approval = (
+                                preserved_local
+                                if preserved_local in ("approved", "local_only")
+                                else (
+                                    rmanifest.drive_approval
+                                    if rmanifest.drive_approval in ("approved", "local_only")
+                                    else candidate_approval
+                                )
+                            )
+                        else:
+                            target_approval = (
+                                rmanifest.drive_approval
+                                if rmanifest.drive_approval in ("approved", "local_only")
+                                else candidate_approval
+                            )
                         meta_changed = (
                             local_manifest.bundle_kind != rmanifest.bundle_kind
                             or local_manifest.match_started_at != rmanifest.match_started_at
@@ -604,15 +641,19 @@ class PitSyncEngine:
                             local_manifest.custom_label = rmanifest.custom_label
                             local_manifest.drive_approval = target_approval
                             self.store.save_manifest(bdir, local_manifest)
-                    if newly_added or existing_local.sync_state.pit_pc != "complete":
+                    if not bundle_had_error and (
+                        newly_added or existing_local.sync_state.pit_pc != "complete"
+                    ):
                         updated = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
                         if updated is not None:
                             local_manifest = updated
                     if local_manifest and newly_added and self._on_files_ingested is not None:
                         await self._on_files_ingested(bdir, local_manifest, newly_added)
 
-                    # Only acknowledge Pit sync back to Cart Hub when Cart still thinks Pit is pending
-                    if newly_added or rmanifest.sync_state.pit_pc != "complete":
+                    # Only acknowledge Pit sync back to Cart Hub when no errors occurred and Cart is pending
+                    if not bundle_had_error and (
+                        newly_added or rmanifest.sync_state.pit_pc != "complete"
+                    ):
                         try:
                             ack_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync"
                             await self.send_to_cart(client, base, "POST", ack_url)
@@ -620,11 +661,14 @@ class PitSyncEngine:
                             pass
 
                 self.status.cart_syncing = False
-                new_detail = (
-                    f"Synced · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
-                    if pulled_count > 0
-                    else "Connected · Up to date"
-                )
+                if pulled_count > 0:
+                    new_detail = (
+                        f"Synced · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
+                    )
+                elif any_bundle_error:
+                    new_detail = "Connected · Sync error (will retry)"
+                else:
+                    new_detail = "Connected · Up to date"
                 self.status.cart_detail = new_detail
                 if not was_connected or pulled_count > 0 or prev_detail != new_detail:
                     await self._notify()
@@ -824,15 +868,29 @@ class PitSyncEngine:
                                 update={"bundle_kind": smanifest.bundle_kind}
                             )
                         )
-                        target_approval = (
-                            local_manifest.drive_approval
-                            if local_manifest.drive_approval == "approved"
-                            else (
+                        if local_manifest.bundle_kind == smanifest.bundle_kind:
+                            preserved_local = (
+                                "local_only"
+                                if existing_local is not None
+                                and existing_local.bundle_kind == smanifest.bundle_kind
+                                and existing_local.drive_approval == "local_only"
+                                else local_manifest.drive_approval
+                            )
+                            target_approval = (
+                                preserved_local
+                                if preserved_local in ("approved", "local_only")
+                                else (
+                                    smanifest.drive_approval
+                                    if smanifest.drive_approval in ("approved", "local_only")
+                                    else candidate_approval
+                                )
+                            )
+                        else:
+                            target_approval = (
                                 smanifest.drive_approval
-                                if smanifest.drive_approval == "approved"
+                                if smanifest.drive_approval in ("approved", "local_only")
                                 else candidate_approval
                             )
-                        )
                         meta_changed = (
                             local_manifest.bundle_kind != smanifest.bundle_kind
                             or local_manifest.match_started_at != smanifest.match_started_at
