@@ -7,11 +7,13 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import shutil
 import signal
 import socket
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -57,6 +59,7 @@ for _pkg in (
         sys.path.insert(0, str(_pkg))
 
 import pit_agent.app as pit_app_mod  # noqa: E402
+import pit_agent.launcher as pit_launcher_mod  # noqa: E402
 import uvicorn  # noqa: E402
 from cart_hub.app import CartHubController  # noqa: E402
 from cart_hub.app import create_app as create_cart_app  # noqa: E402
@@ -79,6 +82,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional initial Active Match label on Cart Hub (e.g., Q42). Defaults to cold-start UNSET.",
     )
     return parser.parse_args(argv)
+
+
+def _validate_active_match(active_match: str | None) -> tuple[str, int] | None:
+    if not active_match:
+        return None
+    parsed = parse_manual_match_label(active_match)
+    if parsed is None:
+        print(
+            f"ERROR: Invalid --active-match value {active_match!r} (expected e.g. Q42, P3, E1).",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(2)
+    return parsed
 
 
 def _free_port() -> int:
@@ -178,7 +195,7 @@ def _seed_pit_install_and_migrations(pit_install_root: Path) -> None:
     )
 
 
-async def _main(args: argparse.Namespace) -> None:
+async def _main(parsed_active_match: tuple[str, int] | None) -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="mars_e2e_"))
     pit_ctrl: PitAgentController | None = None
     cart_ctrl: CartHubController | None = None
@@ -190,7 +207,11 @@ async def _main(args: argparse.Namespace) -> None:
         cart_port = _free_port()
 
         dummy_ascope = tmp_root / "AdvantageScope.exe"
-        dummy_ascope.write_bytes(b"MZ_E2E_DUMMY")
+        if os.name == "nt":
+            dummy_ascope.write_bytes(b"MZ_E2E_DUMMY")
+        else:
+            dummy_ascope.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            dummy_ascope.chmod(0o755)
 
         template_wpilog = tmp_root / "template.wpilog"
         build_synthetic_wpilog(
@@ -214,6 +235,7 @@ async def _main(args: argparse.Namespace) -> None:
             return None
 
         pit_app_mod.find_advantagescope_executable = _e2e_find_ascope
+        pit_launcher_mod.find_advantagescope_executable = _e2e_find_ascope
 
         pit_install_root = tmp_root / "pit_install"
         _seed_pit_install_and_migrations(pit_install_root)
@@ -280,7 +302,8 @@ async def _main(args: argparse.Namespace) -> None:
                 suggested_match_label=f"Q{idx}",
             )
 
-        # Seed 1 local-only Test Run bundle in 2026_Manor.
+        # Seed 1 local-only Test Run bundle in 2026_Manor (>10ms newer updated_at than Q72).
+        time.sleep(0.015)
         _seed_wpilog_bundle(
             pit_ctrl.store,
             template_bytes=template_bytes,
@@ -334,16 +357,8 @@ async def _main(args: argparse.Namespace) -> None:
         await cart_ctrl.initialize()
         await cart_ctrl.state.set_active_event("Manor", source="pit")
 
-        if args.active_match:
-            parsed = parse_manual_match_label(args.active_match)
-            if parsed is None:
-                print(
-                    f"ERROR: Invalid --active-match value {args.active_match!r} (expected e.g. Q42, P3, E1).",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                sys.exit(2)
-            m_type, m_num = parsed
+        if parsed_active_match is not None:
+            m_type, m_num = parsed_active_match
             await cart_ctrl.state.set_manual_match(
                 event_code="Manor",
                 match_type=m_type,
@@ -497,9 +512,10 @@ async def _main(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
+    parsed_active_match = _validate_active_match(args.active_match)
     _check_frontend_builds()
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(_main(args))
+        asyncio.run(_main(parsed_active_match))
 
 
 if __name__ == "__main__":

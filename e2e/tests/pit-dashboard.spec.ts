@@ -145,12 +145,15 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await searchInput.fill("");
     await expect.poll(async () => options.count()).toBeGreaterThanOrEqual(70);
 
-    // 2. Sort toggle reverses list order.
+    // 2. Sort toggle reorders list without dropping items (never colliding with "Matches" or "Change match").
+    const countBeforeSort = await options.count();
     const firstBeforeSort = (await options.first().innerText()).trim();
     const sortControl = page
       .locator("main")
-      .getByRole("button", { name: /sort|newest|oldest|match|asc|desc|order/i })
-      .or(page.locator("main").getByRole("combobox", { name: /sort/i }))
+      .getByRole("button", {
+        name: /sort|newest|oldest|recent|chronological|\basc\b|\bdesc\b|order|match\s*(#|num|number)/i,
+      })
+      .or(page.locator("main").getByRole("combobox", { name: /sort|order/i }))
       .first();
     await expect(sortControl).toBeVisible();
 
@@ -168,14 +171,33 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await expect
       .poll(async () => (await options.first().innerText()).trim())
       .not.toBe(firstBeforeSort);
+    await expect(options).toHaveCount(countBeforeSort);
 
-    // 3. Keyboard navigation (ArrowDown / ArrowUp / Enter) updates aria-selected and Inspector heading.
+    // 3. Keyboard navigation (ArrowDown / ArrowUp / Enter) updates selection/focus/activation non-vacuously.
+    // Enable executable dummy AdvantageScope so Enter-to-open-AdvantageScope implementations succeed with HTTP 200.
+    const enableAscopeResp = await page.request.put(`${ctx.pitUrl}/api/config`, {
+      data: { advantagescope_exe: ctx.dummyAscopePath },
+    });
+    expect(enableAscopeResp.status()).toBe(200);
+    await expect(page.getByTestId("pit-open-advantagescope")).toBeEnabled();
+
+    let openAscopeCount = 0;
+    page.on("response", (resp) => {
+      if (
+        resp.request().method() === "POST" &&
+        resp.url().includes("/open-advantagescope") &&
+        resp.ok()
+      ) {
+        openAscopeCount += 1;
+      }
+    });
+
     await options.first().click();
-    const selectedOption = listbox.locator('[role="option"][aria-selected="true"]');
     const inspector = page.locator('section[aria-label="Selected match pit inspector"]');
     const inspectorHeading = inspector.locator("h2").first();
 
     const firstHeading = (await inspectorHeading.innerText()).trim();
+    await expect(options.first()).toHaveAttribute("aria-selected", "true");
     await listbox.evaluate((el) => {
       if (el.hasAttribute("tabindex")) {
         (el as HTMLElement).focus();
@@ -183,61 +205,132 @@ test.describe("Pit Agent Dashboard E2E", () => {
     });
     await page.keyboard.press("ArrowDown");
 
+    // Detect whether ArrowDown selects immediately OR moves roving focus/aria-activedescendant before Enter.
+    let arrowOutcome: "selected" | "focused" | "unchanged" = "unchanged";
     await expect
-      .poll(async () => (await inspectorHeading.innerText()).trim())
-      .not.toBe(firstHeading);
-    const secondSelectedText = (await selectedOption.innerText()).trim();
-    expect(secondSelectedText.length).toBeGreaterThan(0);
+      .poll(async () => {
+        const heading = (await inspectorHeading.innerText()).trim();
+        if (heading !== firstHeading) {
+          arrowOutcome = "selected";
+          return arrowOutcome;
+        }
+        const secondFocused = await listbox.evaluate((el) => {
+          const opts = el.querySelectorAll('[role="option"]');
+          const second = opts[1] as HTMLElement | undefined;
+          if (!second) return false;
+          if (document.activeElement === second) return true;
+          const activeId = el.getAttribute("aria-activedescendant");
+          return Boolean(activeId && second.id === activeId);
+        });
+        arrowOutcome = secondFocused ? "focused" : "unchanged";
+        return arrowOutcome;
+      })
+      .not.toBe("unchanged");
 
-    await page.keyboard.press("ArrowUp");
-    await expect
-      .poll(async () => (await inspectorHeading.innerText()).trim())
-      .toBe(firstHeading);
+    if (arrowOutcome === "focused") {
+      // Roving-focus model: Enter commits the focused option to the inspector.
+      await page.keyboard.press("Enter");
+      await expect
+        .poll(async () => (await inspectorHeading.innerText()).trim())
+        .not.toBe(firstHeading);
+      await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
 
-    await page.keyboard.press("Enter");
-    await expect(inspectorHeading).toHaveText(firstHeading);
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Enter");
+      await expect
+        .poll(async () => (await inspectorHeading.innerText()).trim())
+        .toBe(firstHeading);
+      await expect(options.first()).toHaveAttribute("aria-selected", "true");
+    } else {
+      // Immediate-select model: verify ArrowDown & ArrowUp update selection, then verify Enter causes
+      // a distinct observable transition (selects focused option, launches AdvantageScope, or focuses inspector).
+      await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
 
-    // 4. Bulk "Approve all Needs Review" approves both seeded Needs Review bundles (Q71 & Q72).
+      await page.keyboard.press("ArrowUp");
+      await expect
+        .poll(async () => (await inspectorHeading.innerText()).trim())
+        .toBe(firstHeading);
+      await expect(options.first()).toHaveAttribute("aria-selected", "true");
+
+      // Focus option 1 without clicking so selection stays on option 0 before pressing Enter.
+      await options.nth(1).focus();
+      await expect(inspectorHeading).toHaveText(firstHeading);
+      await expect(options.nth(1)).toHaveAttribute("aria-selected", "false");
+      const ascopeBefore = openAscopeCount;
+
+      await page.keyboard.press("Enter");
+      await expect
+        .poll(async () => {
+          const headingNow = (await inspectorHeading.innerText()).trim();
+          const secondSel = await options.nth(1).getAttribute("aria-selected");
+          if (headingNow !== firstHeading && secondSel === "true") return "selected_second";
+          if (openAscopeCount > ascopeBefore) return "opened_ascope";
+          const focusInInspector = await inspector.evaluate((el) =>
+            el.contains(document.activeElement)
+          );
+          if (focusInInspector) return "focused_inspector";
+          return "noop";
+        })
+        .not.toBe("noop");
+    }
+
+    // 4. Bulk "Approve all" approves both seeded Needs Review bundles (Q71 & Q72).
     const needsReviewPill = page.getByRole("button", { name: /Needs Review \(2\)/i });
     await expect(needsReviewPill).toBeVisible();
     await needsReviewPill.click();
 
-    const approveAllBtn = page.getByRole("button", { name: /Approve all.*Needs Review/i });
+    const approveAllBtn = page.locator("main").getByRole("button", { name: /Approve all/i });
     await expect(approveAllBtn).toBeVisible();
     await approveAllBtn.click();
 
     await expect(page.getByRole("button", { name: /Needs Review \(0\)/i })).toBeVisible();
 
-    // 5. "Local only" Test Run displays neutral non-warning styling (no AlertTriangle or warning classes).
-    await page.getByRole("button", { name: /Test Runs/i }).click();
-    const testRunOption = listbox.getByRole("option", { name: /Test 04-01 14:30/i }).first();
-    await expect(testRunOption).toBeVisible();
-    await testRunOption.click();
+    // 5. "Local only" Test Run displays neutral non-warning styling (checked BOTH unselected and selected).
+    // Check row styling under "All" while Q10 is selected so Test Run has isSel === false (avoids masking
+    // the unselected warning badge branch in MatchesView.tsx, which "Test Runs" filter auto-selects!).
+    await page.getByRole("button", { name: /^All \(/i }).click();
+    const q10Option = listbox.getByTestId("pit-match-q10");
+    await q10Option.scrollIntoViewIfNeeded();
+    await q10Option.click();
+    await expect(q10Option).toHaveAttribute("aria-selected", "true");
 
-    await expect(inspectorHeading).toContainText("Test 04-01 14:30");
+    const testRunOption = listbox.getByRole("option", { name: /Test 04-01 14:30/i });
+    await testRunOption.scrollIntoViewIfNeeded();
+    await expect(testRunOption).toBeVisible();
+    await expect(testRunOption).toHaveAttribute("aria-selected", "false");
     await expect(testRunOption).toContainText(/Local only/i);
-    await expect(inspector).toContainText(/Local only/i);
 
     const rowNeutralCheck = await testRunOption.evaluate((el) => {
-      const hasWarnIcon = el.querySelector("svg.lucide-triangle-alert") !== null;
+      const hasWarnIcon =
+        el.querySelector("svg.lucide-triangle-alert, svg.lucide-alert-triangle") !== null;
       const hasWarnClass =
-        el.innerHTML.includes("text-hig-warn-text") ||
-        el.innerHTML.includes("border-hig-warn-border") ||
-        el.innerHTML.includes("bg-hig-warn-surface");
+        el.innerHTML.includes("text-hig-warn") ||
+        el.innerHTML.includes("border-hig-warn") ||
+        el.innerHTML.includes("bg-hig-warn");
       return { hasWarnIcon, hasWarnClass };
     });
     expect(rowNeutralCheck).toEqual({ hasWarnIcon: false, hasWarnClass: false });
 
-    const driveCapsule = inspector.locator("div", { hasText: /Google Drive/i }).filter({
-      hasText: /Local only/i,
-    }).last();
+    // Switch to "Test Runs" filter and inspect the selected Test Run's Google Drive capsule.
+    await page.getByRole("button", { name: /Test Runs/i }).click();
+    await expect(testRunOption).toBeVisible();
+    await testRunOption.click();
+
+    await expect(inspectorHeading).toContainText("Test 04-01 14:30");
+    await expect(inspector).toContainText(/Local only/i);
+
+    const driveCapsule = inspector
+      .locator("div", { hasText: /Google Drive/i })
+      .filter({ hasText: /Local only/i })
+      .last();
     const capsuleNeutralCheck = await driveCapsule.evaluate((el) => {
-      const hasWarnIcon = el.querySelector("svg.lucide-triangle-alert") !== null;
+      const hasWarnIcon =
+        el.querySelector("svg.lucide-triangle-alert, svg.lucide-alert-triangle") !== null;
       const cls = `${el.className} ${el.innerHTML}`;
       const hasWarnClass =
-        cls.includes("text-hig-warn-text") ||
-        cls.includes("border-hig-warn-border") ||
-        cls.includes("bg-hig-warn-surface");
+        cls.includes("text-hig-warn") ||
+        cls.includes("border-hig-warn") ||
+        cls.includes("bg-hig-warn");
       return { hasWarnIcon, hasWarnClass };
     });
     expect(capsuleNeutralCheck).toEqual({ hasWarnIcon: false, hasWarnClass: false });
@@ -347,7 +440,9 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await expect(vault.getByText(/FRC_UNSORTED_PIT_02\.wpilog/)).toBeVisible();
 
     // 1. Recover UNSORTED_PIT_01 by assigning to E3 via PitMatchPickerModal.
-    const card1 = vault.locator("div.rounded-hig-tile", { hasText: "UNSORTED_PIT_01" }).first();
+    const card1 = vault.locator("div.rounded-hig-tile.bg-hig-surface-raised", {
+      hasText: "UNSORTED_PIT_01",
+    });
     await card1.getByRole("button", { name: /^Assign/i }).click();
 
     const moveModal = page.locator(".hig-modal-sheet", {
@@ -365,17 +460,19 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await expect(vault).toBeVisible();
     await expect(vault.getByText(/FRC_UNSORTED_PIT_01\.wpilog/)).toHaveCount(0);
 
-    // 2. Verify 2-step delete confirmation on UNSORTED_PIT_02.
-    const card2 = vault.locator("div.rounded-hig-tile", { hasText: "UNSORTED_PIT_02" }).first();
+    // 2. Verify 2-step delete confirmation on UNSORTED_PIT_02 + touch target height >= 48px.
+    const card2 = vault.locator("div.rounded-hig-tile.bg-hig-surface-raised", {
+      hasText: "UNSORTED_PIT_02",
+    });
     await expect(card2).toBeVisible();
 
     const deleteTrigger = card2
-      .getByRole("button", { name: /Delete.*UNSORTED_PIT_02|^Delete$/i })
+      .getByRole("button", { name: /^(?!.*cancel).*delete/i })
       .first();
     await expect(deleteTrigger).toBeVisible();
     const delBox = await deleteTrigger.boundingBox();
     expect(delBox).not.toBeNull();
-    expect(delBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+    expect(delBox?.height ?? 0).toBeGreaterThanOrEqual(48);
 
     // Step 1: initial click reveals Cancel and fires ZERO DELETE requests.
     await deleteTrigger.click();
@@ -394,9 +491,8 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await deleteTrigger.click();
     await expect(cancelBtn).toBeVisible();
     const confirmBtn = card2
-      .getByRole("button", { name: /Confirm|Delete/i })
-      .filter({ hasNotText: /Cancel/i })
-      .first();
+      .getByRole("button", { name: /^(?!.*cancel).*(confirm|delete)/i })
+      .last();
     await expect(confirmBtn).toBeVisible();
 
     const [delResp] = await Promise.all([
@@ -406,6 +502,7 @@ test.describe("Pit Agent Dashboard E2E", () => {
       confirmBtn.click(),
     ]);
     expect(delResp.status()).toBe(200);
+    await expect(card2).toHaveCount(0);
     await expect(vault.getByText(/FRC_UNSORTED_PIT_02\.wpilog/)).toHaveCount(0);
 
     await vault.getByLabel("Close unsorted vault").click();
