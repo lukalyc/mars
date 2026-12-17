@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -21,9 +23,13 @@ from frc_match_core import (
     is_managed_install,
     is_newer_version,
     launch_detached_deploy,
+    load_cart_config_migrations,
     normalize_version,
     read_local_github_token,
+    read_ota_log_tail,
+    read_ota_progress,
     require_valid_release_signature,
+    validate_cart_config_overrides,
 )
 from frc_match_core.http_security import (
     PAIRING_TOKEN_HEADER,
@@ -31,7 +37,7 @@ from frc_match_core.http_security import (
     split_host,
 )
 from frc_match_core.models import utc_now
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import PitConfig
 from .sync_engine import PitLiveStatus
@@ -79,6 +85,12 @@ class PitUpdateSnapshot(BaseModel):
     last_checked_at: str | None = None
     dismissed_version: str | None = None
     has_github_token: bool = False
+    progress_pct: float | None = None
+    log_tail: list[str] = Field(default_factory=list)
+    cart_config: dict[str, Any] = Field(default_factory=dict)
+    cart_config_schema: list[dict[str, Any]] = Field(default_factory=list)
+    cart_config_overrides: dict[str, Any] = Field(default_factory=dict)
+    cart_config_missing_keys: list[str] = Field(default_factory=list)
 
 
 ReleaseFetcher = Callable[[], Awaitable[ReleaseMetadata | None]]
@@ -117,6 +129,10 @@ class PitUpdateManager:
         self.error: str | None = None
         self.last_checked_at: str | None = None
         self.dismissed_version: str | None = None
+        self.progress_pct: float | None = None
+        self.cart_config: dict[str, Any] = {}
+        self.cart_config_overrides: dict[str, Any] = {}
+        self.cart_log_tail: list[str] = []
 
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
@@ -152,6 +168,26 @@ class PitUpdateManager:
         self.status.update_detail = self.detail
         self.status.update_error = self.error
         self.status.update_dismissed = bool(latest_ver and self.dismissed_version == latest_ver)
+        self.status.update_progress_pct = self.progress_pct
+
+    def _compute_cart_schema_and_missing(self) -> tuple[list[dict[str, Any]], list[str]]:
+        schema = load_cart_config_migrations(
+            install_root=Path(self.config.install_root) if self.config.install_root else None
+        )
+        missing: list[str] = []
+        if self.cart_config:
+            for item in schema:
+                key = str(item.get("key") or "")
+                if not key:
+                    continue
+                if item.get("required_if_missing") and key not in self.cart_config and key not in self.cart_config_overrides:
+                    missing.append(key)
+        return schema, missing
+
+    def set_cart_config_overrides(self, raw_overrides: dict[str, Any]) -> dict[str, Any]:
+        validated = validate_cart_config_overrides(raw_overrides)
+        self.cart_config_overrides = {**self.cart_config_overrides, **validated}
+        return dict(self.cart_config_overrides)
 
     async def _notify(self) -> None:
         self._sync_live_status_fields()
@@ -160,6 +196,27 @@ class PitUpdateManager:
 
     def build_snapshot(self) -> PitUpdateSnapshot:
         token = read_local_github_token(self.config.github_token_file)
+        effective_state = self.state
+        effective_detail = self.detail
+        effective_error = self.error
+        effective_pct = self.progress_pct
+        log_tail: list[str] = []
+
+        if self.state in ("installing", "restarting", "error"):
+            disk_prog = read_ota_progress(self.config.data_root_dir, "Pit")
+            if disk_prog is not None:
+                if disk_prog.progress_pct is not None:
+                    effective_pct = disk_prog.progress_pct
+                if disk_prog.detail:
+                    effective_detail = disk_prog.detail
+                if disk_prog.error:
+                    effective_error = disk_prog.error
+                    effective_state = "error"
+            log_tail = read_ota_log_tail(self.config.data_root_dir, "Pit", max_lines=80)
+        elif self.cart_log_tail:
+            log_tail = list(self.cart_log_tail)
+
+        schema, missing = self._compute_cart_schema_and_missing()
         return PitUpdateSnapshot(
             pit_version=self.pit_version,
             pit_install_managed=self.pit_install_managed or self._deploy_executor is not None,
@@ -177,12 +234,18 @@ class PitUpdateManager:
             cart_install_managed=self.cart_install_managed,
             cart_update_available=self.cart_update_available,
             cart_update_state=self.cart_update_state if self.status.cart_connected else "idle",
-            state=self.state,
-            detail=self.detail,
-            error=self.error,
+            state=effective_state,
+            detail=effective_detail,
+            error=effective_error,
             last_checked_at=self.last_checked_at,
             dismissed_version=self.dismissed_version,
             has_github_token=bool(token),
+            progress_pct=effective_pct,
+            log_tail=log_tail,
+            cart_config=dict(self.cart_config) if self.status.cart_connected else {},
+            cart_config_schema=schema,
+            cart_config_overrides=dict(self.cart_config_overrides),
+            cart_config_missing_keys=missing if self.status.cart_connected else [],
         )
 
     async def dismiss_current_update(self) -> PitUpdateSnapshot:
@@ -422,9 +485,27 @@ class PitUpdateManager:
 
             async with client.stream("GET", final_url, follow_redirects=True) as stream:
                 stream.raise_for_status()
+                total_bytes = int(stream.headers.get("content-length") or 0)
+                if not total_bytes and rel.asset_size_mb:
+                    total_bytes = int(rel.asset_size_mb * 1024 * 1024)
+                bytes_done = 0
+                last_notify_t = time.monotonic()
                 with StreamingAtomicWriter(dest_zip) as writer:
-                    async for chunk in stream.aiter_bytes(chunk_size=1024 * 1024):
+                    async for chunk in stream.aiter_bytes(chunk_size=256 * 1024):
                         writer.write(chunk)
+                        bytes_done += len(chunk)
+                        now_t = time.monotonic()
+                        if now_t - last_notify_t >= 0.25:
+                            last_notify_t = now_t
+                            mb_done = bytes_done / (1024 * 1024)
+                            if total_bytes > 0:
+                                pct = min(45.0, (bytes_done / total_bytes) * 45.0)
+                                mb_tot = total_bytes / (1024 * 1024)
+                                self.progress_pct = round(pct, 1)
+                                self.detail = f"Downloading v{rel.version} ({mb_done:.1f} / {mb_tot:.1f} MB)…"
+                            else:
+                                self.detail = f"Downloading v{rel.version} ({mb_done:.1f} MB)…"
+                            await self._notify()
             actual_sha = writer.sha256.lower()
             if expected_sha and actual_sha != expected_sha.lower():
                 dest_zip.unlink(missing_ok=True)
@@ -480,6 +561,22 @@ class PitUpdateManager:
             self.cart_version = info.version
             self.cart_install_managed = info.install_managed
             self.cart_update_state = info.update_state
+            if info.update_progress_pct is not None and self.state in ("transferring", "installing", "restarting"):
+                self.progress_pct = info.update_progress_pct
+            if info.update_log_tail:
+                self.cart_log_tail = list(info.update_log_tail)
+
+            # Best-effort fetch of Cart's public config so Pit can surface any missing fields
+            try:
+                cfg_resp = await client.get(
+                    f"{base}/api/config", params={"role": "pit"}, headers=auth_headers
+                )
+                if cfg_resp.status_code == 200:
+                    raw_cfg = cfg_resp.json()
+                    if isinstance(raw_cfg, dict):
+                        self.cart_config = raw_cfg
+            except Exception:
+                pass
 
             # Notify Cart if Pit knows about a newer release
             if self.latest and is_newer_version(self.latest.version, info.version):
@@ -491,6 +588,7 @@ class PitUpdateManager:
                         asset_name=self.latest.asset_name,
                         asset_size_mb=self.latest.asset_size_mb,
                         pit_version=self.pit_version,
+                        config_overrides_ready=bool(self.cart_config_overrides),
                     )
                     nresp = await client.post(
                         f"{base}/api/update/notify",
@@ -538,6 +636,7 @@ class PitUpdateManager:
 
             rel = self.latest
             self.state = "downloading"
+            self.progress_pct = 5.0
             self.detail = f"Downloading v{rel.version} for Cart Hub…"
             self.error = None
             await self._notify()
@@ -545,6 +644,7 @@ class PitUpdateManager:
             try:
                 downloader = self._package_downloader or self._default_download_package
                 zip_path, sha256 = await downloader(rel)
+                self.progress_pct = 45.0
                 require_valid_release_signature(
                     rel.version,
                     sha256,
@@ -554,6 +654,7 @@ class PitUpdateManager:
 
                 self.state = "transferring"
                 self.cart_update_state = "transferring"
+                self.progress_pct = 55.0
                 self.detail = f"Pushing v{rel.version} to Cart Hub over Ethernet…"
                 await self._notify()
 
@@ -562,9 +663,16 @@ class PitUpdateManager:
                 try:
                     await self._verify_cart_trust(target_url, client)
                     payload_bytes = zip_path.read_bytes()
+                    form_data: dict[str, str] = {
+                        "version": rel.version,
+                        "sha256": sha256,
+                        "signature": rel.signature,
+                    }
+                    if self.cart_config_overrides:
+                        form_data["config_overrides"] = json.dumps(self.cart_config_overrides)
                     resp = await client.post(
                         f"{target_url}/api/update/apply",
-                        data={"version": rel.version, "sha256": sha256, "signature": rel.signature},
+                        data=form_data,
                         files={"package": (zip_path.name, payload_bytes, "application/zip")},
                         headers=self._cart_auth_headers(),
                     )
@@ -589,6 +697,7 @@ class PitUpdateManager:
                         await client.aclose()
 
                 self.cart_update_state = "restarting"
+                self.progress_pct = 85.0
                 self.state = "available" if self.pit_update_available else "up_to_date"
                 self.detail = f"Cart Hub is installing v{rel.version} and restarting…"
                 self._last_notified_cart_key = None
@@ -596,6 +705,7 @@ class PitUpdateManager:
                 return result
             except Exception as exc:
                 self.state = "error"
+                self.progress_pct = None
                 self.error = str(exc)
                 self.detail = f"Cart update failed: {exc}"
                 await self._notify()
@@ -615,6 +725,7 @@ class PitUpdateManager:
 
             rel = self.latest
             self.state = "downloading"
+            self.progress_pct = 5.0
             self.detail = f"Downloading v{rel.version} for Pit Station…"
             self.error = None
             await self._notify()
@@ -622,6 +733,7 @@ class PitUpdateManager:
             try:
                 downloader = self._package_downloader or self._default_download_package
                 zip_path, sha256 = await downloader(rel)
+                self.progress_pct = 48.0
                 require_valid_release_signature(
                     rel.version,
                     sha256,
@@ -630,6 +742,7 @@ class PitUpdateManager:
                 )
 
                 self.state = "installing"
+                self.progress_pct = 50.0
                 self.detail = f"Installing v{rel.version} & restarting Pit Station…"
                 await self._notify()
 
@@ -643,6 +756,7 @@ class PitUpdateManager:
                 )
 
                 self.state = "restarting"
+                self.progress_pct = 55.0
                 self.detail = f"Applying v{rel.version} — Pit Station will restart shortly…"
                 await self._notify()
                 return {
@@ -653,6 +767,7 @@ class PitUpdateManager:
                 }
             except Exception as exc:
                 self.state = "error"
+                self.progress_pct = None
                 self.error = str(exc)
                 self.detail = f"Pit update failed: {exc}"
                 await self._notify()

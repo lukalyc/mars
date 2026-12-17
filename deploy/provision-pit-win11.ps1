@@ -37,6 +37,7 @@ param(
     # Only the install/reconfigure path wants a warning when no NIC was chosen; the update
     # fast path leaves the machine's networking alone and must stay quiet.
     [switch]$WarnMissingNic,
+    [string]$ConfigOverridesJson = "",
     [switch]$DryRun
 )
 
@@ -224,6 +225,42 @@ if (-not $RcloneExe) {
     }
 }
 
+function Find-AdvantageScopeExe {
+    $candidates = @()
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Programs\AdvantageScope\AdvantageScope.exe")
+    }
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "AdvantageScope\AdvantageScope.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} "AdvantageScope\AdvantageScope.exe")
+    }
+    $wpilibRoot = "C:\Users\Public\wpilib"
+    if (Test-Path $wpilibRoot) {
+        $yearDirs = Get-ChildItem -Path $wpilibRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($yd in $yearDirs) {
+            $candidates += (Join-Path $yd.FullName "AdvantageScope\AdvantageScope.exe")
+        }
+    }
+    if (Test-Path "C:\Users") {
+        $skip = @("Public", "Default", "Default User", "All Users")
+        $userDirs = Get-ChildItem -Path "C:\Users" -Directory -ErrorAction SilentlyContinue | Where-Object { $skip -notcontains $_.Name }
+        foreach ($ud in $userDirs) {
+            $candidates += (Join-Path $ud.FullName "AppData\Local\Programs\AdvantageScope\AdvantageScope.exe")
+            $candidates += (Join-Path $ud.FullName "AppData\Local\AdvantageScope\AdvantageScope.exe")
+        }
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    return ""
+}
+
+if (-not $AdvantageScopeExe) {
+    $AdvantageScopeExe = Find-AdvantageScopeExe
+}
+
 Invoke-Step "Create $InstallRoot, $DataRoot, $LogsDir, $PitDataDir, $ArchiveRoot" {
     foreach ($d in @($InstallRoot, $DataRoot, $LogsDir, $PitDataDir, $ArchiveRoot)) {
         if (-not (Test-Path $d)) {
@@ -295,16 +332,44 @@ else {
         }
     }
     if ($AdvantageScopeExe) {
-        Invoke-Step "Update advantagescope_exe in $ConfigPath" {
-            $ascopeYamlVal = "`"$($AdvantageScopeExe -replace '\\', '\\')`""
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        $needsAscopeMigration = $true
+        if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:\s*"?([^"\r\n#]+)"?') {
+            $currentAscope = $Matches[1].Trim() -replace '\\\\', '\'
+            $needsAscopeMigration = (-not $currentAscope) -or ($currentAscope -eq "null") -or (-not (Test-Path $currentAscope))
+        }
+        if ($needsAscopeMigration) {
+            Invoke-Step "Update advantagescope_exe in $ConfigPath" {
+                $ascopeYamlVal = "`"$($AdvantageScopeExe -replace '\\', '\\')`""
+                if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:') {
+                    $patched = [regex]::Replace($cfgText, '(?m)^\s*advantagescope_exe\s*:.*$', { param($m) "advantagescope_exe: $ascopeYamlVal" })
+                }
+                else {
+                    $patched = $cfgText.TrimEnd() + "`nadvantagescope_exe: $ascopeYamlVal`n"
+                }
+                [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+    }
+    if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
+        Invoke-Step "Apply config overrides from $ConfigOverridesJson" {
+            $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
             $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
-            if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:') {
-                $patched = [regex]::Replace($cfgText, '(?m)^\s*advantagescope_exe\s*:.*$', { param($m) "advantagescope_exe: $ascopeYamlVal" })
+            foreach ($prop in $overrides.PSObject.Properties) {
+                $k = $prop.Name
+                $v = $prop.Value
+                $yamlVal = if ($v -is [bool]) { if ($v) { "true" } else { "false" } }
+                    elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { "$v" }
+                    else { "`"$([string]$v -replace '\\', '\\' -replace '"', '\"')`"" }
+                $pat = "(?m)^\s*" + [regex]::Escape($k) + "\s*:.*$"
+                if ($cfgText -match $pat) {
+                    $cfgText = [regex]::Replace($cfgText, $pat, { param($m) "${k}: $yamlVal" })
+                }
+                else {
+                    $cfgText = $cfgText.TrimEnd() + "`n${k}: $yamlVal`n"
+                }
             }
-            else {
-                $patched = $cfgText.TrimEnd() + "`nadvantagescope_exe: $ascopeYamlVal`n"
-            }
-            [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText($ConfigPath, $cfgText, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
 }

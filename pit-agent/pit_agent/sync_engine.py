@@ -89,6 +89,7 @@ class PitLiveStatus(BaseModel):
     update_detail: str = ""
     update_error: str | None = None
     update_dismissed: bool = False
+    update_progress_pct: float | None = None
 
 
 OnBundleFilesCallback = Callable[[Path, MatchManifest, list[BundleFileEntry]], Awaitable[None]]
