@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import platform
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -211,22 +210,22 @@ async def test_ota_cart_config_overrides_and_progress_helpers(
         "frc_match_core.updater._spawn_detached_powershell",
         lambda script_path, cwd: spawned_scripts.append(script_path) or "mock",
     )
-    if platform.system() == "Windows":
-        launch_detached_deploy(
-            role="Cart",
-            package_path=zip_path,
-            expected_sha256=zip_sha,
-            install_root=cart_install,
-            data_root=tmp_path / "cart_data_root",
-            config_overrides={"auto_pull_non_fms_logs": True},
-        )
-        runner_text = spawned_scripts[-1].read_text(encoding="utf-8")
-        assert "install.ps1" in runner_text
-        assert "-UpdateOnly -NonInteractive" in runner_text
-        assert "-ConfigOverridesJson" in runner_text
-        prog = read_ota_progress(tmp_path / "cart_data_root", "Cart")
-        assert prog is not None and prog.progress_pct == 50.0
-        assert read_ota_log_tail(tmp_path / "cart_data_root", "Cart") == []
+    monkeypatch.setattr("frc_match_core.updater.platform.system", lambda: "Windows")
+    launch_detached_deploy(
+        role="Cart",
+        package_path=zip_path,
+        expected_sha256=zip_sha,
+        install_root=cart_install,
+        data_root=tmp_path / "cart_data_root",
+        config_overrides={"auto_pull_non_fms_logs": True},
+    )
+    runner_text = spawned_scripts[-1].read_text(encoding="utf-8")
+    assert "install.ps1" in runner_text
+    assert "-UpdateOnly -NonInteractive" in runner_text
+    assert "-ConfigOverridesJson" in runner_text
+    prog = read_ota_progress(tmp_path / "cart_data_root", "Cart")
+    assert prog is not None and prog.progress_pct == 50.0
+    assert read_ota_log_tail(tmp_path / "cart_data_root", "Cart") == []
 
     # Test Pit -> Cart config override handoff + security allowlist enforcement
     cart_deploys: list[dict[str, Any]] = []
