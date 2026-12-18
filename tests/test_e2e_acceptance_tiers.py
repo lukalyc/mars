@@ -898,11 +898,23 @@ class TestTier1FeatureCoverage:
             assert snap["cart_config_overrides"].get("auto_pull_non_fms_logs") is True
 
     def test_item12_windows_session0_launcher_uses_windll_and_user_profile(self) -> None:
-        launcher_src = (REPO_ROOT / "pit-agent" / "pit_agent" / "launcher.py").read_text(
+        win_session_src = (
+            REPO_ROOT / "shared" / "frc_match_core" / "win_session.py"
+        ).read_text(encoding="utf-8")
+        pit_launcher_src = (REPO_ROOT / "pit-agent" / "pit_agent" / "launcher.py").read_text(
             encoding="utf-8"
         )
-        tree = ast.parse(launcher_src)
-        code_only = _strip_python_comments(launcher_src)
+        debrief_launcher_src = (
+            REPO_ROOT / "debrief-agent" / "debrief_agent" / "launcher.py"
+        ).read_text(encoding="utf-8")
+
+        assert "frc_match_core.win_session" in pit_launcher_src
+        assert "frc_match_core.win_session" in debrief_launcher_src
+
+        tree = ast.parse(win_session_src)
+        code_only = _strip_python_comments(win_session_src)
+        pit_code = _strip_python_comments(pit_launcher_src)
+        debrief_code = _strip_python_comments(debrief_launcher_src)
 
         assert "WinDLL" in code_only  # Accepts WinDLL(...) and getattr(ctypes, "WinDLL")(...)
         assert "use_last_error=True" in code_only
@@ -913,14 +925,19 @@ class TestTier1FeatureCoverage:
             r"WTSGetActiveConsoleSessionId\.restype\s*=\s*(?:wintypes\.DWORD|ctypes\.c_uint32)",
             code_only,
         )
-        assert re.search(r"systemroot|windir", code_only, re.IGNORECASE)
+        assert re.search(r"systemroot|windir", pit_code, re.IGNORECASE)
 
-        attr_names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
-        ident_names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-        assert "windll" not in attr_names
-        assert "GetLastError" not in attr_names
-        assert "CREATE_NEW_CONSOLE" not in (ident_names | attr_names)
-        assert not re.search(r"\b0x0*10\b", code_only)
+        for mod_tree, mod_code in (
+            (tree, code_only),
+            (ast.parse(pit_launcher_src), pit_code),
+            (ast.parse(debrief_launcher_src), debrief_code),
+        ):
+            attr_names = {node.attr for node in ast.walk(mod_tree) if isinstance(node, ast.Attribute)}
+            ident_names = {node.id for node in ast.walk(mod_tree) if isinstance(node, ast.Name)}
+            assert "windll" not in attr_names
+            assert "GetLastError" not in attr_names
+            assert "CREATE_NEW_CONSOLE" not in (ident_names | attr_names)
+            assert not re.search(r"\b0x0*10\b", mod_code)
 
     @pytest.mark.asyncio
     async def test_item13_localsystem_rclone_config_and_utf8_sig_shuttle(
