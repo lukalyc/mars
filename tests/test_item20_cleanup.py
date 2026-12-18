@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,7 +85,7 @@ def test_ubuntu_provisioning_units_and_environment_yml() -> None:
     assert "CARTHUB_UID" in install_sh
     assert "su - carthub" not in install_sh
 
-    if shutil.which("bash"):
+    if sys.platform != "win32" and shutil.which("bash"):
         res = subprocess.run(
             ["bash", "-n", str(REPO_ROOT / "cart-hub/system/install-ubuntu.sh")],
             capture_output=True,
