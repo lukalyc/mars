@@ -1,4 +1,9 @@
-"""Pure timeline-based match and test-run sorting engine."""
+"""Legacy timeline-based match and test-run sorting helper.
+
+Kept for backwards compatibility with ``CartRuntimeState.resolve_bundle_for_file``
+and regression tests; v1.2+ primary ingestion uses deterministic operator-driven
+Active Match routing and ``group_staged_runs`` (``StagedTriageModal``).
+"""
 
 from __future__ import annotations
 
@@ -192,7 +197,7 @@ def decide_file_bundle(
     parsed_wpilog: ParsedWpilog | None = None,
     now: datetime | None = None,
 ) -> SortDecision:
-    """Decide which bundle an incoming file belongs to based on FMS anchors, timestamps, and schedule."""
+    """Decide which bundle an incoming file belongs to (legacy heuristic helper)."""
     now_utc = _ensure_utc(now or datetime.now(timezone.utc))
     clean_event = (active_event_code or "TEST").strip().upper()
 
@@ -290,7 +295,7 @@ def decide_file_bundle(
 
     # 5. Unplausible or missing clock -> refuse to guess blindly.
     if not is_plausible_capture_time(captured_at, reference_now=now_utc):
-        # Exception: non-FMS wpilog already has a valid filename timestamp unless clock is bogus.
+        # Note: non-FMS .wpilog files already returned in Step 4 using their filename timestamp.
         stamp = now_utc.strftime("%Y%m%d_%H%M%S")
         return SortDecision(
             target_kind="pending",
@@ -309,7 +314,7 @@ def decide_file_bundle(
     assert captured_at is not None
     ts_utc = _ensure_utc(captured_at)
 
-    # 5. Match against FMS anchor windows.
+    # 6. Match against FMS anchor windows.
     hits = _match_against_anchors(ts_utc, anchors)
     if not hits and capture_source == "limelight_filename":
         local_tz = datetime.now().astimezone().tzinfo
@@ -354,7 +359,7 @@ def decide_file_bundle(
             suggested_event_code=best_win.event_code,
         )
 
-    # 6. Group non-FMS `.wpilog` / `.hoot` / Limelight / DS logs into a Test Run.
+    # 7. Group non-FMS `.hoot` / Limelight / DS / field video files into a Test Run.
     test_windows = extract_test_windows(manifests)
     best_test: tuple[MatchManifest, float] | None = None
     for tm, t_start, t_end in test_windows:
@@ -381,21 +386,7 @@ def decide_file_bundle(
             reason="Grouped with test run",
         )
 
-    if parsed_wpilog is not None and not parsed_wpilog.is_fms:
-        disp = f"{parsed_wpilog.started_at_utc.strftime('%m-%d %H:%M')}"
-        return SortDecision(
-            target_kind="test",
-            event_code="UNMATCHED",
-            season_year=parsed_wpilog.season_year,
-            display_name=disp,
-            event_dir="UNMATCHED",
-            match_dir=parsed_wpilog.match_dir,
-            bundle_id=f"UNMATCHED_{parsed_wpilog.match_dir}",
-            confidence="verified",
-            reason="Non-FMS robot log",
-        )
-
-    # 7. No FMS anchor yet -> pending holding bundle with TBA suggestion if available.
+    # 8. No FMS anchor yet -> pending holding bundle (deprecated TBA suggestion kept for legacy callers/tests).
     tba_match = suggest_tba_match_for_time(schedule, ts_utc, offset_seconds=offset_sec)
     suggested_label = tba_match.match_label if tba_match else recent_match_label
     suggested_ev = clean_event if tba_match else (recent_event or clean_event)

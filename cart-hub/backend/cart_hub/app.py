@@ -499,7 +499,7 @@ def create_app(
             await ctrl.state.cancel_pending_notify()
             await ctrl.ledger.close()
 
-    app = FastAPI(title="Team 118 MARS Cart Hub API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Team 118 MARS Cart Hub API", version=ctrl.state.app_version, lifespan=lifespan)
     app.state.controller = ctrl
 
     @app.exception_handler(UnsafePathError)

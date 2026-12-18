@@ -12,10 +12,10 @@ TTYPath=/dev/tty1
 StandardInput=tty
 StandardOutput=journal
 StandardError=journal
-Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=XDG_RUNTIME_DIR=/run/user/%U
 Environment=WLR_LIBINPUT_NO_DEVICES=1
 ExecStartPre=/usr/bin/sleep 2
-ExecStart=/usr/bin/cage -s -- /usr/bin/chromium --kiosk --noerrdialogs --disable-infobars --disable-pinch --overscroll-history-navigation=0 --touch-events=enabled http://localhost:8080
+ExecStart=/bin/sh -c 'BROWSER="$(command -v chromium || command -v chromium-browser)"; exec /usr/bin/cage -s -- "$BROWSER" --kiosk --noerrdialogs --disable-infobars --disable-pinch --overscroll-history-navigation=0 --touch-events=enabled http://127.0.0.1:8080'
 Restart=always
 RestartSec=2
 

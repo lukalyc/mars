@@ -32,10 +32,10 @@ $p = "$env:TEMP\mars-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue;
 For a 100% offline USB install using a downloaded release zip:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.1.2.zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
 ```
 
-The interactive wizard verifies the SHA-256 checksum and Ed25519 signature, prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
+The interactive wizard requires the `.sha256` and 64-byte `.sig` release assets (verifying the SHA-256 checksum and `.sig` encoding on fresh online installs, plus full cryptographic Ed25519 verification via Python when `C:\Team118\current\venv\Scripts\python.exe` is already present on updates), prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
 
 > **NIC safety:** one wired NIC may carry both the pit/robot LAN address and this PC's internet configuration. The wizard does not trust that the two can coexist: after adding the address it verifies the default route, the gateway and a live DNS answer, re-enables DHCP if Windows dropped it, pins the current LAN lease as static when the OS refuses to hold both, and rolls the adapter back to DHCP rather than leaving the machine offline. What it decided (and how to reverse it) is recorded in `C:\ProgramData\Team118\network-state.json`; the previous IP config is saved to `network-backup.json` and restored by `uninstall.ps1`. To undo by hand: `netsh interface ipv4 set address name="<adapter>" source=dhcp`. **If the wizard reports `pinned`, reserve that LAN address for the PC in the DHCP server** so it can never be handed to another device.
 
@@ -48,9 +48,7 @@ Run all four backend services locally (mock roboRIO SFTP, mock Limelight HTTP, C
 ```powershell
 conda env create -f environment.yml
 conda activate mars
-pip install -e ./shared
-pip install --no-deps -e ./cart-hub/backend
-pip install --no-deps -e ./pit-agent
+pip install -e ./shared -e ./cart-hub/backend -e ./pit-agent
 
 powershell -ExecutionPolicy Bypass -File .\tools\run_sandbox.ps1
 ```
@@ -61,7 +59,7 @@ In a second terminal, simulate a completed match arriving on the mock robot and 
 python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight
 ```
 
-Open the local web interfaces to watch the ingest, transcode, and Pit sync pipeline run end to end:
+Set **Active Match → `Q42`** in the Cart UI (or assign the run in **Staged Triage**), then open the local web interfaces to watch the ingest, transcode, and Pit sync pipeline run end to end:
 
 - **Cart Touchscreen UI:** `http://127.0.0.1:8080`
 - **Driver Station View:** `http://127.0.0.1:8080/ds`
@@ -105,8 +103,8 @@ flowchart LR
 | `shared/` | Shared `frc_match_core` models, WPILib/sidecar parsers, atomic streaming writers, SQLite ledger, OTA Ed25519 updater, and HTTP request guards. |
 | `web-portal/` | Mobile-friendly AdvantageScope Lite wrapper and Cloudflare Pages Functions streaming authenticated `.wpilog` and `.mp4` files from Google Shared Drive. |
 | `deploy/` | Self-contained release builder (`build-release.ps1`), Windows 11 provisioning, SSH deploy/rollback (`deploy.ps1`), diagnostics collector, and WinSW XML configs. |
-| `tools/` | Zero-hardware local sandbox (`run_sandbox.ps1`, `sandbox_ctl.py`), mock roboRIO/Limelight servers, DS log pusher, debrief sync client, and release helper (`cut-release.ps1`). |
-| `mock-test/` | Hardware-in-the-loop bench testing scripts and runbook against a real roboRIO and Pit PC. |
+| `tools/` | Zero-hardware local sandbox (`run_sandbox.ps1`, `sandbox_ctl.py`), Competition-in-a-Box simulator (`competition_sim.py`), mock roboRIO/Limelight servers, DS log pusher, debrief sync client, and release helper (`cut-release.ps1`). |
+| `mock-test/` | Hardware-in-the-loop bench testing scripts, flight-crew drills (`FLIGHT-CREW-DRILL-RUNBOOK.md`), and runbook against a real roboRIO and Pit PC. |
 
 ## Documentation
 
@@ -121,14 +119,14 @@ flowchart LR
 | [08 — Competition Operator Quick Reference](docs/08-operator-quick-reference.md) | **Printable 1-page laminated card** for Pit & Cart competition operators. |
 | [TBA Deprecation & Hardware Notes](docs/tba-deprecation-and-hardware-notes.md) | Rationale for retiring The Blue Alliance UI dependency in favor of operator-driven routing. |
 | [Web Portal Setup Guide](web-portal/SETUP.md) | Building AdvantageScope Lite, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |
-| [Mock Test Runbook](mock-test/README.md) | Running an offline hardware-in-the-loop bench test with a real roboRIO and Pit PC. |
+| [Mock Test Runbook](mock-test/README.md) | Running an offline hardware-in-the-loop bench test with a real roboRIO and Pit PC (plus [Flight-Crew Drill Runbook](mock-test/FLIGHT-CREW-DRILL-RUNBOOK.md)). |
 
 ## Development, Testing & Releases
 
 Run the full CI verification suite locally:
 
 ```powershell
-ruff check shared cart-hub/backend pit-agent tools tests
+ruff check shared cart-hub/backend pit-agent tools tests e2e
 pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
 ```
 
@@ -137,13 +135,13 @@ Build the React frontends (`Node 20+`) and run Playwright browser E2E tests:
 ```powershell
 cd cart-hub/frontend; npm ci; npm run build
 cd ../../pit-agent/dashboard; npm ci; npm run build
-cd ../../web-portal; npm ci; npm run test:patch; npm run build
+cd ../../web-portal; npm ci; npm run test:patch; npm run test:api; npm run build
 cd ../e2e; npm ci; npx playwright test
 ```
 
 Cut and tag an official GitHub Release (runs checks, bumps versions, tags `vX.Y.Z`, and optionally pushes to trigger `.github/workflows/release.yml`), or build a release zip locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.1.0
-powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.1.0 -DownloadTools
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.2.0
+powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.2.0 -DownloadTools
 ```

@@ -40,8 +40,8 @@ Plug all three machines into the lab Ethernet switch:
    *(Uses local mock Drive `C:\FRC_MockDrive\FRC_MatchData_TEST` so real Google Drive is untouched. Pass `-UseRealDrive` to test real `rclone` uploads to `FRC_MatchData_TEST` on Google Drive.)*
 
 4. **Verify Startup:**
-   - Pit PC Pipeline tab shows **TBA & Event Schedule**: `TXSIM (Team 118 Lab Dress Rehearsal)` with 10 Team 118 matches.
-   - Cart PC top bar event pill automatically updates to **`TXSIM`**.
+   - Pit PC Dashboard shows Active Event **`TXSIM`** (set in `pit-drill.yaml`, with TBA disabled by default for offline-first competition workflow).
+   - Cart PC top bar shows Active Event **`TXSIM`** with Active Match **`UNSET`** (unless an operator selects a match).
 
 ---
 
@@ -50,26 +50,27 @@ Plug all three machines into the lab Ethernet switch:
 Select your **USB Stick A** in the Director Console's *Field Video Target* dropdown (or use *Push Directly to Cart HTTP* if you don't have a spare stick).
 
 - [ ] **Drill 1 — Clean Match (`Q1`):**
-  1. Click **Run Drill** on *1. Clean Match (Q1)* and toggle **Robot Tether: CONNECTED**.
+  1. Set **Active Match → `Q1`** on Cart, click **Run Drill** on *1. Clean Match (Q1)*, and toggle **Robot Tether: CONNECTED**.
   2. Cart pulls `Q1` `.wpilog`, `.hoot`, and both Limelight `.avi` clips (and transcodes `.mp4`). Wait for **`Safe to power off robot`**.
-  3. Toggle **Robot Tether: OFF**, plug **USB Stick A** into Cart -> **`Just Arrived: Q1 (Auto-matched)`** banner appears.
+  3. Toggle **Robot Tether: OFF**, plug **USB Stick A** into Cart -> **`Just Arrived: Q1`** banner appears.
   4. Connect Cart to Pit -> Pit syncs `Q1`, uploads to `FRC_MatchData_TEST/2026_TXSIM/Q1/`, and **Open in AdvantageScope** opens real Team 118 plot data.
 - [ ] **Drill 2 — Late Field Video (`Q1` while `Q9` is active):**
-  1. Click **Run Drill** on *2. Late Field Video* with **Robot Tether: CONNECTED**.
-  2. Plug **USB Stick A** into Cart while `Q9` is active -> verify the late video lands in **`Q1`**, NOT `Q9`.
+  1. Click **Run Drill** on *2. Late Field Video* with **Robot Tether: CONNECTED** and **Active Match → `Q9`**.
+  2. Plug **USB Stick A** into Cart while `Q9` is active -> verify Cart holds the late clip in **Staged Triage** (`_STAGING_INBOX`) rather than blindly attaching to `Q9`, then 1-tap assign it to **`Q1`**.
 - [ ] **Drill 3 — Video Before Robot (`Q14`):**
-  1. Run **3a**, plug **USB Stick A** -> video lands in **`PENDING`** (held off Drive on Pit).
-  2. Run **3b** -> `Q14` `.wpilog` arrives -> **`PENDING`** auto-merges into **`Q14`** and uploads to Drive.
+  1. With Active Match **`UNSET`**, run **3a**, plug **USB Stick A** -> video lands in **Staged Triage (`_STAGING_INBOX`)** (held off Drive).
+  2. Run **3b** -> `Q14` `.wpilog` clusters with the staged video in Staged Triage -> tap **`Assign to Q14`** and verify it uploads to Drive.
 - [ ] **Drill 4 — Broken Camera Clock:**
-  1. Run **4**, plug **USB Stick A** -> Cart flags **`Needs Review`** (never guesses blindly).
-  2. Practice **1-tap `Move`** on Cart OR leave it and fix/approve from Pit PC.
+  1. Run **4**, plug **USB Stick A** -> Cart holds the 2020 clip in **Staged Triage** (or tap **`Park Remaining`** to send to **`_UNSORTED` Vault**).
+  2. Recover/assign it to a match from Cart or Pit **Unsorted Vault** (testing 2-step delete cancel/confirm on another run).
 - [ ] **Drill 5 — Match Replay (`Q19`):**
-  1. Tap **Switch match → `Q19`** on Cart (**Manual Override**), run **5**, pull replay data -> verify both runs stay in **`Q19`**, then tap **`Auto`**.
+  1. Keep **Active Match → `Q19`** on Cart (or assign the staged replay Run Card to `Q19` in Staged Triage), run **5**, pull replay data -> verify both runs stay in **`Q19`**.
 - [ ] **Drill 6 — Dead Robot (No FMS Log, `Q25`):**
-  1. Run **6**, plug **USB Stick A** -> verify Cart suggests **`Q25`** using TBA schedule + 30-min drift offset.
-- [ ] **Drill 7 — Pit Test Run (Non-FMS):**
-  1. Run **7** -> groups into one **`Test Run`**, syncs to Pit for AdvantageScope, stays **`Local only`** (never auto-uploads to `FRC_MatchData_TEST`).
+  1. Run **6**, plug **USB Stick A** -> works completely offline with TBA disabled: set Active Match **`Q25`** or assign the staged clip to **`Q25`** in **Staged Triage** (or park in `_UNSORTED`).
+- [ ] **Drill 7 — Pit Test Run (Non-FMS) & Disabled Bench Boot (`_UNSORTED`):**
+  1. Run **7** -> enabled non-FMS logs auto-save to `2026_TXSIM/Test_<stamp>` (`Local only`), sync to Pit for AdvantageScope, and stay off `FRC_MatchData_TEST`.
+  2. *(Optional)* Run **9** -> 0s-enabled bench boot auto-parks in **`_UNSORTED` Vault** (never uploaded to Drive).
 - [ ] **Drill 8 — Back-to-Back (`Q31` + `Q38`) & Edit Convergence:**
-  1. Run **8** -> verify `Q31` and `Q38` separate cleanly.
+  1. Run **8** -> verify **Staged Triage** separates `Q31` and `Q38` into two Run Cards -> tap **`Assign`** on each.
   2. Move a file on Pit PC -> verify it updates on Cart on next sync, deletes the old copy in `FRC_MatchData_TEST`, and re-plugging **USB Stick B (Shuttle)** does **not** resurrect the moved bundle.
 - [ ] **Final Check:** Click **Check Cart & Pit Now** in the Director Console -> all checks **`[PASS]`**!

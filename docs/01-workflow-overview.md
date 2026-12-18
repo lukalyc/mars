@@ -16,7 +16,7 @@ This document captures the full operational lifecycle of match data from the mom
 | **Flight Crew** | Places robot on cart, sets/verifies the **Active Match** (`P`/`Q`/`E` + `#`) on the Cart touchscreen, plugs in Robot + DS Ethernet, unplugs robot when the touchscreen shows **`SAFE TO POWER OFF ROBOT`**, resolves any multi-run prompts in `StagedTriageModal` if shown, and grabs any ready Debrief Tablet once its status turns green. |
 | **Pit Computer(s) & Crew** | Stationary pit station with **1–2 linked Windows 11 computers** running **Desktop AdvantageScope** (`.wpilog`, `.hoot`, DS logs, and video) and the **Pit Agent** background service. Sets the authoritative **Active Event** (`YYYY_<EventCode>`), provides a split-pane Matches browser, **Pit Settings** modal, **Unsorted Vault**, 1-click **AdvantageScope** launch, **Pit-managed OTA updates** to Cart Hub, and priority uploads to Google Shared Drive whenever pit internet (Wi-Fi/cellular) is available. |
 | **Stands / Strategy / Mentors** | View organized match files on **Google Shared Drive** or inspect telemetry + video on phones, tablets, or laptops via the hosted **AdvantageScope Lite** web portal (with raw file download options). |
-| **Website Deployment** | Hosted on **Cloudflare Pages + Workers** and linked from a team **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`). Acts as a bridge between Google Shared Drive and users in the stands. |
+| **Website Deployment** | Hosted on **Cloudflare Pages + Functions** and linked from a team **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`). Acts as a bridge between Google Shared Drive and users in the stands. |
 
 ---
 
@@ -44,7 +44,7 @@ sequenceDiagram
         C->>D: Receive Driver Station logs (.dslog / .dsevents)
         C->>M: Download field-side match video (with match # label if available)
     end
-    C->>C: Inspect .wpilog (FMS match vs Active Match & enabled state); auto-route _TEST / _UNSORTED or stage multi-run triage
+    C->>C: Inspect .wpilog (FMS match vs Active Match & enabled state); auto-route Test_* / _UNSORTED or stage multi-run triage
     C->>C: Transcode Limelight .avi -> H.264 .mp4 & mirror to Shuttle SSD
     F-->>C: Robot logs & Limelight done -> "SAFE TO POWER OFF ROBOT"
     C->>DB: Serve matched video & key logs to 2-3 Debrief Tablets
@@ -53,7 +53,7 @@ sequenceDiagram
 
     alt Normal Pit Arrival
         C->>P: Cart docks at Pit -> Plug in Pit Power + Pit Ethernet
-        P->>C: Push Active Event & OTA release offers; pull match bundles, _TEST & _UNSORTED
+        P->>C: Push Active Event & OTA release offers; pull match bundles, Test_* & _UNSORTED
         Note over C: Cart's ferrying job is complete
     else Fast Turnaround (Practice Field / Back-to-Back Match)
         C->>C: Tap "Eject Shuttle SSD" -> Pull USB SSD
@@ -62,7 +62,7 @@ sequenceDiagram
     end
 
     P->>P: Open .wpilog in Desktop AdvantageScope (Session 0 -> active desktop)
-    P->>G: Pit Agent uploads approved match bundles via rclone (never _TEST / _UNSORTED)
+    P->>G: Pit Agent uploads approved match bundles via rclone (never Test_* / _UNSORTED)
     G-->>G: Available in Google Drive & AdvantageScope Lite Portal
 ```
 
@@ -86,7 +86,7 @@ MARS v1.2+ uses **deterministic, operator-driven routing** rather than The Blue 
 
 ### Stage 3 — Transit Back to the Pit, Deterministic Triage & Debrief Distribution
 The walk back from the field to the pit is usually **60–180 seconds** — our goal is to complete robot, DS, and camera offload during this window and prepare the debrief devices:
-1. **Immediate Newest-First Robot Pull:** Within seconds of Ethernet link-up, the Cart Hub detects the roboRIO and Limelights and downloads **WPILib `.wpilog` logs and CTRE `.hoot` logs** (sorted newest-first, prioritizing files matching the Active Match) alongside **Limelight Rewind `.avi` clips** (waiting briefly if a Limelight flush is still writing).
+1. **Immediate Newest-First Robot Pull:** Within seconds of Ethernet link-up, the Cart Hub detects the roboRIO and Limelights and downloads **WPILib `.wpilog` logs and CTRE `.hoot` logs** (from `/U/logs`, `/media/sda1/logs`, `/home/lvuser/logs`, and `ctre-logs` counterparts, sorted newest-first and prioritizing files matching the Active Match) alongside **Limelight Rewind `.avi` clips** (waiting briefly if a Limelight flush is still writing).
 2. **Automatic Driver Station Log & Field Video Ingest:** When docked, the Driver Station pushes **`.dslog` / `.dsevents`** (`POST /api/ds/upload`), and the Cart downloads field video from the connected tablet/SD/SSD. Tagged filenames or `.match.json` sidecars resolve immediately; unlabeled video and single Limelight clips pair into the operator-set **Active Match** (or stage when Active Match is `UNSET` or a clip already exists).
 3. **WPILib Log Inspection & Deterministic Routing:** Every downloaded `.wpilog` is stream-inspected (`inspect_wpilog`) for Driver Station enabled state (`was_enabled`, `enabled_duration_seconds`) and FMS match stamp:
    - **Verified Active Match:** A single FMS-stamped run whose match label matches the Cart's Active Match routes directly into `YYYY_<EventCode>/<MatchID>/`.
@@ -131,7 +131,7 @@ Used when the cart has zero time to sit in the pit (e.g., rushing directly to th
 
 ### Stage 6 — Central Archive (Google Drive) & Stands / Web Viewing
 1. **Google Shared Drive**: All robot logs (`.wpilog`, `.hoot`), DS logs, match videos, and Limelight replays live in one organized Shared Drive structure (`<Season>_<Event>/<MatchID>/`).
-2. **Hosted AdvantageScope Lite Web Portal**: Deployed on Cloudflare Pages + Workers and attached to a team subdomain (e.g., `logs.<your-team-domain>` via Wix DNS `CNAME`), bridging Google Shared Drive and students, mentors, and scouts in the stands.
+2. **Hosted AdvantageScope Lite Web Portal**: Deployed on Cloudflare Pages + Functions and attached to a team subdomain (e.g., `logs.<your-team-domain>` via Wix DNS `CNAME`), bridging Google Shared Drive and students, mentors, and scouts in the stands.
    - Displays `.wpilog` telemetry in **AdvantageScope Lite** alongside an HTML5 `<video>` player for field and Limelight `.mp4` clips on a **phone, tablet, or laptop**.
    - Provides **raw file downloads** for offline analysis.
    - *(Note: Because the portal reads from Google Drive, stands access depends on the pit having internet access to upload; if the pit is offline, stands users wait until the pit reconnects and syncs.)*

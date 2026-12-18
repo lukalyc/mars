@@ -3,6 +3,9 @@ default_event_code: TXHOU
 cart_robot_ip: 10.1.18.250
 http_host: 0.0.0.0
 http_port: 8080
+allowed_hosts: []
+control_allowed_ips: []
+pairing_token: ""
 
 roborio_host: 10.1.18.2
 roborio_port: 22
@@ -12,6 +15,9 @@ roborio_log_paths:
   - /U/logs
   - /media/sda1/logs
   - /home/lvuser/logs
+  - /U/ctre-logs
+  - /media/sda1/ctre-logs
+  - /home/lvuser/ctre-logs
 
 limelights:
   - name: limelight-front
@@ -26,13 +32,15 @@ limelight_flush_max_wait: 30.0
 probe_interval_seconds: 1.5
 
 auto_pull_fms_logs: true
-auto_pull_non_fms_logs: false
+auto_pull_non_fms_logs: true
+auto_pull_hoot_logs: true
 auto_pull_limelights: true
 auto_pull_media: true
 audio_chimes: true
 # Transcode Limelight MJPEG .avi clips to universal H.264 .mp4 on the Cart for debrief tablets
 ffmpeg_enabled: true
 ffmpeg_executable: ffmpeg
+ffmpeg_timeout_seconds: 300.0
 
 min_log_size_bytes: 50000
 # Only auto-pull FMS logs modified within the last N days (0 = no age limit)
@@ -56,3 +64,5 @@ enable_mass_storage_adapter: true
 data_dir: ./data/cart_hub
 # Optional rotating log directory (e.g., C:\ProgramData\Team118\logs on Windows 11)
 log_dir: null
+frontend_dist_dir: null
+install_root: C:\Team118

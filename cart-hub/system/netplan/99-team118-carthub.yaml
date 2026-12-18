@@ -1,22 +1,26 @@
-# Team 118 Cart Hub Netplan Configuration (Single-NIC 10.1.18.250/24 or Dual-NIC variant)
-# Copy to /etc/netplan/99-team118-carthub.yaml and replace interface names (`eth-robot`, `eth-pit`)
-# to match `ip link` (or bind by MAC address).
+# Team 118 Cart Hub Netplan Configuration (Single-NIC 10.1.18.250/24 default)
+# Copy to /etc/netplan/99-team118-carthub.yaml and set `match.name` to your exact
+# wired NIC from `ip link` (or bind by MAC address) - never use an Ethernet wildcard.
 network:
   version: 2
   renderer: networkd
   ethernets:
-    eth-robot:
+    eth-cart:
       match:
-        name: en*
+        # Replace eth0 with your wired NIC from 'ip link' (e.g., enp1s0 or eno1)
+        name: eth0
       dhcp4: false
       dhcp6: false
       addresses:
         - 10.1.18.250/24
-      # No default gateway on eth-robot so pit internet is never hijacked
+      # No default gateway so pit/venue internet is never hijacked
       optional: true
-    eth-pit:
-      dhcp4: true
-      dhcp6: false
-      optional: true
-      dhcp4-overrides:
-        route-metric: 100
+    # Optional second NIC variant (uncomment and set interface name if dual-NIC):
+    # eth-pit:
+    #   match:
+    #     name: eth1
+    #   dhcp4: true
+    #   dhcp6: false
+    #   optional: true
+    #   dhcp4-overrides:
+    #     route-metric: 100

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 import httpx
 from frc_match_core import (
+    ActiveEventState,
     BundleFileEntry,
     BundleStore,
     EventScheduleSnapshot,
@@ -24,6 +26,7 @@ from frc_match_core import (
     TbaScheduledMatch,
     TransferLedger,
     atomic_write_json,
+    build_synthetic_wpilog,
     load_yaml_dict,
     parse_manual_match_label,
     parse_wpilog_filename,
@@ -32,6 +35,7 @@ from frc_match_core import (
     tba_match_to_scheduled,
 )
 from frc_match_core.storage import safe_join
+from frc_match_core.wpilog_inspector import _pack_start_record, _pack_wpilog_record
 
 from tools.mock_limelight_http import seed_sample_recordings
 from tools.mock_media_drop import create_mock_video, init_mock_shuttle
@@ -39,10 +43,17 @@ from tools.mock_roborio_sftp import seed_sample_logs
 
 DEFAULT_SANDBOX_DIR = Path("./data/sandbox")
 _MP4_HEADER = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free"
-_WPILOG_HEADER = b"WPILOG\x00\x01\x00\x00\x00\x00"
 _HOOT_HEADER = b"HOOT\x00\x01\x00\x00"
 _DSLOG_HEADER = b"\x00\x00\x00\x04DSLG"
 _DSEVENTS_HEADER = b"\x00\x00\x00\x04DSEV"
+_DEFAULT_ROBORIO_LOG_PATHS = [
+    "/U/logs",
+    "/media/sda1/logs",
+    "/home/lvuser/logs",
+    "/U/ctre-logs",
+    "/media/sda1/ctre-logs",
+    "/home/lvuser/ctre-logs",
+]
 
 
 def _load_existing_yaml(path: Path) -> dict[str, Any]:
@@ -111,7 +122,7 @@ def init_sandbox(
     ).strip()
     preserved_event_code = existing_pit.get("active_event_code")
     preserved_event_year = existing_pit.get("active_event_year")
-    preserved_tba_enabled = existing_pit.get("tba_enabled", True)
+    preserved_tba_enabled = existing_pit.get("tba_enabled", False)
     cart_event_code = str(
         existing_cart.get("default_event_code") or preserved_event_code or "TXHOU"
     ).upper()
@@ -128,7 +139,7 @@ def init_sandbox(
             "roborio_port": 2222,
             "roborio_username": "lvuser",
             "roborio_password": "",
-            "roborio_log_paths": ["/U/logs", "/home/lvuser/logs"],
+            "roborio_log_paths": list(_DEFAULT_ROBORIO_LOG_PATHS),
             "limelights": [
                 {"name": "limelight-front", "host": "127.0.0.1", "port": 5801},
             ],
@@ -173,6 +184,26 @@ def init_sandbox(
 
     save_yaml_dict(pit_cfg_path, pit_payload)
 
+    if not seeded_from_tba:
+        ev_year = (
+            int(preserved_event_year)
+            if preserved_event_year is not None
+            else datetime.now(timezone.utc).year
+        )
+        default_ev_payload = ActiveEventState(
+            event_code=cart_event_code,
+            season_year=ev_year,
+            updated_at=datetime.now(timezone.utc),
+            source="pit",
+        ).model_dump(mode="json")
+        for ev_path in (
+            pit_data / "active_event.json",
+            cart_data / "active_event.json",
+            shuttle_dir / ".frc-event.json",
+        ):
+            if not ev_path.is_file():
+                atomic_write_json(ev_path, default_ev_payload)
+
     return {
         "sandbox_dir": sandbox_dir,
         "rio_dir": rio_dir,
@@ -194,6 +225,32 @@ def _deterministic_payload(*, header: bytes, size_bytes: int, seed_key: str) -> 
     remaining = size_bytes - len(header)
     repeats = (remaining // len(block)) + 1
     return header + (block * repeats)[:remaining]
+
+
+def _build_synthetic_wpilog_bytes(
+    *,
+    enabled_segments: list[tuple[float, float, bool]] | None,
+    total_duration_s: float,
+    fms_attached: bool,
+    size_bytes: int,
+    seed_key: str,
+) -> bytes:
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td) / "synthetic.wpilog"
+        build_synthetic_wpilog(
+            tmp_path,
+            enabled_segments=enabled_segments,
+            total_duration_s=total_duration_s,
+            fms_attached=fms_attached,
+        )
+        base = tmp_path.read_bytes()
+    if len(base) < size_bytes:
+        start4 = _pack_start_record(4, "SimPayload", "raw")
+        pad_len = max(0, size_bytes - len(base) - len(start4) - 17)
+        pad_payload = _deterministic_payload(header=b"", size_bytes=pad_len, seed_key=seed_key)
+        end_us = max(0, int(total_duration_s * 1_000_000))
+        base = base + start4 + _pack_wpilog_record(4, end_us, pad_payload)
+    return base
 
 
 def _write_seeded_file(
@@ -225,6 +282,8 @@ async def _populate_seeded_ledgers(
     await cart_ledger.init()
     try:
         for manifest in cart_manifests:
+            if manifest.bundle_kind == "staged":
+                continue
             for entry in manifest.files:
                 await cart_ledger.mark_sync_status(
                     bundle_id=manifest.bundle_id,
@@ -432,8 +491,10 @@ def seed_sandbox_from_tba(
 
         # 1. WPILib .wpilog
         wpilog_rel = f"robot/FRC_{stamp}_{event_code}_{match.match_label}.wpilog"
-        wpilog_bytes = _deterministic_payload(
-            header=_WPILOG_HEADER,
+        wpilog_bytes = _build_synthetic_wpilog_bytes(
+            enabled_segments=[(1.0, 15.0, True), (18.0, 145.0, False)],
+            total_duration_s=155.0,
+            fms_attached=True,
             size_bytes=180 * 1024 + (idx % 5) * 8192,
             seed_key=f"{bundle_id}:wpilog",
         )
@@ -450,6 +511,12 @@ def seed_sandbox_from_tba(
                 captured_at=match_start,
                 sort_confidence="verified",
                 sort_reason="FMS match filename",
+                fms_match_label=match.match_label,
+                fms_event_code=event_code,
+                wpilog_was_enabled=True,
+                wpilog_enabled_seconds=141.0,
+                wpilog_had_auto=True,
+                wpilog_had_teleop=True,
             )
         )
 
@@ -479,7 +546,7 @@ def seed_sandbox_from_tba(
 
         # 3. Driver Station .dslog + .dsevents
         if idx % 7 != 6:
-            ds_rel = f"ds/{ds_stamp} {match.match_label}.dslog"
+            ds_rel = f"driverstation/{ds_stamp} {match.match_label}.dslog"
             ds_bytes = _deterministic_payload(
                 header=_DSLOG_HEADER,
                 size_bytes=24 * 1024,
@@ -500,7 +567,7 @@ def seed_sandbox_from_tba(
                     sort_reason="Driver Station match log",
                 )
             )
-            dsev_rel = f"ds/{ds_stamp} {match.match_label}.dsevents"
+            dsev_rel = f"driverstation/{ds_stamp} {match.match_label}.dsevents"
             dsev_bytes = _deterministic_payload(
                 header=_DSEVENTS_HEADER,
                 size_bytes=8 * 1024,
@@ -652,22 +719,52 @@ def seed_sandbox_from_tba(
     edge_case_count = 0
     if include_edge_cases:
         anchor = last_active_time or datetime.now(timezone.utc)
-        # Edge case 1: Pit Test Run (non-FMS)
+        active_ev_code = active_event.event_code.upper()
+        active_ev_dir = f"{active_event.year}_{active_ev_code}"
+
+        # Edge case 1: Enabled Non-FMS Test Run under <year>_<ActiveEvent>/Test_<stamp>
         test_dt = anchor + timedelta(minutes=12)
         test_stamp = test_dt.strftime("%Y%m%d_%H%M%S")
         test_hoot_stamp = test_dt.strftime("%Y-%m-%d_%H-%M-%S")
-        test_match_dir = f"TEST_{test_stamp}"
-        test_bundle_id = f"UNMATCHED_{test_match_dir}"
+        test_match_dir = f"Test_{test_stamp}"
+        test_bundle_id = f"{active_ev_dir}_{test_match_dir}"
         test_dirs = [
-            cart_store.bundle_path("UNMATCHED", test_match_dir),
-            pit_store.bundle_path("UNMATCHED", test_match_dir),
-            shuttle_store.bundle_path("UNMATCHED", test_match_dir),
+            cart_store.bundle_path(active_ev_dir, test_match_dir),
+            pit_store.bundle_path(active_ev_dir, test_match_dir),
+            shuttle_store.bundle_path(active_ev_dir, test_match_dir),
         ]
         for bdir in test_dirs:
             bdir.mkdir(parents=True, exist_ok=True)
         test_entries: list[BundleFileEntry] = []
+
+        test_wpilog_rel = f"robot/FRC_{test_stamp}.wpilog"
+        test_wpilog_bytes = _build_synthetic_wpilog_bytes(
+            enabled_segments=[(1.0, 20.0, True)],
+            total_duration_s=25.0,
+            fms_attached=False,
+            size_bytes=110 * 1024,
+            seed_key=f"{test_bundle_id}:{test_wpilog_rel}",
+        )
+        sz, sha = _write_seeded_file(test_dirs, test_wpilog_rel, test_wpilog_bytes)
+        test_entries.append(
+            BundleFileEntry(
+                relative_path=test_wpilog_rel,
+                category="robot_log",
+                source_device="roborio:10.1.18.2",
+                original_filename=Path(test_wpilog_rel).name,
+                size_bytes=sz,
+                sha256=sha,
+                ingested_at=test_dt + timedelta(seconds=60),
+                captured_at=test_dt,
+                sort_confidence="verified",
+                sort_reason="Non-FMS enabled test log",
+                wpilog_was_enabled=True,
+                wpilog_enabled_seconds=19.0,
+                wpilog_had_auto=True,
+                wpilog_had_teleop=False,
+            )
+        )
         for rel, cat, src, hdr, sz_kb, reason in (
-            (f"robot/FRC_{test_stamp}.wpilog", "robot_log", "roborio:10.1.18.2", _WPILOG_HEADER, 110, "Non-FMS robot log"),
             (f"robot/rio_{test_hoot_stamp}.hoot", "hoot_log", "roborio:10.1.18.2", _HOOT_HEADER, 72, "Non-FMS CANivore log"),
             (f"limelight/limelight-front/rewind_{test_stamp}.mp4", "limelight_video", "limelight:limelight-front", _MP4_HEADER, 96, "Captured during Pit test run"),
         ):
@@ -689,12 +786,12 @@ def seed_sandbox_from_tba(
             )
         test_manifest = MatchManifest(
             bundle_id=test_bundle_id,
-            event_code="UNMATCHED",
+            event_code=active_ev_code,
             season_year=active_event.year,
             match_type=None,
             match_number=None,
-            display_name=test_dt.strftime("%m-%d %H:%M"),
-            event_dir="UNMATCHED",
+            display_name=f"Test {test_dt.strftime('%m-%d %H:%M')}",
+            event_dir=active_ev_dir,
             match_dir=test_match_dir,
             created_at=test_dt,
             updated_at=test_dt + timedelta(seconds=60),
@@ -711,58 +808,113 @@ def seed_sandbox_from_tba(
         pit_manifests.append(test_manifest)
         edge_case_count += 1
 
-        # Edge case 2: Needs Review late field video
-        rev_dt = anchor + timedelta(minutes=25)
-        rev_stamp = rev_dt.strftime("%Y%m%d_%H%M%S")
-        rev_match_dir = f"REVIEW_{rev_stamp}"
-        rev_bundle_id = f"UNMATCHED_{rev_match_dir}"
-        active_matches = all_event_schedules.get(active_event.event_key, [])
-        last_qual = next((m for m in reversed(active_matches) if m.match_type == "Q" and m.played), None)
-        suggested_label = (last_qual or last_active_match).match_label if (last_qual or last_active_match) else "Q1"
-        rev_dirs = [
-            cart_store.bundle_path("UNMATCHED", rev_match_dir),
-            pit_store.bundle_path("UNMATCHED", rev_match_dir),
-            shuttle_store.bundle_path("UNMATCHED", rev_match_dir),
+        # Edge case 2: Unsorted Vault (_UNSORTED/Run_<stamp>) from disabled 0s-enabled bench boot
+        unsorted_dt = anchor + timedelta(minutes=25)
+        unsorted_stamp = unsorted_dt.strftime("%Y%m%d_%H%M%S")
+        unsorted_match_dir = f"Run_{unsorted_stamp}"
+        unsorted_bundle_id = f"_UNSORTED_{unsorted_match_dir}"
+        unsorted_dirs = [
+            cart_store.bundle_path("_UNSORTED", unsorted_match_dir),
+            pit_store.bundle_path("_UNSORTED", unsorted_match_dir),
+            shuttle_store.bundle_path("_UNSORTED", unsorted_match_dir),
         ]
-        for bdir in rev_dirs:
+        for bdir in unsorted_dirs:
             bdir.mkdir(parents=True, exist_ok=True)
-        rev_rel = f"video/field_UNMATCHED_UNMATCHED_{rev_stamp}.mp4"
-        rev_payload = _deterministic_payload(header=_MP4_HEADER, size_bytes=160 * 1024, seed_key=f"{rev_bundle_id}:fv")
-        sz, sha = _write_seeded_file(rev_dirs, rev_rel, rev_payload)
-        rev_manifest = MatchManifest(
-            bundle_id=rev_bundle_id,
-            event_code="UNMATCHED",
+        unsorted_rel = f"robot/FRC_{unsorted_stamp}.wpilog"
+        unsorted_payload = _build_synthetic_wpilog_bytes(
+            enabled_segments=[],
+            total_duration_s=15.0,
+            fms_attached=False,
+            size_bytes=96 * 1024,
+            seed_key=f"{unsorted_bundle_id}:wpilog",
+        )
+        sz, sha = _write_seeded_file(unsorted_dirs, unsorted_rel, unsorted_payload)
+        unsorted_manifest = MatchManifest(
+            bundle_id=unsorted_bundle_id,
+            event_code="_UNSORTED",
             season_year=active_event.year,
             match_type=None,
             match_number=None,
-            display_name=f"Needs Review · {rev_dt.strftime('%H:%M')}",
-            event_dir="UNMATCHED",
-            match_dir=rev_match_dir,
-            created_at=rev_dt,
-            updated_at=rev_dt + timedelta(seconds=45),
+            display_name=f"Unsorted {unsorted_dt.strftime('%m-%d %H:%M')}",
+            event_dir="_UNSORTED",
+            match_dir=unsorted_match_dir,
+            created_at=unsorted_dt,
+            updated_at=unsorted_dt + timedelta(seconds=30),
             files=[
                 BundleFileEntry(
-                    relative_path=rev_rel,
-                    category="field_video",
-                    source_device="mass_storage:Media-SD",
-                    original_filename=f"VID_{rev_stamp}.mp4",
+                    relative_path=unsorted_rel,
+                    category="robot_log",
+                    source_device="roborio:10.1.18.2",
+                    original_filename=f"FRC_{unsorted_stamp}.wpilog",
                     size_bytes=sz,
                     sha256=sha,
-                    ingested_at=rev_dt + timedelta(seconds=45),
-                    captured_at=rev_dt,
-                    sort_confidence="needs_review",
-                    sort_reason="Camera timestamp outside match window",
-                    suggested_match_label=suggested_label,
-                    suggested_event_code=active_event.event_code.upper(),
+                    ingested_at=unsorted_dt + timedelta(seconds=30),
+                    captured_at=unsorted_dt,
+                    sort_confidence="auto",
+                    sort_reason="Disabled only (0s enabled) - parked in Unsorted",
+                    wpilog_was_enabled=False,
+                    wpilog_enabled_seconds=0.0,
+                    wpilog_had_auto=False,
+                    wpilog_had_teleop=False,
                 )
             ],
             sync_state=SyncState(cart_nvme="complete", shuttle_ssd="complete", pit_pc="complete", google_drive="pending"),
-            bundle_kind="pending",
+            bundle_kind="unsorted",
+            drive_approval="local_only",
+        )
+        _save_seeded_manifest(unsorted_dirs, unsorted_manifest)
+        cart_manifests.append(unsorted_manifest)
+        pit_manifests.append(unsorted_manifest)
+        edge_case_count += 1
+
+        # Edge case 3: Cart-local Staged Inbox (_STAGING/INBOX) awaiting Staged Triage assignment
+        stg_dt = anchor + timedelta(minutes=30)
+        stg_stamp = stg_dt.strftime("%Y%m%d_%H%M%S")
+        active_matches = all_event_schedules.get(active_event.event_key, [])
+        last_qual = next((m for m in reversed(active_matches) if m.match_type == "Q" and m.played), None)
+        suggested_label = (last_qual or last_active_match).match_label if (last_qual or last_active_match) else "Q1"
+        stg_dirs = [cart_store.bundle_path("_STAGING", "INBOX")]
+        for bdir in stg_dirs:
+            bdir.mkdir(parents=True, exist_ok=True)
+        stg_rel = f"video/field__STAGING_STAGING_{stg_stamp}.mp4"
+        stg_payload = _deterministic_payload(
+            header=_MP4_HEADER,
+            size_bytes=160 * 1024,
+            seed_key=f"_STAGING_INBOX:{stg_stamp}:fv",
+        )
+        sz, sha = _write_seeded_file(stg_dirs, stg_rel, stg_payload)
+        stg_manifest = MatchManifest(
+            bundle_id="_STAGING_INBOX",
+            event_code="_STAGING",
+            season_year=active_event.year,
+            match_type=None,
+            match_number=None,
+            display_name="STAGING",
+            event_dir="_STAGING",
+            match_dir="INBOX",
+            created_at=stg_dt,
+            updated_at=stg_dt + timedelta(seconds=45),
+            files=[
+                BundleFileEntry(
+                    relative_path=stg_rel,
+                    category="field_video",
+                    source_device="mass_storage:Media-SD",
+                    original_filename=f"VID_{stg_stamp}.mp4",
+                    size_bytes=sz,
+                    sha256=sha,
+                    ingested_at=stg_dt + timedelta(seconds=45),
+                    captured_at=stg_dt,
+                    sort_confidence="needs_review",
+                    sort_reason="No Active Match set",
+                    suggested_match_label=suggested_label,
+                    suggested_event_code=active_ev_code,
+                )
+            ],
+            sync_state=SyncState(cart_nvme="complete", shuttle_ssd="pending", pit_pc="pending", google_drive="pending"),
+            bundle_kind="staged",
             drive_approval="pending_review",
         )
-        _save_seeded_manifest(rev_dirs, rev_manifest)
-        cart_manifests.append(rev_manifest)
-        pit_manifests.append(rev_manifest)
+        _save_seeded_manifest(stg_dirs, stg_manifest)
         edge_case_count += 1
 
     asyncio.run(
@@ -775,6 +927,17 @@ def seed_sandbox_from_tba(
     )
 
     now_utc = datetime.now(timezone.utc)
+    active_ev_state = ActiveEventState(
+        event_code=active_event.event_code.upper(),
+        season_year=year,
+        updated_at=now_utc,
+        source="pit",
+    )
+    ev_payload = active_ev_state.model_dump(mode="json")
+    atomic_write_json(pit_data / "active_event.json", ev_payload)
+    atomic_write_json(cart_data / "active_event.json", ev_payload)
+    atomic_write_json(shuttle_dir / ".frc-event.json", ev_payload)
+
     active_sched_matches = all_event_schedules.get(active_event.event_key, [])
     snapshot = EventScheduleSnapshot(
         team_number=team_number,
@@ -807,7 +970,7 @@ def seed_sandbox_from_tba(
             "roborio_port": 2222,
             "roborio_username": "lvuser",
             "roborio_password": "",
-            "roborio_log_paths": ["/U/logs", "/home/lvuser/logs"],
+            "roborio_log_paths": list(_DEFAULT_ROBORIO_LOG_PATHS),
             "limelights": [
                 {"name": "limelight-front", "host": "127.0.0.1", "port": 5801},
             ],
@@ -843,7 +1006,7 @@ def seed_sandbox_from_tba(
             "extra_shuttle_watch_dirs": [str(shuttle_dir)],
             "log_dir": str(logs_dir),
             "tba_api_key": api_key,
-            "tba_enabled": True,
+            "tba_enabled": False,
             "active_event_code": active_event.event_code.upper(),
             "active_event_year": year,
         },
@@ -887,8 +1050,14 @@ def drop_match(
     wpilog_name = f"FRC_{stamp}_{event_code.upper()}_{canonical}.wpilog"
     wpilog_path = rio_dir / wpilog_name
     size_bytes = max(64_000, int(size_mb * 1024 * 1024))
-    header = b"WPILOG\x00\x01\x00\x00\x00\x00"
-    wpilog_path.write_bytes(header + os.urandom(size_bytes - len(header)))
+    wpilog_bytes = _build_synthetic_wpilog_bytes(
+        enabled_segments=[(1.0, 15.0, True), (18.0, 145.0, False)],
+        total_duration_s=155.0,
+        fms_attached=True,
+        size_bytes=size_bytes,
+        seed_key=f"drop:{canonical}:{stamp}",
+    )
+    wpilog_path.write_bytes(wpilog_bytes)
     created: dict[str, Path] = {"wpilog": wpilog_path}
 
     if with_limelight:

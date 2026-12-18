@@ -6,7 +6,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [ValidatePattern('^[0-9A-Za-z._-]+$')]
-    [string]$Version = "0.1.0",
+    [string]$Version = "1.2.0",
     [string]$OutputDir = ".\releases",
     [switch]$SkipFrontendBuild,
     [switch]$SkipWheelhouse,
@@ -14,22 +14,43 @@ param(
     [switch]$SkipPythonBundle,
     [string]$BinDir = "",
     [string]$PythonRuntimeDir = "",
-    [string]$ToolsCacheDir = ".\.build-cache"
+    [string]$ToolsCacheDir = ".\.build-cache",
+    [string]$ToolChecksumsFile = "",
+    [switch]$RequirePinnedChecksums
 )
 
 $ErrorActionPreference = "Stop"
 
-# Pinned self-contained Windows x64 toolchain versions
+# Pinned self-contained Windows x64 toolchain versions and upstream checksum sources.
+# Pinned URLs have immutable tags and published digests (.sha256 / SHA256SUMS / GitHub asset digest).
+# Rolling URLs (ffmpeg-release-essentials.zip, platform-tools-latest-windows.zip) can change upstream:
+#   - ffmpeg publishes a rolling .sha256 sidecar at $FfmpegSha256Url.
+#   - platform-tools has no .sha256 sidecar; pin via -ToolChecksumsFile / $env:MARS_TOOL_CHECKSUMS_JSON
+#     or pass -RequirePinnedChecksums to fail closed when unpinned.
 $WinSwVersion = "v2.12.0"
 $WinSwUrl = "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe"
+$WinSwReleaseApiUrl = "https://api.github.com/repos/winsw/winsw/releases/tags/$WinSwVersion"
 $PythonStandaloneTag = "20261201"
 $PythonStandaloneVersion = "3.12.16"
 $PythonStandaloneFile = "cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 $PythonStandaloneUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+$PythonStandaloneSha256Url = "$PythonStandaloneUrl.sha256"
 $FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+$FfmpegSha256Url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
 $PlatformToolsUrl = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
 $RcloneVersion = "v1.69.1"
-$RcloneUrl = "https://downloads.rclone.org/$RcloneVersion/rclone-$RcloneVersion-windows-amd64.zip"
+$RcloneArchiveName = "rclone-$RcloneVersion-windows-amd64.zip"
+$RcloneUrl = "https://downloads.rclone.org/$RcloneVersion/$RcloneArchiveName"
+$RcloneSha256SumsUrl = "https://downloads.rclone.org/$RcloneVersion/SHA256SUMS"
+
+# Optional external SHA-256 pins (populated via -ToolChecksumsFile or $env:MARS_TOOL_CHECKSUMS_JSON)
+$PinnedToolSha256 = [ordered]@{
+    winsw             = ""
+    python_standalone = ""
+    ffmpeg            = ""
+    platform_tools    = ""
+    rclone            = ""
+}
 
 # Resolve all paths to absolute form up front. Relative paths in this script are
 # anchored to the repo root, never to the caller's current directory: anchoring
@@ -38,7 +59,7 @@ $RcloneUrl = "https://downloads.rclone.org/$RcloneVersion/rclone-$RcloneVersion-
 $ScriptDir = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
 $RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $ScriptDir)).Path
 
-foreach ($pName in @("OutputDir", "BinDir", "PythonRuntimeDir", "ToolsCacheDir")) {
+foreach ($pName in @("OutputDir", "BinDir", "PythonRuntimeDir", "ToolsCacheDir", "ToolChecksumsFile")) {
     $pVal = Get-Variable -Name $pName -ValueOnly
     if ($pVal -and -not [System.IO.Path]::IsPathRooted($pVal)) {
         Set-Variable -Name $pName -Value (Join-Path $RepoRoot $pVal)
@@ -73,10 +94,158 @@ function Invoke-Robocopy {
     }
 }
 
+function Get-FileSha256Hex {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
+function Assert-FileSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $expected = $ExpectedSha256.Trim().ToLowerInvariant()
+    if ($expected -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid expected SHA-256 checksum '$ExpectedSha256' for $Label."
+    }
+    $actual = Get-FileSha256Hex -Path $Path
+    if ($actual -ne $expected) {
+        throw "SHA-256 verification failed for ${Label}: expected $expected, got $actual."
+    }
+    Write-Host "  [OK] SHA-256 verified for $Label ($actual)" -ForegroundColor Green
+    return $actual
+}
+
+function Import-ToolChecksumOverrides {
+    param(
+        [string]$FilePath = "",
+        [string]$EnvJsonOrPath = ""
+    )
+    $rawJson = ""
+    $sourceLabel = ""
+    if ($FilePath) {
+        if (-not (Test-Path $FilePath)) {
+            throw "Tool checksums file not found: $FilePath"
+        }
+        $rawJson = [System.IO.File]::ReadAllText($FilePath)
+        $sourceLabel = $FilePath
+    }
+    elseif ($EnvJsonOrPath) {
+        $trimmed = $EnvJsonOrPath.Trim()
+        if ($trimmed.StartsWith("{")) {
+            $rawJson = $trimmed
+            $sourceLabel = "MARS_TOOL_CHECKSUMS_JSON"
+        }
+        elseif (Test-Path $trimmed) {
+            $rawJson = [System.IO.File]::ReadAllText($trimmed)
+            $sourceLabel = $trimmed
+        }
+        else {
+            throw "MARS_TOOL_CHECKSUMS_JSON must be a JSON object or an existing file path."
+        }
+    }
+    if (-not $rawJson) { return }
+    $parsed = $rawJson | ConvertFrom-Json
+    foreach ($prop in $parsed.PSObject.Properties) {
+        $k = [string]$prop.Name
+        if (-not $PinnedToolSha256.Contains($k)) {
+            throw "Unknown tool key '$k' in $sourceLabel (allowed: $($PinnedToolSha256.Keys -join ', '))."
+        }
+        $v = ([string]$prop.Value).Trim().ToLowerInvariant()
+        if ($v) {
+            if ($v -notmatch '^[0-9a-f]{64}$') {
+                throw "Invalid SHA-256 checksum for '$k' in $sourceLabel."
+            }
+            $PinnedToolSha256[$k] = $v
+        }
+    }
+}
+
+function Resolve-RemoteSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$SidecarUrl,
+        [string]$FileName = ""
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        $resp = Invoke-WebRequest -Uri $SidecarUrl -UseBasicParsing -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+    }
+    finally {
+        $ProgressPreference = $prevProgress
+    }
+    if ($resp.Content -is [byte[]]) {
+        $text = [System.Text.Encoding]::UTF8.GetString($resp.Content)
+    }
+    else {
+        $text = [string]$resp.Content
+    }
+    $lines = @($text -split "\r?\n" | Where-Object { $_.Trim() -ne "" })
+    if ($FileName) {
+        foreach ($line in $lines) {
+            if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+                $entryHash = $Matches[1].ToLowerInvariant()
+                $entryName = [System.IO.Path]::GetFileName($Matches[2].Trim())
+                if ($entryName -eq $FileName) {
+                    return $entryHash
+                }
+            }
+        }
+    }
+    if ($lines.Count -eq 1 -and $lines[0] -match '^\s*([0-9a-fA-F]{64})(?:\s+.*)?$') {
+        return $Matches[1].ToLowerInvariant()
+    }
+    throw "Could not parse SHA-256 digest for '$FileName' from $SidecarUrl"
+}
+
+function Resolve-GitHubAssetSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$ReleaseApiUrl,
+        [Parameter(Mandatory = $true)][string]$AssetName
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $headers = @{
+        "User-Agent" = "Team118-BuildRelease"
+        "Accept"     = "application/vnd.github+json"
+    }
+    if ($env:GITHUB_TOKEN) {
+        $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+    }
+    try {
+        $release = Invoke-RestMethod -Uri $ReleaseApiUrl -UseBasicParsing -Headers $headers
+    }
+    catch {
+        return ""
+    }
+    if (-not $release -or -not $release.assets) { return "" }
+    $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+    if ($asset -and $asset.digest -and ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+        return $Matches[1].ToLowerInvariant()
+    }
+    return ""
+}
+
 function Invoke-DownloadFile {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
-        [Parameter(Mandatory = $true)][string]$DestPath
+        [Parameter(Mandatory = $true)][string]$DestPath,
+        [string]$ExpectedSha256 = "",
+        [string]$ChecksumLabel = ""
     )
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $parent = Split-Path -Parent $DestPath
@@ -90,11 +259,16 @@ function Invoke-DownloadFile {
     $ProgressPreference = "SilentlyContinue"
     try {
         Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+        if ($ExpectedSha256) {
+            $label = if ($ChecksumLabel) { $ChecksumLabel } else { Split-Path -Leaf $DestPath }
+            Assert-FileSha256 -Path $tmp -ExpectedSha256 $ExpectedSha256 -Label $label | Out-Null
+        }
+        Move-Item -Path $tmp -Destination $DestPath -Force
     }
     finally {
         $ProgressPreference = $prevProgress
+        if (Test-Path $tmp) { Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue }
     }
-    Move-Item -Path $tmp -Destination $DestPath -Force
 }
 
 function Install-CachedZipTool {
@@ -102,7 +276,10 @@ function Install-CachedZipTool {
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$CacheDir,
         [Parameter(Mandatory = $true)][string]$DestBinDir,
-        [Parameter(Mandatory = $true)][string[]]$FileNames
+        [Parameter(Mandatory = $true)][string[]]$FileNames,
+        [string]$ExpectedSha256 = "",
+        [string]$ToolLabel = "",
+        [switch]$RequireChecksum
     )
     $allPresent = $true
     foreach ($f in $FileNames) {
@@ -113,10 +290,19 @@ function Install-CachedZipTool {
     }
     if ($allPresent) { return }
 
+    $label = if ($ToolLabel) { $ToolLabel } else { Split-Path -Leaf $Url }
+    if ($RequireChecksum -and -not $ExpectedSha256) {
+        throw "Checksum required for $label ($Url). Provide -ToolChecksumsFile or `$env:MARS_TOOL_CHECKSUMS_JSON."
+    }
+
     $tmpZip = Join-Path $CacheDir ("tmp-" + [guid]::NewGuid().ToString("N") + ".zip")
     $tmpExtract = Join-Path $CacheDir ("tmp-" + [guid]::NewGuid().ToString("N"))
     try {
-        Invoke-DownloadFile -Url $Url -DestPath $tmpZip
+        Invoke-DownloadFile -Url $Url -DestPath $tmpZip -ExpectedSha256 $ExpectedSha256 -ChecksumLabel $label
+        if (-not $ExpectedSha256) {
+            $computed = Get-FileSha256Hex -Path $tmpZip
+            Write-Host "  [WARN] No pinned or sidecar SHA-256 available for rolling archive $label; downloaded SHA-256: $computed" -ForegroundColor Yellow
+        }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpExtract)
         foreach ($f in $FileNames) {
@@ -212,6 +398,7 @@ try {
     $CachedBinDir = ""
 
     if ($DownloadTools) {
+        Import-ToolChecksumOverrides -FilePath $ToolChecksumsFile -EnvJsonOrPath $env:MARS_TOOL_CHECKSUMS_JSON
         if (-not (Test-Path $ToolsCacheDir)) {
             New-Item -ItemType Directory -Path $ToolsCacheDir -Force | Out-Null
         }
@@ -219,18 +406,106 @@ try {
         if (-not (Test-Path $CachedBinDir)) {
             New-Item -ItemType Directory -Path $CachedBinDir -Force | Out-Null
         }
+
         $cachedWinSw = Join-Path $CachedBinDir "winsw.exe"
         if (-not (Test-Path $cachedWinSw)) {
-            Invoke-DownloadFile -Url $WinSwUrl -DestPath $cachedWinSw
+            $winSwSha = $PinnedToolSha256["winsw"]
+            if (-not $winSwSha) {
+                $winSwSha = Resolve-GitHubAssetSha256 -ReleaseApiUrl $WinSwReleaseApiUrl -AssetName "WinSW-x64.exe"
+            }
+            if ($RequirePinnedChecksums -and -not $winSwSha) {
+                throw "Missing pinned SHA-256 checksum for winsw ($WinSwUrl). Provide -ToolChecksumsFile or `$env:MARS_TOOL_CHECKSUMS_JSON."
+            }
+            Invoke-DownloadFile -Url $WinSwUrl -DestPath $cachedWinSw -ExpectedSha256 $winSwSha -ChecksumLabel "winsw.exe"
+            if (-not $winSwSha) {
+                $computedWinSw = Get-FileSha256Hex -Path $cachedWinSw
+                Write-Host "  [WARN] GitHub release digest unavailable for winsw.exe; downloaded SHA-256: $computedWinSw" -ForegroundColor Yellow
+            }
         }
-        Install-CachedZipTool -Url $FfmpegUrl -CacheDir $ToolsCacheDir -DestBinDir $CachedBinDir -FileNames @("ffmpeg.exe")
-        Install-CachedZipTool -Url $PlatformToolsUrl -CacheDir $ToolsCacheDir -DestBinDir $CachedBinDir -FileNames @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
-        Install-CachedZipTool -Url $RcloneUrl -CacheDir $ToolsCacheDir -DestBinDir $CachedBinDir -FileNames @("rclone.exe")
+
+        if (-not (Test-Path (Join-Path $CachedBinDir "ffmpeg.exe"))) {
+            $ffmpegSha = $PinnedToolSha256["ffmpeg"]
+            if (-not $ffmpegSha) {
+                $ffmpegSha = Resolve-RemoteSha256 -SidecarUrl $FfmpegSha256Url -FileName "ffmpeg-release-essentials.zip"
+            }
+            Install-CachedZipTool `
+                -Url $FfmpegUrl `
+                -CacheDir $ToolsCacheDir `
+                -DestBinDir $CachedBinDir `
+                -FileNames @("ffmpeg.exe") `
+                -ExpectedSha256 $ffmpegSha `
+                -ToolLabel "ffmpeg-release-essentials.zip" `
+                -RequireChecksum:$RequirePinnedChecksums
+        }
+
+        $ptMissing = $false
+        foreach ($ptFile in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
+            if (-not (Test-Path (Join-Path $CachedBinDir $ptFile))) {
+                $ptMissing = $true
+                break
+            }
+        }
+        if ($ptMissing) {
+            $ptSha = $PinnedToolSha256["platform_tools"]
+            if (-not $ptSha -and -not $RequirePinnedChecksums) {
+                Write-Warning "Google platform-tools uses a rolling URL without an upstream .sha256 sidecar; pin via -ToolChecksumsFile or MARS_TOOL_CHECKSUMS_JSON for reproducible verification."
+            }
+            Install-CachedZipTool `
+                -Url $PlatformToolsUrl `
+                -CacheDir $ToolsCacheDir `
+                -DestBinDir $CachedBinDir `
+                -FileNames @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll") `
+                -ExpectedSha256 $ptSha `
+                -ToolLabel "platform-tools-latest-windows.zip" `
+                -RequireChecksum:$RequirePinnedChecksums
+        }
+
+        if (-not (Test-Path (Join-Path $CachedBinDir "rclone.exe"))) {
+            $rcloneSha = $PinnedToolSha256["rclone"]
+            if (-not $rcloneSha) {
+                $rcloneSha = Resolve-RemoteSha256 -SidecarUrl $RcloneSha256SumsUrl -FileName $RcloneArchiveName
+            }
+            Install-CachedZipTool `
+                -Url $RcloneUrl `
+                -CacheDir $ToolsCacheDir `
+                -DestBinDir $CachedBinDir `
+                -FileNames @("rclone.exe") `
+                -ExpectedSha256 $rcloneSha `
+                -ToolLabel $RcloneArchiveName `
+                -RequireChecksum:$RequirePinnedChecksums
+        }
 
         if (-not $SkipPythonBundle -and -not $PythonRuntimeDir) {
             $cachedPyArchive = Join-Path $ToolsCacheDir $PythonStandaloneFile
+            $cachedPyShaFile = $cachedPyArchive + ".sha256"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             if (-not (Test-Path $cachedPyArchive)) {
-                Invoke-DownloadFile -Url $PythonStandaloneUrl -DestPath $cachedPyArchive
+                $pySha = $PinnedToolSha256["python_standalone"]
+                if (-not $pySha) {
+                    $pySha = Resolve-RemoteSha256 -SidecarUrl $PythonStandaloneSha256Url -FileName $PythonStandaloneFile
+                }
+                if ($RequirePinnedChecksums -and -not $pySha) {
+                    throw "Missing pinned SHA-256 checksum for $PythonStandaloneFile."
+                }
+                Invoke-DownloadFile -Url $PythonStandaloneUrl -DestPath $cachedPyArchive -ExpectedSha256 $pySha -ChecksumLabel $PythonStandaloneFile
+                if ($pySha) {
+                    [System.IO.File]::WriteAllText($cachedPyShaFile, ($pySha + "  " + $PythonStandaloneFile + "`n"), $utf8NoBom)
+                }
+            }
+            else {
+                $expectedPySha = $PinnedToolSha256["python_standalone"]
+                if (-not $expectedPySha -and (Test-Path $cachedPyShaFile)) {
+                    $sidecarText = ([System.IO.File]::ReadAllText($cachedPyShaFile)).Trim()
+                    if ($sidecarText -match '^([0-9a-fA-F]{64})\b') {
+                        $expectedPySha = $Matches[1].ToLowerInvariant()
+                    }
+                }
+                if ($expectedPySha) {
+                    Assert-FileSha256 -Path $cachedPyArchive -ExpectedSha256 $expectedPySha -Label $PythonStandaloneFile | Out-Null
+                }
+                elseif ($RequirePinnedChecksums) {
+                    throw "Cached Python archive '$cachedPyArchive' has no verified .sha256 sidecar or pinned checksum."
+                }
             }
             Write-Host "Extracting bundled standalone Python $PythonStandaloneVersion..."
             & tar -xzf $cachedPyArchive -C $StageRoot
@@ -252,12 +527,16 @@ try {
         Invoke-Robocopy $PythonRuntimeDir (Join-Path $StageRoot "python") -ExcludeDirs @("__pycache__", "test", "tests")
         $StagedPythonExe = Join-Path (Join-Path $StageRoot "python") "python.exe"
         $PythonBundled = $true
-        $BundledPythonVersion = (& $StagedPythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
+        $bundledPyVerOut = (& $StagedPythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
+        if ($LASTEXITCODE -ne 0 -or -not $bundledPyVerOut) { throw "Failed to query bundled Python version from $StagedPythonExe (exit $LASTEXITCODE)." }
+        $BundledPythonVersion = ([string]$bundledPyVerOut).Trim()
     }
 
     $PythonExe = Resolve-PythonExe -PreferredExe $StagedPythonExe
     Write-Host "Using Python interpreter: $PythonExe"
-    $BuildPythonVersion = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
+    $buildPyVerOut = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
+    if ($LASTEXITCODE -ne 0 -or -not $buildPyVerOut) { throw "Failed to query Python version from $PythonExe (exit $LASTEXITCODE)." }
+    $BuildPythonVersion = ([string]$buildPyVerOut).Trim()
     if (-not $BundledPythonVersion -and $PythonBundled) {
         $BundledPythonVersion = $BuildPythonVersion
     }
@@ -336,10 +615,16 @@ try {
             }
         }
     }
+    $ToolAuditSha256 = [ordered]@{}
     foreach ($binName in $BinFiles) {
-        if (Test-Path (Join-Path $BinStage $binName)) {
+        $stagedBinPath = Join-Path $BinStage $binName
+        if (Test-Path $stagedBinPath) {
             $BundledBins += $binName
+            $ToolAuditSha256[$binName] = Get-FileSha256Hex -Path $stagedBinPath
         }
+    }
+    if ($StagedPythonExe -and (Test-Path $StagedPythonExe)) {
+        $ToolAuditSha256["python/python.exe"] = Get-FileSha256Hex -Path $StagedPythonExe
     }
 
     $GitSha = "nogit"
@@ -363,6 +648,7 @@ try {
         python_version      = $BuildPythonVersion
         winsw_version       = if ($BundledBins -contains "winsw.exe") { $WinSwVersion } else { "" }
         bundled_bins        = $BundledBins
+        tool_sha256         = $ToolAuditSha256
         wheelhouse_included = (-not $SkipWheelhouse)
     }
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
@@ -406,20 +692,7 @@ try {
     }
     finally { $ZipStream.Dispose() }
 
-    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $HashStream = [System.IO.File]::OpenRead($ZipPath)
-        try {
-            $HashBytes = $Sha256.ComputeHash($HashStream)
-        }
-        finally {
-            $HashStream.Dispose()
-        }
-    }
-    finally {
-        $Sha256.Dispose()
-    }
-    $HashHex = ([System.BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
+    $HashHex = Get-FileSha256Hex -Path $ZipPath
     $ShaPath = $ZipPath + ".sha256"
     Set-Content -Path $ShaPath -Value ($HashHex + "  " + $ZipName) -Encoding ASCII
 

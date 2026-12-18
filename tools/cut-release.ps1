@@ -28,6 +28,7 @@ try {
 
     # 1. Check git working tree
     $dirty = (& git status --porcelain)
+    if ($LASTEXITCODE -ne 0) { throw "git status failed (exit $LASTEXITCODE)." }
     if ($dirty -and -not $AllowDirty) {
         Write-Host "Working tree has uncommitted changes:" -ForegroundColor Yellow
         $dirty | ForEach-Object { Write-Host "  $_" }
@@ -36,6 +37,7 @@ try {
 
     # Check tag doesn't already exist
     $existingTag = (& git tag -l $Tag)
+    if ($LASTEXITCODE -ne 0) { throw "git tag lookup failed (exit $LASTEXITCODE)." }
     if ($existingTag) {
         throw "Git tag '$Tag' already exists! Choose a higher version."
     }
@@ -44,7 +46,7 @@ try {
     if (-not $SkipChecks) {
         Write-Host "`n[1/4] Validating PowerShell 5.1 script syntax..." -ForegroundColor Cyan
         $psFiles = Get-ChildItem -Path $RepoRoot -Recurse -Filter "*.ps1" | Where-Object {
-            $_.FullName -notmatch "\\node_modules\\|\\\.build-cache\\|\\releases\\"
+            $_.FullName -notmatch "[\\/]node_modules[\\/]|[\\/]\.build-cache[\\/]|[\\/]releases[\\/]"
         }
         foreach ($f in $psFiles) {
             $tokens = $null
@@ -72,7 +74,7 @@ try {
         $pyExe = if (Test-Path $condaPy) { $condaPy } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
         if ($pyExe) {
             Write-Host "[2/4] Running ruff & pytest..." -ForegroundColor Cyan
-            & $pyExe -m ruff check shared cart-hub/backend pit-agent tools tests
+            & $pyExe -m ruff check shared cart-hub/backend pit-agent tools tests e2e
             if ($LASTEXITCODE -ne 0) { throw "ruff check failed." }
             & $pyExe -m pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -q
             if ($LASTEXITCODE -ne 0) { throw "pytest failed." }
@@ -81,6 +83,55 @@ try {
         else {
             Write-Warning "Python not found locally; skipping local pytest (GitHub Actions will still enforce it)."
         }
+
+        Write-Host "[2b/4] Verifying shared UI theme parity and frontend builds..." -ForegroundColor Cyan
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if ($null -eq $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+        if ($null -eq $npmCmd) {
+            throw "npm not found on PATH; install Node.js 20+ to verify frontend builds (or pass -SkipChecks)."
+        }
+        foreach ($sharedAsset in @("index.css", "sky.ts")) {
+            $cartAsset = Join-Path $RepoRoot ("cart-hub\frontend\src\$sharedAsset".Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            $pitAsset = Join-Path $RepoRoot ("pit-agent\dashboard\src\$sharedAsset".Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            $cartBytes = [System.IO.File]::ReadAllBytes($cartAsset)
+            $pitBytes = [System.IO.File]::ReadAllBytes($pitAsset)
+            if (-not [System.Linq.Enumerable]::SequenceEqual($cartBytes, $pitBytes)) {
+                throw "Shared UI theme mismatch: cart-hub/frontend/src/$sharedAsset differs from pit-agent/dashboard/src/$sharedAsset"
+            }
+        }
+        foreach ($feRel in @("cart-hub\frontend", "pit-agent\dashboard")) {
+            $feDir = Join-Path $RepoRoot ($feRel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            Push-Location $feDir
+            try {
+                if (-not (Test-Path (Join-Path $feDir "node_modules"))) {
+                    & $npmCmd.Source ci
+                    if ($LASTEXITCODE -ne 0) { throw "npm ci failed in $feRel." }
+                }
+                & $npmCmd.Source run build
+                if ($LASTEXITCODE -ne 0) { throw "npm run build failed in $feRel." }
+            }
+            finally {
+                Pop-Location
+            }
+        }
+        $webPortalDir = Join-Path $RepoRoot ("web-portal".Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+        Push-Location $webPortalDir
+        try {
+            if (-not (Test-Path (Join-Path $webPortalDir "node_modules"))) {
+                & $npmCmd.Source ci
+                if ($LASTEXITCODE -ne 0) { throw "npm ci failed in web-portal." }
+            }
+            & $npmCmd.Source run test:patch
+            if ($LASTEXITCODE -ne 0) { throw "npm run test:patch failed in web-portal." }
+            & $npmCmd.Source run test:api
+            if ($LASTEXITCODE -ne 0) { throw "npm run test:api failed in web-portal." }
+            & $npmCmd.Source run build
+            if ($LASTEXITCODE -ne 0) { throw "npm run build failed in web-portal." }
+        }
+        finally {
+            Pop-Location
+        }
+        Write-Host "  [OK] Frontend and Web Portal checks/builds passed." -ForegroundColor Green
     }
 
     # 3. Sync version across package manifests
@@ -92,32 +143,62 @@ try {
     )
     $pkgJsons = @(
         "cart-hub\frontend\package.json",
-        "pit-agent\dashboard\package.json"
+        "pit-agent\dashboard\package.json",
+        "web-portal\package.json"
+    )
+    $pyInits = @(
+        "cart-hub\backend\cart_hub\__init__.py",
+        "pit-agent\pit_agent\__init__.py"
+    )
+    $buildScripts = @(
+        "deploy\build-release.ps1"
     )
 
     if (-not $DryRun) {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         foreach ($rel in $pyprojects) {
-            $full = Join-Path $RepoRoot $rel
-            if (Test-Path $full) {
-                $content = [System.IO.File]::ReadAllText($full)
-                $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"", 1)
-                [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
-                Write-Host "  Updated $rel"
-            }
+            $full = Join-Path $RepoRoot ($rel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            if (-not (Test-Path $full)) { throw "Missing version target: $rel" }
+            $content = [System.IO.File]::ReadAllText($full)
+            $pattern = '(?m)^version\s*=\s*"[^"]+"'
+            if (-not [regex]::IsMatch($content, $pattern)) { throw "Version pattern did not match in $rel" }
+            $updated = [regex]::Replace($content, $pattern, "version = `"$Version`"", 1)
+            [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
+            Write-Host "  Updated $rel"
         }
         foreach ($rel in $pkgJsons) {
-            $full = Join-Path $RepoRoot $rel
-            if (Test-Path $full) {
-                $content = [System.IO.File]::ReadAllText($full)
-                $updated = [regex]::Replace($content, '(?m)^(\s*"version"\s*:\s*)"[^"]+"', "`${1}`"$Version`"", 1)
-                [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
-                Write-Host "  Updated $rel"
-            }
+            $full = Join-Path $RepoRoot ($rel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            if (-not (Test-Path $full)) { throw "Missing version target: $rel" }
+            $content = [System.IO.File]::ReadAllText($full)
+            $pattern = '(?m)^(\s*"version"\s*:\s*)"[^"]+"'
+            if (-not [regex]::IsMatch($content, $pattern)) { throw "Version pattern did not match in $rel" }
+            $updated = [regex]::Replace($content, $pattern, "`${1}`"$Version`"", 1)
+            [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
+            Write-Host "  Updated $rel"
+        }
+        foreach ($rel in $pyInits) {
+            $full = Join-Path $RepoRoot ($rel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            if (-not (Test-Path $full)) { throw "Missing version target: $rel" }
+            $content = [System.IO.File]::ReadAllText($full)
+            $pattern = '(?m)^(__version__\s*=\s*)"[^"]+"'
+            if (-not [regex]::IsMatch($content, $pattern)) { throw "__version__ pattern did not match in $rel" }
+            $updated = [regex]::Replace($content, $pattern, "`${1}`"$Version`"", 1)
+            [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
+            Write-Host "  Updated $rel"
+        }
+        foreach ($rel in $buildScripts) {
+            $full = Join-Path $RepoRoot ($rel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            if (-not (Test-Path $full)) { throw "Missing version target: $rel" }
+            $content = [System.IO.File]::ReadAllText($full)
+            $pattern = '(?m)^(\s*\[string\]\$Version\s*=\s*)"[^"]+"'
+            if (-not [regex]::IsMatch($content, $pattern)) { throw "Version default pattern did not match in $rel" }
+            $updated = [regex]::Replace($content, $pattern, "`${1}`"$Version`"", 1)
+            [System.IO.File]::WriteAllText($full, $updated, $utf8NoBom)
+            Write-Host "  Updated $rel"
         }
     }
     else {
-        Write-Host "  [DRY-RUN] Would update versions to $Version in pyproject.toml and package.json files." -ForegroundColor Yellow
+        Write-Host "  [DRY-RUN] Would update versions to $Version in pyproject.toml, package.json, __init__.py, and deploy\build-release.ps1." -ForegroundColor Yellow
     }
 
     # 4. Commit, tag, and push
@@ -128,12 +209,15 @@ try {
     }
 
     $changedManifests = @()
-    foreach ($rel in ($pyprojects + $pkgJsons)) {
-        $st = (& git status --porcelain $rel)
-        if ($st) { $changedManifests += $rel }
+    foreach ($rel in ($pyprojects + $pkgJsons + $pyInits + $buildScripts)) {
+        $gitRel = $rel.Replace('\', '/')
+        $st = (& git status --porcelain $gitRel)
+        if ($LASTEXITCODE -ne 0) { throw "git status failed for $gitRel (exit $LASTEXITCODE)." }
+        if ($st) { $changedManifests += $gitRel }
     }
     if ($changedManifests.Count -gt 0) {
         & git add $changedManifests
+        if ($LASTEXITCODE -ne 0) { throw "git add failed (exit $LASTEXITCODE)." }
         & git commit -m "Release $Tag"
         if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
     }
@@ -148,7 +232,9 @@ try {
     }
 
     if ($shouldPush) {
-        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+        $branchOut = (& git rev-parse --abbrev-ref HEAD)
+        if ($LASTEXITCODE -ne 0 -or -not $branchOut) { throw "git rev-parse failed (exit $LASTEXITCODE)." }
+        $branch = ($branchOut | Select-Object -First 1).ToString().Trim()
         & git push origin $branch
         if ($LASTEXITCODE -ne 0) { throw "git push origin $branch failed." }
         & git push origin $Tag

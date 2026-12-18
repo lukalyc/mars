@@ -30,7 +30,13 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
-from frc_match_core import list_candidate_volume_roots, parse_manual_match_label, parse_wpilog_filename
+from frc_match_core import (
+    build_synthetic_wpilog,
+    list_candidate_volume_roots,
+    parse_manual_match_label,
+    parse_wpilog_filename,
+)
+from frc_match_core.wpilog_inspector import _pack_start_record, _pack_wpilog_record
 from pydantic import BaseModel
 
 from tools.debrief_sync_client import DebriefSyncClient
@@ -40,7 +46,11 @@ from tools.mock_roborio_sftp import MockRoboRioServer
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REAL_LOGS_DIR = Path(r"C:\Users\lryam\Documents\robonauts\software\match-logs")
+DEFAULT_REAL_LOGS_DIR = (
+    Path(os.environ["MARS_REAL_LOGS_DIR"])
+    if os.environ.get("MARS_REAL_LOGS_DIR")
+    else Path("../match-logs")
+)
 DEFAULT_WORK_DIR = Path("./data/comp_sim")
 
 QUAL_NUMBERS = [1, 4, 9, 14, 19, 25, 31, 38, 42, 49]
@@ -50,55 +60,61 @@ DRILL_CATALOG: list[dict[str, str]] = [
         "id": "clean_match",
         "title": "1. Clean Match (Q1)",
         "summary": "FMS .wpilog + .hoot + 2 Limelights + Q1 field video at current time.",
-        "crew_steps": "Plug robot into Cart -> wait for Safe to power off -> plug camera USB -> glance at Q1 banner -> roll to Pit -> verify Drive upload & AdvantageScope.",
+        "crew_steps": "Set Active Match Q1 (or assign in Staged Triage) -> plug robot into Cart -> wait for Safe to power off -> plug camera USB -> roll to Pit -> verify Drive upload & AdvantageScope.",
     },
     {
         "id": "late_video",
         "title": "2. Late Field Video (20 min late)",
-        "summary": "Ensures Q1 (20m ago), Q4 (10m ago), and Q9 (now) logs exist, then drops a video filmed during Q1.",
-        "crew_steps": "Plug camera USB into Cart while Q9 is active -> verify Cart sorts the late video into Q1 (not Q9).",
+        "summary": "Drops Q1 (20m ago), Q4 (10m ago), Q9 (now) logs + a late video filmed during Q1 while Q9 is active.",
+        "crew_steps": "Verify Cart stages the late video in Staged Triage (_STAGING_INBOX) instead of guessing Q9 -> 1-tap assign it to Q1.",
     },
     {
         "id": "video_before_robot",
         "title": "3a. Video Before Robot (Q14)",
-        "summary": "Drops Q14 field video BEFORE the robot log arrives.",
-        "crew_steps": "Plug camera USB -> verify video lands in PENDING (held from Drive) -> then run 3b to land robot log.",
+        "summary": "Drops Q14 field video BEFORE the robot log arrives while Active Match is UNSET.",
+        "crew_steps": "Plug camera USB -> verify video lands in Staged Triage (_STAGING_INBOX, held off Drive) -> then run 3b to land robot log.",
     },
     {
         "id": "video_before_robot_land_rio",
         "title": "3b. Land Robot Log (Q14)",
         "summary": "Drops Q14 FMS .wpilog + .hoot matching 3a's capture time.",
-        "crew_steps": "Watch PENDING Q14 video auto-merge into Q14 hands-free and release to Drive.",
+        "crew_steps": "Verify Q14 robot log clusters with the staged Q14 video in Staged Triage -> 1-tap Assign to Q14 and release to Drive.",
     },
     {
         "id": "bogus_clock",
         "title": "4. Broken Camera Clock",
         "summary": "Drops field video stamped year 2020 onto camera USB.",
-        "crew_steps": "Verify Cart flags Needs Review (never guesses) -> practice 1-tap Move on Cart OR fixing on Pit.",
+        "crew_steps": "Verify Cart stages the 2020 clip in Staged Triage (or Park Remaining -> _UNSORTED) without guessing -> practice 1-tap Move on Cart or Pit.",
     },
     {
         "id": "match_replay",
         "title": "5. Match Replay (Q19)",
         "summary": "Ensures original Q19 (15m ago) exists and drops a Q19 replay run now.",
-        "crew_steps": "Set Manual Override -> Q19 on Cart -> pull replay data -> verify both runs stay in Q19 -> tap Auto.",
+        "crew_steps": "Keep Active Match on Q19 (or assign the staged replay card to Q19 in Staged Triage) -> pull replay data -> verify both runs stay in Q19.",
     },
     {
         "id": "dead_robot_tba",
         "title": "6. Dead Robot (No FMS Log, Q25)",
-        "summary": "Shifts TBA +30 min behind and drops ONLY Q25 field video (no robot log).",
-        "crew_steps": "Verify Cart uses TBA schedule + drift offset to suggest Q25 -> 1-tap confirm.",
+        "summary": "Drops ONLY Q25 field video (no robot log) so crews practice offline operator assignment without TBA.",
+        "crew_steps": "Set Active Match to Q25 or assign the staged clip to Q25 in Staged Triage (or Park Remaining to _UNSORTED) with TBA disabled.",
     },
     {
         "id": "non_fms_test_run",
         "title": "7. Pit Test Run (Non-FMS)",
-        "summary": "Drops non-FMS .wpilog + .hoot + Limelight clip at same time.",
-        "crew_steps": "Verify grouped Test Run -> opens in AdvantageScope on Pit -> stays OFF Google Drive until promoted.",
+        "summary": "Drops enabled non-FMS .wpilog + .hoot + Limelight clip at same time.",
+        "crew_steps": "Verify Test Run auto-saves to <year>_<Event>/Test_<stamp> (Local only) -> opens in AdvantageScope on Pit -> stays OFF Google Drive.",
     },
     {
         "id": "back_to_back",
         "title": "8. Back-to-Back (Q31 + Q38)",
         "summary": "Drops Q31 (12m ago) and Q38 (now) FMS logs, .hoots, and videos together.",
-        "crew_steps": "Verify Cart separates Q31 and Q38 into two distinct match bundles automatically.",
+        "crew_steps": "Verify Staged Triage separates Q31 and Q38 into two distinct Run Cards -> 1-tap Assign each to its match.",
+    },
+    {
+        "id": "disabled_boot_unsorted",
+        "title": "9. Disabled Bench Boot (_UNSORTED)",
+        "summary": "Drops a 0s-enabled non-FMS .wpilog simulating a bench power-on without enabling the robot.",
+        "crew_steps": "Verify Cart auto-parks the 0s-enabled log in _UNSORTED Vault (kept off Drive) -> inspect or delete via Unsorted Vault.",
     },
 ]
 
@@ -372,6 +388,8 @@ class CompetitionSimulator:
         self,
         match_label: str | None,
         captured_at: datetime,
+        *,
+        enabled: bool = True,
     ) -> Path:
         utc_dt = captured_at.astimezone(timezone.utc)
         stamp = utc_dt.strftime("%Y%m%d_%H%M%S")
@@ -385,12 +403,35 @@ class CompetitionSimulator:
             filename = f"FRC_{stamp}.wpilog"
 
         dest = self.rio_dir / filename
-        real_src = self._pick_real_wpilog(prefer_fms=bool(match_label))
+        real_src = self._pick_real_wpilog(prefer_fms=bool(match_label)) if enabled else None
         if real_src is not None:
             shutil.copy2(real_src, dest)
         else:
-            header = b"WPILOG\x00\x01\x00\x00\x00\x00"
-            dest.write_bytes(header + os.urandom(96_000 - len(header)))
+            if not enabled:
+                segments: list[tuple[float, float, bool]] = []
+                total_dur = 15.0
+                fms_attached = bool(match_label)
+            elif match_label:
+                segments = [(1.0, 15.0, True), (18.0, 145.0, False)]
+                total_dur = 155.0
+                fms_attached = True
+            else:
+                segments = [(1.0, 20.0, True)]
+                total_dur = 25.0
+                fms_attached = False
+            build_synthetic_wpilog(
+                dest,
+                enabled_segments=segments,
+                total_duration_s=total_dur,
+                fms_attached=fms_attached,
+            )
+            base = dest.read_bytes()
+            target_size = 96_000
+            if len(base) < target_size:
+                start4 = _pack_start_record(4, "SimPayload", "raw")
+                pad_len = max(0, target_size - len(base) - len(start4) - 17)
+                end_us = int(total_dur * 1_000_000)
+                dest.write_bytes(base + start4 + _pack_wpilog_record(4, end_us, os.urandom(pad_len)))
         epoch = utc_dt.timestamp()
         os.utime(dest, (epoch, epoch))
         return dest
@@ -525,10 +566,11 @@ class CompetitionSimulator:
         if push_http and self.cart_url:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 with open(vid_path, "rb") as fh:
-                    await client.post(
+                    resp = await client.post(
                         f"{self.cart_url}/api/media/upload",
                         files={"file": (vid_path.name, fh, "video/mp4")},
                     )
+                    resp.raise_for_status()
         return vid_path
 
     async def run_drill(self, drill_id: str, *, camera_target: str = "staging") -> dict[str, Any]:
@@ -546,7 +588,7 @@ class CompetitionSimulator:
             )
             vid = await self._deliver_field_video(camera_target, "Q1", now + timedelta(seconds=30))
             created = ["Q1 wpilog", "Q1 hoot", "Q1 LL front+back", f"Q1 video ({vid})"]
-            note = "Q1 generated. Connect robot tether, then plug camera USB (or check Cart Live)."
+            note = "Q1 generated. Set Active Match Q1 (or assign in Staged Triage) -> plug camera USB -> sync to Pit."
 
         elif drill_id == "late_video":
             t_q1 = now - timedelta(minutes=20)
@@ -556,18 +598,18 @@ class CompetitionSimulator:
             self.generate_wpilog("Q9", now)
             vid = await self._deliver_field_video(camera_target, "Q1 LATE", t_q1 + timedelta(seconds=45))
             created = ["Q1/Q4/Q9 wpilogs", f"Late Q1 video ({vid})"]
-            note = "Late Q1 video dropped while Q9 is active. Verify Cart sorts it into Q1!"
+            note = "Late Q1 video dropped while Q9 is active. Verify it stages in Staged Triage (_STAGING_INBOX) for 1-tap assign to Q1."
 
         elif drill_id == "video_before_robot":
             vid = await self._deliver_field_video(camera_target, "Q14", now)
             created = [f"Q14 video ({vid})"]
-            note = "Q14 video arrived before robot log -> should land in PENDING. Run 3b next!"
+            note = "Q14 video arrived with Active Match UNSET -> lands in Staged Triage (_STAGING_INBOX). Run 3b next!"
 
         elif drill_id == "video_before_robot_land_rio":
             self.generate_wpilog("Q14", now - timedelta(seconds=20))
             self.generate_hoot(now)
             created = ["Q14 wpilog", "Q14 hoot"]
-            note = "Q14 robot log landed. PENDING Q14 video should auto-merge into Q14!"
+            note = "Q14 robot log landed -> clusters with staged Q14 video in Staged Triage for 1-tap Assign to Q14!"
 
         elif drill_id == "bogus_clock":
             bogus = datetime(2020, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -575,7 +617,7 @@ class CompetitionSimulator:
                 camera_target, "BOGUS 2020", bogus, filename="VID_20200101_120000.mp4"
             )
             created = [f"Bogus clock video ({vid})"]
-            note = "Video with 2020 clock dropped -> Cart must flag Needs Review!"
+            note = "Video with 2020 clock dropped -> lands in Staged Triage (or Park Remaining to _UNSORTED); recover via Cart or Pit."
 
         elif drill_id == "match_replay":
             t_orig = now - timedelta(minutes=15)
@@ -587,7 +629,7 @@ class CompetitionSimulator:
             )
             vid = await self._deliver_field_video(camera_target, "Q19 REPLAY", now + timedelta(seconds=20))
             created = ["Q19 original + replay logs", f"Q19 replay video ({vid})"]
-            note = "Q19 replay dropped. Set Manual Override -> Q19 on Cart, pull, then return to Auto."
+            note = "Q19 replay dropped. Keep Active Match Q19 (or assign staged replay card to Q19) -> both runs stay in Q19."
 
         elif drill_id == "dead_robot_tba":
             self.schedule_delay_minutes = 30
@@ -598,17 +640,17 @@ class CompetitionSimulator:
                 + timedelta(minutes=q25_idx * 6 + self.schedule_delay_minutes)
             )
             vid = await self._deliver_field_video(camera_target, "Q25 DEAD ROBOT", q25_time)
-            created = ["TBA delay +30m", f"Q25 video only ({vid})"]
-            note = "Only Q25 video dropped (no robot log). Cart should suggest Q25 via TBA offset!"
+            created = ["Optional TBA delay +30m", f"Q25 video only ({vid})"]
+            note = "Only Q25 video dropped (no robot log). Set Active Match Q25 or assign via Staged Triage with TBA disabled."
 
         elif drill_id == "non_fms_test_run":
-            self.generate_wpilog(None, now)
+            self.generate_wpilog(None, now, enabled=True)
             self.generate_hoot(now, prefix="test")
             await asyncio.to_thread(
                 self.generate_limelight_clip, self.ll_front_dir, "FRONT", "TEST RUN", now + timedelta(seconds=10)
             )
-            created = ["Non-FMS wpilog", "Test hoot", "Test LL clip"]
-            note = "Test Run dropped -> groups together, opens in AdvantageScope, stays OFF Drive!"
+            created = ["Non-FMS enabled wpilog", "Test hoot", "Test LL clip"]
+            note = "Test Run dropped -> saves under <year>_<Event>/Test_<stamp> (Local only), opens in AdvantageScope, stays OFF Drive."
 
         elif drill_id == "back_to_back":
             t_q31 = now - timedelta(minutes=12)
@@ -619,7 +661,12 @@ class CompetitionSimulator:
             self.generate_hoot(now + timedelta(seconds=10))
             v2 = await self._deliver_field_video(camera_target, "Q38", now + timedelta(seconds=25))
             created = [f"Q31 ({v1.name})", f"Q38 ({v2.name})"]
-            note = "Q31 & Q38 pulled together -> verify two separate match bundles!"
+            note = "Q31 & Q38 pulled together -> verify Staged Triage separates them into two Run Cards for 1-tap assignment."
+
+        elif drill_id == "disabled_boot_unsorted":
+            self.generate_wpilog(None, now, enabled=False)
+            created = ["Disabled 0s-enabled non-FMS wpilog"]
+            note = "Disabled bench boot dropped -> auto-parks in _UNSORTED Vault (off Google Drive)."
 
         else:
             raise HTTPException(status_code=404, detail=f"Unknown drill: {drill_id}")
@@ -664,12 +711,16 @@ class CompetitionSimulator:
                         }
                         for b in bundles
                     ]
+                    session_info = st.get("session") or {}
                     empty_cart = sum(1 for b in bundles if not b.get("files"))
                     result["checks"].append(
                         {
-                            "name": "Cart Hub Online & Schedule",
-                            "ok": st.get("schedule_status") == "fresh",
-                            "detail": f"Event={st.get('event_code')} · Schedule={st.get('schedule_status')} ({st.get('schedule_match_count', 0)} matches)",
+                            "name": "Cart Hub Online & Active Event",
+                            "ok": bool(st.get("event_code")),
+                            "detail": (
+                                f"Event={st.get('event_code')} · Match={session_info.get('display_name', 'UNSET')} · "
+                                f"Staged={st.get('staged_file_count', 0)} · Unsorted={st.get('unsorted_file_count', 0)}"
+                            ),
                         }
                     )
                     result["checks"].append(
@@ -687,7 +738,7 @@ class CompetitionSimulator:
             if self.pit_url:
                 try:
                     st = (await client.get(f"{self.pit_url}/api/status")).json()
-                    matches = (await client.get(f"{self.pit_url}/api/matches")).json()
+                    matches = (await client.get(f"{self.pit_url}/api/matches?include_unsorted=true")).json()
                     result["pit_online"] = True
                     result["pit_matches"] = [
                         {
@@ -702,14 +753,20 @@ class CompetitionSimulator:
                     leaked = [
                         m["bundle_id"]
                         for m in matches
-                        if m.get("drive_approval") in ("local_only", "pending_review")
+                        if (
+                            m.get("bundle_kind") in ("unsorted", "staged", "test", "pending")
+                            or m.get("drive_approval") in ("local_only", "pending_review")
+                        )
                         and m.get("sync_state", {}).get("google_drive") == "complete"
                     ]
                     result["checks"].append(
                         {
-                            "name": "Pit Agent Online & TBA Synced",
-                            "ok": True,
-                            "detail": f"Event={st.get('active_event_code')} · Needs Review={st.get('needs_review_count', 0)} · Test Runs={st.get('local_only_count', 0)}",
+                            "name": "Pit Agent Online & Active Event",
+                            "ok": bool(st.get("active_event_code")),
+                            "detail": (
+                                f"Event={st.get('active_event_code')} · Needs Review={st.get('needs_review_count', 0)} · "
+                                f"Test Runs={st.get('local_only_count', 0)} · Unsorted={st.get('unsorted_file_count', 0)}"
+                            ),
                         }
                     )
                     result["checks"].append(
@@ -730,12 +787,21 @@ class CompetitionSimulator:
                 for p in sorted(self.mock_drive_dir.rglob("*"))
                 if p.is_file()
             ]
+            leaked_dirs = [
+                rel
+                for rel in drive_files
+                if any(part in ("_UNSORTED", "_STAGING", "UNMATCHED") for part in Path(rel).parts)
+            ]
             result["mock_drive_files"] = drive_files
             result["checks"].append(
                 {
                     "name": "Local Mock Drive (FRC_MatchData_TEST)",
-                    "ok": True,
-                    "detail": f"{len(drive_files)} uploaded files",
+                    "ok": len(leaked_dirs) == 0,
+                    "detail": (
+                        f"{len(drive_files)} uploaded files"
+                        if not leaked_dirs
+                        else f"Leaked non-match paths: {leaked_dirs}"
+                    ),
                 }
             )
 
@@ -771,13 +837,13 @@ DIRECTOR_HTML = """<!doctype html>
 <div class="wrap">
   <div class="card row">
     <div>
-      <h1>Team 118 MARS · Competition-in-a-Box</h1>
+      <h1>Team 118 MARS · Competition-in-a-Box (v1.2+)</h1>
       <div class="muted" id="subline">Loading simulator status…</div>
     </div>
     <div class="row">
       <button id="btn-robot" onclick="toggleRobot()">Robot Tether: OFF</button>
       <button id="btn-debrief" onclick="toggleDebrief()">Debrief Tablet: OFF</button>
-      <button id="btn-tba" onclick="toggleTba()">TBA API: ON</button>
+      <button id="btn-tba" onclick="toggleTba()">Optional TBA API: ON</button>
       <button id="btn-reallogs" onclick="toggleRealLogs()">Logs: REAL</button>
       <button class="danger" onclick="resetSim()">Reset Drill</button>
     </div>
@@ -828,7 +894,7 @@ async function refreshStatus() {
   bDeb.textContent = `Debrief Tablet: ${simState.debrief_connected ? 'DOCKED' : 'OFF'}`;
   bDeb.className = simState.debrief_connected ? 'ok' : '';
   const bTba = document.getElementById('btn-tba');
-  bTba.textContent = `TBA API: ${simState.tba_online ? 'ONLINE' : 'OFFLINE (503)'}`;
+  bTba.textContent = `Optional TBA API: ${simState.tba_online ? 'ONLINE' : 'OFFLINE (503)'}`;
   bTba.className = simState.tba_online ? 'ok' : 'danger';
   document.getElementById('btn-reallogs').textContent = `Logs: ${simState.use_real_logs ? 'REAL .wpilog' : 'Synthetic'}`;
   document.getElementById('btn-playoffs').textContent = simState.playoffs_published ? 'Playoffs: PUBLISHED' : 'Publish Playoffs';
@@ -909,9 +975,11 @@ refreshStatus();
 </html>"""
 
 
-def create_sim_app(sim: CompetitionSimulator) -> FastAPI:
+def create_sim_app(sim: CompetitionSimulator, *, auto_connect_robot: bool = False) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        if auto_connect_robot:
+            await sim.set_robot_connected(True)
         try:
             yield
         finally:
@@ -1043,13 +1111,7 @@ def main() -> None:
         pit_url=args.pit_url,
         mock_drive_dir=args.mock_drive_dir,
     )
-    app = create_sim_app(sim)
-
-    if args.connect_robot:
-        @app.on_event("startup")
-        async def _auto_connect() -> None:
-            await sim.set_robot_connected(True)
-
+    app = create_sim_app(sim, auto_connect_robot=args.connect_robot)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

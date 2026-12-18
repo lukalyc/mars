@@ -34,6 +34,14 @@ if ($env:PYTHONPATH) {
 }
 
 function Resolve-PythonExe {
+    $bundledPy = Join-Path (Join-Path $RepoRoot "python") "python.exe"
+    if (Test-Path $bundledPy) {
+        return $bundledPy
+    }
+    $venvPy = Join-Path (Join-Path (Join-Path $RepoRoot ".venv") "Scripts") "python.exe"
+    if (Test-Path $venvPy) {
+        return $venvPy
+    }
     foreach ($envName in @("mars", "pit-advantagescope")) {
         $condaPython = Join-Path $env:USERPROFILE ".conda\envs\$envName\python.exe"
         if (Test-Path $condaPython) {
@@ -44,7 +52,7 @@ function Resolve-PythonExe {
     if ($null -ne $cmd) {
         return $cmd.Source
     }
-    throw "Python executable not found. Activate the 'mars' conda env or add python to PATH."
+    throw "Python executable not found. Activate the 'mars' conda env, create .venv, or add python to PATH."
 }
 
 $PythonExe = Resolve-PythonExe
@@ -100,6 +108,9 @@ if (-not $SkipFrontendBuild) {
 if ($Reset -and (Test-Path $SandboxDir)) {
     Write-Host "Resetting sandbox at $SandboxDir..."
     & $PythonExe -m tools.sandbox_ctl reset --sandbox-dir $SandboxDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "sandbox_ctl reset failed"
+    }
 }
 
 if ($TbaKey -or $TbaEvent -or $AllEvents) {
@@ -151,6 +162,7 @@ try {
     Write-Host ""
     Write-Host "Drop a new simulated match in another terminal with:"
     Write-Host "  python -m tools.sandbox_ctl drop-match Q42 --with-video --with-limelight"
+    Write-Host "Set Active Match to Q42 in the Cart UI (or assign the run in Review & Assign / Staged Triage)."
     Write-Host ""
     Write-Host "Press Ctrl+C to stop all sandbox processes."
 

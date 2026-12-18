@@ -10,7 +10,7 @@ This guide covers the complete verification and deployment lifecycle for Team 11
 Run the full Python linter and test suite (matches `.github/workflows/ci.yml`):
 
 ```powershell
-conda run -n mars ruff check shared cart-hub/backend pit-agent tools tests
+conda run -n mars ruff check shared cart-hub/backend pit-agent tools tests e2e
 conda run -n mars pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
 ```
 
@@ -28,24 +28,24 @@ Key test suites covering competition failure modes, operator routing, and scale:
   - **Debrief sync isolation & pruning:** Confirms `DebriefSyncClient` excludes `_STAGING_INBOX` and `_UNSORTED` and prunes stale files/bundles after operator moves.
   - **200-bundle (800-file) scale benchmark:** Validates sub-2s `/api/bundles`, `/api/matches`, and `/api/status` response latency with persistent SQLite `TransferLedger` connections (`connect_calls == 2`).
 - **`tests/test_sandbox_tba_seed.py`:**
-  - Verifies `seed_sandbox_from_tba()` against mocked TBA responses: played vs. unplayed match filtering, test-run and `pending_review` edge cases, schedule & ledger seeding across Cart/Pit/Shuttle, API key exclusion from `tba_seed.json`, preservation across `init_sandbox()`, and Pit sync timestamp preservation for unchanged bundles.
-- **`tests/test_e2e_workflow.py`, `tests/test_operator_routing_and_triage.py` & `tests/test_ota_updates.py`:**
-  - End-to-end pipeline verification (mock roboRIO + Limelight + Media → Cart → Shuttle → Pit → Cloud queue), operator-driven routing & `StagedTriageModal` grouping, and Ed25519-signed Pit-to-Cart OTA handshakes.
+  - Verifies `seed_sandbox_from_tba()` against mocked TBA responses: played vs. unplayed match filtering, v1.2+ `Test_<stamp>`, `_UNSORTED`, and Cart-only `_STAGING_INBOX` edge cases, `active_event.json`/`.frc-event.json`, schedule & ledger seeding across Cart/Pit/Shuttle, API key exclusion from `tba_seed.json`, `tba_enabled: false` preservation across `init_sandbox()`, and Pit sync timestamp preservation for unchanged bundles.
+- **`tests/test_e2e_workflow.py`, `tests/test_operator_routing_and_triage.py`, `tests/test_competition_sim.py` & `tests/test_ota_updates.py`:**
+  - End-to-end pipeline verification (mock roboRIO + Limelight + Media → Cart → Shuttle → Pit → Cloud queue), operator-driven routing & `StagedTriageModal` grouping, Competition-in-a-Box drills, and Ed25519-signed Pit-to-Cart OTA handshakes.
 
-### 1.2 Frontend Builds, Web Portal Patch Tests, PowerShell AST & Playwright E2E
-Build all three TypeScript/React frontends and run the Web Portal patch test suite (matching `.github/workflows/ci.yml`):
+### 1.2 Frontend Builds, Web Portal Patch & API Tests, PowerShell AST & Playwright E2E
+Build all three TypeScript/React frontends and run the Web Portal verification suites (matching `.github/workflows/ci.yml`):
 
 ```powershell
 # Cart Hub & Pit Agent frontends
 Push-Location cart-hub/frontend; npm ci; npm run build; Pop-Location
 Push-Location pit-agent/dashboard; npm ci; npm run build; Pop-Location
 
-# Web Portal (AdvantageScope Lite patch verification + production build)
-Push-Location web-portal; npm ci; npm run test:patch; npm run build; Pop-Location
+# Web Portal (AdvantageScope Lite patch + API Worker verification + production build)
+Push-Location web-portal; npm ci; npm run test:patch; npm run test:api; npm run build; Pop-Location
 ```
 
-- **`web-portal` (`npm run test:patch && npm run build`):** `scripts/test-patch.mjs` tests `patchLiteMainTs()` idempotency, endpoint rewriting (`/api/logs`), `?log=` auto-loading, and `postMessage` origin checks before TypeScript compilation and Vite bundling.
-- **Playwright Browser E2E (`e2e/`):** When running the browser E2E suite in `e2e/` against the live UI:
+- **`web-portal` (`npm run test:patch && npm run test:api && npm run build`):** `scripts/test-patch.mjs` verifies `patchLiteMainTs()` idempotency, endpoint rewriting (`/api/logs`), `?log=` auto-loading, and `postMessage` origin checks, while `scripts/test-api.mjs` verifies Cloudflare Functions auth, range streaming, and Google Drive API behavior before TypeScript compilation and Vite bundling.
+- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite against the live UI:
   ```powershell
   Push-Location e2e; npm ci; npx playwright test; Pop-Location
   ```
@@ -62,9 +62,9 @@ Optional sandbox flags on `run_sandbox.ps1`:
 - `-Reset` — wipe and recreate `.\data\sandbox` before starting.
 - `-FlushSeconds <n>` — simulate Limelight rewind flush duration (default `6.0`).
 - `-SkipFrontendBuild` — skip rebuilding `cart-hub/frontend` and `pit-agent/dashboard`.
-- `-TbaKey <key> -TbaEvent <code|key> -TbaYear 2026 [-AllEvents]` — optionally pre-seed realistic season bundles via `tools.sandbox_ctl seed-tba`.
+- `-TbaKey <key> -TbaEvent <code|key> -TbaYear 2026 [-AllEvents]` — optionally pre-seed historical bundles via `tools.sandbox_ctl seed-tba` (still configures Pit `tba_enabled: false` to match production offline-first behavior).
 
-In a second terminal, use `tools/sandbox_ctl.py` to simulate post-match arrivals and inspect/reset sandbox state:
+In a second terminal, use `tools/sandbox_ctl.py` to simulate post-match arrivals and inspect/reset sandbox state (set Active Match `Q42` in the Cart UI or assign the arrived run in **Staged Triage**):
 
 ```powershell
 # Simulate a completed match on mock roboRIO + field video + Limelight
@@ -108,6 +108,8 @@ python3 -m tools.mock_limelight_http --host 10.1.18.11 --port 5801 --simulate-fl
 python3 -m tools.mock_limelight_http --host 10.1.18.12 --port 5801 --simulate-flush-seconds 5 --seed &
 ```
 
+*(For full multi-laptop scripted drills with a Director Console, run `powershell -ExecutionPolicy Bypass -File .\mock-test\start-competition-sim.ps1` and follow [mock-test/FLIGHT-CREW-DRILL-RUNBOOK.md](../mock-test/FLIGHT-CREW-DRILL-RUNBOOK.md).)*
+
 ### 10-Minute Bench Walkthrough
 1. **Hallway Offload:** Set the match on the Cart touchscreen (`SET MATCH` → `Q42`), then plug the Mock Robot (Pi) into the Mock Cart switch. Watch the kiosk transition **Hold robot power (Active transfer) → Limelight flushing → Solid Gold `Safe to power off robot` + Green lamp + Chime**.
 2. **Zero-Tap Media:** Plug in the Android phone or SD card with zero taps; confirm **`Unplug media tablet`**.
@@ -123,9 +125,9 @@ All production scripts live in `install.ps1` and `deploy/` and are **Windows Pow
 
 ### 3.1 Cut an Official Release (CI/CD + GitHub Releases)
 Official releases are built automatically on `windows-latest` by `.github/workflows/release.yml`:
-1. Runs `ruff`, `pytest`, and PowerShell 5.1 AST syntax validation.
-2. Builds all React frontends (`cart-hub/frontend`, `pit-agent/dashboard`, and `web-portal`).
-3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`) and **WinSW v2.12.0**, builds a 100% ABI-matched offline `wheelhouse/`, packs `team118-mars-<version>.zip` + `.sha256`, and signs the release with Ed25519 (`.sig`).
+1. Runs `ruff`, `pytest`, PowerShell 5.1 AST syntax validation, LAN addressing policy tests, and `web-portal` tests/build.
+2. Builds all React frontends (`cart-hub/frontend` and `pit-agent/dashboard`).
+3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`), **WinSW v2.12.0**, `ffmpeg.exe`, `rclone.exe`, and Android `platform-tools` with SHA-256 verification (`build-release.ps1` records `tool_sha256` in `release-manifest.json`), builds a 100% ABI-matched offline `wheelhouse/`, packs `team118-mars-<version>.zip` + `.sha256`, and signs the release with Ed25519 (`.sig`).
 4. Runs an automated **end-to-end smoke test** booting both `pit-agent` and `cart-hub` from the freshly built zip using the bundled Python runtime.
 5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, `.sig`, and `install.ps1`.
 
@@ -145,14 +147,14 @@ On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), op
 
 ```powershell
 # Option A — Public 1-line PowerShell installer (zero tokens or extra tools required):
-$p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
+$p = "$env:TEMP\team118-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; if (Test-Path $p) { & $p }
 
 # Option B — 100% Offline USB Install:
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
 ```
 
 The wizard handles everything in order:
-- Downloads & SHA-256 verifies the latest release from GitHub Releases (or consumes a local `-Package` zip).
+- Requires the `.sha256` and 64-byte `.sig` release assets from GitHub Releases (verifying the SHA-256 checksum and `.sig` format on fresh installs, plus full cryptographic Ed25519 signature verification via Python when updating an existing install), or consumes a local `-Package` zip.
 - Prompts for Role (**Pit** or **Cart**), Team Number, Archive path, wired Ethernet NIC (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart via `deploy/lan-address.ps1` `Set-TeamLanAddress` — preserving internet routes via `alias`/`repaired`/`pinned` modes recorded in `C:\ProgramData\Team118\network-state.json`), Google Shared Drive (`rclone`), AdvantageScope Desktop path, and optional `ffmpeg` / Android `platform-tools` (`adb`) installation.
 - Installs the isolated bundled Python 3.12 venv into `C:\Team118\releases\<version>`, updates the `C:\Team118\current` junction, and records `C:\ProgramData\Team118\install-meta.json`.
 - Registers the WinSW Windows Service (`Team118-CartHub` or `Team118-PitAgent`, with Scheduled Task fallback) and creates Desktop & Start Menu shortcuts (**Dashboard**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).

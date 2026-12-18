@@ -5,11 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "frc-match-core"
 version = "1.2.0"
-description = "Shared schemas, WPILib log parser, atomic bundle storage, and SQLite ledger for Team 118 MARS (Match Archive & Robot Sync)"
+description = "Shared schemas, WPILib log parser/inspector, atomic bundle storage, SQLite ledger, and Ed25519 OTA updater for Team 118 MARS (Match Archive & Robot Sync)"
 requires-python = ">=3.12"
 dependencies = [
   "pydantic>=2.9",
-  "pydantic-settings>=2.6",
   "aiosqlite>=0.20",
   "pyyaml>=6.0",
   "cryptography>=42.0",

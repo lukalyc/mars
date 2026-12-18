@@ -11,6 +11,9 @@ roborio_log_paths:
 - /U/logs
 - /media/sda1/logs
 - /home/lvuser/logs
+- /U/ctre-logs
+- /media/sda1/ctre-logs
+- /home/lvuser/ctre-logs
 limelights: []
 limelight_flush_poll_interval: 1.5
 limelight_flush_max_wait: 30.0
