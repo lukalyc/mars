@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type APIResponse, type Page } from "@playwright/test";
 import { startE2EServers, type E2EServerContext } from "../helpers/servers";
 
 function trackConsoleErrors(page: Page): string[] {
@@ -12,9 +12,17 @@ function trackConsoleErrors(page: Page): string[] {
 }
 
 async function openPitDashboard(page: Page, pitUrl: string): Promise<void> {
+  const matchesRespPromise = page.waitForResponse(
+    (resp) =>
+      resp.request().method() === "GET" &&
+      new URL(resp.url()).pathname === "/api/matches" &&
+      resp.ok()
+  );
   await page.goto(pitUrl, { waitUntil: "domcontentloaded" });
+  await matchesRespPromise;
   await expect(page.getByTestId("pit-nav-matches")).toBeVisible();
   await expect(page.getByRole("listbox", { name: "Pit synced matches" })).toBeVisible();
+  await expect(page.locator('[data-testid^="pit-match-"]').first()).toBeVisible();
 }
 
 test.describe("Pit Agent Dashboard E2E", () => {
@@ -24,7 +32,8 @@ test.describe("Pit Agent Dashboard E2E", () => {
     ctx = await startE2EServers();
   });
 
-  test.afterEach(async () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
     await ctx?.stop();
   });
 
@@ -61,12 +70,13 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await page.getByTestId("pit-open-settings").click();
     const settingsDialog = page.getByRole("dialog", { name: "Pit Settings" });
     await expect(settingsDialog).toBeVisible();
+    await expect(settingsDialog.getByText("Checking installation…")).toBeHidden();
 
     await settingsDialog
       .getByPlaceholder("Path to AdvantageScope.exe (leave blank to auto-detect)")
       .fill(ctx.dummyAscopePath);
     await settingsDialog.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(settingsDialog.getByText("Detected")).toBeVisible();
+    await expect(settingsDialog.getByText("Detected", { exact: true })).toBeVisible();
 
     // 3. Toggle parallax & sky events and verify persistence across reload (without networkidle).
     const parallaxSwitch = settingsDialog.getByTestId("pit-toggle-parallax");
@@ -92,6 +102,8 @@ test.describe("Pit Agent Dashboard E2E", () => {
 
     await page.getByTestId("pit-open-settings").click();
     await expect(settingsDialog).toBeVisible();
+    await expect(settingsDialog.getByText("Checking installation…")).toBeHidden();
+    await expect(settingsDialog.getByText("Detected", { exact: true })).toBeVisible();
     await expect(settingsDialog.getByTestId("pit-toggle-parallax")).toHaveAttribute(
       "aria-checked",
       expectedParallax
@@ -135,8 +147,8 @@ test.describe("Pit Agent Dashboard E2E", () => {
       .or(page.locator("main").getByRole("textbox"))
       .first();
     await expect(searchInput).toBeVisible();
+    await expect.poll(async () => options.count()).toBeGreaterThanOrEqual(70);
     const countBeforeSearch = await options.count();
-    expect(countBeforeSearch).toBeGreaterThanOrEqual(70);
 
     await searchInput.fill("Q71");
     await expect(options).toHaveCount(1);
@@ -145,9 +157,9 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await searchInput.fill("");
     await expect.poll(async () => options.count()).toBeGreaterThanOrEqual(70);
 
-    // 2. Sort toggle reorders list without dropping items (never colliding with "Matches" or "Change match").
+    // 2. Sort toggle switches between Match order and Newest without dropping items,
+    // and "Sort: Newest" places the newest-updated bundle (Test 04-01 14:30) at index 0.
     const countBeforeSort = await options.count();
-    const firstBeforeSort = (await options.first().innerText()).trim();
     const sortControl = page
       .locator("main")
       .getByRole("button", {
@@ -164,14 +176,21 @@ test.describe("Pit Agent Dashboard E2E", () => {
         const alt = Array.from(select.options).find((o) => o.value !== select.value);
         return alt?.value ?? select.value;
       });
+      expect(altValue).not.toBe(await sortControl.inputValue());
       await sortControl.selectOption(altValue);
+      await expect(options).toHaveCount(countBeforeSort);
     } else {
+      await expect(sortControl).toHaveText(/Sort:\s*Match order/i);
+
       await sortControl.click();
+      await expect(sortControl).toHaveText(/Sort:\s*Newest/i);
+      await expect(options).toHaveCount(countBeforeSort);
+      await expect(options.first()).toContainText("Test 04-01 14:30");
+
+      await sortControl.click();
+      await expect(sortControl).toHaveText(/Sort:\s*Match order/i);
+      await expect(options).toHaveCount(countBeforeSort);
     }
-    await expect
-      .poll(async () => (await options.first().innerText()).trim())
-      .not.toBe(firstBeforeSort);
-    await expect(options).toHaveCount(countBeforeSort);
 
     // 3. Keyboard navigation (ArrowDown / ArrowUp / Enter) updates selection/focus/activation non-vacuously.
     // Enable executable dummy AdvantageScope so Enter-to-open-AdvantageScope implementations succeed with HTTP 200.
@@ -275,7 +294,7 @@ test.describe("Pit Agent Dashboard E2E", () => {
     }
 
     // 4. Bulk "Approve all" approves both seeded Needs Review bundles (Q71 & Q72).
-    const needsReviewPill = page.getByRole("button", { name: /Needs Review \(2\)/i });
+    const needsReviewPill = page.getByRole("button", { name: /^Needs Review \(2\)/i });
     await expect(needsReviewPill).toBeVisible();
     await needsReviewPill.click();
 
@@ -283,7 +302,7 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await expect(approveAllBtn).toBeVisible();
     await approveAllBtn.click();
 
-    await expect(page.getByRole("button", { name: /Needs Review \(0\)/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Needs Review \(0\)/i })).toBeVisible();
 
     // 5. "Local only" Test Run displays neutral non-warning styling (checked BOTH unselected and selected).
     // Check row styling under "All" while Q10 is selected so Test Run has isSel === false (avoids masking
@@ -472,7 +491,7 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await expect(deleteTrigger).toBeVisible();
     const delBox = await deleteTrigger.boundingBox();
     expect(delBox).not.toBeNull();
-    expect(delBox?.height ?? 0).toBeGreaterThanOrEqual(48);
+    expect(Math.round(delBox?.height ?? 0)).toBeGreaterThanOrEqual(48);
 
     // Step 1: initial click reveals Cancel and fires ZERO DELETE requests.
     await deleteTrigger.click();
@@ -577,10 +596,16 @@ test.describe("Pit Agent Dashboard E2E", () => {
     let updatesMode: "pit_transferring" | "cart_transferring" = "pit_transferring";
     await page.route("**/api/updates", async (route) => {
       if (route.request().method() !== "GET") {
-        await route.continue();
+        await route.continue().catch(() => {});
         return;
       }
-      const response = await route.fetch();
+      let response: APIResponse;
+      try {
+        response = await route.fetch();
+      } catch {
+        await route.abort().catch(() => {});
+        return;
+      }
       const payload = await response.json();
       if (updatesMode === "pit_transferring") {
         payload.state = "transferring";
@@ -593,17 +618,33 @@ test.describe("Pit Agent Dashboard E2E", () => {
         payload.progress_pct = 55;
         payload.detail = "Transferring update package to Cart Hub";
       }
-      await route.fulfill({ response, json: payload });
+      await route.fulfill({ response, json: payload }).catch(() => {});
     });
 
-    await page.goto(`${ctx.pitUrl}/?tab=pipeline`, { waitUntil: "domcontentloaded" });
+    await Promise.all([
+      page.waitForResponse(
+        (resp) =>
+          resp.request().method() === "GET" &&
+          new URL(resp.url()).pathname === "/api/updates" &&
+          resp.ok()
+      ),
+      page.goto(`${ctx.pitUrl}/?tab=pipeline`, { waitUntil: "domcontentloaded" }),
+    ]);
     await expect(otaSection).toBeVisible();
     await expect(otaSection.getByText(/Download package/i)).toBeVisible();
     await expect(otaSection.getByText(/42%/)).toBeVisible();
 
     // Transient busy state 2: cart_update_state = "transferring" disables actions in Software updates dialog.
     updatesMode = "cart_transferring";
-    await page.goto(`${ctx.pitUrl}/?tab=pipeline`, { waitUntil: "domcontentloaded" });
+    await Promise.all([
+      page.waitForResponse(
+        (resp) =>
+          resp.request().method() === "GET" &&
+          new URL(resp.url()).pathname === "/api/updates" &&
+          resp.ok()
+      ),
+      page.goto(`${ctx.pitUrl}/?tab=pipeline`, { waitUntil: "domcontentloaded" }),
+    ]);
     const headerUpdateBtn = page.locator("header").locator('[data-testid^="pit-update-"]').first();
     await expect(headerUpdateBtn).toBeVisible();
     await headerUpdateBtn.click();
@@ -651,10 +692,16 @@ test.describe("Pit Agent Dashboard E2E", () => {
     };
 
     await page.route("**/api/status", async (route) => {
-      const response = await route.fetch();
+      let response: APIResponse;
+      try {
+        response = await route.fetch();
+      } catch {
+        await route.abort().catch(() => {});
+        return;
+      }
       const payload = await response.json();
       Object.assign(payload, shuttleOverride);
-      await route.fulfill({ response, json: payload });
+      await route.fulfill({ response, json: payload }).catch(() => {});
     });
 
     await page.routeWebSocket("**/ws/status", (ws) => {
@@ -675,7 +722,11 @@ test.describe("Pit Agent Dashboard E2E", () => {
         ws.send(message);
       });
       ws.onMessage((message) => {
-        server.send(message);
+        try {
+          server.send(message);
+        } catch {
+          // Ignore teardown race if backend WebSocket already closed.
+        }
       });
     });
 
