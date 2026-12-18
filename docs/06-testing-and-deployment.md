@@ -1,6 +1,6 @@
 # 06 — Testing, Hardware Rehearsal & Windows 11 Deployment
 
-This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal**, to **failure-tolerant production deployment and Pit-driven OTA updates on Windows 11 Cart Hub and Pit Station machines**.
+This guide covers the complete verification and deployment lifecycle for Team 118 MARS (Match Archive & Robot Sync)—from **zero-hardware laptop verification**, to **mock-hardware pit rehearsal**, to **failure-tolerant production deployment and Pit-driven OTA updates on Windows 11 Cart Hub, Pit Station, and Debrief Laptop machines**.
 
 ---
 
@@ -10,8 +10,8 @@ This guide covers the complete verification and deployment lifecycle for Team 11
 Run the full Python linter and test suite (matches `.github/workflows/ci.yml`):
 
 ```powershell
-conda run -n mars ruff check shared cart-hub/backend pit-agent tools tests e2e
-conda run -n mars pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+conda run -n mars ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e
+conda run -n mars pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v
 ```
 
 Key test suites covering competition failure modes, operator routing, and scale:
@@ -25,27 +25,30 @@ Key test suites covering competition failure modes, operator routing, and scale:
   - **Corrupt / truncated log resilience:** Verifies `inspect_wpilog()` and `RobotLogWorker` never crash on empty, malformed, or truncated `.wpilog` / `.hoot` files, and `group_staged_runs()` clusters skewed/missing timestamps deterministically.
   - **Concurrent multi-source fault injection:** Simulates failures across roboRIO, Limelight HTTP, and Shuttle SSD (`OSError` on write), confirming zero leftover `.part` files and clean recovery.
   - **Offline `_UNSORTED` convergence:** Verifies moving `_UNSORTED` files on Pit while the Cart is at the field converges back to Cart on reconnect without Shuttle SSD re-scans resurrecting the moved files.
-  - **Debrief sync isolation & pruning:** Confirms `DebriefSyncClient` excludes `_STAGING_INBOX` and `_UNSORTED` and prunes stale files/bundles after operator moves.
+  - **Debrief sync isolation & pruning:** Confirms legacy `DebriefSyncClient` and `debrief-agent` exclude `Test_*`, `_STAGING_INBOX`, and `_UNSORTED` while safely evicting oldest unlocked matches on low disk space.
   - **200-bundle (800-file) scale benchmark:** Validates sub-2s `/api/bundles`, `/api/matches`, and `/api/status` response latency with persistent SQLite `TransferLedger` connections (`connect_calls == 2`).
+- **`debrief-agent/tests` & `tests/test_debrief_provisioning.py`:**
+  - Covers loopback-only access guards, HTTP `206` video streaming, match-only filtering (`Test_*` excluded), two-phase newest-match ACK + prior-event retention, AdvantageScope-locked file eviction skip, disconnect auto-open state machine, and ThinkPad X12 Gen 1 AC/DC 15-min power provisioning.
 - **`tests/test_sandbox_tba_seed.py`:**
   - Verifies `seed_sandbox_from_tba()` against mocked TBA responses: played vs. unplayed match filtering, v1.2+ `Test_<stamp>`, `_UNSORTED`, and Cart-only `_STAGING_INBOX` edge cases, `active_event.json`/`.frc-event.json`, schedule & ledger seeding across Cart/Pit/Shuttle, API key exclusion from `tba_seed.json`, `tba_enabled: false` preservation across `init_sandbox()`, and Pit sync timestamp preservation for unchanged bundles.
 - **`tests/test_e2e_workflow.py`, `tests/test_operator_routing_and_triage.py`, `tests/test_competition_sim.py` & `tests/test_ota_updates.py`:**
   - End-to-end pipeline verification (mock roboRIO + Limelight + Media → Cart → Shuttle → Pit → Cloud queue), operator-driven routing & `StagedTriageModal` grouping, Competition-in-a-Box drills, and Ed25519-signed Pit-to-Cart OTA handshakes.
 
 ### 1.2 Frontend Builds, Web Portal Patch & API Tests, PowerShell AST & Playwright E2E
-Build all three TypeScript/React frontends and run the Web Portal verification suites (matching `.github/workflows/ci.yml`):
+Build all four TypeScript/React frontends and run the Web Portal verification suites (matching `.github/workflows/ci.yml`):
 
 ```powershell
-# Cart Hub & Pit Agent frontends
+# Cart Hub, Pit Agent & Debrief Agent frontends
 Push-Location cart-hub/frontend; npm ci; npm run build; Pop-Location
 Push-Location pit-agent/dashboard; npm ci; npm run build; Pop-Location
+Push-Location debrief-agent/player; npm ci; npm run build; Pop-Location
 
 # Web Portal (AdvantageScope Lite patch + API Worker verification + production build)
 Push-Location web-portal; npm ci; npm run test:patch; npm run test:api; npm run build; Pop-Location
 ```
 
 - **`web-portal` (`npm run test:patch && npm run test:api && npm run build`):** `scripts/test-patch.mjs` verifies `patchLiteMainTs()` idempotency, endpoint rewriting (`/api/logs`), `?log=` auto-loading, and `postMessage` origin checks, while `scripts/test-api.mjs` verifies Cloudflare Functions auth, range streaming, and Google Drive API behavior before TypeScript compilation and Vite bundling.
-- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite against the live UI:
+- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite across Cart Kiosk (`cart-kiosk.spec.ts`), Pit Dashboard (`pit-dashboard.spec.ts`), and Debrief Video Browser (`debrief-player.spec.ts`):
   ```powershell
   Push-Location e2e; npm ci; npx playwright test; Pop-Location
   ```
@@ -126,9 +129,9 @@ All production scripts live in `install.ps1` and `deploy/` and are **Windows Pow
 ### 3.1 Cut an Official Release (CI/CD + GitHub Releases)
 Official releases are built automatically on `windows-latest` by `.github/workflows/release.yml`:
 1. Runs `ruff`, `pytest`, PowerShell 5.1 AST syntax validation, LAN addressing policy tests, and `web-portal` tests/build.
-2. Builds all React frontends (`cart-hub/frontend` and `pit-agent/dashboard`).
+2. Builds all React frontends (`cart-hub/frontend`, `pit-agent/dashboard`, and `debrief-agent/player`).
 3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`), **WinSW v2.12.0**, `ffmpeg.exe`, `rclone.exe`, and Android `platform-tools` with SHA-256 verification (`build-release.ps1` records `tool_sha256` in `release-manifest.json`), builds a 100% ABI-matched offline `wheelhouse/`, packs `team118-mars-<version>.zip` + `.sha256`, and signs the release with Ed25519 (`.sig`).
-4. Runs an automated **end-to-end smoke test** booting both `pit-agent` and `cart-hub` from the freshly built zip using the bundled Python runtime.
+4. Runs an automated **end-to-end smoke test** booting `pit-agent`, `cart-hub`, and `debrief-agent` from the freshly built zip using the bundled Python runtime.
 5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, `.sig`, and `install.ps1`.
 
 To cut a release from your dev machine:
@@ -155,12 +158,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1
 
 The wizard handles everything in order:
 - Requires the `.sha256` and 64-byte `.sig` release assets from GitHub Releases (verifying the SHA-256 checksum and `.sig` format on fresh installs, plus full cryptographic Ed25519 signature verification via Python when updating an existing install), or consumes a local `-Package` zip.
-- Prompts for Role (**Pit** or **Cart**), Team Number, Archive path, wired Ethernet NIC (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart via `deploy/lan-address.ps1` `Set-TeamLanAddress` — preserving internet routes via `alias`/`repaired`/`pinned` modes recorded in `C:\ProgramData\Team118\network-state.json`), Google Shared Drive (`rclone`), AdvantageScope Desktop path, and optional `ffmpeg` / Android `platform-tools` (`adb`) installation.
+- Prompts for Role (**Pit Station**, **Cart Hub**, or **Debrief Laptop**), Team Number (plus Debrief Unit Number `1–3`), Archive path (`C:\FRC_MatchData` or `C:\FRC_DebriefData`), wired Ethernet NIC (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart via `deploy/lan-address.ps1` `Set-TeamLanAddress` — preserving internet routes via `alias`/`repaired`/`pinned` modes recorded in `C:\ProgramData\Team118\network-state.json` — or `.245`–`.247` auto-assigned on Cart USB-C GbE for Debrief), Google Shared Drive (`rclone`), AdvantageScope Desktop path, and optional `ffmpeg` / Android `platform-tools` (`adb`) installation.
+- On **Debrief** laptops (ThinkPad X12 Gen 1), `deploy/provision-debrief-win11.ps1` applies competition power policy (plugged in = never sleep/screen-off; battery = **15-minute screen timeout**, sleep & hibernation disabled via `powercfg /h off`), pins `C:\FRC_DebriefData` in Explorer Quick Access, leaves Wi-Fi toggleable for updates, and prints a competition **Airplane Mode ON** reminder.
 - Installs the isolated bundled Python 3.12 venv into `C:\Team118\releases\<version>`, updates the `C:\Team118\current` junction, and records `C:\ProgramData\Team118\install-meta.json`.
-- Registers the WinSW Windows Service (`Team118-CartHub` or `Team118-PitAgent`, with Scheduled Task fallback) and creates Desktop & Start Menu shortcuts (**Dashboard**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).
+- Registers the WinSW Windows Service (`Team118-CartHub`, `Team118-PitAgent`, or headless `Team118-DebriefAgent`, with Scheduled Task fallback) and creates Desktop & Start Menu shortcuts (**Dashboard** / **Debrief Video Browser**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).
 - Starts the service, waits for `/api/health`, runs `deploy/verify-node.ps1`, and optionally enables full Cart boot kiosk mode (`deploy/enable-cart-kiosk.ps1`).
 
-> **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub) and `10.1.18.240` (Pit PC) keeps both clear of DHCP collisions; if the same wired NIC also carries venue/lab internet, `Set-TeamLanAddress` keeps the default gateway and DNS alive.
+> **Note on `10.1.18.250` & `.240`:** In the Team 118 subnet, `.1`–`.19` are static robot infrastructure and `.20`–`.199` is the DHCP pool. Using `10.1.18.250` (Cart Hub), `10.1.18.240` (Pit PC), and `10.1.18.245`–`.247` (Debrief Laptops) keeps every node clear of DHCP collisions; if the same wired NIC also carries venue/lab internet, `Set-TeamLanAddress` keeps the default gateway and DNS alive.
 
 ### 3.3 Pit-Driven OTA Updates & Cart Offline Bundle Push
 Because the Cart Hub has **no internet access** (Wi-Fi/Bluetooth disabled) and **no keyboard** in competition, `pit-agent` acts as the single OTA coordinator:
@@ -169,7 +173,7 @@ Because the Cart Hub has **no internet access** (Wi-Fi/Bluetooth disabled) and *
 2. **Offer & Touchscreen Confirmation (No Cart Keyboard):** When the Cart docks over Pit Ethernet, Pit queries `/api/version` and notifies Cart via `POST /api/update/notify`. Cart refuses unconfirmed installs (`HTTP 409` on `POST /api/update/apply`) until an operator taps **`Update Cart Now`** (`POST /api/update/request`) on the Cart touchscreen.
 3. **Offline Package + Pre-Staged Cart Config Push:** Once confirmed on the Cart touchscreen, Pit pushes the cached release `.zip` over the wired `10.1.18.0/24` link to `POST /api/update/apply` — along with any Pit-prepped `config_overrides` (configured in the Pit UI's *"Pre-configure Cart settings for update"* panel against `deploy/cart-config-migrations.json` and validated by `SAFE_REMOTE_CART_CONFIG_KEYS`).
 4. **WinSW Job-Object Escape & `install.ps1` Reuse:** Both Pit and Cart run updates through `launch_detached_deploy()` (`shared/frc_match_core/updater.py`), which escapes the WinSW Windows Job Object (via WMI `Win32_Process.Create`, `schtasks`, or `CREATE_BREAKAWAY_FROM_JOB`), extracts `deploy/*` from the new zip, and runs `install.ps1 -UpdateOnly -NonInteractive -ProgressFile ... [-ConfigOverridesJson ...]`. Both dashboards stream live progress and installer log output (`/api/update/log` and `/api/updates/log`).
-5. **Manual Update Fallback:** On any machine, run **Start Menu → Team 118 MARS → Update to Latest Release** (`deploy/update.ps1`, which calls `install.ps1 -UpdateOnly`). Configs, SQLite ledgers, and match archives remain untouched.
+5. **Debrief Laptop Updates (Internet On + `install.ps1`):** Because Debrief updates are infrequent (primarily web Video Browser enhancements), `debrief-agent` deliberately avoids chained `Pit -> Cart -> Debrief` OTA distribution. Instead, turn Wi-Fi/internet back on, run **Start Menu → Team 118 MARS → Update to Latest Release** (`deploy/update.ps1`) or rerun `install.ps1` and choose **`[1] Update`** (or pass `-Package` for offline USB), then turn **Airplane Mode ON** before returning to the field. Configs, SQLite ledgers, and match archives remain untouched.
 
 ### 3.4 Remote SSH Deploy, 3-Second Rollback & Diagnostics
 - **Deploy or rollback locally / over wired SSH (`-SshTarget`):**

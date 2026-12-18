@@ -157,12 +157,23 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
   const isReady = device.ready_to_unplug || device.status === "ready";
   const isSyncing = device.status === "syncing";
   const isError = device.status === "error";
+  const freeGb =
+    device.disk_free_bytes != null
+      ? `${(device.disk_free_bytes / (1024 * 1024 * 1024)).toFixed(0)} GB free`
+      : null;
 
   if (isReady) {
     return (
       <div className="hig-verdict-ok flex min-h-[164px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[17px] font-bold text-hig-ok-ink">{device.label}</span>
+          <div className="flex items-center gap-2">
+            <span className="text-[17px] font-bold text-hig-ok-ink">{device.label}</span>
+            {freeGb && (
+              <span className="rounded-full bg-[rgba(0,0,0,0.12)] px-2 py-0.5 font-mono text-[11px] font-semibold text-hig-ok-ink/85 hig-tabular">
+                {freeGb}
+              </span>
+            )}
+          </div>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-[rgba(0,0,0,0.16)] px-2.5 py-1 font-mono text-[13px] font-bold text-hig-ok-ink hig-tabular">
             <span className="hig-lamp" data-state="safe" aria-hidden />
             <span>{device.synced_display_name ?? "Match"} ready</span>
@@ -190,6 +201,11 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
           <div className="flex items-center gap-2.5">
             <Tablet className="h-[22px] w-[22px] shrink-0 text-hig-active" />
             <span className="text-[18px] font-bold text-hig-ink-primary">{device.label}</span>
+            {freeGb && (
+              <span className="rounded-full bg-hig-control px-2 py-0.5 font-mono text-[11px] font-semibold text-hig-ink-tertiary hig-tabular">
+                {freeGb}
+              </span>
+            )}
           </div>
           <span className="flex items-center gap-2.5">
             <span className="hig-lamp hig-lamp-lg" data-state="hold" aria-hidden />
@@ -226,6 +242,11 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
             }`}
           />
           <span className="text-[18px] font-bold text-hig-ink-primary">{device.label}</span>
+          {freeGb && (
+            <span className="rounded-full bg-hig-control px-2 py-0.5 font-mono text-[11px] font-semibold text-hig-ink-tertiary hig-tabular">
+              {freeGb}
+            </span>
+          )}
         </div>
         <span
           className={`rounded-full px-2.5 py-1 font-mono text-[12px] font-bold uppercase ${

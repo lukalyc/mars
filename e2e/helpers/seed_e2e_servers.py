@@ -30,6 +30,11 @@ REQUIRED_FRONTEND_BUILDS: tuple[tuple[str, Path, str], ...] = (
         REPO_ROOT / "pit-agent" / "dashboard" / "dist" / "index.html",
         "npm --prefix pit-agent/dashboard ci && npm --prefix pit-agent/dashboard run build",
     ),
+    (
+        "Debrief Agent video player",
+        REPO_ROOT / "debrief-agent" / "player" / "dist" / "index.html",
+        "npm --prefix debrief-agent/player ci && npm --prefix debrief-agent/player run build",
+    ),
 )
 E2E_READY_PREFIX = "E2E_READY:"
 
@@ -51,9 +56,11 @@ def _check_frontend_builds() -> None:
 
 
 for _pkg in (
+    Path(__file__).resolve().parent,
     REPO_ROOT / "shared",
     REPO_ROOT / "pit-agent",
     REPO_ROOT / "cart-hub" / "backend",
+    REPO_ROOT / "debrief-agent",
 ):
     if str(_pkg) not in sys.path:
         sys.path.insert(0, str(_pkg))
@@ -64,6 +71,9 @@ import uvicorn  # noqa: E402
 from cart_hub.app import CartHubController  # noqa: E402
 from cart_hub.app import create_app as create_cart_app  # noqa: E402
 from cart_hub.config import CartConfig  # noqa: E402
+from debrief_agent.app import DebriefAgentController  # noqa: E402
+from debrief_agent.app import create_app as create_debrief_app  # noqa: E402
+from debrief_agent.config import DebriefConfig  # noqa: E402
 from frc_match_core.models import BundleFileEntry  # noqa: E402
 from frc_match_core.parser import parse_manual_match_label  # noqa: E402
 from frc_match_core.storage import BundleStore  # noqa: E402
@@ -72,6 +82,7 @@ from pit_agent.app import PitAgentController  # noqa: E402
 from pit_agent.app import create_app as create_pit_app  # noqa: E402
 from pit_agent.config import PitConfig  # noqa: E402
 from pit_agent.updater import ReleaseMetadata  # noqa: E402
+from synthetic_video import build_synthetic_webm  # noqa: E402
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -165,6 +176,82 @@ def _seed_wpilog_bundle(
     store.record_file(bdir, entry, reset_downstream_sync=False)
 
 
+def _seed_debrief_bundle(
+    store: BundleStore,
+    *,
+    bundle_id: str,
+    event_code: str,
+    season_year: int,
+    match_type: str | None,
+    match_number: int | None,
+    display_name: str,
+    captured_at: datetime,
+    media_files: list[tuple[str, str, str, bytes, str]],
+    wpilog_bytes: bytes | None = None,
+    wpilog_sha: str | None = None,
+    bundle_kind: str = "match",
+    event_dir: str | None = None,
+    match_dir: str | None = None,
+    drive_approval: str = "approved",
+) -> None:
+    bdir, _ = store.ensure_bundle(
+        event_code=event_code,
+        season_year=season_year,
+        match_type=match_type,
+        match_number=match_number,
+        display_name=display_name,
+        event_dir=event_dir,
+        match_dir=match_dir,
+        bundle_id=bundle_id,
+        bundle_kind=bundle_kind,  # type: ignore[arg-type]
+        drive_approval=drive_approval,  # type: ignore[arg-type]
+    )
+    for rel, category, source_device, raw_bytes, sha in media_files:
+        dest = bdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+        entry = BundleFileEntry(
+            relative_path=rel,
+            category=category,  # type: ignore[arg-type]
+            original_filename=Path(rel).name,
+            size_bytes=len(raw_bytes),
+            sha256=sha,
+            source_device=source_device,
+            captured_at=captured_at,
+            ingested_at=captured_at,
+            sort_confidence="verified",
+        )
+        store.record_file(bdir, entry, reset_downstream_sync=False)
+    if wpilog_bytes is not None and wpilog_sha is not None:
+        log_stem = match_dir if match_dir is not None else display_name
+        rel = f"robot/FRC_20260401_{event_code}_{log_stem}.wpilog"
+        dest = bdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(wpilog_bytes)
+        log_entry = BundleFileEntry(
+            relative_path=rel,
+            category="robot_log",
+            original_filename=Path(rel).name,
+            size_bytes=len(wpilog_bytes),
+            sha256=wpilog_sha,
+            source_device="roborio",
+            captured_at=captured_at,
+            ingested_at=captured_at,
+            fms_match_label=display_name,
+            fms_event_code=event_code,
+            wpilog_was_enabled=True,
+            wpilog_enabled_seconds=135.0,
+            wpilog_had_auto=True,
+            wpilog_had_teleop=True,
+        )
+        store.record_file(bdir, log_entry, reset_downstream_sync=False)
+    manifest = store.load_manifest(bdir)
+    if manifest is not None:
+        manifest.created_at = captured_at
+        manifest.updated_at = captured_at
+        store.save_manifest(bdir, manifest)
+
+
 def _seed_pit_install_and_migrations(pit_install_root: Path) -> None:
     """Seed a managed Pit install layout with Cart config migration schema (boolean + string + integer)."""
     deploy_dir = pit_install_root / "current" / "deploy"
@@ -199,12 +286,16 @@ async def _main(parsed_active_match: tuple[str, int] | None) -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="mars_e2e_"))
     pit_ctrl: PitAgentController | None = None
     cart_ctrl: CartHubController | None = None
+    debrief_cart_ctrl: CartHubController | None = None
+    debrief_ctrl: DebriefAgentController | None = None
     installed_loop_signals: list[signal.Signals] = []
     loop = asyncio.get_running_loop()
 
     try:
         pit_port = _free_port()
         cart_port = _free_port()
+        debrief_cart_port = _free_port()
+        debrief_port = _free_port()
 
         dummy_ascope = tmp_root / "AdvantageScope.exe"
         if os.name == "nt":
@@ -448,8 +539,170 @@ async def _main(parsed_active_match: tuple[str, int] | None) -> None:
                 reset_downstream_sync=False,
             )
 
+        debrief_cart_cfg = CartConfig(
+            data_dir=str(tmp_root / "debrief_cart_data"),
+            http_host="127.0.0.1",
+            http_port=debrief_cart_port,
+            default_event_code="Manor",
+            scan_system_drives=False,
+            enable_mdns=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+            enable_mass_storage_adapter=False,
+            ffmpeg_enabled=False,
+            limelights=[],
+        )
+        debrief_cart_ctrl = CartHubController(debrief_cart_cfg)
+        await debrief_cart_ctrl.initialize()
+        await debrief_cart_ctrl.state.set_active_event("Manor", source="pit")
+
+        debrief_cfg = DebriefConfig(
+            archive_root=str(tmp_root / "debrief_archive"),
+            data_dir=str(tmp_root / "debrief_data"),
+            cart_url=f"http://127.0.0.1:{debrief_cart_port}",
+            player_host="127.0.0.1",
+            player_port=debrief_port,
+            player_dist_dir=str(REPO_ROOT / "debrief-agent" / "player" / "dist"),
+            auto_open_on_disconnect=False,
+            auto_configure_usb_nic=False,
+        )
+        debrief_ctrl = DebriefAgentController(debrief_cfg)
+        debrief_ctrl.sync_engine.cart_active_event = "2026_Manor"
+
+        webm_bytes = build_synthetic_webm(duration_s=60.0)
+        webm_sha = hashlib.sha256(webm_bytes).hexdigest()
+        dummy_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+        dummy_mp4_sha = hashlib.sha256(dummy_mp4).hexdigest()
+        dummy_avi = b"RIFF\x10\x00\x00\x00AVI LIST"
+        dummy_avi_sha = hashlib.sha256(dummy_avi).hexdigest()
+
+        q42_media = [
+            ("video/field_Q42.webm", "field_video", "field_camera", webm_bytes, webm_sha),
+            ("limelight/intake/clip_intake.webm", "limelight_video", "limelight-intake", webm_bytes, webm_sha),
+            ("limelight/shooter/clip_shooter.mp4", "limelight_video", "limelight-shooter", dummy_mp4, dummy_mp4_sha),
+            ("limelight/shooter/clip_shooter.avi", "limelight_video", "limelight-shooter", dummy_avi, dummy_avi_sha),
+            ("video/other/pit_cam.webm", "other", "overhead_cam", webm_bytes, webm_sha),
+        ]
+        e5_media = [
+            ("video/field_E5.webm", "field_video", "field_camera", webm_bytes, webm_sha),
+        ]
+        txhou_q1_media = [
+            ("video/field_Q1.webm", "field_video", "field_camera", webm_bytes, webm_sha),
+        ]
+        q43_media = [
+            ("video/field_Q43.webm", "field_video", "field_camera", webm_bytes, webm_sha),
+        ]
+        test_run_media = [
+            ("video/field_test.webm", "field_video", "field_camera", webm_bytes, webm_sha),
+        ]
+
+        # Seed Debrief local archive: active event 2026_Manor (Q42 older, E5 newer) + past event 2026_TXHOU (Q1).
+        _seed_debrief_bundle(
+            debrief_ctrl.store,
+            bundle_id="2026_Manor_Q42",
+            event_code="Manor",
+            season_year=2026,
+            match_type="Q",
+            match_number=42,
+            display_name="Q42",
+            captured_at=base_ts + timedelta(minutes=10),
+            media_files=q42_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+        )
+        _seed_debrief_bundle(
+            debrief_ctrl.store,
+            bundle_id="2026_Manor_E5",
+            event_code="Manor",
+            season_year=2026,
+            match_type="E",
+            match_number=5,
+            display_name="E5",
+            captured_at=base_ts + timedelta(minutes=20),
+            media_files=e5_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+        )
+        _seed_debrief_bundle(
+            debrief_ctrl.store,
+            bundle_id="2026_TXHOU_Q1",
+            event_code="TXHOU",
+            season_year=2026,
+            match_type="Q",
+            match_number=1,
+            display_name="Q1",
+            captured_at=base_ts - timedelta(days=7),
+            media_files=txhou_q1_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+        )
+
+        # Seed isolated Cart Hub for Debrief sync test: synced Q42+E5, unsynced Q43, and excluded Test_*.
+        _seed_debrief_bundle(
+            debrief_cart_ctrl.store,
+            bundle_id="2026_Manor_Q42",
+            event_code="Manor",
+            season_year=2026,
+            match_type="Q",
+            match_number=42,
+            display_name="Q42",
+            captured_at=base_ts + timedelta(minutes=10),
+            media_files=q42_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+        )
+        _seed_debrief_bundle(
+            debrief_cart_ctrl.store,
+            bundle_id="2026_Manor_E5",
+            event_code="Manor",
+            season_year=2026,
+            match_type="E",
+            match_number=5,
+            display_name="E5",
+            captured_at=base_ts + timedelta(minutes=20),
+            media_files=e5_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+        )
+        _seed_debrief_bundle(
+            debrief_cart_ctrl.store,
+            bundle_id="2026_Manor_Q43",
+            event_code="Manor",
+            season_year=2026,
+            match_type="Q",
+            match_number=43,
+            display_name="Q43",
+            captured_at=base_ts + timedelta(minutes=30),
+            media_files=q43_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+        )
+        _seed_debrief_bundle(
+            debrief_cart_ctrl.store,
+            bundle_id="2026_Manor_Test_20260401_143000",
+            event_code="Manor",
+            season_year=2026,
+            match_type=None,
+            match_number=None,
+            display_name="Test 04-01 14:30",
+            event_dir="2026_Manor",
+            match_dir="Test_20260401_143000",
+            captured_at=base_ts + timedelta(minutes=35),
+            media_files=test_run_media,
+            wpilog_bytes=template_bytes,
+            wpilog_sha=template_sha,
+            bundle_kind="test",
+            drive_approval="local_only",
+        )
+
         pit_app = create_pit_app(pit_cfg, start_workers=False, controller=pit_ctrl)
         cart_app = create_cart_app(cart_cfg, start_workers=False, controller=cart_ctrl)
+        debrief_cart_app = create_cart_app(
+            debrief_cart_cfg, start_workers=False, controller=debrief_cart_ctrl
+        )
+        debrief_app = create_debrief_app(
+            debrief_cfg, start_workers=False, controller=debrief_ctrl
+        )
 
         pit_srv = uvicorn.Server(
             uvicorn.Config(pit_app, host="127.0.0.1", port=pit_port, log_level="warning")
@@ -457,13 +710,23 @@ async def _main(parsed_active_match: tuple[str, int] | None) -> None:
         cart_srv = uvicorn.Server(
             uvicorn.Config(cart_app, host="127.0.0.1", port=cart_port, log_level="warning")
         )
-        # Disable uvicorn's per-server signal hijacking so one handler cleanly stops both servers.
+        debrief_cart_srv = uvicorn.Server(
+            uvicorn.Config(debrief_cart_app, host="127.0.0.1", port=debrief_cart_port, log_level="warning")
+        )
+        debrief_srv = uvicorn.Server(
+            uvicorn.Config(debrief_app, host="127.0.0.1", port=debrief_port, log_level="warning")
+        )
+        # Disable uvicorn's per-server signal hijacking so one handler cleanly stops all servers.
         pit_srv.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
         cart_srv.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
+        debrief_cart_srv.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
+        debrief_srv.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
 
         def _request_shutdown() -> None:
             pit_srv.should_exit = True
             cart_srv.should_exit = True
+            debrief_cart_srv.should_exit = True
+            debrief_srv.should_exit = True
 
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
@@ -480,27 +743,47 @@ async def _main(parsed_active_match: tuple[str, int] | None) -> None:
 
         pit_task = asyncio.create_task(pit_srv.serve())
         cart_task = asyncio.create_task(cart_srv.serve())
+        debrief_cart_task = asyncio.create_task(debrief_cart_srv.serve())
+        debrief_task = asyncio.create_task(debrief_srv.serve())
 
-        while not (pit_srv.started and cart_srv.started):
-            if pit_task.done() or cart_task.done():
+        while not (
+            pit_srv.started
+            and cart_srv.started
+            and debrief_cart_srv.started
+            and debrief_srv.started
+        ):
+            if (
+                pit_task.done()
+                or cart_task.done()
+                or debrief_cart_task.done()
+                or debrief_task.done()
+            ):
                 _request_shutdown()
-                await asyncio.gather(pit_task, cart_task)
+                await asyncio.gather(pit_task, cart_task, debrief_cart_task, debrief_task)
                 raise RuntimeError("E2E server exited before becoming ready.")
             await asyncio.sleep(0.05)
 
         payload = {
             "pitUrl": f"http://127.0.0.1:{pit_port}",
             "cartUrl": f"http://127.0.0.1:{cart_port}",
+            "debriefUrl": f"http://127.0.0.1:{debrief_port}",
+            "debriefCartUrl": f"http://127.0.0.1:{debrief_cart_port}",
             "dummyAscopePath": str(dummy_ascope),
             "tempDir": str(tmp_root),
         }
         print(f"{E2E_READY_PREFIX}{json.dumps(payload)}", flush=True)
 
-        await asyncio.gather(pit_task, cart_task)
+        await asyncio.gather(pit_task, cart_task, debrief_cart_task, debrief_task)
     finally:
         for sig in installed_loop_signals:
             with contextlib.suppress(Exception):
                 loop.remove_signal_handler(sig)
+        if debrief_ctrl is not None:
+            with contextlib.suppress(Exception):
+                debrief_ctrl.close_sse_subscribers()
+        if debrief_cart_ctrl is not None:
+            with contextlib.suppress(Exception):
+                await debrief_cart_ctrl.ledger.close()
         if pit_ctrl is not None:
             with contextlib.suppress(Exception):
                 await pit_ctrl.ledger.close()

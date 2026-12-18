@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-One-click updater for an installed Team 118 Pit Station or Cart Hub.
+One-click updater for an installed Team 118 Pit Station, Cart Hub, or Debrief Laptop.
 Launched automatically from the Start Menu "Update to Latest Release" shortcut.
 Windows PowerShell 5.1 compatible.
 #>
 param(
-    [ValidateSet("", "Pit", "Cart")]
+    [ValidateSet("", "Pit", "Cart", "Debrief")]
     [string]$Role = "",
     [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
@@ -59,6 +59,9 @@ catch {
 Write-Host ""
 if ($code -eq 0) {
     Write-Host "Update finished successfully." -ForegroundColor Green
+    if ($Role -eq "Debrief") {
+        Write-Host "REMINDER: Turn Airplane Mode ON (Wi-Fi OFF) before taking this laptop to the competition field." -ForegroundColor Yellow
+    }
 }
 else {
     Write-Host "Update exited with code $code." -ForegroundColor Red

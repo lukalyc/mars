@@ -1,6 +1,6 @@
 # 07 — Cart Hardware Requirements, Cabling & Debrief Endpoints
 
-This document defines the hardware requirements, port allocation, supporting peripherals, and debrief device criteria for the **Robot Cart Computing Hub**.
+This document defines the hardware requirements, port allocation, supporting peripherals, and **Lenovo ThinkPad X12 Gen 1** debrief laptop integration for the **Robot Cart Computing Hub**.
 
 ---
 
@@ -19,7 +19,7 @@ This document defines the hardware requirements, port allocation, supporting per
 
 > [!NOTE]
 > **v1.2+ Cart Processing & Keyboardless Operation:**
-> - **Limelight H.264 Transcoding on Cart Hub:** `CartTranscodeWorker` (`ffmpeg_enabled: true`) converts Limelight MJPEG `.avi` clips to browser/tablet-ready H.264 (`yuv420p`) `.mp4` directly on the Cart Hub so debrief tablets receive playable clips over Gigabit Ethernet immediately (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). `install.ps1` installs/resolves `ffmpeg.exe` into `C:\Team118\current\bin` or `C:\ProgramData\Team118\bin` (or WinGet) for the `Team118-CartHub` service.
+> - **Limelight H.264 Transcoding on Cart Hub:** `CartTranscodeWorker` (`ffmpeg_enabled: true`) converts Limelight MJPEG `.avi` clips to browser-ready H.264 (`yuv420p`) `.mp4` directly on the Cart Hub so ThinkPad X12 Gen 1 debrief laptops receive playable clips over Gigabit Ethernet immediately (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). `install.ps1` installs/resolves `ffmpeg.exe` into `C:\Team118\current\bin` or `C:\ProgramData\Team118\bin` (or WinGet) for the `Team118-CartHub` service.
 > - **Headless Touchscreen (No Keyboard Required):** Competition setup, Active Match selection (`MatchKeypadModal`), multi-run triage (`StagedTriageModal`), `_UNSORTED` recovery, and **Pit-to-Cart OTA bundle updates** are 100% touch-driven (`deploy/enable-cart-kiosk.ps1`). When docked at the Pit, the Pit PC downloads and verifies the signed release `.zip` (`.sha256` + Ed25519 `.sig`) and pushes the offline update bundle + any Pit-prepped Cart config overrides (`deploy/cart-config-migrations.json`) over `PIT UPLINK` once confirmed on the Cart touchscreen.
 
 > [!WARNING]
@@ -36,7 +36,7 @@ This document defines the hardware requirements, port allocation, supporting per
 
 | Hub Port | Connected Hardware | Function |
 | :--- | :--- | :--- |
-| **Rear RJ45 (Onboard 1GbE)** | Cart Unmanaged Gigabit Switch (`10.1.18.250/24`, no gateway) | Single wired NIC serving Robot (`10.1.18.2`), Limelights (`10.1.18.11+`), Driver Station, Ethernet-docked Debrief Tablets, and Pit PC (`10.1.18.240`) |
+| **Rear RJ45 (Onboard 1GbE)** | Cart Unmanaged Gigabit Switch (`10.1.18.250/24`, no gateway) | Single wired NIC serving Robot (`10.1.18.2`), Limelights (`10.1.18.11+`), Driver Station, Ethernet-docked ThinkPad X12 Gen 1 Debrief Laptops, and Pit PC (`10.1.18.240`) |
 | **Rear HDMI** | Cart Touchscreen Display (Video) | Fullscreen Cart Hub Kiosk UI |
 | **Rear USB-A 3.2 #1** | Cart Touchscreen Display (USB Touch) | Driverless capacitive touch input |
 | **Rear USB-A 3.2 Gen 2 #2** | Self-Powered USB 3.2 Gen 2 Hub *(if using USB-synced devices)* | High-speed data + charging for `MEDIA IN` and USB-docked peripherals |
@@ -50,7 +50,7 @@ This document defines the hardware requirements, port allocation, supporting per
 ### 3.1 Cart Network Switch — **Required**
 - **Requirements:** Strictly **unmanaged** Layer-2 Gigabit (`10/100/1000 Mbps`, zero STP/VLAN link-up delay), **metal fanless enclosure**, cart mounting capability.
 - **Port Count:**
-  - **8-Port (Recommended):** Handles Robot + Driver Station + Cart Hub (onboard RJ45) + `PIT UPLINK` bulkhead + 2–3 Ethernet-docked debrief tablets + spare port on one switch.
+  - **8-Port (Recommended):** Handles Robot + Driver Station + Cart Hub (onboard RJ45) + `PIT UPLINK` bulkhead + 2–3 Ethernet-docked ThinkPad X12 Gen 1 debrief laptops + spare port on one switch.
   - **5-Port (Minimum):** Sufficient if debrief devices sync over USB instead of Ethernet.
 - **Quantity:** 1 for the Cart (+ 1 matching unmanaged metal Gigabit switch for the Pit if the Pit does not already have one).
 
@@ -58,13 +58,13 @@ This document defines the hardware requirements, port allocation, supporting per
 - **Requirements:** **10.1"–11.6" 1920×1080 IPS**, **10-point capacitive touch via USB** (plug-and-play HID), **HDMI input**, **metal housing**, **VESA 75×75 mm** mounting holes.
 - **Mounting Hardware:** Rigid VESA bracket for the Cart Hub PC and locking aluminum VESA mount for the touchscreen so the assembly stays rigid over arena cable ramps.
 
-### 3.3 Powered USB 3.2 Hub / Tablet Charging Dock — **Required**
-Never run multiple tablets off unpowered (bus-powered) USB ports; simultaneous video transfers and charging cause disconnects. Choose based on the debrief device platform:
+### 3.3 Powered USB 3.2 Hub / Debrief Laptop Charging Dock — **Required**
+Never run multiple debrief laptops off unpowered (bus-powered) USB ports; simultaneous video transfers and charging cause disconnects. Choose based on the debrief device platform:
 - **Path A — USB-Synced Debrief Devices (Android Tablets) + Field Camera Tablet:**
   - Self-powered 10 Gbps USB 3.2 Gen 2 hub with metal chassis, ESD protection, and dedicated external power supply supporting BC 1.2 charging (up to 2.4A/port).
-- **Path B — Ethernet-Synced Debrief Devices (Windows 11 x86-64 Tablets):**
-  - Multi-port USB-C PD power supply capable of powering 3 tablets simultaneously at 45W+ each.
-  - **Single-Cable Dock Dongle (1 per tablet):** USB-C to Gigabit Ethernet + 100W PD pass-through adapter so each tablet plugs in with **one USB-C cable** for both charging and Gigabit Ethernet sync.
+- **Path B — Ethernet-Synced Debrief Laptops (Lenovo ThinkPad X12 Gen 1 — Team Standard):**
+  - Multi-port USB-C PD power supply capable of powering 3 ThinkPad X12 Gen 1 laptops simultaneously at 45W+ each.
+  - **Single-Cable Dock Dongle (1 per laptop):** USB-C to Gigabit Ethernet + 100W PD pass-through adapter so each ThinkPad X12 Gen 1 plugs in with **one USB-C cable** for both charging and Gigabit Ethernet sync.
 
 ### 3.4 Ruggedized Bulkhead Pass-Through Ports — **Strongly Recommended**
 Protect the Cart Hub and switch jacks from competition wear by routing external cables through panel-mount couplers bolted to the cart frame:
@@ -77,8 +77,8 @@ Protect the Cart Hub and switch jacks from competition wear by routing external 
   - **Internal Cart Patching:** 4–8× **1–2 ft** Cat6 cables (switch ↔ Cart Hub, switch ↔ bulkheads, switch ↔ Ethernet debrief docks).
   - **External Tethers:** 1× **10–15 ft Red** (Robot tether), 1× **6–10 ft Blue** (Driver Station), 1× **15–25 ft Yellow** (Pit Uplink).
 - **USB-C Data Cables (CRITICAL — Must Be Rated 10 Gbps + PD, Not USB 2.0 Charging Cables):**
-  - **Spec:** USB 3.2 Gen 2 (10 Gbps) / USB4, 100W PD, right-angle connector on the tablet end to prevent port damage in the dock.
-  - **Quantity:** 1× for `MEDIA IN` + 1× per debrief tablet + spares.
+  - **Spec:** USB 3.2 Gen 2 (10 Gbps) / USB4, 100W PD, right-angle connector on the laptop end to prevent port damage in the dock.
+  - **Quantity:** 1× for `MEDIA IN` + 1× per debrief laptop + spares.
 - **Display Cables:** 1× **2–3 ft High-Speed HDMI 2.0** cable + 1× shielded USB touch cable.
 
 ### 3.6 Detachable Shuttle SSD (Optional Fast-Turnaround Fallback)
@@ -86,23 +86,24 @@ Protect the Cart Hub and switch jacks from competition wear by routing external 
 
 ---
 
-## 4. Flight Crew Debrief Device Criteria (2–3 Units on Cart)
+## 4. Flight Crew Debrief Laptops (2–3 Lenovo ThinkPad X12 Gen 1 Units on Cart)
 
-These are the **2–3 devices housed on the cart** that receive matched field video + robot/DS logs from the Cart Hub and are unplugged by the flight crew for offline post-match debriefing (with no cart Wi-Fi allowed).
+Team 118 standardizes on **Lenovo ThinkPad X12 Detachable Gen 1 (Windows 11 x86-64)** laptops housed on the cart to receive matched field video + robot/DS logs from the Cart Hub and disconnect for offline post-match debriefing (with **Airplane Mode ON** during competition).
 
 ### Platform Comparison
 
-| Criterion | Windows 11 x86-64 Tablet *(Primary)* | Android USB 3.2 Tablet *(Alternative)* | Locked-Down / USB-2.0 Tablet *(Not Recommended)* |
+| Criterion | Lenovo ThinkPad X12 Gen 1 *(Team Standard)* | Android USB 3.2 Tablet *(Alternative)* | Locked-Down / USB-2.0 Tablet *(Not Recommended)* |
 | :--- | :--- | :--- | :--- |
 | **Native AdvantageScope (`.wpilog` + `.hoot` + synced video)** | **Yes — Full Desktop AdvantageScope** | No (requires custom HTML report or WebView viewer) | No |
-| **Zero-Touch Automated Wired Cart Sync** | **Yes** (`tools/debrief_sync_client.py` over single USB-C GbE + PD cable) | **Yes** (USB 3.2 pre-authorized ADB push) | **Poor** (USB Restricted Mode trust prompts or 480 Mbps USB 2.0 bottlenecks) |
-| **Offline Battery & Ergonomics** | Stays charged on PD dock between matches | Light, instant-on, long standby | Varies |
+| **Zero-Touch Automated Wired Cart Sync** | **Yes** (`debrief-agent` `Team118-DebriefAgent` WinSW service + `:8095` Video Browser over single USB-C GbE + PD cable) | **Yes** (USB 3.2 pre-authorized ADB push) | **Poor** (USB Restricted Mode trust prompts or 480 Mbps USB 2.0 bottlenecks) |
+| **Offline Battery & Ergonomics** | Stays charged on PD dock between matches (15-min battery display timeout) | Light, instant-on, long standby | Varies |
 
 ### Technical Notes by Platform
-- **Windows 11 x86-64 Tablets:**
-  - Use **Intel/AMD x86-64** (avoid ARM Windows devices so native Desktop AdvantageScope and CTRE `.hoot` tooling run with full compatibility).
-  - Recommended minimum: **16 GB RAM** and **256 GB+ NVMe SSD** to open large `.wpilog`/`.hoot` logs alongside 1080p60 video smoothly, with an anti-glare screen suitable for arena lighting.
-  - Connect via **one USB-C cable** routed to a **USB-C to Gigabit Ethernet + PD pass-through dongle**, set Power Plan to **"Never sleep while plugged in"**, and keep **Airplane Mode** enabled at competitions (wired Ethernet continues working with Wi-Fi/Bluetooth off).
+- **Windows 11 x86-64 Laptops (Primary Team Standard — Lenovo ThinkPad X12 Detachable Gen 1):**
+  - Intel **x86-64** architecture with a 12.3" 3:2 anti-glare touchscreen ensures full native compatibility with **Desktop AdvantageScope**, CTRE `.hoot` tooling, and touchscreen Video Browser controls.
+  - **Storage Capacity vs. Competition Footprint (`256 GB` / `512 GB` NVMe):** At ~250–350 MB per match bundle (`.wpilog` + `.dslog` + field video + H.264 Limelight clips) and ~120 matches (~30–40 GB) per FRC event, after Windows 11 (~50–60 GB) and a `20 GB` free-space safety floor (`min_free_gb: 20.0`), a **256 GB X12 (~140 GB usable)** holds **~400–550 matches (~4–5 full events)** and a **512 GB X12 (~360 GB usable)** holds **~1,000+ matches (~9–10 events)** — comfortably exceeding the 1–2 event target, with automatic oldest-match eviction if space ever fills.
+  - Connect via **one USB-C cable** routed through a **USB-C to Gigabit Ethernet + PD pass-through dongle** (`debrief-agent` auto-assigns `10.1.18.245`–`.247` regardless of which dongle/switch port is plugged in).
+  - **ThinkPad X12 OS Power & Radio Settings (`provision-debrief-win11.ps1`):** Plugged in (AC) = **never sleep, hibernate, or turn off display** (`0`); Battery (DC) = **15-minute display timeout** (`monitor-timeout-dc 15`) with sleep, hibernation (`powercfg /h off`), USB selective suspend, and lid-close sleep all disabled. Keep **Airplane Mode ON** (Wi-Fi/Bluetooth off) during matches; toggle Wi-Fi back ON temporarily whenever rerunning `install.ps1` to pull updates.
 - **Android USB 3.2 Tablets:**
   - Require **USB 3.2 (5–10 Gbps)** over USB-C (avoid USB 2.0-only models capped at 480 Mbps), pre-authorized ADB key (`~/.android/adbkey`), and a screen lock disabled (`None/Swipe`) for zero-tap pushes.
 - **Physical Accessories (All Platforms):**
@@ -110,9 +111,9 @@ These are the **2–3 devices housed on the cart** that receive matched field vi
 
 ---
 
-## 5. Physical Cable Flow Diagrams (Single-NIC + Ethernet Windows Debrief Tablets)
+## 5. Physical Cable Flow Diagrams (Single-NIC + Ethernet ThinkPad X12 Debrief Laptops)
 
-These diagrams show the port-to-port physical cabling assuming **Single-NIC (`10.1.18.0/24`)** and **3× Windows 11 x86-64 Debrief Tablets** docked over single-cable **USB-C (Gigabit Ethernet + Power Delivery)**.
+These diagrams show the port-to-port physical cabling assuming **Single-NIC (`10.1.18.0/24`)** and **3× ThinkPad X12 Gen 1 Debrief Laptops** docked over single-cable **USB-C (Gigabit Ethernet + Power Delivery)**.
 
 ### 5.1 Robot Cart Internal & External Cable Flow
 
@@ -147,9 +148,9 @@ flowchart LR
     end
 
     subgraph DEBRIEF["Cart Debrief Dock (1 USB-C Cable Each)"]
-        TAB1["Debrief Tablet 1<br/>10.1.18.245 (Airplane Mode)"]
-        TAB2["Debrief Tablet 2<br/>10.1.18.246 (Airplane Mode)"]
-        TAB3["Debrief Tablet 3<br/>10.1.18.247 (Airplane Mode)"]
+        TAB1["Debrief Laptop 1 (ThinkPad X12 Gen 1)<br/>10.1.18.245 (Airplane Mode)"]
+        TAB2["Debrief Laptop 2 (ThinkPad X12 Gen 1)<br/>10.1.18.246 (Airplane Mode)"]
+        TAB3["Debrief Laptop 3 (ThinkPad X12 Gen 1)<br/>10.1.18.247 (Airplane Mode)"]
     end
 
     %% External field cables into bulkheads
@@ -169,7 +170,7 @@ flowchart LR
     SCREEN -->|"USB (Touch Input)"| HUB
     HUB <-->|"USB 3.2 Gen 2 (Optional)"| SSD
 
-    %% Debrief tablet single-cable merge (Ethernet + PD Power)
+    %% Debrief laptop single-cable merge (Ethernet + PD Power)
     SW -->|"Cat6 (Port 5)"| DONGLE1
     SW -->|"Cat6 (Port 6)"| DONGLE2
     SW -->|"Cat6 (Port 7)"| DONGLE3

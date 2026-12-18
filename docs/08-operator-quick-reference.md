@@ -1,6 +1,6 @@
 # Team 118 MARS — Competition Operator Quick Reference
 
-**Print this 1-page card and laminate it for Pit & Cart operators.**
+**Print this 1-page card and laminate it for Pit, Cart & Debrief operators.**
 
 ---
 
@@ -23,14 +23,16 @@
 
 ---
 
-## 3. After Every Match (Cart Kiosk)
+## 3. After Every Match (Cart Kiosk & Debrief Laptops)
 
 1. Plug in the **Robot Ethernet**, **Driver Station**, and **Field Video** SD card / USB.
 2. Wait for the **Safe to Power Off Robot** green indicator before turning off the robot breaker.
    - Cart pulls newest `.wpilog` / `.hoot` first, transcodes Limelight `.avi` → `.mp4`, and inspects `.wpilog` headers.
 3. **If a popup appears:**
    - **Staged Triage (`StagedTriageModal`):** Appears if Active Match is `UNSET`, an FMS `.wpilog` disagrees with Active Match, or multiple runs arrived together. Tap **`Switch to <Match> & Save`** / **`Send to Active`** / **`Assign…`**, **`Test Run`**, or **`Park in Unsorted`** (`_UNSORTED`).
-4. **Debrief Tablets:** Plug into the **Cart Gigabit Switch** via wired Ethernet / USB-C Ethernet (`10.1.18.0/24`; Wi-Fi & Bluetooth are disabled on the Cart per FRC rules) to stream H.264 `.mp4` field & Limelight video right at the field.
+4. **Debrief Laptops (ThinkPad X12 Gen 1):** Keep plugged into Cart via **USB-C Gigabit Ethernet + PD** (with **Airplane Mode ON**). Wait until Cart shows green, then **unplug to auto-open** the touchscreen Video Browser (`http://127.0.0.1:8095/`) at the **Events** folder (`Test_*` runs are never synced).
+   - Tap `Event` → `Match` → Video Source (`-5s`, `Play/Pause`, `+5s`, or tap/drag up the timeline bar to zoom `4×`/`10×`).
+   - Need `.wpilog` telemetry? Leave **AdvantageScope** open and open files manually from Quick Access → **`FRC_DebriefData`** (`C:\FRC_DebriefData\<Event>\<Match>\`).
 
 ---
 
@@ -53,3 +55,4 @@
 | Non-FMS pit test ran while `Q42` was set | Auto-saved to a local **`Test_<stamp>`** run — no need to clear your Active Match. |
 | "Open in AdvantageScope" button is greyed out | Open **Pit Settings** (gear icon) and set the AdvantageScope executable path. |
 | Cart needs a software update at competition | On Pit, download and push the **Cart OTA Update**; tap **`Update Cart Now`** on the Cart touchscreen (no keyboard required). |
+| Debrief Laptop needs a software update | Temporarily turn **Wi-Fi ON**, run **Start Menu → Team 118 MARS → Update to Latest Release** (or rerun `install.ps1`), then turn **Airplane Mode ON** before returning to the field. |

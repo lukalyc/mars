@@ -96,6 +96,13 @@ from .updater import (
     verify_release_signature,
 )
 from .volumes import eject_volume, list_candidate_volume_roots
+from .win_session import (
+    active_interactive_session_id,
+    active_session_user_profile_dir,
+    current_windows_session_id,
+    launch_detached_gui,
+    launch_in_active_user_session,
+)
 from .wpilog_inspector import WpilogInspection, build_synthetic_wpilog, inspect_wpilog
 
 __all__ = [
@@ -106,10 +113,13 @@ __all__ = [
     "StagedFileItem",
     "StagedRunGroup",
     "WpilogInspection",
+    "active_interactive_session_id",
+    "active_session_user_profile_dir",
     "BundleEditOp",
     "BundleFileEntry",
     "BundleKind",
     "BundleStore",
+    "current_windows_session_id",
     "DEFAULT_TEAM_NUMBER",
     "DriveApprovalState",
     "EditOpType",
@@ -161,7 +171,9 @@ __all__ = [
     "is_newer_version",
     "is_plausible_capture_time",
     "launch_detached_deploy",
+    "launch_detached_gui",
     "launch_detached_service_restart",
+    "launch_in_active_user_session",
     "list_candidate_volume_roots",
     "load_cart_config_migrations",
     "load_yaml_dict",

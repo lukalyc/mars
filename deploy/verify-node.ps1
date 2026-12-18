@@ -6,7 +6,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Cart", "Pit")]
+    [ValidateSet("Cart", "Pit", "Debrief")]
     [string]$Role,
     [int]$Port = 0,
     [string]$InstallRoot = "C:\Team118",
@@ -20,7 +20,27 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Port -eq 0) {
-    $Port = if ($Role -eq "Cart") { 8080 } else { 8090 }
+    $Port = switch ($Role) {
+        "Cart" { 8080 }
+        "Debrief" { 8095 }
+        default { 8090 }
+    }
+}
+if ((-not $PSBoundParameters.ContainsKey("ArchiveRoot")) -and ($Role -eq "Debrief")) {
+    $ArchiveRoot = "C:\FRC_DebriefData"
+    $debriefCfgEarly = Join-Path $DataRoot "debrief-config.yaml"
+    if (Test-Path $debriefCfgEarly) {
+        try {
+            $earlyRaw = Get-Content -Path $debriefCfgEarly -Raw
+            if ($earlyRaw -match '(?m)^\s*archive_root\s*:\s*"?([^"\r\n#]+)"?') {
+                $parsedEarlyArchive = $Matches[1].Trim()
+                if ($parsedEarlyArchive -and $parsedEarlyArchive -ne "null") {
+                    $ArchiveRoot = $parsedEarlyArchive
+                }
+            }
+        }
+        catch {}
+    }
 }
 
 $Checks = @()
@@ -92,8 +112,14 @@ if (Test-Path $ManifestPath) {
 
 $BaseUrl = "http://127.0.0.1:$Port"
 
-# 1. Core HTTP Health, Status, and Diagnostics Bundle (Critical)
-foreach ($ep in @("/api/health", "/api/status", "/api/diagnostics/bundle")) {
+# 1. Core HTTP Health Endpoints (Critical)
+$HealthEndpoints = if ($Role -eq "Debrief") {
+    @("/api/health", "/api/events")
+}
+else {
+    @("/api/health", "/api/status", "/api/diagnostics/bundle")
+}
+foreach ($ep in $HealthEndpoints) {
     try {
         $resp = Invoke-WebRequest -Uri ($BaseUrl + $ep) -UseBasicParsing -TimeoutSec 5
         Add-Check -Name ("HTTP " + $ep) -Passed ($resp.StatusCode -eq 200) -Detail ("HTTP " + $resp.StatusCode) -Critical $true
@@ -103,18 +129,19 @@ foreach ($ep in @("/api/health", "/api/status", "/api/diagnostics/bundle")) {
     }
 }
 
-# 2. Disk Space Check (Critical < 5 GB, Warn < 50 GB)
+# 2. Disk Space Check (Critical < 5 GB, Warn < 50 GB / < 25 GB on Debrief)
 $CheckPath = if ($Role -eq "Cart") { $DataRoot } else { $ArchiveRoot }
 if (-not (Test-Path $CheckPath)) { $CheckPath = "C:\" }
 try {
     $driveRoot = ([IO.Path]::GetPathRoot((Resolve-Path $CheckPath).Path)).TrimEnd("\")
     $vol = Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='" + $driveRoot + "'")
     $freeGb = [math]::Round($vol.FreeSpace / 1GB, 1)
+    $warnFloor = if ($Role -eq "Debrief") { 20.0 } else { 50.0 }
     if ($freeGb -lt 5.0) {
         Add-Check -Name "Disk Free Space ($driveRoot)" -Passed $false -Detail ("$freeGb GB free (< 5 GB critical minimum)") -Critical $true
     }
-    elseif ($freeGb -lt 50.0) {
-        Add-Check -Name "Disk Free Space ($driveRoot)" -Passed $false -Detail ("$freeGb GB free (recommend >= 50 GB for competition)") -Critical $false
+    elseif ($freeGb -lt $warnFloor) {
+        Add-Check -Name "Disk Free Space ($driveRoot)" -Passed $false -Detail ("$freeGb GB free (recommend >= $warnFloor GB for competition)") -Critical $false
     }
     else {
         Add-Check -Name "Disk Free Space ($driveRoot)" -Passed $true -Detail ("$freeGb GB free") -Critical $true
@@ -129,7 +156,11 @@ catch {
 # "cannot see each other" even when both services are healthy - report both up front.
 if ($TeamNumber -le 0) {
     $TeamNumber = 118
-    $roleConfigPath = if ($Role -eq "Cart") { Join-Path $DataRoot "cart-config.yaml" } else { Join-Path $DataRoot "pit-config.yaml" }
+    $roleConfigPath = switch ($Role) {
+        "Cart" { Join-Path $DataRoot "cart-config.yaml" }
+        "Debrief" { Join-Path $DataRoot "debrief-config.yaml" }
+        default { Join-Path $DataRoot "pit-config.yaml" }
+    }
     if (Test-Path $roleConfigPath) {
         $roleCfgText = Get-Content -Path $roleConfigPath -Raw
         if ($roleCfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $TeamNumber = [int]$Matches[1] }
@@ -251,6 +282,55 @@ if ($Role -eq "Cart") {
 
     $ffmpegPath = Find-ToolPath -ExeName $ffmpegSetting
     Add-Check -Name "ffmpeg Binary" -Passed ($ffmpegPath -ne "") -Detail $(if ($ffmpegPath) { $ffmpegPath } else { "not found (configured as '$ffmpegSetting') - REQUIRED for Limelight .avi -> .mp4 conversion" }) -Critical $false
+}
+elseif ($Role -eq "Debrief") {
+    $debriefTeam = if ($TeamNumber -gt 0) { $TeamNumber } else { 118 }
+    $cartUrlSetting = ""
+    $debriefConfigPath = Join-Path $DataRoot "debrief-config.yaml"
+    if (Test-Path $debriefConfigPath) {
+        $debriefCfgText = Get-Content -Path $debriefConfigPath -Raw
+        if ($debriefCfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $debriefTeam = [int]$Matches[1] }
+        if ($debriefCfgText -match '(?m)^\s*cart_url\s*:\s*"?([^"\r\n#]+)"?') { $cartUrlSetting = $Matches[1].Trim() }
+    }
+    if (-not $cartUrlSetting -or $cartUrlSetting -eq "null") {
+        $cartUrlSetting = "http://10.$([math]::Floor($debriefTeam / 100)).$($debriefTeam % 100).250:8080"
+    }
+    $cartUrlSetting = $cartUrlSetting.TrimEnd("/")
+
+    Add-Check -Name "Debrief Archive Directory" -Passed (Test-Path $ArchiveRoot) `
+        -Detail $(if (Test-Path $ArchiveRoot) { $ArchiveRoot } else { "$ArchiveRoot does not exist yet (created on first sync)" }) -Critical $false
+
+    try {
+        $cartHealth = Invoke-RestMethod -Uri "$cartUrlSetting/api/health" -TimeoutSec 5
+        Add-Check -Name "Cart Hub reachable" -Passed $true -Critical $false `
+            -Detail "$cartUrlSetting -> v$($cartHealth.version)"
+    }
+    catch {
+        Add-Check -Name "Cart Hub reachable" -Passed $false -Critical $false `
+            -Detail "$cartUrlSetting unreachable (normal when undocked; dock via USB-C Ethernet to sync)"
+    }
+
+    # Check Hibernation disabled (powercfg /h off / no C:\hiberfil.sys)
+    $hiberFile = "C:\hiberfil.sys"
+    $hiberOff = -not (Test-Path $hiberFile)
+    try {
+        $pcfgA = & powercfg /a 2>$null | Out-String
+        if ($pcfgA -match '(?i)Hibernation has not been enabled') {
+            $hiberOff = $true
+        }
+        elseif ($pcfgA -match '(?i)\bHibernate\b' -and $pcfgA -notmatch '(?i)not available') {
+            $hiberOff = $false
+        }
+    }
+    catch {}
+    Add-Check -Name "Hibernation Disabled" -Passed $hiberOff -Critical $false `
+        -Detail $(if ($hiberOff) { "Hibernation off (instant wake on 15-min battery display timeout)" } else { "Hibernation enabled - run deploy/provision-debrief-win11.ps1 or powercfg /h off" })
+
+    $upWireless = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -match "Wi-Fi|Wireless|Bluetooth" -or $_.InterfaceDescription -match "Wi-Fi|Wireless|Bluetooth|802\.11") -and $_.Status -eq "Up"
+    }
+    Add-Check -Name "Competition Airplane Mode (Wi-Fi/BT off)" -Passed ($null -eq $upWireless -or @($upWireless).Count -eq 0) `
+        -Detail $(if ($upWireless) { "Wireless adapter Up - turn Wi-Fi/Airplane Mode OFF for matches (kept toggleable for updates)" } else { "All Wi-Fi/BT down or disabled" }) -Critical $false
 }
 else {
     # Check whether rclone is enabled in pit-config.yaml

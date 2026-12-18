@@ -22,7 +22,7 @@ This stack optimizes for **competition reliability**, **fast transfers**, **low 
 | **Driver Station Log Ingest** | `tools/ds_log_pusher.py` + `POST /api/ds/upload` over Cart LAN | Watches `C:\Users\Public\Documents\FRC\Log Files\` for `.dslog` / `.dsevents` and pushes them to Cart Hub into the matching bundle. |
 | **Robot `.hoot` Logs** | Same SFTP worker as `.wpilog` (`auto_pull_hoot_logs: true`) | Pulls every available robot log source into `robot/`. |
 | **Field Video Match Tagging** | Tagged filenames (`TXMAN_Q42_...mp4`) or `<clip>.match.json` sidecar + operator-set **Active Match** (`P`/`Q`/`E` + `#`) | Lets the Cart Hub file incoming video straight into the matching bundle without TBA schedule lookups; stages ambiguous or `UNSET` runs in `StagedTriageModal`. |
-| **Cart Debrief Devices** | 2–3 Windows 11 x86-64 (via `tools/debrief_sync_client.py`) or Android tablets | Flight crew post-match debrief offline using Desktop AdvantageScope + synced video. |
+| **Debrief Laptops (`debrief-agent`)** | 2–3 **Lenovo ThinkPad X12 Gen 1** laptops running WinSW `Team118-DebriefAgent` + loopback touch Video Browser (`http://127.0.0.1:8095/`) | Headless match-only Cart sync (`P`/`Q`/`E`, `Test_*` excluded), non-forcing `Event -> Match -> Sources` folder UI with iPhone Photos `-5s`/`+5s` & zoomable timeline, and independent Desktop AdvantageScope access (`C:\FRC_DebriefData`). |
 | **Web/Mobile AdvantageScope** | **AdvantageScope Lite (`ASCOPE_DISTRIBUTION=LITE`)** + Match Portal Wrapper on **Cloudflare Pages + Functions**, attached to a **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`) | Serverless static + edge deployment compatible with Wix domains, native `.wpilog` playback + HTML5 video player, and self-contained [SETUP.md](../web-portal/SETUP.md) guide. |
 
 ---
@@ -132,6 +132,15 @@ Built first-class for **Windows 11**:
 - **Pit-Managed OTA Updates (`pit_agent/updater.py` & `shared/frc_match_core/updater.py`):**
   - Checks GitHub Releases (`GET /api/updates`, `POST /api/updates/check` in the top-bar Software Updates popover and **Sync pipeline** tab), verifies SHA-256 + Ed25519 signatures, supports pre-staging Cart settings overrides (`deploy/cart-config-migrations.json`), and pushes offline signed release zips to the connected Cart Hub over Pit Ethernet once confirmed on the Cart touchscreen.
   - Both Pit and Cart escape WinSW's Windows Job Object (via WMI `Win32_Process.Create` / one-shot `schtasks.exe` / `CREATE_BREAKAWAY_FROM_JOB`) and reuse `install.ps1 -UpdateOnly -NonInteractive` from inside the release zip (with `deploy/deploy.ps1` fallback), streaming live progress and log tails back to the UI.
+
+---
+
+### 6b. Windows 11 Debrief Laptop Stack (`debrief-agent`)
+Built specifically for **Lenovo ThinkPad X12 Gen 1** flight-crew laptops:
+- **Headless Service & Loopback Video Browser:** `Team118-DebriefAgent` (WinSW, boot-start with zero desktop/tray UI) runs `DebriefSyncEngine` silently and serves a loopback-only (`127.0.0.1:8095`) touch Video Browser (`debrief-agent/player/`, zero animated canvas/SVG overhead).
+- **Match-Only Two-Phase Sync & Eviction:** Pulls strictly `bundle_kind == "match"` (`P`/`Q`/`E`, `Test_*` and `_UNSORTED` excluded) into `C:\FRC_DebriefData\<YYYY>_<Event>\<Match>\`, ACKs the newest match to Cart immediately before backfilling prior events, skips AdvantageScope-locked logs if disk space drops below `min_free_gb` (`20 GB` floor), and auto-evicts the oldest unlocked match bundle.
+- **Unplug Trigger & Touch UX:** Two consecutive Cart reachability misses after docking open only `http://127.0.0.1:8095/` (never auto-loading video) via shared Windows Session 0 browser launch (`shared/frc_match_core/win_session.py`). Drivers tap `Event` → `Match` → grouped sources (`Field Video`, `Limelight Cameras`, `Other Video`) and scrub with Play/Pause, **`-5s` / `+5s`**, and iPhone Photos-style **`1×` / `4×` / `10×` `ZoomableTimeline`**.
+- **ThinkPad X12 Gen 1 Power, USB-C NIC & Updates:** `deploy/provision-debrief-win11.ps1` sets plugged-in display/sleep timers to `0`, battery display timeout to **`15` minutes** (`monitor-timeout-dc 15`) with sleep/lid-close/hibernation disabled, auto-heals APIPA USB-C GbE dongles to `10.1.18.245`–`.247`, keeps Wi-Fi toggleable (turn Wi-Fi ON and rerun `install.ps1` → `[1] Update`, then Airplane Mode ON before field use).
 
 ---
 

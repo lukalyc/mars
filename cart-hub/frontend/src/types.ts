@@ -168,6 +168,10 @@ export interface DebriefDeviceState {
   files_synced: number;
   detail: string;
   last_seen_at: string;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
+  evicted_count?: number;
+  agent_version?: string | null;
 }
 
 export type UpdateWorkflowState =

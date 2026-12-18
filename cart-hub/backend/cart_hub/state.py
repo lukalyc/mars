@@ -100,6 +100,10 @@ class DebriefDeviceState(BaseModel):
     ready_to_unplug: bool = False
     detail: str = "Docked · Waiting for match bundle"
     last_seen_at: datetime = Field(default_factory=utc_now)
+    disk_free_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    evicted_count: int = 0
+    agent_version: str | None = None
 
 
 class RecentArrival(BaseModel):
@@ -396,9 +400,14 @@ class CartRuntimeState:
         progress_pct: float = 0.0,
         files_synced: int = 0,
         detail: str = "",
+        disk_free_bytes: int | None = None,
+        disk_total_bytes: int | None = None,
+        evicted_count: int = 0,
+        agent_version: str | None = None,
     ) -> DebriefDeviceState:
         now_mono = time.monotonic()
         self.debrief_last_seen_mono[device_id] = now_mono
+        existing = self.debrief_devices.get(device_id)
         ready = status == "ready"
         dev = DebriefDeviceState(
             device_id=device_id,
@@ -413,6 +422,18 @@ class CartRuntimeState:
             ready_to_unplug=ready,
             detail=detail or ("Ready to grab for debrief" if ready else "Syncing match bundle..."),
             last_seen_at=utc_now(),
+            disk_free_bytes=(
+                disk_free_bytes
+                if disk_free_bytes is not None
+                else (existing.disk_free_bytes if existing else None)
+            ),
+            disk_total_bytes=(
+                disk_total_bytes
+                if disk_total_bytes is not None
+                else (existing.disk_total_bytes if existing else None)
+            ),
+            evicted_count=evicted_count if evicted_count else (existing.evicted_count if existing else 0),
+            agent_version=agent_version or (existing.agent_version if existing else None),
         )
         self.debrief_devices[device_id] = dev
         self._prune_debrief_devices(now_mono, keep_device_id=device_id)

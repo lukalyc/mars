@@ -32,6 +32,8 @@ export interface StartE2EOptions {
 export interface E2EServerContext {
   pitUrl: string;
   cartUrl: string;
+  debriefUrl: string;
+  debriefCartUrl: string;
   dummyAscopePath: string;
   tempDir: string;
   stop: () => Promise<void>;
@@ -40,6 +42,8 @@ export interface E2EServerContext {
 interface ReadyPayload {
   pitUrl: string;
   cartUrl: string;
+  debriefUrl: string;
+  debriefCartUrl: string;
   dummyAscopePath: string;
   tempDir: string;
 }
@@ -148,6 +152,8 @@ export async function startE2EServers(
           if (
             typeof parsed.pitUrl !== "string" ||
             typeof parsed.cartUrl !== "string" ||
+            typeof parsed.debriefUrl !== "string" ||
+            typeof parsed.debriefCartUrl !== "string" ||
             typeof parsed.dummyAscopePath !== "string" ||
             typeof parsed.tempDir !== "string"
           ) {
