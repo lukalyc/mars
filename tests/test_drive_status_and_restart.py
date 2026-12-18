@@ -280,7 +280,7 @@ def test_pit_agent_restart_endpoint(tmp_path: Path) -> None:
     ctrl = PitAgentController(cfg, restart_executor=fake_restart)
     app = create_pit_app(cfg, controller=ctrl, start_workers=False)
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         resp = client.post("/api/system/restart")
         assert resp.status_code == 202
         assert resp.json() == {"status": "restarting", "role": "Pit"}
@@ -291,7 +291,7 @@ def test_pit_agent_restart_endpoint(tmp_path: Path) -> None:
 
     ctrl_fail = PitAgentController(cfg, restart_executor=failing_restart)
     app_fail = create_pit_app(cfg, controller=ctrl_fail, start_workers=False)
-    with TestClient(app_fail) as client:
+    with TestClient(app_fail, client=("127.0.0.1", 50000)) as client:
         resp = client.post("/api/system/restart")
         assert resp.status_code == 409
         assert "Team118-PitAgent" in resp.json()["detail"]

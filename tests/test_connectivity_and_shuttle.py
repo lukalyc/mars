@@ -11,7 +11,14 @@ import pytest
 from cart_hub.app import CartHubController, create_app
 from cart_hub.config import CartConfig
 from fastapi.testclient import TestClient
-from frc_match_core import BundleStore, ShuttleMarker, TransferLedger, compute_file_sha256
+from frc_match_core import (
+    BundleFileEntry,
+    BundleStore,
+    ShuttleMarker,
+    TransferLedger,
+    compute_file_sha256,
+)
+from frc_match_core.models import utc_now
 from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.cart_discovery import CartDiscoveryWatcher
@@ -147,8 +154,21 @@ async def test_cart_download_refreshes_pit_seen_during_large_stream(
         event_dir="2026_TXMAN",
         match_dir="Q1",
     )
+    payload_bytes = b"a" * (2 * 1024 * 1024 + 10)
     payload_file = bdir / "big.bin"
-    payload_file.write_bytes(b"a" * (2 * 1024 * 1024 + 10))
+    payload_file.write_bytes(payload_bytes)
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="big.bin",
+            category="robot_log",
+            source_device="roborio",
+            original_filename="big.bin",
+            size_bytes=len(payload_bytes),
+            sha256=compute_file_sha256(payload_file),
+            ingested_at=utc_now(),
+        ),
+    )
 
     mono_val = 100.0
 
@@ -268,7 +288,7 @@ async def test_pit_manual_sync_endpoint_uses_discovery_and_handles_explicit_erro
     ctrl.status.cart_url = "http://127.0.0.1:59999"
 
     app = create_pit_app(controller=ctrl, start_workers=False)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         # Without explicit cart_url, always calls poll_once()
         r1 = client.post("/api/sync/cart", json={"cart_url": None})
         assert r1.status_code == 200

@@ -236,7 +236,7 @@ def test_post_diagnostics_recheck_clears_disabled_state(tmp_path: Path) -> None:
 
         with (
             patch.object(ctrl.cloud_uploader, "_run_rclone_copyto", side_effect=slow_copyto),
-            TestClient(app) as client,
+            TestClient(app, client=("127.0.0.1", 50000)) as client,
         ):
             # Make rclone and ffmpeg available without restarting the service
             which_map["rclone"] = "C:\\rclone\\rclone.exe"

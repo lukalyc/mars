@@ -66,11 +66,16 @@ from frc_match_core import (
     verify_release_signature,
 )
 from frc_match_core.http_security import (
-    PAIRING_TOKEN_HEADER,
+    PAIRING_CHALLENGE_HEADER,
+    PAIRING_NONCE_HEADER,
+    PAIRING_RESPONSE_HEADER,
+    PAIRING_SIGNATURE_HEADER,
+    PairingBodyDigestMiddleware,
+    PairingNonceStore,
     RequestGuardMiddleware,
-    compute_cart_identity_proof,
+    compute_cart_challenge_proof,
+    compute_cart_response_mac,
     is_loopback_client,
-    verify_pairing_token,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.storage import (
@@ -441,6 +446,7 @@ def create_app(
 
     # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
     # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
+    app.add_middleware(PairingBodyDigestMiddleware)
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
     def require_kiosk(request: Request) -> None:
@@ -449,36 +455,75 @@ def create_app(
         if not is_loopback_client(client, ctrl.config.control_allowed_ips):
             raise HTTPException(status_code=403, detail="Only available on the Cart touchscreen")
 
-    def require_paired_pit(request: Request) -> None:
-        """When pairing_token is configured, require a matching X-Team118-Pair-Token from the Pit PC."""
-        if not verify_pairing_token(request.headers.get(PAIRING_TOKEN_HEADER), ctrl.config.pairing_token):
-            raise HTTPException(status_code=403, detail="Pit pairing token required")
+    pairing_nonces = PairingNonceStore()
+    app.state.pairing_nonces = pairing_nonces
+
+    async def require_paired_pit(request: Request) -> None:
+        """When pairing_token is configured, require a Pit signature over a single-use Cart nonce
+        covering the method, path, query and body."""
+        if not ctrl.config.pairing_token.strip():
+            return
+        digest = request.scope.get(PairingBodyDigestMiddleware.SCOPE_KEY)
+        if digest is None:
+            raise HTTPException(status_code=403, detail="Pit pairing signature required")
+        if not digest.complete:
+            await request.body()  # endpoints without body params haven't read it yet
+        if not pairing_nonces.verify_request(
+            ctrl.config.pairing_token,
+            request.headers.get(PAIRING_NONCE_HEADER),
+            request.headers.get(PAIRING_SIGNATURE_HEADER),
+            request.method,
+            request.scope["path"],
+            request.scope.get("query_string", b"").decode("latin-1"),
+            digest.hexdigest(),
+            request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
+        ):
+            raise HTTPException(status_code=403, detail="Pit pairing signature required")
+
+    async def require_kiosk_or_paired_pit(request: Request) -> None:
+        """Allow the Cart touchscreen (loopback / control_allowed_ips) or a cryptographically paired Pit PC."""
+        client = request.client.host if request.client else None
+        if is_loopback_client(client, ctrl.config.control_allowed_ips):
+            return
+        if ctrl.config.pairing_token.strip():
+            await require_paired_pit(request)
+            return
+        raise HTTPException(
+            status_code=403,
+            detail="Only available on the Cart touchscreen or from a paired Pit PC",
+        )
 
     kiosk_only = [Depends(require_kiosk)]
     paired_pit_only = [Depends(require_paired_pit)]
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
+    async def health(challenge: str | None = None) -> dict[str, Any]:
         # mdns info is included so "the Pit cannot see the cart" can be diagnosed from
         # another machine over HTTP, without logging into the cart.
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "team_number": ctrl.config.team_number,
             "version": ctrl.state.app_version,
             "pairing_required": bool(ctrl.config.pairing_token.strip()),
-            "pairing_proof": compute_cart_identity_proof(ctrl.config.pairing_token),
             "mdns_enabled": bool(ctrl.config.enable_mdns),
             "mdns": ctrl.mdns.status(),
         }
+        # Answer a Pit challenge so it can tell this Cart from a rogue one without sending the token
+        proof = compute_cart_challenge_proof(ctrl.config.pairing_token, challenge or "")
+        if proof:
+            payload["pairing_proof"] = proof
+        return payload
 
-    @app.get("/api/version")
-    async def get_version(role: str | None = None) -> dict[str, Any]:
-        if role == "pit":
-            ctrl.state.mark_pit_seen(sync_completed=False)
+    @app.get("/api/pairing/nonce")
+    async def pairing_nonce() -> dict[str, str]:
+        """Single-use nonce the Pit signs for its next protected request (stateless; see PairingNonceStore)."""
+        return {"nonce": pairing_nonces.issue()}
+
+    async def _build_version_payload(*, include_logs: bool) -> dict[str, Any]:
         live = await ctrl.state.build_live_status()
         log_tail = (
             read_ota_log_tail(ctrl.config.data_root_dir, "Cart", max_lines=80)
-            if live.update_state in ("installing", "restarting", "error")
+            if include_logs and live.update_state in ("installing", "restarting", "error")
             else []
         )
         resp = NodeVersionResponse(
@@ -497,6 +542,20 @@ def create_app(
         )
         return resp.model_dump(mode="json")
 
+    @app.get("/api/version")
+    async def get_version(request: Request, role: str | None = None) -> dict[str, Any]:
+        client_host = request.client.host if request.client else None
+        is_kiosk = is_loopback_client(client_host, ctrl.config.control_allowed_ips)
+        pit_verified = False
+        if role == "pit":
+            if ctrl.config.pairing_token.strip():
+                await require_paired_pit(request)
+                pit_verified = True
+            if is_kiosk or pit_verified or not ctrl.config.pairing_token.strip():
+                ctrl.state.mark_pit_seen(sync_completed=False)
+        can_read_logs = is_kiosk or pit_verified
+        return await _build_version_payload(include_logs=can_read_logs)
+
     @app.post("/api/update/notify", dependencies=paired_pit_only)
     async def notify_update_available(offer: UpdateOfferPayload, request: Request) -> dict[str, Any]:
         """Called by connected Pit PC to advertise whether a newer release is available."""
@@ -508,7 +567,7 @@ def create_app(
         if ctrl.state.update_state in ("requested", "transferring", "installing", "restarting"):
             if sender_ip != ctrl.state.update_confirmed_ip:
                 raise HTTPException(status_code=409, detail="Update already confirmed for another Pit host.")
-            return await get_version()
+            return await _build_version_payload(include_logs=True)
 
         if is_newer_version(latest, ctrl.state.app_version):
             ctrl.state.update_offer_ip = sender_ip
@@ -527,7 +586,7 @@ def create_app(
                 ctrl.state.update_offer_ip = None
                 ctrl.state.update_detail = ""
         await ctrl.state.notify(force=True)
-        return await get_version()
+        return await _build_version_payload(include_logs=True)
 
     @app.post("/api/update/request", dependencies=kiosk_only)
     async def request_update_from_pit() -> dict[str, Any]:
@@ -723,8 +782,11 @@ def create_app(
         request: Request, role: str | None = None, include_unsorted: bool = False
     ) -> Response:
         client_role = role or request.headers.get("x-client-role")
+        client_host = request.client.host if request.client else None
+        is_kiosk = is_loopback_client(client_host, ctrl.config.control_allowed_ips)
         if client_role == "pit":
-            require_paired_pit(request)
+            await require_paired_pit(request)
+            can_see_unsorted = is_kiosk or bool(ctrl.config.pairing_token.strip())
             now_mono = time.monotonic()
             was_connected = (
                 (now_mono - ctrl.state.pit_last_seen_mono) < 20.0
@@ -744,24 +806,41 @@ def create_app(
             ctrl.state.mark_ds_seen(host)
             if not was_ds:
                 await ctrl.state.notify(force=True)
+            can_see_unsorted = False
+        elif include_unsorted:
+            await require_kiosk_or_paired_pit(request)
+            can_see_unsorted = True
+        else:
+            can_see_unsorted = False
         all_bundles = ctrl.store.list_bundles()
         filtered = []
         for m in all_bundles:
             if not m.files or m.bundle_kind == "staged":
                 continue
-            if m.bundle_kind == "unsorted" and client_role != "pit" and not include_unsorted:
+            if m.bundle_kind == "unsorted" and not can_see_unsorted:
                 continue
             filtered.append(m)
         payload = [m.model_dump(mode="json") for m in filtered]
         pending = ctrl.transcode_worker.pending_bundle_ids()
         headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
-        return JSONResponse(content=payload, headers=headers)
+        response = JSONResponse(content=payload, headers=headers)
+        if client_role == "pit" and ctrl.config.pairing_token.strip():
+            response.headers[PAIRING_RESPONSE_HEADER] = compute_cart_response_mac(
+                ctrl.config.pairing_token,
+                request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
+                response.status_code,
+                bytes(response.body),
+                headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+            )
+        return response
 
     @app.get("/api/bundles/{bundle_id}")
-    async def get_bundle(bundle_id: str) -> dict[str, Any]:
+    async def get_bundle(bundle_id: str, request: Request) -> dict[str, Any]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
             raise HTTPException(status_code=404, detail="Bundle not found")
+        if found[1].bundle_kind in ("staged", "unsorted"):
+            await require_kiosk_or_paired_pit(request)
         return found[1].model_dump(mode="json")
 
     @app.post("/api/bundles/{bundle_id}/ack-pit-sync", dependencies=paired_pit_only)
@@ -776,8 +855,14 @@ def create_app(
     @app.get("/api/bundles/{bundle_id}/files/{file_path:path}")
     async def download_bundle_file(bundle_id: str, file_path: str, request: Request) -> Response:
         client_role = request.headers.get("x-client-role") or request.query_params.get("role")
+        pit_verified = False
+        pairing_configured = bool(ctrl.config.pairing_token.strip())
         if client_role == "pit":
-            ctrl.state.mark_pit_seen(sync_completed=False)
+            if pairing_configured:
+                await require_paired_pit(request)
+                pit_verified = True
+            if pit_verified or not pairing_configured:
+                ctrl.state.mark_pit_seen(sync_completed=False)
         elif client_role == "ds":
             host = request.client.host if request.client else "10.1.18.5"
             ctrl.state.mark_ds_seen(host)
@@ -785,9 +870,16 @@ def create_app(
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
             raise HTTPException(status_code=404, detail="Bundle not found")
-        bundle_dir = found[0].resolve()
-        target = (bundle_dir / file_path).resolve()
-        if not target.is_relative_to(bundle_dir) or not target.is_file():
+        bundle_dir, manifest = found
+        if manifest.bundle_kind in ("staged", "unsorted") and not pit_verified:
+            await require_kiosk_or_paired_pit(request)
+        try:
+            target = ctrl.store.file_path(bundle_dir, file_path)
+        except UnsafePathError as exc:
+            raise HTTPException(status_code=404, detail="File not found") from exc
+        norm_rel = file_path.replace("\\", "/").strip("/")
+        allowed_rels = {entry.relative_path.replace("\\", "/").strip("/") for entry in manifest.files}
+        if norm_rel not in allowed_rels or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
 
         file_size = target.stat().st_size
@@ -807,7 +899,7 @@ def create_app(
                     remaining -= len(chunk)
                     now_tick = time.monotonic()
                     if now_tick - last_seen_tick >= 5.0:
-                        if client_role == "pit":
+                        if client_role == "pit" and (pit_verified or not pairing_configured):
                             ctrl.state.mark_pit_seen(sync_completed=False)
                         elif client_role == "ds":
                             host = request.client.host if request.client else "10.1.18.5"
@@ -1297,7 +1389,7 @@ def create_app(
     ) -> list[dict[str, Any]]:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
-            require_paired_pit(request)
+            await require_kiosk_or_paired_pit(request)
         else:
             require_kiosk(request)
         ops = await ctrl.ledger.list_edits(since=since)
@@ -1554,7 +1646,7 @@ def create_app(
     async def get_config(request: Request, role: str | None = None) -> dict[str, Any]:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
-            require_paired_pit(request)
+            await require_kiosk_or_paired_pit(request)
         else:
             require_kiosk(request)
         return ctrl.config.to_public_dict()
