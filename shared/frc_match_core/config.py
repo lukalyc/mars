@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -44,9 +47,24 @@ def load_yaml_dict(path: Path) -> dict[str, Any]:
 
 
 def save_yaml_dict(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write a YAML dictionary to disk."""
+    """Atomically write a YAML dictionary to disk with fsync and Windows replace retry."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.tmp"
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     dumped = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    tmp_path.write_text(dumped, encoding="utf-8", newline="\n")
-    tmp_path.replace(path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(dumped)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise

@@ -306,10 +306,22 @@ class CartRuntimeState:
         self._broadcast_cb: BroadcastFn | None = None
         self._last_broadcast_mono = 0.0
         self._last_broadcast_payload: dict[str, Any] | None = None
+        self._notify_lock = asyncio.Lock()
+        self._deferred_notify_task: asyncio.Task[None] | None = None
         self._disk_usage_cache: tuple[float, float, float, float | None, float | None] | None = None
 
     def set_broadcast_callback(self, cb: BroadcastFn) -> None:
         self._broadcast_cb = cb
+
+    async def cancel_pending_notify(self) -> None:
+        task = self._deferred_notify_task
+        self._deferred_notify_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     def trigger_limelight_probe(self, *, bump_connect_gen: bool = False) -> None:
         """Wake LimelightWorker immediately; optionally require a fresh post-connect probe."""
@@ -352,6 +364,26 @@ class CartRuntimeState:
         self.ds_last_seen_mono = time.monotonic()
         self.ds_ip = ip
 
+    def _prune_debrief_devices(self, now_mono: float, *, keep_device_id: str | None = None) -> None:
+        stale_ids = [
+            dev_id
+            for dev_id in list(self.debrief_devices.keys())
+            if dev_id != keep_device_id
+            and dev_id in self.debrief_last_seen_mono
+            and (now_mono - self.debrief_last_seen_mono[dev_id]) > 3600.0
+        ]
+        for dev_id in stale_ids:
+            self.debrief_devices.pop(dev_id, None)
+            self.debrief_last_seen_mono.pop(dev_id, None)
+
+        while len(self.debrief_devices) > 16:
+            candidates = [d for d in self.debrief_devices if d != keep_device_id]
+            if not candidates:
+                break
+            oldest_id = min(candidates, key=lambda d: self.debrief_last_seen_mono.get(d, 0.0))
+            self.debrief_devices.pop(oldest_id, None)
+            self.debrief_last_seen_mono.pop(oldest_id, None)
+
     def update_debrief_device(
         self,
         *,
@@ -383,23 +415,43 @@ class CartRuntimeState:
             last_seen_at=utc_now(),
         )
         self.debrief_devices[device_id] = dev
+        self._prune_debrief_devices(now_mono, keep_device_id=device_id)
         return dev
 
+    async def _flush_deferred_notify(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            self._deferred_notify_task = None
+            await self.notify(force=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._deferred_notify_task = None
+
     async def notify(self, force: bool = False) -> None:
-        """Broadcast live status snapshot, throttling high-frequency chunk updates and skipping unchanged snapshots."""
+        """Broadcast live status snapshot, coalescing high-frequency chunk updates and skipping unchanged snapshots."""
         if self._broadcast_cb is None:
             return
         now = time.monotonic()
-        if not force and (now - self._last_broadcast_mono) < 0.12:
+        if not force and self._last_broadcast_mono > 0.0 and (now - self._last_broadcast_mono) < 0.12:
+            if self._deferred_notify_task is None or self._deferred_notify_task.done():
+                delay = max(0.01, 0.12 - (now - self._last_broadcast_mono))
+                self._deferred_notify_task = asyncio.create_task(self._flush_deferred_notify(delay))
             return
-        snapshot = await self.build_live_status()
-        payload = snapshot.model_dump(mode="json")
-        comparable = {k: v for k, v in payload.items() if k != "updated_at"}
-        if self._last_broadcast_payload == comparable:
-            return
-        self._last_broadcast_mono = now
-        self._last_broadcast_payload = comparable
-        await self._broadcast_cb(payload)
+        if self._deferred_notify_task is not None and not self._deferred_notify_task.done():
+            cur_task = asyncio.current_task()
+            if self._deferred_notify_task is not cur_task:
+                self._deferred_notify_task.cancel()
+                self._deferred_notify_task = None
+        async with self._notify_lock:
+            snapshot = await self.build_live_status()
+            payload = snapshot.model_dump(mode="json")
+            comparable = {k: v for k, v in payload.items() if k != "updated_at"}
+            if self._last_broadcast_payload == comparable:
+                return
+            self._last_broadcast_mono = time.monotonic()
+            self._last_broadcast_payload = comparable
+            await self._broadcast_cb(payload)
 
     def _load_active_event_from_disk(self) -> ActiveEventState:
         if self.active_event_path.is_file():
@@ -511,7 +563,9 @@ class CartRuntimeState:
                 updated_at=inc_ts,
                 source="pit",
             )
-            self._save_active_event_to_disk()
+            config_changed = self.config.default_event_code != clean
+            if changed or config_changed:
+                self._save_active_event_to_disk()
             self.session.event_code = clean
             self.session.season_year = ev_state.season_year
             if self.session.mode == "active" and self.session.match_type and self.session.match_number is not None:
@@ -520,7 +574,7 @@ class CartRuntimeState:
                 )
             self._event_manually_set = True
             self.config.default_event_code = clean
-            if self.config_path is not None:
+            if self.config_path is not None and (changed or config_changed):
                 save_yaml_dict(self.config_path, self.config.model_dump(mode="json"))
         if changed:
             await self.notify(force=True)
@@ -607,8 +661,12 @@ class CartRuntimeState:
             or self.session.match_number is None
         ):
             raise RuntimeError("No active match set")
-        ev = self.active_event.event_code
-        yr = self.active_event.season_year
+        ev = (
+            self.session.event_code
+            if self.session.event_code and self.session.event_code not in _SPECIAL_EVENT_DIRS
+            else self.active_event.event_code
+        )
+        yr = self.session.season_year or self.active_event.season_year
         disp = f"{self.session.match_type}{self.session.match_number}"
         return self.store.ensure_bundle(
             event_code=ev,
@@ -618,20 +676,30 @@ class CartRuntimeState:
             display_name=disp,
             event_dir=f"{yr}_{ev}",
             match_dir=disp,
-            bundle_id=f"{yr}_{ev}_{disp}",
+            bundle_id=self.session.bundle_id or f"{yr}_{ev}_{disp}",
             bundle_kind="match",
         )
 
-    def _collect_recent_active_files(self, window_seconds: int = 300) -> list[RecentMatchFileRef]:
+    def _collect_recent_active_files(
+        self,
+        window_seconds: int = 300,
+        *,
+        all_manifests: list[MatchManifest] | None = None,
+    ) -> list[RecentMatchFileRef]:
         """Return files ingested into the current Active Match within `window_seconds`."""
         label = self.active_match_label
         if not label:
             return []
-        bid = f"{self.active_event.season_year}_{self.active_event.event_code}_{label}"
-        found = self.store.get_bundle(bid)
-        if found is None:
+        bid = self.session.bundle_id or f"{self.active_event.season_year}_{self.active_event.event_code}_{label}"
+        manifest: MatchManifest | None = None
+        if all_manifests is not None:
+            manifest = next((m for m in all_manifests if m.bundle_id == bid), None)
+        else:
+            found = self.store.get_bundle(bid)
+            if found is not None:
+                manifest = found[1]
+        if manifest is None:
             return []
-        manifest = found[1]
         cutoff = utc_now() - timedelta(seconds=window_seconds)
         refs: list[RecentMatchFileRef] = []
         for f in manifest.files:
@@ -649,10 +717,20 @@ class CartRuntimeState:
                 )
         return refs
 
-    def list_staged_runs(self) -> list[StagedRunGroup]:
+    def list_staged_runs(
+        self,
+        *,
+        all_manifests: list[MatchManifest] | None = None,
+    ) -> list[StagedRunGroup]:
         """Group files currently in `_STAGING_INBOX` into clean Run Cards."""
-        found = self.store.get_bundle(STAGING_BUNDLE_ID)
-        if found is None or not found[1].files:
+        manifest: MatchManifest | None = None
+        if all_manifests is not None:
+            manifest = next((m for m in all_manifests if m.bundle_id == STAGING_BUNDLE_ID), None)
+        else:
+            found = self.store.get_bundle(STAGING_BUNDLE_ID)
+            if found is not None:
+                manifest = found[1]
+        if manifest is None or not manifest.files:
             return []
         items = [
             StagedFileItem(
@@ -671,12 +749,12 @@ class CartRuntimeState:
                 wpilog_had_teleop=f.wpilog_had_teleop,
                 sort_reason=f.sort_reason,
             )
-            for f in found[1].files
+            for f in manifest.files
         ]
         return group_staged_runs(
             items,
             active_match_label=self.active_match_label,
-            recent_active_files=self._collect_recent_active_files(),
+            recent_active_files=self._collect_recent_active_files(all_manifests=all_manifests),
         )
 
     async def assign_staged_files(
@@ -794,6 +872,7 @@ class CartRuntimeState:
                     manual_override=True,
                 )
 
+            rescued_pairs: list[tuple[str, str]] = []
             if (
                 also_move_recent_from_bundle_id
                 and also_move_recent_paths
@@ -849,7 +928,7 @@ class CartRuntimeState:
             self.shuttle_sync_event.set()
 
         if on_limelight_moved is not None and t_kind in ("match", "test"):
-            moved_dsts = {dst for _, dst in moved_pairs}
+            moved_dsts = {dst for _, dst in moved_pairs} | {dst for _, dst in rescued_pairs}
             for entry in target_manifest.files:
                 if (
                     entry.relative_path in moved_dsts
@@ -1203,13 +1282,20 @@ class CartRuntimeState:
                 ]
 
             elif op.op_type == "delete_file" and op.src_relative_path:
-                self.store.delete_file(op.src_bundle_id, op.src_relative_path)
+                if self.store.delete_file(op.src_bundle_id, op.src_relative_path):
+                    if self.store.get_bundle(op.src_bundle_id) is None:
+                        await self.ledger.delete_bundle_records(op.src_bundle_id)
+                    else:
+                        await self.ledger.delete_file_records(
+                            op.src_bundle_id, op.src_relative_path
+                        )
+                norm_rel = op.src_relative_path.replace("\\", "/")
                 self.recent_arrivals = [
                     a
                     for a in self.recent_arrivals
                     if not (
                         a.bundle_id == op.src_bundle_id
-                        and a.relative_path == op.src_relative_path
+                        and a.relative_path == norm_rel
                     )
                 ]
 
@@ -1482,7 +1568,7 @@ class CartRuntimeState:
         visible_manifests = [
             m for m in pit_manifests if m.bundle_kind != "unsorted"
         ]
-        staged_runs = self.list_staged_runs()
+        staged_runs = self.list_staged_runs(all_manifests=all_manifests)
         staged_file_count = sum(len(g.files) for g in staged_runs)
         unsorted_file_count = sum(
             len(m.files) for m in pit_manifests if m.bundle_kind == "unsorted"
@@ -1527,7 +1613,8 @@ class CartRuntimeState:
             f"Pit Online · {unsynced_pit} pending" if pit_connected else f"Plug into Pit Ethernet ({unsynced_pit} pending)"
         )
 
-        # Evaluate docked debrief tablets; mark silent devices (>12s) as unplugged
+        # Evaluate docked debrief tablets; evict stale (>1h) entries and mark silent devices (>12s) as unplugged
+        self._prune_debrief_devices(now_mono)
         debrief_list: list[DebriefDeviceState] = []
         ready_labels: list[str] = []
         for dev_id in sorted(self.debrief_devices.keys()):

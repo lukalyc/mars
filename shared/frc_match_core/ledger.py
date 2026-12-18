@@ -95,9 +95,10 @@ class TransferLedger:
     def _get_conn_sync(self) -> sqlite3.Connection:
         if self._conn is None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.executescript(_SCHEMA_SQL)
             conn.commit()
             self._conn = conn
@@ -333,6 +334,57 @@ class TransferLedger:
                 db.commit()
 
         await asyncio.to_thread(_write)
+
+    async def delete_file_records(
+        self,
+        bundle_id: str,
+        relative_path: str,
+        *,
+        target: str | None = None,
+    ) -> None:
+        """Remove sync_records for a deleted file while preserving ingested_files dedup."""
+        norm_rel = relative_path.replace("\\", "/")
+
+        def _write() -> None:
+            with self._lock:
+                db = self._get_conn_sync()
+                if target is not None:
+                    db.execute(
+                        """
+                        DELETE FROM sync_records
+                        WHERE bundle_id = ? AND relative_path = ? AND target = ?
+                        """,
+                        (bundle_id, norm_rel, target),
+                    )
+                else:
+                    db.execute(
+                        """
+                        DELETE FROM sync_records
+                        WHERE bundle_id = ? AND relative_path = ?
+                        """,
+                        (bundle_id, norm_rel),
+                    )
+                db.commit()
+
+        await asyncio.to_thread(_write)
+
+    async def has_any_synced(self, bundle_id: str, target: str) -> bool:
+        """Return True iff at least one record for bundle_id and target reached 'complete'."""
+
+        def _query() -> bool:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT 1 FROM sync_records
+                    WHERE bundle_id = ? AND target = ? AND status = 'complete'
+                    LIMIT 1
+                    """,
+                    (bundle_id, target),
+                ).fetchone()
+                return row is not None
+
+        return await asyncio.to_thread(_query)
 
     async def record_edit(self, op: BundleEditOp) -> bool:
         """Insert a BundleEditOp into edit_log if not already present. Returns True if inserted."""

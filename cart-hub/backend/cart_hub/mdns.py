@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
 
@@ -81,6 +82,7 @@ class CartMdnsAdvertiser:
         self._robot_prefix = f"10.{team_number // 100}.{team_number % 100}."
         self._aiozc: AsyncZeroconf | None = None
         self._info: ServiceInfo | None = None
+        self._lock = asyncio.Lock()
         # Surfaced through /api/health so "the Pit cannot see the cart" is diagnosable
         # without logging into the cart.
         self.registered = False
@@ -100,62 +102,64 @@ class CartMdnsAdvertiser:
         }
 
     async def start(self) -> None:
-        if self.registered:
-            return
-        try:
-            self._aiozc = AsyncZeroconf()
-            # Single-NIC flat 10.TE.AM.0/24 architecture: advertise on all
-            # non-loopback/non-link-local IPv4s.
-            addresses = [
-                a
-                for a in _local_ipv4_addresses(
-                    exclude_ips=self.exclude_ips,
-                    exclude_prefixes=("127.", "169.254."),
-                )
-                if not socket.inet_ntoa(a).startswith("127.")
-            ]
-            if not addresses:
+        async with self._lock:
+            if self.registered:
+                return
+            try:
+                self._aiozc = AsyncZeroconf()
+                # Prefer direct NIC enumeration (ifaddr) so stale DNS/NetBIOS hostname
+                # cache never hides newly added 10.TE.AM.0/24 addresses.
                 addresses = _adapter_ipv4_addresses(exclude_ips=self.exclude_ips)
-            if not addresses:
-                raise RuntimeError("no usable IPv4 address to advertise")
-            self._info = ServiceInfo(
-                SERVICE_TYPE,
-                self.service_name,
-                addresses=addresses,
-                port=self.port,
-                properties={
-                    b"team": str(self.team_number).encode(),
-                    b"version": b"1",
-                },
-                server=f"cart-hub-{self.team_number}.local.",
-            )
-            await self._aiozc.async_register_service(self._info)
-            self.advertised = [socket.inet_ntoa(a) for a in addresses]
-            self.registered = True
-            self.last_error = ""
-            logger.info(
-                "mDNS advertising %s on %s port %s",
-                self.service_name,
-                ", ".join(self.advertised),
-                self.port,
-            )
-        except Exception as exc:
-            self.last_error = str(exc)
+                if not addresses:
+                    addresses = [
+                        a
+                        for a in _local_ipv4_addresses(
+                            exclude_ips=self.exclude_ips,
+                            exclude_prefixes=("127.", "169.254."),
+                        )
+                        if not socket.inet_ntoa(a).startswith("127.")
+                    ]
+                if not addresses:
+                    raise RuntimeError("no usable IPv4 address to advertise")
+                self._info = ServiceInfo(
+                    SERVICE_TYPE,
+                    self.service_name,
+                    addresses=addresses,
+                    port=self.port,
+                    properties={
+                        b"team": str(self.team_number).encode(),
+                        b"version": b"1",
+                    },
+                    server=f"cart-hub-{self.team_number}.local.",
+                )
+                await self._aiozc.async_register_service(self._info)
+                self.advertised = [socket.inet_ntoa(a) for a in addresses]
+                self.registered = True
+                self.last_error = ""
+                logger.info(
+                    "mDNS advertising %s on %s port %s",
+                    self.service_name,
+                    ", ".join(self.advertised),
+                    self.port,
+                )
+            except Exception as exc:
+                self.last_error = str(exc)
+                self.registered = False
+                logger.warning("mDNS registration skipped: %s", exc)
+                if self._aiozc is not None:
+                    try:
+                        await self._aiozc.async_close()
+                    except Exception:
+                        pass
+                self._aiozc = None
+
+    async def stop(self) -> None:
+        async with self._lock:
             self.registered = False
-            logger.warning("mDNS registration skipped: %s", exc)
-            if self._aiozc is not None:
+            if self._aiozc is not None and self._info is not None:
                 try:
+                    await self._aiozc.async_unregister_service(self._info)
                     await self._aiozc.async_close()
                 except Exception:
                     pass
-            self._aiozc = None
-
-    async def stop(self) -> None:
-        self.registered = False
-        if self._aiozc is not None and self._info is not None:
-            try:
-                await self._aiozc.async_unregister_service(self._info)
-                await self._aiozc.async_close()
-            except Exception:
-                pass
-            self._aiozc = None
+                self._aiozc = None

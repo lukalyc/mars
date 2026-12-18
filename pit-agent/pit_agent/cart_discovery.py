@@ -154,21 +154,41 @@ class CartDiscoveryWatcher:
         if not candidates:
             return 0
 
-        reachable_urls: list[str] = []
+        total_pulled = 0
+        any_reachable = False
+
+        async def _try_sync_candidate(url: str) -> bool:
+            nonlocal total_pulled
+            try:
+                pulled = await self.sync_engine.sync_from_cart_http(url)
+                self._url_failures.pop(url, None)
+                total_pulled += pulled
+                return True
+            except PermissionError as exc:
+                logger.warning("Cart poll rejected untrusted host (%s): %s", url, exc)
+            except (httpx.ConnectError, httpx.TimeoutException, OSError):
+                self._record_failure(url)
+            except Exception as exc:
+                logger.warning("Cart poll error (%s): %s", url, exc)
+            return False
+
         async with httpx.AsyncClient(timeout=2.0) as probe_client:
-            # Fast path: probe primary candidate (known cart_url or configured cart_hub_url) first
+            # Fast path: probe and sync primary candidate (known cart_url or configured cart_hub_url)
             primary = candidates[0]
             if await self._probe_url(probe_client, primary):
-                reachable_urls.append(primary)
+                if await _try_sync_candidate(primary):
+                    any_reachable = True
             else:
                 self._record_failure(primary)
-                rest = candidates[1:]
-                if rest:
-                    tasks = {
-                        asyncio.create_task(self._probe_url(probe_client, url)): url
-                        for url in rest
-                    }
-                    pending = set(tasks.keys())
+
+            rest = candidates[1:]
+            if not any_reachable and rest:
+                tasks = {
+                    asyncio.create_task(self._probe_url(probe_client, url)): url
+                    for url in rest
+                }
+                pending = set(tasks.keys())
+                try:
                     while pending:
                         done, pending = await asyncio.wait(
                             pending, return_when=asyncio.FIRST_COMPLETED
@@ -180,33 +200,19 @@ class CartDiscoveryWatcher:
                                 ok = task.result() is True
                             except Exception:
                                 ok = False
-                            if ok:
-                                reachable_urls.append(url)
-                            else:
+                            if not ok:
                                 self._record_failure(url)
-                        if reachable_urls:
-                            for p in pending:
-                                p.cancel()
-                            if pending:
-                                await asyncio.gather(*pending, return_exceptions=True)
+                                continue
+                            if await _try_sync_candidate(url):
+                                any_reachable = True
+                                break
+                        if any_reachable:
                             break
-
-        total_pulled = 0
-        any_reachable = False
-        for url in reachable_urls:
-            try:
-                pulled = await self.sync_engine.sync_from_cart_http(url)
-                self._url_failures.pop(url, None)
-                total_pulled += pulled
-                any_reachable = True
-                break
-            except PermissionError as exc:
-                logger.warning("Cart poll rejected untrusted host (%s): %s", url, exc)
-            except (httpx.ConnectError, httpx.TimeoutException, OSError):
-                self._record_failure(url)
-                continue
-            except Exception as exc:
-                logger.warning("Cart poll error (%s): %s", url, exc)
+                finally:
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
 
         if not any_reachable and (
             self.sync_engine.status.cart_connected or self.sync_engine.status.cart_url is not None

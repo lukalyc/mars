@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 _WPILOG_MAGIC = b"WPILOG"
 _WPILOG_VERSION = 0x0100
+_MAX_INSPECT_RECORD_BYTES = 16 * 1024 * 1024
 
 _ENABLED_ENTRY_NAMES = frozenset(
     {
@@ -31,6 +32,13 @@ _AUTO_ENTRY_NAMES = frozenset(
         "DriverStation/Autonomous",
     }
 )
+_TEST_ENTRY_NAMES = frozenset(
+    {
+        "DS:test",
+        "/DriverStation/Test",
+        "DriverStation/Test",
+    }
+)
 _FMS_ENTRY_NAMES = frozenset(
     {
         "DS:fms",
@@ -42,6 +50,8 @@ _CONTROL_WORD_ENTRY_NAMES = frozenset(
     {
         "DS:controlWord",
         "/DriverStation/ControlWord",
+        "NT:/FMSInfo/FMSControlData",
+        "/FMSInfo/FMSControlData",
     }
 )
 
@@ -54,6 +64,7 @@ class WpilogInspection(BaseModel):
     enabled_duration_seconds: float = 0.0
     had_autonomous: bool = False
     had_teleop: bool = False
+    had_test: bool = False
     duration_seconds: float = 0.0
     fms_attached: bool | None = None
 
@@ -63,7 +74,7 @@ def _read_uint_le(data: bytes) -> int:
 
 
 def inspect_wpilog(path: Path) -> WpilogInspection:
-    """Stream-inspect a `.wpilog` file for DS enabled/auto/teleop/FMS state.
+    """Stream-inspect a `.wpilog` file for DS enabled/auto/teleop/test/FMS state.
 
     Returns `was_enabled=None` if the file is not a valid `.wpilog` or contains no
     recognized Driver Station state entries (for example, synthetic test payloads).
@@ -90,8 +101,10 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
 
             enabled_ids: set[int] = set()
             auto_ids: set[int] = set()
+            test_ids: set[int] = set()
             fms_ids: set[int] = set()
             control_ids: set[int] = set()
+            entry_types: dict[int, str] = {}
 
             saw_ds_record = False
             min_ts_us: int | None = None
@@ -101,13 +114,18 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
             enabled_start_us: int | None = None
             enabled_total_us = 0
             cur_auto = False
+            cur_test = False
             had_auto = False
             had_teleop = False
+            had_test = False
             fms_attached: bool | None = None
             truncated = False
 
-            def _apply_state(ts_us: int, next_enabled: bool, next_auto: bool) -> None:
-                nonlocal cur_enabled, enabled_start_us, enabled_total_us, cur_auto, had_auto, had_teleop
+            def _apply_state(
+                ts_us: int, next_enabled: bool, next_auto: bool, next_test: bool = False
+            ) -> None:
+                nonlocal cur_enabled, enabled_start_us, enabled_total_us
+                nonlocal cur_auto, cur_test, had_auto, had_teleop, had_test
                 if next_enabled and not cur_enabled:
                     enabled_start_us = ts_us
                 elif not next_enabled and cur_enabled and enabled_start_us is not None:
@@ -117,9 +135,12 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
 
                 cur_enabled = next_enabled
                 cur_auto = next_auto
+                cur_test = next_test
                 if cur_enabled:
                     if cur_auto:
                         had_auto = True
+                    elif cur_test:
+                        had_test = True
                     else:
                         had_teleop = True
 
@@ -146,47 +167,75 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                     truncated = True
                     break
 
-                if min_ts_us is None or ts_us < min_ts_us:
-                    min_ts_us = ts_us
-                if max_ts_us is None or ts_us > max_ts_us:
-                    max_ts_us = ts_us
+                if entry_id != 0:
+                    if min_ts_us is None or ts_us < min_ts_us:
+                        min_ts_us = ts_us
+                    if max_ts_us is None or ts_us > max_ts_us:
+                        max_ts_us = ts_us
 
                 if entry_id == 0 and payload_size >= 1:
+                    if payload_size > _MAX_INSPECT_RECORD_BYTES:
+                        truncated = True
+                        break
                     payload = fh.read(payload_size)
                     if len(payload) < payload_size:
                         truncated = True
                         break
                     # Control Start record (type == 0)
-                    if payload[0] == 0 and len(payload) >= 13:
+                    if payload[0] == 0 and len(payload) >= 17:
                         target_id = struct.unpack_from("<I", payload, 1)[0]
                         name_len = struct.unpack_from("<I", payload, 5)[0]
                         name_end = 9 + name_len
-                        if name_end <= len(payload):
+                        if name_end + 4 <= len(payload):
                             name = payload[9:name_end].decode("utf-8", errors="replace")
+                            type_len = struct.unpack_from("<I", payload, name_end)[0]
+                            type_end = name_end + 4 + type_len
+                            if type_end <= len(payload):
+                                entry_types[target_id] = payload[name_end + 4 : type_end].decode(
+                                    "utf-8", errors="replace"
+                                )
                             if name in _ENABLED_ENTRY_NAMES:
                                 enabled_ids.add(target_id)
                             elif name in _AUTO_ENTRY_NAMES:
                                 auto_ids.add(target_id)
+                            elif name in _TEST_ENTRY_NAMES:
+                                test_ids.add(target_id)
                             elif name in _FMS_ENTRY_NAMES:
                                 fms_ids.add(target_id)
                             elif name in _CONTROL_WORD_ENTRY_NAMES:
                                 control_ids.add(target_id)
+                    # Control Finish record (type == 1)
+                    elif payload[0] == 1 and len(payload) >= 5:
+                        target_id = struct.unpack_from("<I", payload, 1)[0]
+                        enabled_ids.discard(target_id)
+                        auto_ids.discard(target_id)
+                        test_ids.discard(target_id)
+                        fms_ids.discard(target_id)
+                        control_ids.discard(target_id)
+                        entry_types.pop(target_id, None)
                 elif (
                     entry_id in enabled_ids
                     or entry_id in auto_ids
+                    or entry_id in test_ids
                     or entry_id in fms_ids
                     or entry_id in control_ids
                 ):
+                    if payload_size > _MAX_INSPECT_RECORD_BYTES:
+                        truncated = True
+                        break
                     payload = fh.read(payload_size)
                     if len(payload) < payload_size:
                         truncated = True
                         break
                     if entry_id in enabled_ids and len(payload) >= 1:
                         saw_ds_record = True
-                        _apply_state(ts_us, bool(payload[0]), cur_auto)
+                        _apply_state(ts_us, bool(payload[0]), cur_auto, cur_test)
                     elif entry_id in auto_ids and len(payload) >= 1:
                         saw_ds_record = True
-                        _apply_state(ts_us, cur_enabled, bool(payload[0]))
+                        _apply_state(ts_us, cur_enabled, bool(payload[0]), cur_test)
+                    elif entry_id in test_ids and len(payload) >= 1:
+                        saw_ds_record = True
+                        _apply_state(ts_us, cur_enabled, cur_auto, bool(payload[0]))
                     elif entry_id in fms_ids and len(payload) >= 1:
                         fms_attached = bool(payload[0]) or (fms_attached is True)
                     elif entry_id in control_ids and len(payload) >= 4:
@@ -194,12 +243,13 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                         cw = _read_uint_le(payload[:8] if len(payload) >= 8 else payload[:4])
                         cw_enabled = bool(cw & 0x01)
                         cw_auto = bool(cw & 0x02)
+                        cw_test = bool(cw & 0x04)
                         cw_fms = bool(cw & 0x10)
                         if cw_fms:
                             fms_attached = True
                         elif fms_attached is None:
                             fms_attached = False
-                        _apply_state(ts_us, cw_enabled, cw_auto)
+                        _apply_state(ts_us, cw_enabled, cw_auto, cw_test)
                 else:
                     fh.seek(payload_size, os.SEEK_CUR)
 
@@ -214,7 +264,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
             )
             enabled_s = round(enabled_total_us / 1_000_000.0, 3)
             was_enabled: bool | None
-            if enabled_total_us > 0 or had_auto or had_teleop:
+            if enabled_total_us > 0 or had_auto or had_teleop or had_test:
                 was_enabled = True
             elif truncated:
                 was_enabled = None
@@ -228,6 +278,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                 enabled_duration_seconds=enabled_s,
                 had_autonomous=had_auto,
                 had_teleop=had_teleop,
+                had_test=had_test,
                 duration_seconds=duration_s,
                 fms_attached=fms_attached,
             )

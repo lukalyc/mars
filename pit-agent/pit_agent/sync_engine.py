@@ -28,6 +28,7 @@ from frc_match_core import (
     atomic_write_json,
     compute_drive_approval,
     compute_file_sha256,
+    should_upload_to_drive,
 )
 from frc_match_core.http_security import (
     EMPTY_BODY_SHA256,
@@ -261,7 +262,9 @@ class PitLiveStatus(BaseModel):
     ffmpeg_active_file: str | None = None
     ffmpeg_pending_count: int = 0
 
+    rclone_enabled: bool = True
     rclone_available: bool = False
+    rclone_path: str | None = None
     advantagescope_available: bool = False
     upload_active_file: str | None = None
     upload_active_pct: float | None = None
@@ -328,6 +331,78 @@ class PitSyncEngine:
         self._on_edit_op = on_edit_op
         self._cart_sync_lock = asyncio.Lock()
         self._shuttle_sync_lock = asyncio.Lock()
+        self._bundle_sync_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_bundle_lock(self, bundle_id: str) -> asyncio.Lock:
+        lock = self._bundle_sync_locks.get(bundle_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._bundle_sync_locks[bundle_id] = lock
+        return lock
+
+    def _reconcile_synced_bundle_metadata(
+        self,
+        bdir: Path,
+        local_manifest: MatchManifest,
+        existing_local: MatchManifest | None,
+        remote_manifest: MatchManifest,
+        *,
+        bundle_had_error: bool,
+    ) -> tuple[MatchManifest, bool]:
+        """Reconcile bundle_kind, timestamps, custom_label, and drive_approval after sync."""
+        candidate_approval = compute_drive_approval(
+            local_manifest.model_copy(update={"bundle_kind": remote_manifest.bundle_kind})
+        )
+        if local_manifest.bundle_kind == remote_manifest.bundle_kind:
+            preserved_local = (
+                "local_only"
+                if existing_local is not None
+                and existing_local.bundle_kind == remote_manifest.bundle_kind
+                and existing_local.drive_approval == "local_only"
+                else local_manifest.drive_approval
+            )
+            target_approval = (
+                preserved_local
+                if preserved_local in ("approved", "local_only")
+                else (
+                    remote_manifest.drive_approval
+                    if remote_manifest.drive_approval in ("approved", "local_only")
+                    else candidate_approval
+                )
+            )
+        else:
+            target_approval = (
+                remote_manifest.drive_approval
+                if remote_manifest.drive_approval in ("approved", "local_only")
+                else candidate_approval
+            )
+
+        # Do not promote a non-uploadable bundle (e.g. test -> match or partial pending_review) to uploadable if files failed mid-sync
+        if (
+            bundle_had_error
+            and local_manifest.drive_approval in ("local_only", "pending_review")
+            and target_approval not in ("local_only", "pending_review")
+        ):
+            effective_kind = local_manifest.bundle_kind
+            target_approval = local_manifest.drive_approval
+        else:
+            effective_kind = remote_manifest.bundle_kind
+
+        meta_changed = (
+            local_manifest.bundle_kind != effective_kind
+            or local_manifest.match_started_at != remote_manifest.match_started_at
+            or local_manifest.match_ended_at != remote_manifest.match_ended_at
+            or local_manifest.custom_label != remote_manifest.custom_label
+            or local_manifest.drive_approval != target_approval
+        )
+        if meta_changed:
+            local_manifest.bundle_kind = effective_kind
+            local_manifest.match_started_at = remote_manifest.match_started_at
+            local_manifest.match_ended_at = remote_manifest.match_ended_at
+            local_manifest.custom_label = remote_manifest.custom_label
+            local_manifest.drive_approval = target_approval
+            self.store.save_manifest(bdir, local_manifest)
+        return local_manifest, meta_changed
 
     async def _notify(self) -> None:
         if self._on_status_change is not None:
@@ -475,144 +550,201 @@ class PitSyncEngine:
                     self.status.cart_detail = f"Connected ({len(remote_manifests)} bundles)"
                     await self._notify()
 
+                any_bundle_error = False
                 for rmanifest in remote_manifests:
                     if not rmanifest.files:
                         continue
-                    if await self.ledger.is_bundle_superseded(
-                        rmanifest.bundle_id, bundle_updated_at=rmanifest.updated_at
-                    ):
-                        continue
-                    active_remote_files = [
-                        e
-                        for e in rmanifest.files
-                        if not await self.ledger.is_file_moved_or_deleted(
-                            rmanifest.bundle_id,
-                            e.relative_path,
-                            e.sha256,
-                            ingested_at=e.ingested_at,
-                            bundle_updated_at=rmanifest.updated_at,
-                        )
-                    ]
-                    if not active_remote_files:
-                        continue
-                    # Manifests come over the network: reject names that would escape the archive
-                    try:
-                        bdir, existing_local = self.store.ensure_bundle(
-                            event_code=rmanifest.event_code,
-                            season_year=rmanifest.season_year,
-                            match_type=rmanifest.match_type,
-                            match_number=rmanifest.match_number,
-                            display_name=rmanifest.display_name,
-                            event_dir=rmanifest.event_dir,
-                            match_dir=rmanifest.match_dir,
-                            bundle_id=rmanifest.bundle_id,
-                            bundle_kind=rmanifest.bundle_kind,
-                            drive_approval=rmanifest.drive_approval,
-                            custom_label=rmanifest.custom_label,
-                        )
-                    except UnsafePathError as exc:
-                        logger.warning("Skipping unsafe Cart bundle %r: %s", rmanifest.bundle_id, exc)
-                        continue
-
-                    newly_added: list[BundleFileEntry] = []
-                    for entry in active_remote_files:
+                    ack_needed = False
+                    async with self._get_bundle_lock(rmanifest.bundle_id):
+                        if await self.ledger.is_bundle_superseded(
+                            rmanifest.bundle_id, bundle_updated_at=rmanifest.updated_at
+                        ):
+                            continue
+                        active_remote_files = [
+                            e
+                            for e in rmanifest.files
+                            if not await self.ledger.is_file_moved_or_deleted(
+                                rmanifest.bundle_id,
+                                e.relative_path,
+                                e.sha256,
+                                ingested_at=e.ingested_at,
+                                bundle_updated_at=rmanifest.updated_at,
+                            )
+                        ]
+                        if not active_remote_files:
+                            continue
+                        # Manifests come over the network: reject names that would escape the archive
                         try:
-                            dest = safe_join(bdir, entry.relative_path)
-                        except UnsafePathError as exc:
-                            logger.warning("Skipping unsafe Cart file in %s: %s", rmanifest.bundle_id, exc)
-                            continue
-                        if await self.ledger.is_synced(
-                            rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
-                        ) and dest.is_file():
-                            continue
-                        if await self._local_file_valid(dest, entry):
-                            await self.ledger.mark_sync_status(
+                            bdir, existing_local = self.store.ensure_bundle(
+                                event_code=rmanifest.event_code,
+                                season_year=rmanifest.season_year,
+                                match_type=rmanifest.match_type,
+                                match_number=rmanifest.match_number,
+                                display_name=rmanifest.display_name,
+                                event_dir=rmanifest.event_dir,
+                                match_dir=rmanifest.match_dir,
                                 bundle_id=rmanifest.bundle_id,
-                                relative_path=entry.relative_path,
-                                target="pit_local",
-                                sha256=entry.sha256,
-                                status="complete",
+                                bundle_kind=rmanifest.bundle_kind,
+                                drive_approval=rmanifest.drive_approval,
+                                custom_label=rmanifest.custom_label,
                             )
-                            self.store.record_file(bdir, entry)
-                            newly_added.append(entry)
+                        except UnsafePathError as exc:
+                            logger.warning("Skipping unsafe Cart bundle %r: %s", rmanifest.bundle_id, exc)
                             continue
 
-                        self.status.cart_syncing = True
-                        self.status.cart_detail = f"Pulling {rmanifest.display_name}: {entry.original_filename}"
-                        await self._notify()
-                        logger.info(
-                            "Pulling from Cart Hub: %s / %s (%.1f MB)",
-                            rmanifest.bundle_id,
-                            entry.relative_path,
-                            entry.size_bytes / (1024 * 1024),
-                        )
+                        prev_uploadable = should_upload_to_drive(existing_local)
+                        if (
+                            existing_local.drive_approval not in ("approved", "local_only")
+                            and rmanifest.drive_approval == "local_only"
+                            and rmanifest.bundle_kind != "staged"
+                            and rmanifest.event_code != "_STAGING"
+                        ):
+                            existing_local.drive_approval = "local_only"
+                            self.store.save_manifest(bdir, existing_local)
 
-                        encoded_rel = quote(entry.relative_path.replace("\\", "/"), safe="/")
-                        file_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
-                        dl_headers, _ = await self.signed_cart_headers(
-                            client, base, "GET", file_url, params={"role": "pit"}
-                        )
-                        async with StreamingAtomicWriter(
-                            dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
-                        ) as writer:
-                            async with client.stream(
-                                "GET", file_url, params={"role": "pit"}, headers=dl_headers
-                            ) as stream_resp:
-                                stream_resp.raise_for_status()
-                                async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
-                                    writer.write(chunk)
+                        newly_added: list[BundleFileEntry] = []
+                        bundle_had_error = False
+                        try:
+                            for entry in active_remote_files:
+                                try:
+                                    dest = safe_join(bdir, entry.relative_path)
+                                except UnsafePathError as exc:
+                                    logger.warning(
+                                        "Skipping unsafe Cart file in %s: %s", rmanifest.bundle_id, exc
+                                    )
+                                    continue
+                                if await self.ledger.is_synced(
+                                    rmanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
+                                ) and dest.is_file():
+                                    continue
+                                if await self._local_file_valid(dest, entry):
+                                    await self.ledger.mark_sync_status(
+                                        bundle_id=rmanifest.bundle_id,
+                                        relative_path=entry.relative_path,
+                                        target="pit_local",
+                                        sha256=entry.sha256,
+                                        status="complete",
+                                    )
+                                    try:
+                                        self.store.record_file(
+                                            bdir,
+                                            entry,
+                                            preserve_local_only=True,
+                                            preserve_approval=True,
+                                        )
+                                    except FileNotFoundError:
+                                        bundle_had_error = True
+                                        break
+                                    newly_added.append(entry)
+                                    continue
 
-                        self.store.record_file(bdir, entry)
-                        await self.ledger.mark_sync_status(
-                            bundle_id=rmanifest.bundle_id,
-                            relative_path=entry.relative_path,
-                            target="pit_local",
-                            sha256=entry.sha256,
-                            status="complete",
-                        )
-                        pulled_count += 1
-                        newly_added.append(entry)
-                        logger.info(
-                            "Synced from Cart Hub: %s / %s (sha256=%s)",
-                            rmanifest.bundle_id,
-                            entry.relative_path,
-                            entry.sha256[:12],
-                        )
+                                self.status.cart_syncing = True
+                                self.status.cart_detail = (
+                                    f"Pulling {rmanifest.display_name}: {entry.original_filename}"
+                                )
+                                await self._notify()
+                                logger.info(
+                                    "Pulling from Cart Hub: %s / %s (%.1f MB)",
+                                    rmanifest.bundle_id,
+                                    entry.relative_path,
+                                    entry.size_bytes / (1024 * 1024),
+                                )
 
-                    local_manifest = self.store.load_manifest(bdir) or existing_local
-                    if local_manifest is not None:
-                        target_approval = (
-                            local_manifest.drive_approval
-                            if local_manifest.drive_approval == "approved"
-                            else (
-                                rmanifest.drive_approval
-                                if rmanifest.drive_approval == "approved"
-                                else compute_drive_approval(local_manifest)
+                                try:
+                                    encoded_rel = quote(entry.relative_path.replace("\\", "/"), safe="/")
+                                    file_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
+                                    dl_headers, _ = await self.signed_cart_headers(
+                                        client, base, "GET", file_url, params={"role": "pit"}
+                                    )
+                                    async with StreamingAtomicWriter(
+                                        dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
+                                    ) as writer:
+                                        async with client.stream(
+                                            "GET", file_url, params={"role": "pit"}, headers=dl_headers
+                                        ) as stream_resp:
+                                            stream_resp.raise_for_status()
+                                            async for chunk in stream_resp.aiter_bytes(chunk_size=1024 * 1024):
+                                                writer.write(chunk)
+                                except Exception as exc:
+                                    bundle_had_error = True
+                                    any_bundle_error = True
+                                    logger.warning(
+                                        "Failed pulling Cart file %s/%s: %s",
+                                        rmanifest.bundle_id,
+                                        entry.relative_path,
+                                        exc,
+                                    )
+                                    continue
+
+                                try:
+                                    self.store.record_file(
+                                        bdir,
+                                        entry,
+                                        preserve_local_only=True,
+                                        preserve_approval=True,
+                                    )
+                                except FileNotFoundError:
+                                    dest.unlink(missing_ok=True)
+                                    bundle_had_error = True
+                                    break
+                                await self.ledger.mark_sync_status(
+                                    bundle_id=rmanifest.bundle_id,
+                                    relative_path=entry.relative_path,
+                                    target="pit_local",
+                                    sha256=entry.sha256,
+                                    status="complete",
+                                )
+                                pulled_count += 1
+                                newly_added.append(entry)
+                                logger.info(
+                                    "Synced from Cart Hub: %s / %s (sha256=%s)",
+                                    rmanifest.bundle_id,
+                                    entry.relative_path,
+                                    entry.sha256[:12],
+                                )
+                        except BaseException:
+                            current_local = self.store.load_manifest(bdir)
+                            if (
+                                current_local is not None
+                                and not current_local.files
+                                and current_local.bundle_kind != "staged"
+                            ):
+                                self.store.delete_bundle(current_local.bundle_id)
+                            raise
+
+                        local_manifest = self.store.load_manifest(bdir)
+                        if local_manifest is None:
+                            continue
+                        if bundle_had_error and not local_manifest.files:
+                            if local_manifest.bundle_kind != "staged":
+                                self.store.delete_bundle(local_manifest.bundle_id)
+                            continue
+
+                        local_manifest, _ = self._reconcile_synced_bundle_metadata(
+                            bdir,
+                            local_manifest,
+                            existing_local,
+                            rmanifest,
+                            bundle_had_error=bundle_had_error,
+                        )
+                        if not bundle_had_error and (
+                            newly_added or local_manifest.sync_state.pit_pc != "complete"
+                        ):
+                            updated = self.store.update_sync_state(
+                                local_manifest.bundle_id, pit_pc="complete"
                             )
-                        )
-                        meta_changed = (
-                            local_manifest.bundle_kind != rmanifest.bundle_kind
-                            or local_manifest.match_started_at != rmanifest.match_started_at
-                            or local_manifest.match_ended_at != rmanifest.match_ended_at
-                            or local_manifest.custom_label != rmanifest.custom_label
-                            or local_manifest.drive_approval != target_approval
-                        )
-                        if meta_changed:
-                            local_manifest.bundle_kind = rmanifest.bundle_kind
-                            local_manifest.match_started_at = rmanifest.match_started_at
-                            local_manifest.match_ended_at = rmanifest.match_ended_at
-                            local_manifest.custom_label = rmanifest.custom_label
-                            local_manifest.drive_approval = target_approval
-                            self.store.save_manifest(bdir, local_manifest)
-                    if newly_added or existing_local.sync_state.pit_pc != "complete":
-                        updated = self.store.update_sync_state(rmanifest.bundle_id, pit_pc="complete")
-                        if updated is not None:
-                            local_manifest = updated
-                    if local_manifest and newly_added and self._on_files_ingested is not None:
-                        await self._on_files_ingested(bdir, local_manifest, newly_added)
+                            if updated is not None:
+                                local_manifest = updated
+                        became_uploadable = not prev_uploadable and should_upload_to_drive(local_manifest)
+                        if (newly_added or became_uploadable) and self._on_files_ingested is not None:
+                            await self._on_files_ingested(bdir, local_manifest, newly_added)
 
-                    # Only acknowledge Pit sync back to Cart Hub when Cart still thinks Pit is pending
-                    if newly_added or rmanifest.sync_state.pit_pc != "complete":
+                        ack_needed = not bundle_had_error and bool(
+                            newly_added or rmanifest.sync_state.pit_pc != "complete"
+                        )
+
+                    # Only acknowledge Pit sync back to Cart Hub when no errors occurred and Cart is pending
+                    if ack_needed:
                         try:
                             ack_url = f"{base}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/ack-pit-sync"
                             await self.send_to_cart(client, base, "POST", ack_url)
@@ -620,11 +752,14 @@ class PitSyncEngine:
                             pass
 
                 self.status.cart_syncing = False
-                new_detail = (
-                    f"Synced · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
-                    if pulled_count > 0
-                    else "Connected · Up to date"
-                )
+                if pulled_count > 0:
+                    new_detail = (
+                        f"Synced · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
+                    )
+                elif any_bundle_error:
+                    new_detail = "Connected · Sync error (will retry)"
+                else:
+                    new_detail = "Connected · Up to date"
                 self.status.cart_detail = new_detail
                 if not was_connected or pulled_count > 0 or prev_detail != new_detail:
                     await self._notify()
@@ -714,150 +849,182 @@ class PitSyncEngine:
                 for smanifest in shuttle_manifests:
                     if not smanifest.files:
                         continue
-                    if await self.ledger.is_bundle_superseded(
-                        smanifest.bundle_id, bundle_updated_at=smanifest.updated_at
-                    ):
-                        continue
-                    active_shuttle_files = [
-                        e
-                        for e in smanifest.files
-                        if not await self.ledger.is_file_moved_or_deleted(
-                            smanifest.bundle_id,
-                            e.relative_path,
-                            e.sha256,
-                            ingested_at=e.ingested_at,
-                            bundle_updated_at=smanifest.updated_at,
-                        )
-                    ]
-                    if not active_shuttle_files:
-                        continue
-                    try:
-                        sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
-                        bdir, existing_local = self.store.ensure_bundle(
-                            event_code=smanifest.event_code,
-                            season_year=smanifest.season_year,
-                            match_type=smanifest.match_type,
-                            match_number=smanifest.match_number,
-                            display_name=smanifest.display_name,
-                            event_dir=smanifest.event_dir,
-                            match_dir=smanifest.match_dir,
-                            bundle_id=smanifest.bundle_id,
-                            bundle_kind=smanifest.bundle_kind,
-                            drive_approval=smanifest.drive_approval,
-                            custom_label=smanifest.custom_label,
-                        )
-                    except UnsafePathError as exc:
-                        logger.warning(
-                            "Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc
-                        )
-                        continue
-
-                    newly_added: list[BundleFileEntry] = []
-                    bundle_had_error = False
-                    for entry in active_shuttle_files:
+                    async with self._get_bundle_lock(smanifest.bundle_id):
+                        if await self.ledger.is_bundle_superseded(
+                            smanifest.bundle_id, bundle_updated_at=smanifest.updated_at
+                        ):
+                            continue
+                        active_shuttle_files = [
+                            e
+                            for e in smanifest.files
+                            if not await self.ledger.is_file_moved_or_deleted(
+                                smanifest.bundle_id,
+                                e.relative_path,
+                                e.sha256,
+                                ingested_at=e.ingested_at,
+                                bundle_updated_at=smanifest.updated_at,
+                            )
+                        ]
+                        if not active_shuttle_files:
+                            continue
                         try:
-                            src = safe_join(sdir, entry.relative_path)
-                            dest = safe_join(bdir, entry.relative_path)
+                            sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
+                            bdir, existing_local = self.store.ensure_bundle(
+                                event_code=smanifest.event_code,
+                                season_year=smanifest.season_year,
+                                match_type=smanifest.match_type,
+                                match_number=smanifest.match_number,
+                                display_name=smanifest.display_name,
+                                event_dir=smanifest.event_dir,
+                                match_dir=smanifest.match_dir,
+                                bundle_id=smanifest.bundle_id,
+                                bundle_kind=smanifest.bundle_kind,
+                                drive_approval=smanifest.drive_approval,
+                                custom_label=smanifest.custom_label,
+                            )
                         except UnsafePathError as exc:
                             logger.warning(
-                                "Skipping unsafe shuttle file in %s: %s", smanifest.bundle_id, exc
+                                "Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc
                             )
                             continue
-                        if not src.is_file():
-                            continue
-                        if await self.ledger.is_synced(
-                            smanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
-                        ) and dest.is_file():
-                            continue
-                        if await self._local_file_valid(dest, entry):
-                            await self.ledger.mark_sync_status(
-                                bundle_id=smanifest.bundle_id,
-                                relative_path=entry.relative_path,
-                                target="pit_local",
-                                sha256=entry.sha256,
-                                status="complete",
-                            )
-                            self.store.record_file(bdir, entry)
-                            newly_added.append(entry)
-                            continue
 
-                        self.status.shuttle_syncing = True
-                        self.status.shuttle_safe_to_remove = False
-                        self.status.shuttle_detail = (
-                            f"Copying {smanifest.display_name}: {entry.original_filename}"
-                        )
-                        await self._notify()
+                        prev_uploadable = should_upload_to_drive(existing_local)
+                        if (
+                            existing_local.drive_approval not in ("approved", "local_only")
+                            and smanifest.drive_approval == "local_only"
+                            and smanifest.bundle_kind != "staged"
+                            and smanifest.event_code != "_STAGING"
+                        ):
+                            existing_local.drive_approval = "local_only"
+                            self.store.save_manifest(bdir, existing_local)
 
+                        newly_added: list[BundleFileEntry] = []
+                        bundle_had_error = False
                         try:
-                            await self._copy_verified_file(
-                                src, dest, entry.size_bytes, entry.sha256
-                            )
-                        except Exception as exc:
-                            bundle_had_error = True
-                            had_file_error = True
-                            logger.warning(
-                                "Failed copying shuttle file %s/%s: %s",
-                                smanifest.bundle_id,
-                                entry.relative_path,
-                                exc,
-                            )
+                            for entry in active_shuttle_files:
+                                try:
+                                    src = safe_join(sdir, entry.relative_path)
+                                    dest = safe_join(bdir, entry.relative_path)
+                                except UnsafePathError as exc:
+                                    logger.warning(
+                                        "Skipping unsafe shuttle file in %s: %s",
+                                        smanifest.bundle_id,
+                                        exc,
+                                    )
+                                    continue
+                                if not src.is_file():
+                                    continue
+                                if await self.ledger.is_synced(
+                                    smanifest.bundle_id,
+                                    entry.relative_path,
+                                    "pit_local",
+                                    entry.sha256,
+                                ) and dest.is_file():
+                                    continue
+                                if await self._local_file_valid(dest, entry):
+                                    await self.ledger.mark_sync_status(
+                                        bundle_id=smanifest.bundle_id,
+                                        relative_path=entry.relative_path,
+                                        target="pit_local",
+                                        sha256=entry.sha256,
+                                        status="complete",
+                                    )
+                                    try:
+                                        self.store.record_file(
+                                            bdir,
+                                            entry,
+                                            preserve_local_only=True,
+                                            preserve_approval=True,
+                                        )
+                                    except FileNotFoundError:
+                                        bundle_had_error = True
+                                        break
+                                    newly_added.append(entry)
+                                    continue
+
+                                self.status.shuttle_syncing = True
+                                self.status.shuttle_safe_to_remove = False
+                                self.status.shuttle_detail = (
+                                    f"Copying {smanifest.display_name}: {entry.original_filename}"
+                                )
+                                await self._notify()
+
+                                try:
+                                    await self._copy_verified_file(
+                                        src, dest, entry.size_bytes, entry.sha256
+                                    )
+                                except Exception as exc:
+                                    bundle_had_error = True
+                                    had_file_error = True
+                                    logger.warning(
+                                        "Failed copying shuttle file %s/%s: %s",
+                                        smanifest.bundle_id,
+                                        entry.relative_path,
+                                        exc,
+                                    )
+                                    continue
+
+                                try:
+                                    self.store.record_file(
+                                        bdir,
+                                        entry,
+                                        preserve_local_only=True,
+                                        preserve_approval=True,
+                                    )
+                                except FileNotFoundError:
+                                    dest.unlink(missing_ok=True)
+                                    bundle_had_error = True
+                                    break
+                                await self.ledger.mark_sync_status(
+                                    bundle_id=smanifest.bundle_id,
+                                    relative_path=entry.relative_path,
+                                    target="pit_local",
+                                    sha256=entry.sha256,
+                                    status="complete",
+                                )
+                                pulled_count += 1
+                                newly_added.append(entry)
+                        except BaseException:
+                            current_local = self.store.load_manifest(bdir)
+                            if (
+                                current_local is not None
+                                and not current_local.files
+                                and current_local.bundle_kind != "staged"
+                            ):
+                                self.store.delete_bundle(current_local.bundle_id)
+                            raise
+
+                        local_manifest = self.store.load_manifest(bdir)
+                        if local_manifest is None:
+                            continue
+                        if bundle_had_error and not local_manifest.files:
+                            if local_manifest.bundle_kind != "staged":
+                                self.store.delete_bundle(local_manifest.bundle_id)
                             continue
 
-                        self.store.record_file(bdir, entry)
-                        await self.ledger.mark_sync_status(
-                            bundle_id=smanifest.bundle_id,
-                            relative_path=entry.relative_path,
-                            target="pit_local",
-                            sha256=entry.sha256,
-                            status="complete",
+                        local_manifest, _ = self._reconcile_synced_bundle_metadata(
+                            bdir,
+                            local_manifest,
+                            existing_local,
+                            smanifest,
+                            bundle_had_error=bundle_had_error,
                         )
-                        pulled_count += 1
-                        newly_added.append(entry)
 
-                    local_manifest = self.store.load_manifest(bdir) or existing_local
-                    if bundle_had_error and local_manifest is not None and not local_manifest.files:
-                        self.store.delete_bundle(smanifest.bundle_id)
-                        continue
-                    if local_manifest is not None:
-                        candidate_approval = compute_drive_approval(
-                            local_manifest.model_copy(
-                                update={"bundle_kind": smanifest.bundle_kind}
+                        if not bundle_had_error and (
+                            newly_added or local_manifest.sync_state.shuttle_ssd != "complete"
+                        ):
+                            updated = self.store.update_sync_state(
+                                local_manifest.bundle_id,
+                                shuttle_ssd="complete",
+                                pit_pc="complete",
                             )
+                            if updated is not None:
+                                local_manifest = updated
+                        became_uploadable = not prev_uploadable and should_upload_to_drive(
+                            local_manifest
                         )
-                        target_approval = (
-                            local_manifest.drive_approval
-                            if local_manifest.drive_approval == "approved"
-                            else (
-                                smanifest.drive_approval
-                                if smanifest.drive_approval == "approved"
-                                else candidate_approval
-                            )
-                        )
-                        meta_changed = (
-                            local_manifest.bundle_kind != smanifest.bundle_kind
-                            or local_manifest.match_started_at != smanifest.match_started_at
-                            or local_manifest.match_ended_at != smanifest.match_ended_at
-                            or local_manifest.custom_label != smanifest.custom_label
-                            or local_manifest.drive_approval != target_approval
-                        )
-                        if meta_changed:
-                            local_manifest.bundle_kind = smanifest.bundle_kind
-                            local_manifest.match_started_at = smanifest.match_started_at
-                            local_manifest.match_ended_at = smanifest.match_ended_at
-                            local_manifest.custom_label = smanifest.custom_label
-                            local_manifest.drive_approval = target_approval
-                            self.store.save_manifest(bdir, local_manifest)
-
-                    if not bundle_had_error and (
-                        newly_added or existing_local.sync_state.shuttle_ssd != "complete"
-                    ):
-                        updated = self.store.update_sync_state(
-                            smanifest.bundle_id, shuttle_ssd="complete", pit_pc="complete"
-                        )
-                        if updated is not None:
-                            local_manifest = updated
-                    if local_manifest and newly_added and self._on_files_ingested is not None:
-                        await self._on_files_ingested(bdir, local_manifest, newly_added)
+                        if (newly_added or became_uploadable) and self._on_files_ingested is not None:
+                            await self._on_files_ingested(bdir, local_manifest, newly_added)
 
                 self.status.shuttle_syncing = False
                 self.status.shuttle_safe_to_remove = not had_file_error

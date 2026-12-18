@@ -8,9 +8,132 @@ import os
 import platform
 import string
 import subprocess
+import time
+from ctypes import wintypes
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _windows_eject_volume(drive_letter: str) -> tuple[bool, str]:
+    """Lock, dismount, and eject a Windows drive letter via native Win32 DeviceIoControl."""
+    volume_path = f"\\\\.\\{drive_letter}"
+    windll_fn = getattr(ctypes, "WinDLL", None)
+    if windll_fn is None:
+        return False, "WinDLL unavailable"
+
+    kernel32 = windll_fn("kernel32", use_last_error=True)
+
+    generic_read = 0x80000000
+    generic_write = 0x40000000
+    file_share_read = 0x00000001
+    file_share_write = 0x00000002
+    open_existing = 3
+    invalid_handle_value = ctypes.c_void_p(-1).value
+
+    fsctl_lock_volume = 0x00090018
+    fsctl_dismount_volume = 0x00090020
+    ioctl_storage_media_removal = 0x002D4804
+    ioctl_storage_eject_media = 0x002D4808
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.DeviceIoControl.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(
+        volume_path,
+        generic_read | generic_write,
+        file_share_read | file_share_write,
+        None,
+        open_existing,
+        0,
+        None,
+    )
+    if not handle or handle == invalid_handle_value:
+        err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+        return False, f"open {drive_letter} failed (winerror {err})"
+
+    bytes_returned = wintypes.DWORD(0)
+    try:
+        locked = False
+        lock_err = 0
+        for attempt in range(4):
+            if kernel32.DeviceIoControl(
+                handle,
+                fsctl_lock_volume,
+                None,
+                0,
+                None,
+                0,
+                ctypes.byref(bytes_returned),
+                None,
+            ):
+                locked = True
+                break
+            lock_err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            if attempt < 3:
+                time.sleep(0.1)
+        if not locked:
+            return False, f"volume {drive_letter} in use (winerror {lock_err})"
+
+        if not kernel32.DeviceIoControl(
+            handle,
+            fsctl_dismount_volume,
+            None,
+            0,
+            None,
+            0,
+            ctypes.byref(bytes_returned),
+            None,
+        ):
+            err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            return False, f"dismount {drive_letter} failed (winerror {err})"
+
+        prevent = ctypes.c_byte(0)
+        kernel32.DeviceIoControl(
+            handle,
+            ioctl_storage_media_removal,
+            ctypes.byref(prevent),
+            ctypes.sizeof(prevent),
+            None,
+            0,
+            ctypes.byref(bytes_returned),
+            None,
+        )
+        if kernel32.DeviceIoControl(
+            handle,
+            ioctl_storage_eject_media,
+            None,
+            0,
+            None,
+            0,
+            ctypes.byref(bytes_returned),
+            None,
+        ):
+            return True, f"ejected {drive_letter}"
+        return True, f"dismounted {drive_letter}"
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def list_candidate_volume_roots(
@@ -92,6 +215,8 @@ def eject_volume(mount_path: Path) -> tuple[bool, str]:
     if sys_name == "Linux":
         try:
             os.sync()
+            if not os.path.ismount(str(mount_path)):
+                return True, "local-directory"
             res = subprocess.run(
                 ["umount", str(mount_path)],
                 capture_output=True,
@@ -106,7 +231,7 @@ def eject_volume(mount_path: Path) -> tuple[bool, str]:
             return False, str(exc)
 
     if sys_name == "Windows":
-        # Only invoke Shell eject on actual drive roots (D:\ .. Z:\); local test dirs return immediately.
+        # Only invoke native volume eject on actual drive roots (D:\ .. Z:\); local dirs return immediately.
         parts = mount_path.parts
         is_drive_root = (
             len(parts) == 1
@@ -118,26 +243,8 @@ def eject_volume(mount_path: Path) -> tuple[bool, str]:
             return True, "local-directory"
 
         drive_letter = f"{parts[0][0].upper()}:"
-        ps_cmd = (
-            f"$drive = '{drive_letter}'; "
-            "$shell = New-Object -ComObject Shell.Application; "
-            "$item = $shell.Namespace(17).ParseName($drive); "
-            "if ($null -eq $item) { exit 2 }; "
-            "$item.InvokeVerb('Eject'); "
-            "Start-Sleep -Milliseconds 500"
-        )
         try:
-            proc = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-            if proc.returncode == 0:
-                return True, f"ejected {drive_letter}"
-            detail = (proc.stderr or proc.stdout or f"powershell exit {proc.returncode}").strip()
-            return False, detail
+            return _windows_eject_volume(drive_letter)
         except Exception as exc:
             return False, str(exc)
 

@@ -36,6 +36,7 @@ class CartConfig(BaseModel):
             "/media/sda1/logs",
             "/home/lvuser/logs",
             "/U/ctre-logs",
+            "/media/sda1/ctre-logs",
             "/home/lvuser/ctre-logs",
         ]
     )
@@ -58,6 +59,7 @@ class CartConfig(BaseModel):
     audio_chimes: bool = True
     ffmpeg_enabled: bool = True
     ffmpeg_executable: str = "ffmpeg"
+    ffmpeg_timeout_seconds: float = 300.0
 
     min_log_size_bytes: int = 50_000
     fms_log_max_age_days: int = 3

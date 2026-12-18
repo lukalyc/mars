@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +20,18 @@ from frc_match_core import (
 )
 from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
-from frc_match_core.storage import safe_join, safe_path_segment
+from frc_match_core.storage import UnsafePathError, _unique_dest_path, safe_join, safe_path_segment
 
 from ..state import STAGING_BUNDLE_ID, CartRuntimeState
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 class LimelightWorker:
@@ -65,7 +73,7 @@ class LimelightWorker:
                 "video": item.get("name"),
                 "manifest": None,
                 "bootlog": None,
-                "size": int(item.get("size", 0)),
+                "size": _safe_int(item.get("size"), 0),
             }
             for item in payload
             if item.get("name")
@@ -77,15 +85,18 @@ class LimelightWorker:
         ll_cfg: LimelightConfig,
         video_name: str,
         initial_size: int,
-    ) -> tuple[dict[str, Any], int]:
+    ) -> tuple[dict[str, Any], int, bool]:
         """Wait until a Limelight recording stops growing in byte size before downloading."""
         cfg = self.state.config
         ll_state = self.state.limelight_states[ll_cfg.name]
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
 
+        latest_entry: dict[str, Any] = {"video": video_name, "size": initial_size}
+        if cfg.limelight_flush_max_wait <= 0:
+            return latest_entry, initial_size, True
+
         deadline = time.monotonic() + cfg.limelight_flush_max_wait
         prev_size = initial_size
-        latest_entry: dict[str, Any] = {"video": video_name, "size": initial_size}
 
         # Mark flushing BEFORE the initial sleep so safe-to-power-off cannot remain True while waiting
         ll_state.status = "flushing"
@@ -99,9 +110,9 @@ class LimelightWorker:
             recs = await self._fetch_recordings(client, base_url)
             matching = next((r for r in recs if r.get("video") == video_name), None)
             if matching is None:
-                break
+                return latest_entry, prev_size, False
             latest_entry = matching
-            new_size = int(matching.get("size", 0))
+            new_size = _safe_int(matching.get("size"), prev_size)
             if new_size > prev_size:
                 ll_state.status = "flushing"
                 ll_state.current_file = video_name
@@ -109,9 +120,9 @@ class LimelightWorker:
                 await self.state.notify(force=True)
                 prev_size = new_size
                 continue
-            return latest_entry, new_size
+            return latest_entry, new_size, True
 
-        return latest_entry, prev_size
+        return latest_entry, prev_size, False
 
     async def _download_limelight_file(
         self,
@@ -122,14 +133,15 @@ class LimelightWorker:
         expected_size: int | None = None,
         target_bundle: tuple[Path, MatchManifest, SortDecision] | None = None,
         stage_reason: str | None = None,
+        dest_filename_override: str | None = None,
     ) -> tuple[Path, MatchManifest, SortDecision]:
         ll_state = self.state.limelight_states[ll_cfg.name]
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
         source_id = f"limelight:{ll_cfg.name}"
 
         captured_at, _ = extract_capture_timestamp(filename)
-        if captured_at is None:
-            captured_at = utc_now()
+        if captured_at is not None and captured_at.year < 2020:
+            captured_at = None
 
         if target_bundle is not None:
             bdir, manifest, decision = target_bundle
@@ -151,22 +163,54 @@ class LimelightWorker:
                     )
                 else:
                     bdir, manifest = self.state.ensure_active_match_bundle()
-                    decision = SortDecision(
-                        target_kind="match",
-                        event_code=manifest.event_code,
-                        season_year=manifest.season_year,
-                        match_type=manifest.match_type,
-                        match_number=manifest.match_number,
-                        display_name=manifest.display_name,
-                        event_dir=manifest.event_dir,
-                        match_dir=manifest.match_dir,
-                        bundle_id=manifest.bundle_id,
-                        confidence="verified",
-                        reason=f"Active match ({active_lbl})",
+                    now_utc = utc_now()
+                    old_cam = any(
+                        f.category == "limelight_video"
+                        and f.source_device == source_id
+                        and (
+                            now_utc
+                            - (
+                                f.ingested_at
+                                if f.ingested_at.tzinfo
+                                else f.ingested_at.replace(tzinfo=timezone.utc)
+                            )
+                        )
+                        > timedelta(minutes=5)
+                        for f in manifest.files
                     )
+                    if old_cam:
+                        bdir, manifest = self.state.ensure_staging_bundle()
+                        decision = SortDecision(
+                            target_kind="staged",
+                            event_code=manifest.event_code,
+                            season_year=manifest.season_year,
+                            display_name=manifest.display_name,
+                            event_dir=manifest.event_dir,
+                            match_dir=manifest.match_dir,
+                            bundle_id=manifest.bundle_id,
+                            confidence="needs_review",
+                            reason=f"{active_lbl} already has {ll_cfg.name} video — verify match",
+                        )
+                    else:
+                        decision = SortDecision(
+                            target_kind="match",
+                            event_code=manifest.event_code,
+                            season_year=manifest.season_year,
+                            match_type=manifest.match_type,
+                            match_number=manifest.match_number,
+                            display_name=manifest.display_name,
+                            event_dir=manifest.event_dir,
+                            match_dir=manifest.match_dir,
+                            bundle_id=manifest.bundle_id,
+                            confidence="verified",
+                            reason=f"Active match ({active_lbl})",
+                        )
         # Recording names come from the network device: never let them leave the bundle folder
-        rel_path = f"limelight/{safe_path_segment(ll_cfg.name)}/{safe_path_segment(filename)}"
-        dest = safe_join(bdir, rel_path)
+        safe_remote_name = safe_path_segment(filename)
+        safe_local_name = safe_path_segment(dest_filename_override or filename)
+        rel_path = f"limelight/{safe_path_segment(ll_cfg.name)}/{safe_local_name}"
+        dest = _unique_dest_path(safe_join(bdir, rel_path))
+        rel_path = dest.relative_to(bdir).as_posix()
 
         ll_state.status = "transferring"
         ll_state.current_file = filename
@@ -177,11 +221,13 @@ class LimelightWorker:
         await self.state.notify(force=True)
 
         started = time.monotonic()
-        async with StreamingAtomicWriter(dest) as writer:
-            async with client.stream("GET", f"{base_url}/recording/{filename}") as resp:
-                resp.raise_for_status()
-                total_hdr = int(resp.headers.get("content-length") or expected_size or 0)
-                ll_state.bytes_total = total_hdr
+        async with client.stream("GET", f"{base_url}/recording/{safe_remote_name}") as resp:
+            resp.raise_for_status()
+            total_hdr = _safe_int(resp.headers.get("content-length"), expected_size or 0)
+            ll_state.bytes_total = total_hdr
+            async with StreamingAtomicWriter(
+                dest, expected_size=total_hdr if total_hdr > 0 else None
+            ) as writer:
                 async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
                     writer.write(chunk)
                     elapsed = max(0.001, time.monotonic() - started)
@@ -216,7 +262,7 @@ class LimelightWorker:
             source_id=source_id,
             original_name=filename,
             size_bytes=writer.bytes_written,
-            mtime_epoch=captured_at.timestamp(),
+            mtime_epoch=captured_at.timestamp() if captured_at is not None else time.time(),
             sha256=writer.sha256,
             bundle_id=updated_manifest.bundle_id,
             relative_path=rel_path,
@@ -240,7 +286,8 @@ class LimelightWorker:
     async def sync_limelight(self, ll_cfg: LimelightConfig) -> int:
         if not self.state.config.auto_pull_limelights:
             return 0
-        self.state.rebuild_limelight_states()
+        if ll_cfg.name not in self.state.limelight_states:
+            self.state.rebuild_limelight_states()
         ll_state = self.state.limelight_states[ll_cfg.name]
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
         source_id = f"limelight:{ll_cfg.name}"
@@ -268,6 +315,7 @@ class LimelightWorker:
                         or prev_gen < probe_gen
                     )
                     ll_state.status = "complete"
+                    ll_state.current_file = None
                     ll_state.progress_pct = 100.0
                     ll_state.detail = "Connected · No recordings"
                     self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
@@ -279,7 +327,7 @@ class LimelightWorker:
                     video_name = rec.get("video")
                     if not isinstance(video_name, str) or not video_name:
                         continue
-                    reported_size = int(rec.get("size", 0))
+                    reported_size = _safe_int(rec.get("size"), 0)
                     if await self.state.ledger.is_ingested(source_id, video_name, reported_size):
                         continue
                     unsynced_recs.append((rec, video_name, reported_size))
@@ -296,52 +344,115 @@ class LimelightWorker:
                     stage_reason = "Multiple Limelight clips detected"
 
                 pulled = 0
+                clip_errors: list[str] = []
+                still_flushing = False
                 for _rec, video_name, reported_size in unsynced_recs:
-                    stable_rec, stable_size = await self._wait_until_flushed(
-                        client, ll_cfg, video_name, reported_size
-                    )
-                    if await self.state.ledger.is_ingested(source_id, video_name, stable_size):
+                    try:
+                        stable_rec, stable_size, flushed = await self._wait_until_flushed(
+                            client, ll_cfg, video_name, reported_size
+                        )
+                        if not flushed:
+                            still_flushing = True
+                            logger.warning(
+                                "Limelight %s clip %s still flushing after max wait; deferring download",
+                                ll_cfg.name,
+                                video_name,
+                            )
+                            continue
+                        if await self.state.ledger.is_ingested(source_id, video_name, stable_size):
+                            continue
+
+                        parent_bundle = await self._download_limelight_file(
+                            client,
+                            ll_cfg,
+                            video_name,
+                            "limelight_video",
+                            expected_size=stable_size,
+                            stage_reason=stage_reason,
+                        )
+                        pulled += 1
+                    except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Limelight %s failed clip %s: %s", ll_cfg.name, video_name, exc
+                        )
+                        clip_errors.append(f"{video_name}: {exc}")
                         continue
 
-                    parent_bundle = await self._download_limelight_file(
-                        client,
-                        ll_cfg,
-                        video_name,
-                        "limelight_video",
-                        expected_size=stable_size,
-                        stage_reason=stage_reason,
+                    _, updated_manifest, _ = parent_bundle
+                    video_rel = next(
+                        (
+                            f.relative_path
+                            for f in reversed(updated_manifest.files)
+                            if f.category == "limelight_video" and f.original_filename == video_name
+                        ),
+                        None,
                     )
-                    pulled += 1
+                    video_stem = Path(video_rel).stem if video_rel else Path(video_name).stem
+                    orig_stem = Path(video_name).stem
 
                     manifest_name = stable_rec.get("manifest")
                     if isinstance(manifest_name, str) and manifest_name:
                         try:
+                            dest_override = (
+                                f"{video_stem}_manifest.jsonl"
+                                if video_stem != orig_stem and manifest_name.endswith("_manifest.jsonl")
+                                else None
+                            )
                             await self._download_limelight_file(
                                 client,
                                 ll_cfg,
                                 manifest_name,
                                 "limelight_manifest",
                                 target_bundle=parent_bundle,
+                                dest_filename_override=dest_override,
                             )
+                        except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
+                            raise
                         except Exception as exc:
                             logger.debug("Optional manifest fetch skipped (%s): %s", manifest_name, exc)
 
                     bootlog_name = stable_rec.get("bootlog")
                     if isinstance(bootlog_name, str) and bootlog_name:
                         try:
+                            dest_override = (
+                                f"{video_stem}_bootlog.txt.gz"
+                                if video_stem != orig_stem and bootlog_name.endswith("_bootlog.txt.gz")
+                                else None
+                            )
                             await self._download_limelight_file(
                                 client,
                                 ll_cfg,
                                 bootlog_name,
                                 "limelight_bootlog",
                                 target_bundle=parent_bundle,
+                                dest_filename_override=dest_override,
                             )
+                        except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
+                            raise
                         except Exception as exc:
                             logger.debug("Optional bootlog fetch skipped (%s): %s", bootlog_name, exc)
 
                 if pulled > 0:
                     ll_state.files_completed += pulled
                     self.state.shuttle_sync_event.set()
+                if clip_errors:
+                    ll_state.status = "error"
+                    ll_state.current_file = None
+                    ll_state.error = clip_errors[-1]
+                    ll_state.detail = f"Transfer error ({len(clip_errors)} failed)"
+                    self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                    await self.state.notify(force=True)
+                    return pulled
+
+                if still_flushing:
+                    ll_state.status = "flushing"
+                    ll_state.detail = "Waiting for Limelight rewind flush..."
+                    self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                    await self.state.notify(force=True)
+                    return pulled
+
                 new_detail = (
                     f"Done · {ll_state.files_completed} clip{'s' if ll_state.files_completed != 1 else ''}"
                     if ll_state.files_completed > 0
@@ -356,6 +467,7 @@ class LimelightWorker:
                     or prev_gen < probe_gen
                 )
                 ll_state.status = "complete"
+                ll_state.current_file = None
                 ll_state.progress_pct = 100.0
                 ll_state.eta_seconds = 0.0
                 ll_state.error = None
@@ -387,9 +499,10 @@ class LimelightWorker:
                 ll_state.detail = "Waiting for robot tether"
                 await self.state.notify(force=True)
             return 0
-        except Exception as exc:
+        except (Exception, UnsafePathError) as exc:
             logger.warning("Limelight %s error: %s", ll_cfg.name, exc)
             ll_state.status = "error"
+            ll_state.current_file = None
             ll_state.error = str(exc)
             ll_state.detail = "Transfer error"
             await self.state.notify(force=True)
@@ -397,6 +510,7 @@ class LimelightWorker:
 
     async def sync_once(self) -> int:
         async with self._sync_lock:
+            self.state.rebuild_limelight_states()
             results = await asyncio.gather(
                 *(self.sync_limelight(ll) for ll in self.state.config.limelights)
             )

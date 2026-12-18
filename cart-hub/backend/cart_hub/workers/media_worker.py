@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from frc_match_core import (
     parse_video_match_label,
 )
 from frc_match_core.models import utc_now
-from frc_match_core.storage import safe_join
+from frc_match_core.storage import _unique_dest_path, safe_join
 
 from ..config import CartConfig
 from ..state import CartRuntimeState
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}
 ProgressCb = Callable[[int, int, float], None]
+_SKIP_STORAGE_DIRS = frozenset({"$RECYCLE.BIN", "System Volume Information", ".Spotlight-V100", ".Trashes"})
 
 # Bundle display names can contain spaces and colons (e.g. non-FMS "03-29 14:02"); filenames
 # must stay portable and must never let a label introduce a path separator.
@@ -151,7 +153,7 @@ class MassStorageAdapter(MediaIngestAdapter):
                     _add(watch_dir)
                 elif watch_dir.is_dir():
                     for child in sorted(watch_dir.iterdir()):
-                        if not child.is_dir() or child.name.startswith("."):
+                        if not child.is_dir() or child.name.startswith(".") or child.name in _SKIP_STORAGE_DIRS:
                             continue
                         if self._is_shuttle_volume(child) or self._is_system_os_volume(child):
                             continue
@@ -164,8 +166,9 @@ class MassStorageAdapter(MediaIngestAdapter):
     async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
         if not config.enable_mass_storage_adapter:
             return []
+        roots = await asyncio.to_thread(self._candidate_roots, config)
         devices: list[MediaDevice] = []
-        for root in self._candidate_roots(config):
+        for root in roots:
             drive_tag = root.name or str(root).rstrip("\\/")
             devices.append(
                 MediaDevice(
@@ -177,16 +180,19 @@ class MassStorageAdapter(MediaIngestAdapter):
             )
         return devices
 
-    async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+    def _list_clips_sync(self, device: MediaDevice) -> list[MediaClip]:
         if device.root_path is None or not device.root_path.exists():
             return []
         clips: list[MediaClip] = []
         for path in device.root_path.rglob("*"):
-            if not path.is_file() or path.name.startswith("."):
+            if path.name.startswith(".") or any(part in _SKIP_STORAGE_DIRS for part in path.parts):
                 continue
-            if path.suffix.lower() not in VIDEO_EXTENSIONS:
+            try:
+                if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+                    continue
+                stat_res = path.stat()
+            except OSError:
                 continue
-            stat_res = path.stat()
             clips.append(
                 MediaClip(
                     clip_id=f"{device.device_id}::{path.as_posix()}",
@@ -201,6 +207,9 @@ class MassStorageAdapter(MediaIngestAdapter):
             )
         clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
         return clips
+
+    async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+        return await asyncio.to_thread(self._list_clips_sync, device)
 
     async def pull_clip(
         self,
@@ -234,23 +243,47 @@ class AndroidAdbAdapter(MediaIngestAdapter):
     name = "android_adb"
     SEARCH_DIRS = ("/sdcard/FRCMatchVideo", "/sdcard/DCIM/Camera", "/sdcard/Movies")
 
-    async def _run_adb(self, *args: str) -> tuple[int, str, str]:
+    async def _run_adb_impl(self, *args: str, timeout: float = 30.0) -> tuple[int, str, str]:
         adb_bin = shutil.which("adb")
         if adb_bin is None:
             return 127, "", "adb binary not installed"
         proc = await asyncio.create_subprocess_exec(
             adb_bin,
             *args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out_b, err_b = await proc.communicate()
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            return 124, "", f"adb {' '.join(args[:2])} timed out after {int(timeout)}s"
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         return proc.returncode or 0, out_b.decode(errors="replace"), err_b.decode(errors="replace")
+
+    async def _run_adb(self, *args: str) -> tuple[int, str, str]:
+        return await self._run_adb_impl(*args, timeout=30.0)
+
+    async def _exec_adb(self, *args: str, timeout: float = 30.0) -> tuple[int, str, str]:
+        if "_run_adb" in self.__dict__:
+            return await asyncio.wait_for(self._run_adb(*args), timeout=timeout)
+        return await self._run_adb_impl(*args, timeout=timeout)
 
     async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
         if not config.enable_adb_adapter or shutil.which("adb") is None:
             return []
-        rc, out, _ = await self._run_adb("devices", "-l")
+        rc, out, _ = await self._exec_adb("devices", "-l", timeout=10.0)
         if rc != 0:
             return []
         devices: list[MediaDevice] = []
@@ -271,16 +304,17 @@ class AndroidAdbAdapter(MediaIngestAdapter):
         serial = device.device_id.removeprefix("adb:")
         clips: list[MediaClip] = []
         for folder in self.SEARCH_DIRS:
-            rc, out, _ = await self._run_adb(
+            rc, out, _ = await self._exec_adb(
                 "-s",
                 serial,
                 "shell",
                 f"stat -c '%n|%s|%Y' {folder}/* 2>/dev/null || true",
+                timeout=15.0,
             )
             if rc != 0:
                 continue
             for line in out.splitlines():
-                parts = line.strip().split("|")
+                parts = line.strip().rsplit("|", 2)
                 if len(parts) != 3:
                     continue
                 rpath, size_str, mtime_str = parts
@@ -317,14 +351,16 @@ class AndroidAdbAdapter(MediaIngestAdapter):
     ) -> tuple[int, str]:
         serial = device.device_id.removeprefix("adb:")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # Stage adb pull into a separate temp file so StreamingAtomicWriter's `.part` cleanup
+        # Stage adb pull into a separate unique temp file so StreamingAtomicWriter's `.part` cleanup
         # does not delete the pulled clip before hashing and atomic promotion.
-        adb_tmp = dest.parent / f".{dest.name}.adb.tmp"
+        adb_tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.adb.tmp"
         if adb_tmp.exists():
             adb_tmp.unlink(missing_ok=True)
         started = time.monotonic()
         try:
-            rc, _, err = await self._run_adb("-s", serial, "pull", clip.remote_path, str(adb_tmp))
+            rc, _, err = await self._exec_adb(
+                "-s", serial, "pull", clip.remote_path, str(adb_tmp), timeout=180.0
+            )
             if rc != 0 or not adb_tmp.is_file():
                 raise RuntimeError(f"adb pull failed: {err.strip()}")
 
@@ -347,7 +383,7 @@ class AndroidAdbAdapter(MediaIngestAdapter):
 
     async def notify_offload_complete(self, device: MediaDevice, match_label: str) -> None:
         serial = device.device_id.removeprefix("adb:")
-        await self._run_adb(
+        await self._exec_adb(
             "-s",
             serial,
             "shell",
@@ -358,6 +394,7 @@ class AndroidAdbAdapter(MediaIngestAdapter):
             "--es",
             "match",
             match_label,
+            timeout=10.0,
         )
 
 
@@ -375,9 +412,28 @@ class IpadIfuseAdapter(MediaIngestAdapter):
         ):
             return []
         proc = await asyncio.create_subprocess_exec(
-            "idevice_id", "-l", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            "idevice_id",
+            "-l",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        out_b, _ = await proc.communicate()
+        try:
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            return []
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         if proc.returncode != 0:
             return []
         devices: list[MediaDevice] = []
@@ -397,43 +453,80 @@ class IpadIfuseAdapter(MediaIngestAdapter):
         udid = device.device_id.removeprefix("ipad:")
         return Path(f"/tmp/carthub_ifuse_{udid[:12]}")
 
+    @staticmethod
+    def _unmount_sync(mnt: Path) -> None:
+        res = subprocess.run(["fusermount", "-u", str(mnt)], check=False, timeout=10)
+        if res.returncode != 0:
+            subprocess.run(["fusermount", "-uz", str(mnt)], check=False, timeout=10)
+
+    async def _mount_ifuse(self, udid: str, mnt: Path) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            "ifuse",
+            "-u",
+            udid,
+            str(mnt),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise RuntimeError("iPad mount timed out")
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+        if proc.returncode != 0:
+            raise RuntimeError(f"iPad locked or untrusted: {err_b.decode(errors='replace').strip()}")
+
     async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
         udid = device.device_id.removeprefix("ipad:")
         mnt = self._mount_point(device)
         mnt.mkdir(parents=True, exist_ok=True)
         mounted_here = False
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "ifuse", "-u", udid, str(mnt), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            _, err_b = await proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(f"iPad locked or untrusted: {err_b.decode(errors='replace').strip()}")
+            await self._mount_ifuse(udid, mnt)
             mounted_here = True
-            dcim = mnt / "DCIM"
-            if not dcim.is_dir():
-                return []
-            clips: list[MediaClip] = []
-            for p in dcim.rglob("*"):
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
-                    st = p.stat()
-                    clips.append(
-                        MediaClip(
-                            clip_id=f"{device.device_id}::{p.relative_to(mnt).as_posix()}",
-                            adapter_name=self.name,
-                            device_id=device.device_id,
-                            device_label=device.label,
-                            filename=p.name,
-                            remote_path=str(p),
-                            size_bytes=st.st_size,
-                            mtime_epoch=st.st_mtime,
-                        )
-                    )
-            clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
-            return clips
+
+            def _scan_sync() -> list[MediaClip]:
+                dcim = mnt / "DCIM"
+                if not dcim.is_dir():
+                    return []
+                found: list[MediaClip] = []
+                for p in dcim.rglob("*"):
+                    try:
+                        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+                            st = p.stat()
+                            found.append(
+                                MediaClip(
+                                    clip_id=f"{device.device_id}::{p.relative_to(mnt).as_posix()}",
+                                    adapter_name=self.name,
+                                    device_id=device.device_id,
+                                    device_label=device.label,
+                                    filename=p.name,
+                                    remote_path=str(p),
+                                    size_bytes=st.st_size,
+                                    mtime_epoch=st.st_mtime,
+                                )
+                            )
+                    except OSError:
+                        continue
+                found.sort(key=lambda c: c.mtime_epoch, reverse=True)
+                return found
+
+            return await asyncio.to_thread(_scan_sync)
         finally:
             if mounted_here:
-                subprocess.run(["fusermount", "-u", str(mnt)], check=False)
+                await asyncio.to_thread(self._unmount_sync, mnt)
 
     async def pull_clip(
         self,
@@ -446,22 +539,25 @@ class IpadIfuseAdapter(MediaIngestAdapter):
         udid = device.device_id.removeprefix("ipad:")
         mnt = self._mount_point(device)
         mnt.mkdir(parents=True, exist_ok=True)
-        proc = await asyncio.create_subprocess_exec(
-            "ifuse", "-u", udid, str(mnt), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        await proc.communicate()
+        await self._mount_ifuse(udid, mnt)
+        started = time.monotonic()
         try:
-            src = Path(clip.remote_path)
-            total = src.stat().st_size
-            with StreamingAtomicWriter(dest, expected_size=total) as writer:
-                with open(src, "rb") as handle:
-                    while chunk := handle.read(1024 * 1024):
-                        writer.write(chunk)
-            if progress_cb:
-                progress_cb(writer.bytes_written, total, 35.0)
-            return writer.bytes_written, writer.sha256
+            def _copy_sync() -> tuple[int, str]:
+                src = Path(clip.remote_path)
+                total = src.stat().st_size
+                with StreamingAtomicWriter(dest, expected_size=total) as writer:
+                    with open(src, "rb") as handle:
+                        while chunk := handle.read(1024 * 1024):
+                            writer.write(chunk)
+                            if progress_cb is not None:
+                                elapsed = max(0.001, time.monotonic() - started)
+                                speed = (writer.bytes_written / (1024 * 1024)) / elapsed
+                                progress_cb(writer.bytes_written, total, speed)
+                return writer.bytes_written, writer.sha256
+
+            return await asyncio.to_thread(_copy_sync)
         finally:
-            subprocess.run(["fusermount", "-u", str(mnt)], check=False)
+            await asyncio.to_thread(self._unmount_sync, mnt)
 
 
 class MediaIngestWorker:
@@ -638,19 +734,41 @@ class MediaIngestWorker:
                 return 0
 
             pulled = 0
+            clip_errors: list[str] = []
             for adapter, dev, clip in to_pull:
-                await self._pull_one(adapter, dev, clip, force_stage_reason=batch_stage_reason)
+                try:
+                    await self._pull_one(adapter, dev, clip, force_stage_reason=batch_stage_reason)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Failed pulling media clip %s (%s): %s", clip.filename, dev.label, exc
+                    )
+                    clip_errors.append(f"{clip.filename}: {exc}")
+                    continue
                 pulled += 1
                 try:
                     await adapter.notify_offload_complete(dev, self.state.session.display_name)
                 except Exception:
                     pass
 
+            if pulled > 0:
+                self.state.shuttle_sync_event.set()
+            if clip_errors:
+                media.status = "error"
+                media.error = clip_errors[-1]
+                media.detail = (
+                    f"Partial media sync ({pulled}/{len(to_pull)}) · {len(clip_errors)} failed"
+                    if pulled > 0
+                    else f"Media transfer error · {clip_errors[-1]}"
+                )
+                await self.state.notify(force=True)
+                return pulled
+
             media.status = "complete"
             media.progress_pct = 100.0
             media.eta_seconds = 0.0
             media.detail = "Safe to unplug field media"
-            self.state.shuttle_sync_event.set()
             await self.state.notify(force=True)
             return pulled
 
@@ -785,7 +903,8 @@ class MediaIngestWorker:
             manifest.event_code, manifest.display_name, clip.filename, captured_at=captured_at
         )
         rel_path = f"video/{target_name}"
-        dest = safe_join(bdir, rel_path)
+        dest = _unique_dest_path(safe_join(bdir, rel_path))
+        rel_path = dest.relative_to(bdir).as_posix()
 
         media.status = "transferring"
         media.current_file = clip.filename
@@ -798,6 +917,10 @@ class MediaIngestWorker:
 
         loop = asyncio.get_running_loop()
 
+        def _schedule_notify() -> None:
+            if not loop.is_closed():
+                loop.create_task(self.state.notify(force=False))
+
         def on_progress(done: int, total: int, speed_mbps: float) -> None:
             media.bytes_done = done
             media.bytes_total = total
@@ -808,7 +931,11 @@ class MediaIngestWorker:
                 if speed_mbps > 0.05 and total > done
                 else 0.0
             )
-            loop.call_soon_threadsafe(lambda: loop.create_task(self.state.notify(force=False)))
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(_schedule_notify)
+                except RuntimeError:
+                    pass
 
         bytes_written, sha256 = await adapter.pull_clip(cfg, dev, clip, dest, on_progress)
 
@@ -861,7 +988,8 @@ class MediaIngestWorker:
             manifest.event_code, manifest.display_name, filename, captured_at=captured_at
         )
         rel_path = f"video/{target_name}"
-        dest = safe_join(bdir, rel_path)
+        dest = _unique_dest_path(safe_join(bdir, rel_path))
+        rel_path = dest.relative_to(bdir).as_posix()
 
         media.connected = True
         media.status = "transferring"
