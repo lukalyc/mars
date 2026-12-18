@@ -1,0 +1,38 @@
+# Team 118 MARS — Headless Debrief Laptop Configuration (ThinkPad X12 Gen 1)
+team_number: 118
+unit_number: 1
+device_id: "debrief-1"
+label: "Debrief 1"
+
+cart_url: "http://10.1.18.250:8080"
+debrief_ip: "10.1.18.245"
+
+# Standard local folder for Video Browser & manual Desktop AdvantageScope access
+archive_root: "C:\\FRC_DebriefData"
+data_dir: "C:\\ProgramData\\Team118\\debrief_agent"
+log_dir: "C:\\ProgramData\\Team118\\logs"
+install_root: "C:\\Team118"
+
+# Loopback-only Video Browser micro-server (never exposed to network)
+player_host: "127.0.0.1"
+player_port: 8095
+player_dist_dir: null
+
+# Sync & Storage Policy:
+# - Only real match bundles (P/Q/E) are synced (include_test_runs: false)
+# - Retains full active event + as many prior events as fit above min_free_gb
+# - Automatically evicts oldest match bundles if low on disk space
+poll_interval_seconds: 2.0
+include_test_runs: false
+min_free_gb: 20.0
+max_retained_events: 0
+
+# Auto-open only the root Video Browser when unplugged from Cart Hub
+auto_open_on_disconnect: true
+min_dock_seconds_for_auto_open: 3.0
+disconnect_probe_threshold: 2
+auto_open_cooldown_seconds: 15.0
+
+# Automatically configure static 10.1.18.245-247 on any Cart USB-C Ethernet dongle
+auto_configure_usb_nic: true
+browser_executable: null
