@@ -6,7 +6,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [ValidatePattern('^[0-9A-Za-z._-]+$')]
-    [string]$Version = "1.2.0",
+    [string]$Version = "1.3.0",
     [string]$OutputDir = ".\releases",
     [switch]$SkipFrontendBuild,
     [switch]$SkipWheelhouse,

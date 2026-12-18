@@ -1,3 +1,3 @@
 """Team 118 Windows 11 Pit Sync Agent."""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
