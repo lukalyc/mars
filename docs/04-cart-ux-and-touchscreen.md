@@ -17,7 +17,7 @@ The Cart Touchscreen is the primary human interface for the entire system. In th
    - Minimum touch target size: **60×60 px** (primary controls **52–68 px tall**).
    - High-contrast **Dark Mode** by default (easy to read under bright arena lights without blinding glare).
    - No hover required, no double-scrolling outer pages, and **no physical keyboard needed** on the Cart (match entry uses `MatchKeypadModal`, triage uses `StagedTriageModal`, and Cart software updates confirm via a single touchscreen tap while any new Cart config fields are pre-configured from the Pit PC).
-4. **Audio Feedback (Optional USB / Integrated Speaker):** Distinct completion chimes when **Media tablet is safe to unplug**, **Robot is safe to power off**, and **Debrief tablet is ready** — crew doesn't have to stare at the screen while pushing the cart.
+4. **Audio Feedback (Optional USB / Integrated Speaker):** Distinct completion chimes when **Media tablet is safe to unplug**, **Robot is safe to power off**, and **Debrief laptop is ready** — crew doesn't have to stare at the screen while pushing the cart.
 
 ---
 
@@ -59,9 +59,9 @@ The Cart Touchscreen is the primary human interface for the entire system. In th
 - **Cold-start `UNSET` state:** On boot, `ActiveMatchSession` starts in `mode = "idle"` with `display_name = "UNSET"` (rendered on the top-left match control as **`SET MATCH`** / `"No active match set"`). There is **no** "Start New Session" button — tapping the red-capped match control at any time opens `MatchKeypadModal` (`P` Practice / `Q` Quals / `E` Elims + digits `0–9`, `CLR`, `DEL`).
 - **When Robot Offload Finishes:** The verdict plane switches to solid gold (**`Safe to power off robot`** · **`VERIFIED`**) with steady green status indicator and chime.
 
-### Debrief Devices Card (2–3 Tablets)
-Once the match bundle (field video, robot logs, DS logs, and Cart-transcoded Limelight `.mp4` clips) is verified on the Cart, docked debrief tablets pull it automatically (e.g., Windows 11 tablets running `tools/debrief_sync_client.py` and Desktop AdvantageScope):
-- Displays per-device tiles (`Grab tablet` with green lamp when `/api/debrief/ack` completes, or live sync `%`).
+### Debrief Devices Card (2–3 ThinkPad X12 Gen 1 Laptops)
+Team 118 uses **Lenovo ThinkPad X12 Gen 1** laptops (Windows 11 x86-64) running headless **`debrief-agent`** (`Team118-DebriefAgent`, loopback touch Video Browser at `http://127.0.0.1:8095/`, and independent Desktop AdvantageScope access against `C:\FRC_DebriefData`). Once a real match bundle (field video, robot logs, DS logs, and Cart-transcoded Limelight `.mp4` clips; `Test_*` and `_UNSORTED` are excluded) is ready on the Cart, docked debrief laptops pull it automatically over USB-C Gigabit Ethernet:
+- Displays per-device tiles showing live sync `%`, ready status lamp when `/api/debrief/ack` completes (`Grab tablet`), and free-GB disk telemetry.
 - When `CartTranscodeWorker` is converting Limelight MJPEG `.avi` → H.264 `.mp4`, the card header reports `Converting <filename> → .mp4`.
 
 ---
@@ -80,7 +80,7 @@ When the roboRIO connects on `10.1.18.2`, Cart Hub scans `/U/logs`, `/media/sda1
 
 1. **Disabled-Only Runs (`0s` enabled) → `_UNSORTED` Vault:**
    - Automatically parked into `_UNSORTED/<timestamp>/` (`bundle_kind="unsorted"`, `drive_approval="local_only"`).
-   - Syncs locally to Pit PC for inspection in the Unsorted Vault, is excluded from Debrief tablets and the main Archive list, and is **never** uploaded to Google Shared Drive unless manually assigned to a match.
+   - Syncs locally to Pit PC for inspection in the Unsorted Vault, is excluded from Debrief laptops and the main Archive list, and is **never** uploaded to Google Shared Drive unless manually assigned to a match.
 2. **Enabled Non-FMS Runs (Pit / Practice Tests) → Local-Only Test Runs (`Test_<stamp>`):**
    - Automatically saved under `2026_<EventCode>/Test_<YYYYMMDD_HHMMSS>/` (`bundle_kind="test"`, `drive_approval="local_only"`) **without clearing or altering the Cart's Active Match**.
    - Surfaces a live arrival banner (`live-arrival-banner`) on the `Live` screen (`<filename> → Test ...`, reason `"Non-FMS test run (local only)"`) with **`Move to Active`**, **`Move`**, and **`OK`** buttons, and appears under the **`Test Runs`** filter in Archive. Never uploaded to Google Drive unless moved to a match.

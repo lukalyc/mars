@@ -1,6 +1,6 @@
 # Team 118 MARS
 
-**MARS (Match Archive & Robot Sync)** automates wired post-match log, video, and telemetry capture from FRC robots, Driver Stations, and field cameras to pit workstations, debrief tablets, and a web [AdvantageScope Lite](https://github.com/Mechanical-Advantage/AdvantageScope) portal.
+**MARS (Match Archive & Robot Sync)** automates wired post-match log, video, and telemetry capture from FRC robots, Driver Stations, and field cameras to pit workstations, **Lenovo ThinkPad X12 Gen 1** debrief laptops, and a web [AdvantageScope Lite](https://github.com/Mechanical-Advantage/AdvantageScope) portal.
 
 [![CI](https://github.com/lukalyc/mars/actions/workflows/ci.yml/badge.svg)](https://github.com/lukalyc/mars/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
@@ -12,7 +12,7 @@
 
 Manual USB thumb-drive workflows stall robot turnaround and scatter logs across devices. MARS takes a deliberate engineering approach instead:
 
-- **FRC-compliant wired networking:** Cart and Pit share a flat wired `10.1.18.0/24` LAN (`10.1.18.250` Cart Hub, `10.1.18.240` Pit PC) with Wi-Fi and Bluetooth disabled on the cart. When that same cable also carries the lab/venue internet, the installer keeps the internet working and records how in `C:\ProgramData\Team118\network-state.json`.
+- **FRC-compliant wired networking:** Cart, Pit, and ThinkPad X12 Gen 1 debrief laptops share a flat wired `10.1.18.0/24` LAN (`10.1.18.250` Cart Hub, `10.1.18.240` Pit PC, `10.1.18.245`–`.247` Debrief Laptops) with Wi-Fi and Bluetooth disabled on the cart. When that same cable also carries the lab/venue internet, the installer keeps the internet working and records how in `C:\ProgramData\Team118\network-state.json`.
 - **Crash-safe atomic transfers:** Every file streams into a `.part` staging file with single-pass SHA-256 verification and a SQLite transfer ledger so mid-transfer cable disconnects never corrupt bundles or duplicate downloads.
 - **Cart-side video transcoding:** `CartTranscodeWorker` converts Limelight MJPEG `.avi` clips to browser-playable H.264 (`yuv420p`) `.mp4` right on the Cart Hub; Pit Agent keeps FFmpeg disabled by default as an opt-in fallback.
 - **Offline-first pit sync & priority cloud upload:** Pit workstations open local `.wpilog`, `.hoot`, DS logs, and video in Desktop AdvantageScope completely offline, while `rclone` uploads to Google Shared Drive in 3 priority tiers (`.wpilog` and metadata first, video second) whenever internet is available.
@@ -21,7 +21,7 @@ Manual USB thumb-drive workflows stall robot turnaround and scatter logs across 
 
 ## Quick Install (Windows 11)
 
-Target Pit, Cart, and Debrief Windows 11 machines need **no Python, Conda, Node.js, or Git**—only PowerShell and internet access to pull the latest release (or a USB copy of the release zip). On a Debrief Laptop, turn Wi-Fi/internet on to run `install.ps1`, then switch **Airplane Mode ON** before returning to the field.
+Target Pit, Cart, and Debrief (**Lenovo ThinkPad X12 Gen 1**) Windows 11 machines need **no Python, Conda, Node.js, or Git**—only PowerShell and internet access to pull the latest release (or a USB copy of the release zip). On a Debrief Laptop, turn Wi-Fi/internet on to run `install.ps1`, then switch **Airplane Mode ON** before returning to the field.
 
 Open **PowerShell as Administrator** and run:
 
@@ -77,7 +77,7 @@ flowchart LR
         DS["Driver Station Laptop<br/>.dslog / .dsevents"] -->|Ethernet| SW
         SW -->|"Onboard GbE (10.1.18.250)"| HUB["Cart Computing Hub + Touchscreen<br/>Ingest + H.264 Transcode"]
         CAM["Field Camera Media"] -->|"USB-C / SD / HTTP"| HUB
-        HUB -->|"USB-C GbE (.245-.247)"| DEBRIEF["Debrief Laptops (ThinkPad X12)<br/>Match-Only Sync + Touch Video Browser (:8095)"]
+        HUB -->|"USB-C GbE (.245-.247)"| DEBRIEF["Debrief Laptops (ThinkPad X12 Gen 1)<br/>Match-Only Sync + Touch Video Browser (:8095)"]
         HUB <-->|"Background Mirror"| SSD["Detachable Shuttle SSD (exFAT)"]
     end
 
@@ -100,7 +100,7 @@ flowchart LR
 | :--- | :--- |
 | `cart-hub/` | FastAPI Cart backend (`backend/`), React touchscreen kiosk UI (`frontend/`), and optional Linux systemd/udev provisioning (`system/`). |
 | `pit-agent/` | Windows 11 Pit sync service (`pit_agent/`), React status dashboard (`dashboard/`), and `rclone` Shared Drive setup notes (`windows/`). |
-| `debrief-agent/` | Headless ThinkPad X12 debrief sync service (`debrief_agent/`) and iPhone Photos-style touch Video Browser (`player/`). |
+| `debrief-agent/` | Headless ThinkPad X12 Gen 1 debrief sync service (`debrief_agent/`) and iPhone Photos-style touch Video Browser (`player/`). |
 | `shared/` | Shared `frc_match_core` models, WPILib/sidecar parsers, atomic streaming writers, SQLite ledger, OTA Ed25519 updater, and HTTP request guards. |
 | `web-portal/` | Mobile-friendly AdvantageScope Lite wrapper and Cloudflare Pages Functions streaming authenticated `.wpilog` and `.mp4` files from Google Shared Drive. |
 | `deploy/` | Self-contained release builder (`build-release.ps1`), Windows 11 provisioning, SSH deploy/rollback (`deploy.ps1`), diagnostics collector, and WinSW XML configs. |
@@ -116,7 +116,7 @@ flowchart LR
 | [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Debrief Agent, Shuttle SSD, and the AdvantageScope Lite portal. |
 | [04 — Cart UX & Touchscreen](docs/04-cart-ux-and-touchscreen.md) | High-Contrast Starfield UI states, Active Match Session state machine, and Driver Station browser view. |
 | [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Automated unit/chaos/Playwright E2E tests, local sandbox, bench rehearsal, official GitHub Releases, and Pit/Cart OTA updates. |
-| [07 — Cart Hardware Requirements & Cabling](docs/07-cart-hardware-and-bom.md) | Hardware specifications, port allocation, debrief device criteria, and physical cable-flow diagrams. |
+| [07 — Cart Hardware Requirements & Cabling](docs/07-cart-hardware-and-bom.md) | Hardware specifications, port allocation, ThinkPad X12 Gen 1 debrief laptops, and physical cable-flow diagrams. |
 | [08 — Competition Operator Quick Reference](docs/08-operator-quick-reference.md) | **Printable 1-page laminated card** for Pit, Cart, and Debrief competition operators. |
 | [TBA Deprecation & Hardware Notes](docs/tba-deprecation-and-hardware-notes.md) | Rationale for retiring The Blue Alliance UI dependency in favor of operator-driven routing. |
 | [Web Portal Setup Guide](web-portal/SETUP.md) | Building AdvantageScope Lite, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |

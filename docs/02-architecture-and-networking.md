@@ -32,7 +32,7 @@ flowchart TB
         TS["Touchscreen Display<br/>(HDMI + USB Touch)"] --- HUB
         MEDIA["Front USB-C / SD Dock<br/>(Field Camera Tablet)"] --- HUB
         SSD["Detachable Shuttle SSD<br/>(USB 3.2 Gen 2 — exFAT)"] --- HUB
-        DEB["2-3 Debrief Tablets<br/>(Ethernet + PD via Switch, or USB via Hub)"] --- SW
+        DEB["2-3 ThinkPad X12 Gen 1 Debrief Laptops<br/>(USB-C GbE + PD via Switch: 10.1.18.245-.247)"] --- SW
     end
 
     subgraph PitLAN["Pit Wired Switch (10.1.18.0/24 + Optional Shared LAN Uplink)"]

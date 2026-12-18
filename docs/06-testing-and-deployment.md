@@ -28,7 +28,7 @@ Key test suites covering competition failure modes, operator routing, and scale:
   - **Debrief sync isolation & pruning:** Confirms legacy `DebriefSyncClient` and `debrief-agent` exclude `Test_*`, `_STAGING_INBOX`, and `_UNSORTED` while safely evicting oldest unlocked matches on low disk space.
   - **200-bundle (800-file) scale benchmark:** Validates sub-2s `/api/bundles`, `/api/matches`, and `/api/status` response latency with persistent SQLite `TransferLedger` connections (`connect_calls == 2`).
 - **`debrief-agent/tests` & `tests/test_debrief_provisioning.py`:**
-  - Covers loopback-only access guards, HTTP `206` video streaming, match-only filtering (`Test_*` excluded), two-phase newest-match ACK + prior-event retention, AdvantageScope-locked file eviction skip, disconnect auto-open state machine, and ThinkPad X12 AC/DC 15-min power provisioning.
+  - Covers loopback-only access guards, HTTP `206` video streaming, match-only filtering (`Test_*` excluded), two-phase newest-match ACK + prior-event retention, AdvantageScope-locked file eviction skip, disconnect auto-open state machine, and ThinkPad X12 Gen 1 AC/DC 15-min power provisioning.
 - **`tests/test_sandbox_tba_seed.py`:**
   - Verifies `seed_sandbox_from_tba()` against mocked TBA responses: played vs. unplayed match filtering, v1.2+ `Test_<stamp>`, `_UNSORTED`, and Cart-only `_STAGING_INBOX` edge cases, `active_event.json`/`.frc-event.json`, schedule & ledger seeding across Cart/Pit/Shuttle, API key exclusion from `tba_seed.json`, `tba_enabled: false` preservation across `init_sandbox()`, and Pit sync timestamp preservation for unchanged bundles.
 - **`tests/test_e2e_workflow.py`, `tests/test_operator_routing_and_triage.py`, `tests/test_competition_sim.py` & `tests/test_ota_updates.py`:**

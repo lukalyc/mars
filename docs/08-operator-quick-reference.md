@@ -30,7 +30,7 @@
    - Cart pulls newest `.wpilog` / `.hoot` first, transcodes Limelight `.avi` → `.mp4`, and inspects `.wpilog` headers.
 3. **If a popup appears:**
    - **Staged Triage (`StagedTriageModal`):** Appears if Active Match is `UNSET`, an FMS `.wpilog` disagrees with Active Match, or multiple runs arrived together. Tap **`Switch to <Match> & Save`** / **`Send to Active`** / **`Assign…`**, **`Test Run`**, or **`Park in Unsorted`** (`_UNSORTED`).
-4. **Debrief Laptops (ThinkPad X12):** Keep plugged into Cart via **USB-C Gigabit Ethernet + PD** (with **Airplane Mode ON**). Wait until Cart shows green, then **unplug to auto-open** the touchscreen Video Browser (`http://127.0.0.1:8095/`) at the **Events** folder (`Test_*` runs are never synced).
+4. **Debrief Laptops (ThinkPad X12 Gen 1):** Keep plugged into Cart via **USB-C Gigabit Ethernet + PD** (with **Airplane Mode ON**). Wait until Cart shows green, then **unplug to auto-open** the touchscreen Video Browser (`http://127.0.0.1:8095/`) at the **Events** folder (`Test_*` runs are never synced).
    - Tap `Event` → `Match` → Video Source (`-5s`, `Play/Pause`, `+5s`, or tap/drag up the timeline bar to zoom `4×`/`10×`).
    - Need `.wpilog` telemetry? Leave **AdvantageScope** open and open files manually from Quick Access → **`FRC_DebriefData`** (`C:\FRC_DebriefData\<Event>\<Match>\`).
 
