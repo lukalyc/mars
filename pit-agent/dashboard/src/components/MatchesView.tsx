@@ -155,7 +155,20 @@ export function MatchesView({
         return tb - ta;
       });
     }
-    return filtered;
+    const matchTypeRank: Record<string, number> = { P: 0, Q: 1, E: 2 };
+    return [...filtered].sort((a, b) => {
+      if (a.season_year !== b.season_year) return b.season_year - a.season_year;
+      if (a.event_dir !== b.event_dir) return a.event_dir.localeCompare(b.event_dir);
+      const ra = a.match_type ? (matchTypeRank[a.match_type] ?? 3) : 3;
+      const rb = b.match_type ? (matchTypeRank[b.match_type] ?? 3) : 3;
+      if (ra !== rb) return ra - rb;
+      const na = a.match_number ?? Number.MAX_SAFE_INTEGER;
+      const nb = b.match_number ?? Number.MAX_SAFE_INTEGER;
+      if (na !== nb) return na - nb;
+      const ta = Date.parse(a.updated_at) || 0;
+      const tb = Date.parse(b.updated_at) || 0;
+      return tb - ta;
+    });
   }, [matches, filterMode, searchQuery, sortMode]);
 
   const selected =

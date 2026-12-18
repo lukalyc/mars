@@ -22,6 +22,8 @@ SPRING_SOURCES = [
     REPO_ROOT / "cart-hub/frontend/src/motion/spring.ts",
     REPO_ROOT / "pit-agent/dashboard/src/motion/spring.tsx",
 ]
+WEB_PORTAL_SPRING = REPO_ROOT / "web-portal/src/motion/spring.tsx"
+ALL_SPRING_SOURCES = [*SPRING_SOURCES, WEB_PORTAL_SPRING]
 
 # Structure is matched by shape with ``\s*`` around punctuation so these patterns tolerate
 # formatting churn (prettier reflows, spacing, renames of unrelated variables).
@@ -41,6 +43,22 @@ GUARDS = {
     ),
     "dynamic upper output clamp": (
         r"Math\.max\(\s*startRef\.current\s*,\s*targetRef\.current\s*\)\s*\+\s*margin"
+    ),
+}
+WEB_PORTAL_GUARDS = {
+    "per-frame sub-step loop": r"while\s*\(\s*remaining",
+    "sub-step cap": r"Math\.min\(\s*MAX_STEP_SECONDS",
+    "initial finite target guard": r"Number\.isFinite\(\s*target\s*\)\s*\?\s*target\s*:\s*0",
+    "finite value guard": r"Number\.isFinite\(\s*position\s*\)",
+    "unmount rAF ref reset": r"cancelAnimationFrame\(\s*rafRef\.current\s*\);\s*rafRef\.current\s*=\s*null",
+    "dynamic clamp span": (
+        r"Math\.max\(\s*0\.05\s*,\s*span\s*\*\s*0\.25"
+    ),
+    "dynamic lower output clamp": (
+        r"Math\.min\(\s*safeStart\s*,\s*safeTarget\s*,\s*safeInitialPos\s*\)\s*-\s*margin"
+    ),
+    "dynamic upper output clamp": (
+        r"Math\.max\(\s*safeStart\s*,\s*safeTarget\s*,\s*safeInitialPos\s*\)\s*\+\s*margin"
     ),
 }
 FORBIDDEN_HARDCODED_CLAMPS = (
@@ -122,8 +140,11 @@ def _simulate(
 
 
 def test_integrator_sub_steps_and_clamps_output() -> None:
-    """Both spring sources must sub-step and use a dynamic relative clamp around [start, target]."""
-    for spring_path in SPRING_SOURCES:
+    """All spring sources must sub-step and use a dynamic relative clamp around [start, target]."""
+    for spring_path, guard_map in (
+        *((p, GUARDS) for p in SPRING_SOURCES),
+        (WEB_PORTAL_SPRING, WEB_PORTAL_GUARDS),
+    ):
         source = spring_path.read_text(encoding="utf-8")
 
         max_step = MAX_STEP_PATTERN.search(source)
@@ -132,7 +153,7 @@ def test_integrator_sub_steps_and_clamps_output() -> None:
             f"{spring_path} MAX_STEP_SECONDS={max_step.group(1)} exceeds {MAX_STEP_LIMIT_SECONDS}"
         )
 
-        for label, pattern in GUARDS.items():
+        for label, pattern in guard_map.items():
             assert re.search(pattern, source), f"{spring_path} lost the {label}"
 
         for bad_pattern in FORBIDDEN_HARDCODED_CLAMPS:
@@ -143,7 +164,7 @@ def test_integrator_sub_steps_and_clamps_output() -> None:
 
 def test_press_preset_never_shakes_on_slow_frames() -> None:
     """Press then release (1 <-> 0.965) and unit (0 <-> 1) stay inside +-0.05 and settle."""
-    for spring_path in SPRING_SOURCES:
+    for spring_path in ALL_SPRING_SOURCES:
         damping_ratio, response = _preset(spring_path, PRESS_PRESET_PATTERN, "press")
         assert 0 < damping_ratio < 1 and response > 0, f"{spring_path} press preset out of range"
 
@@ -176,7 +197,7 @@ def test_press_preset_never_shakes_on_slow_frames() -> None:
 
 def test_toggle_preset_animates_smoothly_between_0_and_28() -> None:
     """0 <-> 28 px switch glides smoothly without snapping to 1.05 and stays bounded under spikes."""
-    for spring_path in SPRING_SOURCES:
+    for spring_path in ALL_SPRING_SOURCES:
         damping_ratio, response = _preset(spring_path, TOGGLE_PRESET_PATTERN, "toggle")
         assert 0 < damping_ratio < 1 and response > 0, f"{spring_path} toggle preset out of range"
 

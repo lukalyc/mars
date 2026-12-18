@@ -154,6 +154,7 @@ export function App() {
 
   const lastBundlesRawRef = useRef<string>("");
   const lastStatusKeyRef = useRef<string>("");
+  const wsStatusSeqRef = useRef<number>(0);
 
   const handleNewStatus = useCallback((next: CartLiveStatus) => {
     if (!mountedRef.current) return;
@@ -237,19 +238,30 @@ export function App() {
   const refreshConfigAndDiag = useCallback(async () => {
     if (isDemo) return;
     setCheckingDiag(true);
+    const seqAtStart = wsStatusSeqRef.current;
     try {
-      const [cfgResp, diagResp, statusResp] = await Promise.all([
-        fetch("/api/config"),
-        fetch("/api/diagnostics"),
-        fetch("/api/status"),
-      ]);
-      if (cfgResp.ok) setConfig(await cfgResp.json());
-      if (diagResp.ok) setDiag(await diagResp.json());
-      if (statusResp.ok) handleNewStatus(await statusResp.json());
+      const cfgPromise = fetch("/api/config")
+        .then(async (resp) => {
+          if (resp.ok && mountedRef.current) setConfig(await resp.json());
+        })
+        .catch(() => {});
+      const diagPromise = fetch("/api/diagnostics")
+        .then(async (resp) => {
+          if (resp.ok && mountedRef.current) setDiag(await resp.json());
+        })
+        .catch(() => {});
+      const statusPromise = fetch("/api/status")
+        .then(async (resp) => {
+          if (resp.ok && mountedRef.current && wsStatusSeqRef.current === seqAtStart) {
+            handleNewStatus(await resp.json());
+          }
+        })
+        .catch(() => {});
+      await Promise.all([cfgPromise, diagPromise, statusPromise]);
     } catch {
       // ignore transient network errors
     } finally {
-      setCheckingDiag(false);
+      if (mountedRef.current) setCheckingDiag(false);
     }
   }, [isDemo, handleNewStatus]);
 
@@ -319,7 +331,9 @@ export function App() {
         lastMessageAt = Date.now();
         if (ev.data === "pong") return;
         try {
-          handleNewStatus(JSON.parse(ev.data));
+          const next = JSON.parse(ev.data);
+          wsStatusSeqRef.current += 1;
+          handleNewStatus(next);
         } catch {
           // ignore malformed payload
         }
@@ -333,10 +347,11 @@ export function App() {
       };
     };
 
+    const initSeq = wsStatusSeqRef.current;
     fetch("/api/status")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d && active) handleNewStatus(d);
+        if (d && active && wsStatusSeqRef.current === initSeq) handleNewStatus(d);
       })
       .catch(() => {});
 
