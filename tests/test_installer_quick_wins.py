@@ -86,7 +86,7 @@ def test_rclone_auto_resolve_and_migration_in_pit_provisioner() -> None:
     assert 'current\\bin\\rclone.exe' in pit_prov
     assert 'bin\\rclone.exe' in pit_prov
     assert re.search(
-        r"\[regex\]::Replace\(\s*\$cfgText\s*,\s*'\(\?m\)\^\\s\*rclone_executable\\s\*:\.\*\$'\s*,\s*\{",
+        r"\[regex\]::Replace\(\s*\$cfgText\s*,\s*'\(\?m\)\^rclone_executable\\s\*:\.\*\$'\s*,\s*\{",
         pit_prov,
     ), "rclone_executable replacement must use a scriptblock evaluator"
 
@@ -124,7 +124,7 @@ def test_pit_dashboard_autolaunch_and_uninstall_cleanup() -> None:
 def test_advantagescope_existing_config_patch_and_verify() -> None:
     pit_prov = _read("deploy/provision-pit-win11.ps1")
     assert re.search(
-        r"\[regex\]::Replace\(\s*\$cfgText\s*,\s*'\(\?m\)\^\\s\*advantagescope_exe\\s\*:\.\*\$'\s*,\s*\{",
+        r"\[regex\]::Replace\(\s*\$cfgText\s*,\s*'\(\?m\)\^advantagescope_exe\\s\*:\.\*\$'\s*,\s*\{",
         pit_prov,
     ), "advantagescope_exe replacement must use a scriptblock evaluator"
 

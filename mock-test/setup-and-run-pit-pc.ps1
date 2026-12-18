@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Zero-impact mock-test installer and runner for the existing Windows 11 Pit PC.
 Copy this script, pit-mock-config.yaml, and team118-mars-0.1.0-mocktest.zip
@@ -121,7 +121,7 @@ if (Test-Path $ConfigSrc) {
     Copy-Item -Path $ConfigSrc -Destination $ConfigDst -Force
 }
 
-Write-Host "`n=== Team 118 Mock Test — Pit Sync Agent ===" -ForegroundColor Green
+Write-Host "`n=== Team 118 Mock Test - Pit Sync Agent ===" -ForegroundColor Green
 $hasPitIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq "10.1.18.240" }
 $hasPitIpPersist = Get-NetIPAddress -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq "10.1.18.240" }
 if ($hasPitIp) {

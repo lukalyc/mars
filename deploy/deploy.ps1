@@ -74,8 +74,8 @@ if ($SshTarget) {
         & scp $shaFile ($SshTarget + ":" + $remoteStage + ".sha256")
     }
 
-    $remoteCmd = "powershell -ExecutionPolicy Bypass -Command `"Expand-Archive -Path '$remoteStage' -DestinationPath 'C:\Windows\Temp\t118_unpack' -Force; & 'C:\Windows\Temp\t118_unpack\deploy\deploy.ps1' -Role $Role -Package '$remoteStage' -InstallRoot '$InstallRoot' -DataRoot '$DataRoot'`""
-    & ssh $SshTarget $remoteCmd
+    $remoteScript = "try { Remove-Item -Path 'C:\Windows\Temp\t118_unpack' -Recurse -Force -ErrorAction SilentlyContinue; Expand-Archive -Path '$remoteStage' -DestinationPath 'C:\Windows\Temp\t118_unpack' -Force; & 'C:\Windows\Temp\t118_unpack\deploy\deploy.ps1' -Role $Role -Package '$remoteStage' -InstallRoot '$InstallRoot' -DataRoot '$DataRoot'; exit `$LASTEXITCODE } finally { Remove-Item -Path 'C:\Windows\Temp\t118_unpack' -Recurse -Force -ErrorAction SilentlyContinue }"
+    & ssh $SshTarget "powershell -ExecutionPolicy Bypass -Command `"$remoteScript`""
     exit $LASTEXITCODE
 }
 
@@ -236,7 +236,7 @@ if ($Rollback) {
     if ($started -and -not $SkipVerify) {
         Wait-ForHealth -TargetPort $Port | Out-Null
         $verifyScript = Join-Path (Join-Path $CurrentLink "deploy") "verify-node.ps1"
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $Port -DataRoot $DataRoot
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $Port -InstallRoot $InstallRoot -DataRoot $DataRoot
         if ($LASTEXITCODE -ne 0) {
             throw "Verification failed after rollback!"
         }
@@ -308,7 +308,7 @@ if (Test-Path $CurrentLink) {
     }
 }
 
-if (-not $NoStart) {
+if ($OldTarget -or -not $NoStart) {
     Stop-NodeService -Name $ServiceName
 }
 if ($OldTarget) {
@@ -330,7 +330,7 @@ if ($started -and -not $SkipVerify) {
     Wait-ForHealth -TargetPort $Port | Out-Null
     $verifyScript = Join-Path (Join-Path $CurrentLink "deploy") "verify-node.ps1"
     Write-Host "Running post-deploy verification..."
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $Port -DataRoot $DataRoot
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript -Role $Role -Port $Port -InstallRoot $InstallRoot -DataRoot $DataRoot
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Critical verification failed!"
         if ($OldTarget -and (Test-Path $OldTarget)) {

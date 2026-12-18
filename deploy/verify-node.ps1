@@ -66,8 +66,8 @@ function Find-ToolPath {
     # check reports what the service actually sees instead of "not on PATH".
     $dirs = @(
         (Join-Path $InstallRoot "current\bin"),
-        "C:\ProgramData\Team118\bin",
-        "C:\ProgramData\Team118\platform-tools",
+        (Join-Path $DataRoot "bin"),
+        (Join-Path $DataRoot "platform-tools"),
         # Machine-scope winget links live under Program Files; user-scope under the profile.
         (Join-Path $env:ProgramFiles "WinGet\Links"),
         "C:\ProgramData\Microsoft\WinGet\Links",
@@ -149,8 +149,35 @@ $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
     Where-Object { $_.InterfaceAlias })
 $profileSummary = ($profiles | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join ", "
 $hasPrivate = @($profiles | Where-Object { $_.NetworkCategory -ne "Public" }).Count -gt 0
-Add-Check -Name "Network Profile (firewall)" -Passed $hasPrivate -Critical $false `
-    -Detail $(if ($hasPrivate) { $profileSummary } else { "every connected interface is Public, so the Cart Hub/mDNS rules are blocked until a profile is Private ($profileSummary)" })
+$publicRuleOk = $false
+if (-not $hasPrivate) {
+    try {
+        $teamRules = @(Get-NetFirewallRule -DisplayName "Team118-*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Enabled -eq "True" -and $_.Direction -eq "Inbound" -and $_.Action -eq "Allow" })
+        if ($teamRules.Count -gt 0) {
+            $allAllowPublic = $true
+            foreach ($r in $teamRules) {
+                if ([string]$r.Profile -notmatch '\b(Any|Public)\b') {
+                    $allAllowPublic = $false
+                    break
+                }
+            }
+            $publicRuleOk = $allAllowPublic
+        }
+    }
+    catch {}
+}
+$fwPassed = $hasPrivate -or $publicRuleOk
+$fwDetail = if ($hasPrivate) {
+    $profileSummary
+}
+elseif ($publicRuleOk) {
+    "all interfaces Public, but Team118-* firewall rules allow Public ($profileSummary)"
+}
+else {
+    "every connected interface is Public, so the Cart Hub/mDNS rules are blocked until a profile is Private ($profileSummary)"
+}
+Add-Check -Name "Network Profile (firewall)" -Passed $fwPassed -Critical $false -Detail $fwDetail
 
 # Internet reachability. The Pit uploads match bundles to Google Shared Drive, and an install
 # that added the team address must never cost this PC its internet - so report the route, the
@@ -248,9 +275,30 @@ else {
     Add-Check -Name "rclone Binary" -Passed ($rclonePath -ne "") -Detail $(if ($rclonePath) { $rclonePath } else { "not found (configured as '$rcloneExeSetting'; install via winget install Rclone.Rclone or copy rclone.exe to C:\ProgramData\Team118\bin)" }) -Critical $false
 
     if ($rcloneEnabled -and $rclonePath -ne "") {
+        $rcloneConfigPath = if ($env:RCLONE_CONFIG) { $env:RCLONE_CONFIG } else { "" }
+        if ((Test-Path $pitConfigPath) -and ($cfgText -match '(?m)^\s*rclone_config_file\s*:\s*"?([^"\r\n#]+)"?')) {
+            $parsedCfg = $Matches[1].Trim()
+            if ($parsedCfg -and $parsedCfg -ne "null" -and $parsedCfg -ne "~") {
+                $rcloneConfigPath = $parsedCfg
+            }
+        }
+        if (-not $rcloneConfigPath) {
+            $defaultRcloneCfg = Join-Path $DataRoot "rclone.conf"
+            if (Test-Path $defaultRcloneCfg) {
+                $rcloneConfigPath = $defaultRcloneCfg
+            }
+        }
         try {
-            & $rclonePath lsd $rcloneRemote --max-depth 1 2>$null | Out-Null
-            Add-Check -Name "Google Shared Drive (rclone)" -Passed ($LASTEXITCODE -eq 0) -Detail $(if ($LASTEXITCODE -eq 0) { "$rcloneRemote reachable" } else { "$rcloneRemote not configured or offline (run 'rclone config')" }) -Critical $false
+            $rcloneArgs = @("lsd", $rcloneRemote, "--max-depth", "1")
+            if ($rcloneConfigPath) {
+                $rcloneArgs += @("--config", $rcloneConfigPath)
+            }
+            & $rclonePath @rcloneArgs 2>$null | Out-Null
+            Add-Check -Name "Google Shared Drive (rclone)" -Passed ($LASTEXITCODE -eq 0) -Detail $(if ($LASTEXITCODE -eq 0) {
+                if ($rcloneConfigPath) { "$rcloneRemote reachable (config: $rcloneConfigPath)" } else { "$rcloneRemote reachable" }
+            } else {
+                "$rcloneRemote not configured or offline (run 'rclone config --config $DataRoot\rclone.conf')"
+            }) -Critical $false
         }
         catch {
             Add-Check -Name "Google Shared Drive (rclone)" -Passed $false -Detail $_.Exception.Message -Critical $false

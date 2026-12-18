@@ -17,6 +17,7 @@ from frc_match_core import (
     StreamingAtomicWriter,
     UpdateOfferPayload,
     UpdateWorkflowState,
+    atomic_write_json,
     compute_file_sha256,
     get_installed_version,
     is_managed_install,
@@ -32,10 +33,17 @@ from frc_match_core import (
 )
 from frc_match_core.http_security import split_host
 from frc_match_core.models import utc_now
+from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment
+from frc_match_core.updater import ota_progress_file_path
 from pydantic import BaseModel, Field
 
 from .config import PitConfig
-from .sync_engine import PitLiveStatus, send_signed_cart_request, verify_cart_pairing
+from .sync_engine import (
+    PitLiveStatus,
+    send_signed_cart_request,
+    send_signed_multipart_file_upload,
+    verify_cart_pairing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,11 +134,14 @@ class PitUpdateManager:
         self.dismissed_version: str | None = None
         self.progress_pct: float | None = None
         self.cart_config: dict[str, Any] = {}
-        self.cart_config_overrides: dict[str, Any] = {}
+        self.cart_config_overrides: dict[str, Any] = self._load_persisted_cart_overrides()
         self.cart_log_tail: list[str] = []
 
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
+        self._op_active: bool = False
+        self._bg_op_task: asyncio.Task[Any] | None = None
+        self._bg_push_task: asyncio.Task[Any] | None = None
         self._last_notified_cart_key: tuple[str, str] | None = None
 
         self._sync_live_status_fields()
@@ -138,6 +149,52 @@ class PitUpdateManager:
     @property
     def cache_dir(self) -> Path:
         return self.config.data_root_dir / "updates" / "cache"
+
+    @property
+    def cart_overrides_path(self) -> Path:
+        return self.config.data_root_dir / "updates" / "cart-config-overrides.json"
+
+    def _load_persisted_cart_overrides(self) -> dict[str, Any]:
+        p = self.cart_overrides_path
+        if not p.is_file():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                return validate_cart_config_overrides(raw)
+        except Exception as exc:
+            logger.debug("Ignoring invalid persisted cart_config_overrides at %s: %s", p, exc)
+        return {}
+
+    def _persist_cart_overrides(self) -> None:
+        if not self.cart_config_overrides:
+            self.cart_overrides_path.unlink(missing_ok=True)
+            return
+        atomic_write_json(self.cart_overrides_path, self.cart_config_overrides)
+
+    def clear_cart_config_overrides(self) -> None:
+        self.cart_config_overrides = {}
+        self.cart_overrides_path.unlink(missing_ok=True)
+
+    def _clear_pit_progress_file(self) -> None:
+        ota_progress_file_path(self.config.data_root_dir, "Pit").unlink(missing_ok=True)
+
+    def start_background_operation(self, coro_factory: Callable[[], Awaitable[Any]]) -> bool:
+        """Atomically start one background OTA task without a check-then-act lock race."""
+        if self._op_active or self._op_lock.locked():
+            return False
+        if self._bg_op_task is not None and not self._bg_op_task.done():
+            return False
+        self._op_active = True
+
+        async def _runner() -> None:
+            try:
+                await coro_factory()
+            finally:
+                self._op_active = False
+
+        self._bg_op_task = asyncio.create_task(_runner())
+        return True
 
     @property
     def pit_update_available(self) -> bool:
@@ -166,8 +223,19 @@ class PitUpdateManager:
         self.status.update_progress_pct = self.progress_pct
 
     def _compute_cart_schema_and_missing(self) -> tuple[list[dict[str, Any]], list[str]]:
+        zip_candidate: Path | None = None
+        if self.latest is not None:
+            raw_fname = self.latest.asset_name or f"team118-mars-{self.latest.version}.zip"
+            try:
+                safe_fname = safe_path_segment(Path(raw_fname).name)
+                cand = safe_join(self.cache_dir, safe_fname)
+                if cand.is_file():
+                    zip_candidate = cand
+            except UnsafePathError:
+                pass
         schema = load_cart_config_migrations(
-            install_root=Path(self.config.install_root) if self.config.install_root else None
+            zip_path=zip_candidate,
+            install_root=Path(self.config.install_root) if self.config.install_root else None,
         )
         missing: list[str] = []
         if self.cart_config:
@@ -182,6 +250,7 @@ class PitUpdateManager:
     def set_cart_config_overrides(self, raw_overrides: dict[str, Any]) -> dict[str, Any]:
         validated = validate_cart_config_overrides(raw_overrides)
         self.cart_config_overrides = {**self.cart_config_overrides, **validated}
+        self._persist_cart_overrides()
         return dict(self.cart_config_overrides)
 
     async def _notify(self) -> None:
@@ -390,8 +459,9 @@ class PitUpdateManager:
 
     async def _default_download_package(self, rel: ReleaseMetadata) -> tuple[Path, str]:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        fname = rel.asset_name or f"team118-mars-{rel.version}.zip"
-        dest_zip = self.cache_dir / fname
+        raw_fname = rel.asset_name or f"team118-mars-{rel.version}.zip"
+        fname = safe_path_segment(Path(raw_fname).name)
+        dest_zip = safe_join(self.cache_dir, fname)
 
         # Reuse verified local cache if already downloaded
         if dest_zip.is_file() and rel.sha256:
@@ -424,8 +494,8 @@ class PitUpdateManager:
                     raise RuntimeError(f"Release {rel.tag} has no .zip asset.")
                 asset_id = int(zip_asset["id"])
                 download_url = str(zip_asset.get("browser_download_url") or "")
-                fname = str(zip_asset["name"])
-                dest_zip = self.cache_dir / fname
+                fname = safe_path_segment(Path(str(zip_asset["name"])).name)
+                dest_zip = safe_join(self.cache_dir, fname)
                 if not expected_sha:
                     sha_asset = next(
                         (a for a in assets if str(a.get("name", "")).endswith(".sha256")),
@@ -525,6 +595,12 @@ class PitUpdateManager:
                 raise PermissionError(f"Cart Hub URL {base!r} is not in allowed_cart_hosts.")
         await verify_cart_pairing(client, base, self.config.pairing_token)
 
+    async def _run_bg_cart_push(self, base_url: str) -> None:
+        try:
+            await self.push_update_to_cart(cart_url=base_url)
+        except Exception as exc:
+            logger.warning("Background Cart push failed (%s): %s", base_url, exc)
+
     async def sync_with_cart(
         self,
         cart_url: str,
@@ -550,7 +626,15 @@ class PitUpdateManager:
             self.cart_version = info.version
             self.cart_install_managed = info.install_managed
             self.cart_update_state = info.update_state
-            if info.update_progress_pct is not None and self.state in ("transferring", "installing", "restarting"):
+            cart_active = self.cart_update_state in (
+                "requested",
+                "transferring",
+                "installing",
+                "restarting",
+            )
+            if info.update_progress_pct is not None and (
+                self.state in ("transferring", "installing", "restarting") or cart_active
+            ):
                 self.progress_pct = info.update_progress_pct
             if info.update_log_tail:
                 self.cart_log_tail = list(info.update_log_tail)
@@ -595,14 +679,17 @@ class PitUpdateManager:
             if prev_ver != self.cart_version or prev_state != self.cart_update_state:
                 await self._notify()
 
-            # If someone tapped "Update Cart Now" on the Cart touchscreen, push automatically!
+            # If someone tapped "Update Cart Now" on the Cart touchscreen, push!
             if info.update_state == "requested" and self.latest is not None:
                 logger.info(
                     "Cart Hub at %s requested OTA update to v%s — pushing from Pit PC",
                     base,
                     self.latest.version,
                 )
-                await self.push_update_to_cart(cart_url=base, http_client=client)
+                if not own_client:
+                    await self.push_update_to_cart(cart_url=base, http_client=client)
+                elif (self._bg_push_task is None or self._bg_push_task.done()) and not self._op_lock.locked():
+                    self._bg_push_task = asyncio.create_task(self._run_bg_cart_push(base))
         except Exception as exc:
             logger.debug("Cart update handshake skipped (%s): %s", base, exc)
         finally:
@@ -615,7 +702,7 @@ class PitUpdateManager:
         cart_url: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
-        """Download (or reuse cached) release zip and push it to the connected Cart Hub."""
+        """Download (or reuse cached) release zip and stream it to the connected Cart Hub."""
         async with self._op_lock:
             target_url = (cart_url or self.status.cart_url or self.config.cart_hub_url or "").rstrip("/")
             if not target_url:
@@ -626,6 +713,7 @@ class PitUpdateManager:
                 raise RuntimeError("No official release metadata available. Check Pit internet access.")
 
             rel = self.latest
+            self._clear_pit_progress_file()
             self.state = "downloading"
             self.progress_pct = 5.0
             self.detail = f"Downloading v{rel.version} for Cart Hub…"
@@ -650,10 +738,11 @@ class PitUpdateManager:
                 await self._notify()
 
                 own_client = http_client is None
-                client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=180.0))
+                client = http_client or httpx.AsyncClient(
+                    timeout=httpx.Timeout(connect=10.0, read=180.0, write=180.0, pool=10.0)
+                )
                 try:
                     await self._verify_cart_trust(target_url, client)
-                    payload_bytes = zip_path.read_bytes()
                     form_data: dict[str, str] = {
                         "version": rel.version,
                         "sha256": sha256,
@@ -661,13 +750,16 @@ class PitUpdateManager:
                     }
                     if self.cart_config_overrides:
                         form_data["config_overrides"] = json.dumps(self.cart_config_overrides)
-                    resp = await self._send_to_cart(
+                    resp = await send_signed_multipart_file_upload(
                         client,
                         target_url,
-                        "POST",
+                        self.config.pairing_token,
                         f"{target_url}/api/update/apply",
                         data=form_data,
-                        files={"package": (zip_path.name, payload_bytes, "application/zip")},
+                        file_field="package",
+                        file_path=zip_path,
+                        filename=zip_path.name,
+                        content_type="application/zip",
                     )
                     if resp.status_code == 409:
                         # Cart only installs updates confirmed on its own touchscreen.
@@ -685,6 +777,7 @@ class PitUpdateManager:
                             pass
                         raise RuntimeError(f"Cart Hub rejected update (HTTP {resp.status_code}): {detail_msg}")
                     result = resp.json()
+                    self.clear_cart_config_overrides()
                 finally:
                     if own_client:
                         await client.aclose()
@@ -697,6 +790,7 @@ class PitUpdateManager:
                 await self._notify()
                 return result
             except Exception as exc:
+                self._clear_pit_progress_file()
                 self.state = "error"
                 self.progress_pct = None
                 self.error = str(exc)
@@ -717,6 +811,8 @@ class PitUpdateManager:
                 )
 
             rel = self.latest
+            self._clear_pit_progress_file()
+            deploy_launched = False
             self.state = "downloading"
             self.progress_pct = 5.0
             self.detail = f"Downloading v{rel.version} for Pit Station…"
@@ -747,6 +843,7 @@ class PitUpdateManager:
                     install_root=Path(self.config.install_root),
                     data_root=self.config.data_root_dir,
                 )
+                deploy_launched = True
 
                 self.state = "restarting"
                 self.progress_pct = 55.0
@@ -759,6 +856,8 @@ class PitUpdateManager:
                     "log_file": str(log_path),
                 }
             except Exception as exc:
+                if not deploy_launched:
+                    self._clear_pit_progress_file()
                 self.state = "error"
                 self.progress_pct = None
                 self.error = str(exc)
@@ -804,3 +903,6 @@ class PitUpdateManager:
 
     def stop(self) -> None:
         self._stop_event.set()
+        for task in (self._bg_push_task, self._bg_op_task):
+            if task is not None and not task.done():
+                task.cancel()

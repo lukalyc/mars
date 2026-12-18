@@ -315,14 +315,14 @@ else {
     if ($RcloneExe) {
         $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
         $needsRcloneMigration = $true
-        if ($cfgText -match '(?m)^\s*rclone_executable\s*:\s*"?([^"\r\n#]+)"?') {
+        if ($cfgText -match '(?m)^rclone_executable\s*:\s*"?([^"\r\n#]+)"?') {
             $currentRclone = $Matches[1].Trim()
             $needsRcloneMigration = (-not $currentRclone) -or ($currentRclone -eq "rclone") -or (-not (Test-Path $currentRclone))
         }
         if ($needsRcloneMigration) {
             Invoke-Step "Update rclone_executable in $ConfigPath" {
-                if ($cfgText -match '(?m)^\s*rclone_executable\s*:') {
-                    $patched = [regex]::Replace($cfgText, '(?m)^\s*rclone_executable\s*:.*$', { param($m) "rclone_executable: $RcloneExe" })
+                if ($cfgText -match '(?m)^rclone_executable\s*:') {
+                    $patched = [regex]::Replace($cfgText, '(?m)^rclone_executable\s*:.*$', { param($m) "rclone_executable: $RcloneExe" })
                 }
                 else {
                     $patched = $cfgText.TrimEnd() + "`nrclone_executable: $RcloneExe`n"
@@ -334,15 +334,15 @@ else {
     if ($AdvantageScopeExe) {
         $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
         $needsAscopeMigration = $true
-        if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:\s*"?([^"\r\n#]+)"?') {
+        if ($cfgText -match '(?m)^advantagescope_exe\s*:\s*"?([^"\r\n#]+)"?') {
             $currentAscope = $Matches[1].Trim() -replace '\\\\', '\'
             $needsAscopeMigration = (-not $currentAscope) -or ($currentAscope -eq "null") -or (-not (Test-Path $currentAscope))
         }
         if ($needsAscopeMigration) {
             Invoke-Step "Update advantagescope_exe in $ConfigPath" {
                 $ascopeYamlVal = "`"$($AdvantageScopeExe -replace '\\', '\\')`""
-                if ($cfgText -match '(?m)^\s*advantagescope_exe\s*:') {
-                    $patched = [regex]::Replace($cfgText, '(?m)^\s*advantagescope_exe\s*:.*$', { param($m) "advantagescope_exe: $ascopeYamlVal" })
+                if ($cfgText -match '(?m)^advantagescope_exe\s*:') {
+                    $patched = [regex]::Replace($cfgText, '(?m)^advantagescope_exe\s*:.*$', { param($m) "advantagescope_exe: $ascopeYamlVal" })
                 }
                 else {
                     $patched = $cfgText.TrimEnd() + "`nadvantagescope_exe: $ascopeYamlVal`n"
@@ -351,26 +351,36 @@ else {
             }
         }
     }
-    if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
-        Invoke-Step "Apply config overrides from $ConfigOverridesJson" {
-            $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
-            $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
-            foreach ($prop in $overrides.PSObject.Properties) {
-                $k = $prop.Name
-                $v = $prop.Value
-                $yamlVal = if ($v -is [bool]) { if ($v) { "true" } else { "false" } }
-                    elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { "$v" }
-                    else { "`"$([string]$v -replace '\\', '\\' -replace '"', '\"')`"" }
-                $pat = "(?m)^\s*" + [regex]::Escape($k) + "\s*:.*$"
-                if ($cfgText -match $pat) {
-                    $cfgText = [regex]::Replace($cfgText, $pat, { param($m) "${k}: $yamlVal" })
-                }
-                else {
-                    $cfgText = $cfgText.TrimEnd() + "`n${k}: $yamlVal`n"
-                }
+}
+
+if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
+    Invoke-Step "Apply config overrides from $ConfigOverridesJson" {
+        $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        foreach ($prop in $overrides.PSObject.Properties) {
+            $k = $prop.Name
+            if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+                throw "Invalid config override key '$k'."
             }
-            [System.IO.File]::WriteAllText($ConfigPath, $cfgText, (New-Object System.Text.UTF8Encoding($false)))
+            $v = $prop.Value
+            if ($v -is [bool]) { $yamlVal = if ($v) { "true" } else { "false" } }
+            elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { $yamlVal = "$v" }
+            else {
+                $s = [string]$v
+                if ($s -match '[\r\n\x00]') {
+                    throw "Config override '$k' contains invalid newline or NUL control characters."
+                }
+                $yamlVal = "`"$($s -replace '\\', '\\' -replace '"', '\"')`""
+            }
+            $pat = "(?m)^" + [regex]::Escape($k) + "\s*:.*$"
+            if ($cfgText -match $pat) {
+                $cfgText = [regex]::Replace($cfgText, $pat, { param($m) "${k}: $yamlVal" })
+            }
+            else {
+                $cfgText = $cfgText.TrimEnd() + "`n${k}: $yamlVal`n"
+            }
         }
+        [System.IO.File]::WriteAllText($ConfigPath, $cfgText, (New-Object System.Text.UTF8Encoding($false)))
     }
 }
 
@@ -495,6 +505,7 @@ if (-not $SkipServiceRegistration) {
             $wrapperBody = @"
 `$env:PYTHONUNBUFFERED = "1"
 `$env:PATH = "$CurrentBin;" + `$env:PATH
+`$env:RCLONE_CONFIG = "$DataRoot\rclone.conf"
 & "$pyExe" -m pit_agent.app --config "$ConfigPath"
 exit `$LASTEXITCODE
 "@

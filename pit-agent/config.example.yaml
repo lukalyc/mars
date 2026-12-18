@@ -10,6 +10,7 @@ poll_interval_seconds: 2.0
 
 rclone_enabled: true
 rclone_executable: rclone
+# rclone_config_file: C:\ProgramData\Team118\rclone.conf
 rclone_remote: "team118-gdrive:"
 rclone_root_folder: FRC_MatchData
 rclone_max_backoff_seconds: 120.0

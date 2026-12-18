@@ -45,8 +45,16 @@ $callArgs = @{
 if ($Role) { $callArgs["Role"] = $Role }
 if ($GitHubToken) { $callArgs["GitHubToken"] = $GitHubToken }
 
-& $InstallScript @callArgs
-$code = $LASTEXITCODE
+$code = 0
+try {
+    & $InstallScript @callArgs
+    if ($null -ne $LASTEXITCODE) { $code = $LASTEXITCODE }
+}
+catch {
+    Write-Host ""
+    Write-Host "Update failed: $($_.Exception.Message)" -ForegroundColor Red
+    $code = 1
+}
 
 Write-Host ""
 if ($code -eq 0) {

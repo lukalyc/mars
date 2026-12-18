@@ -64,6 +64,19 @@ function Test-IsAdmin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Invoke-RegHiveCommand {
+    param([string[]]$Arguments)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & reg @Arguments 2>&1 | Out-Null
+        return $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 $IsAdmin = Test-IsAdmin
 $WinlogonKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
 $EdgePolicyKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
@@ -88,9 +101,31 @@ Write-Host "Shell       : $(if ($ReplaceShell) { 'kiosk launcher (no Explorer, n
 Write-Host "Privileges  : $(if ($IsAdmin) { 'Administrator' } else { 'standard user (cannot change auto-logon)' })"
 
 if (-not $IsAdmin -and -not $DryRun -and -not $WriteLauncherOnly) {
+    $scriptPath = $MyInvocation.MyCommand.Path
+    if (-not $Password -and $scriptPath -and (Test-Path $scriptPath)) {
+        $elev = Read-Host "Administrator privileges are required for auto-logon (HKLM). Re-launch as Administrator? [Y/n]"
+        if (-not $elev -or $elev -match "^(y|yes)$") {
+            $argList = @(
+                "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"",
+                "-InstallRoot", "`"$InstallRoot`"",
+                "-DataRoot", "`"$DataRoot`"",
+                "-Port", "$Port"
+            )
+            if ($UserName) { $argList += @("-UserName", "`"$UserName`"") }
+            if ($KeepTaskbar) { $argList += "-KeepTaskbar" }
+            if ($ForceOnLogoff) { $argList += "-ForceOnLogoff" }
+            if ($NoForceOnLogoff) { $argList += "-NoForceOnLogoff" }
+            if ($Revert) { $argList += "-Revert" }
+            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
+            exit 0
+        }
+    }
     throw "Run this in an elevated PowerShell (auto-logon lives under HKLM)."
 }
 
+$userRoot = ""
+$loadedHive = $false
+try {
 if (-not $WriteLauncherOnly) {
     # ------------------------------------------------------- resolve the account
     # The kiosk must run as the user that will be logged in, not necessarily the admin
@@ -123,8 +158,6 @@ if (-not $WriteLauncherOnly) {
     # Per-user settings (shell, Explorer policies) live in that user's own hive.
     $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $targetIdentity = "$domain\$account"
-    $userRoot = ""
-    $loadedHive = $false
     if ($currentIdentity -ieq $targetIdentity) {
         $userRoot = "Registry::HKEY_CURRENT_USER"
     }
@@ -134,8 +167,8 @@ if (-not $WriteLauncherOnly) {
         if ($profile -and $profile.LocalPath) {
             $ntUser = Join-Path $profile.LocalPath "NTUSER.DAT"
             if (Test-Path $ntUser) {
-                & reg load "HKU\Team118Kiosk" $ntUser 2>&1 | Out-Null
-                if ($LASTEXITCODE -eq 0) {
+                $loadExit = Invoke-RegHiveCommand -Arguments @("load", "HKU\Team118Kiosk", $ntUser)
+                if ($loadExit -eq 0) {
                     $loadedHive = $true
                     $userRoot = "Registry::HKEY_USERS\Team118Kiosk"
                 }
@@ -196,7 +229,6 @@ if ($Revert) {
         if (-not $DryRun) { Enable-ScheduledTask -TaskName $TaskName | Out-Null }
     }
 
-    if ($loadedHive) { & reg unload "HKU\Team118Kiosk" 2>&1 | Out-Null }
     Write-Host "`nReverted. Next boot shows the normal Windows sign-in screen and desktop." -ForegroundColor Green
     exit 0
 }
@@ -401,8 +433,14 @@ if (-not $DryRun) {
         Write-Warning "Shell/taskbar settings were NOT written: sign in as $account and re-run this script."
     }
 }
-
-if ($loadedHive) { & reg unload "HKU\Team118Kiosk" 2>&1 | Out-Null }
+}
+finally {
+    if ($loadedHive) {
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        Invoke-RegHiveCommand -Arguments @("unload", "HKU\Team118Kiosk") | Out-Null
+    }
+}
 
 Write-Host "`nDone. Next reboot: Windows signs in as $account automatically, then $KioskLauncher" -ForegroundColor Green
 Write-Host "opens $CartUrl fullscreen with no taskbar and no desktop." -ForegroundColor Green

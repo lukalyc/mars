@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Starts Cart Hub on this laptop (acting as the Robot Cart PC at 10.1.18.250).
 Optional flags:
@@ -77,7 +77,7 @@ if ($ResetData) {
     }
 }
 
-Write-Host "`n=== Team 118 Mock Test — Laptop as Cart Hub ===" -ForegroundColor Green
+Write-Host "`n=== Team 118 Mock Test - Laptop as Cart Hub ===" -ForegroundColor Green
 $hasCartIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq "10.1.18.250" }
 $hasCartIpPersist = Get-NetIPAddress -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq "10.1.18.250" }
 if ($hasCartIp) {
