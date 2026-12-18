@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frc-match-core"
-version = "1.3.0"
+version = "1.3.1"
 description = "Shared schemas, WPILib log parser/inspector, atomic bundle storage, SQLite ledger, and Ed25519 OTA updater for Team 118 MARS (Match Archive & Robot Sync)"
 requires-python = ">=3.12"
 dependencies = [
