@@ -336,7 +336,7 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                 )
 
             def _verify_and_promote() -> str:
-                with open(part_path, "rb") as fh:
+                with open(part_path, "r+b") as fh:
                     os.fsync(fh.fileno())
                 digest = compute_file_sha256(part_path)
                 _replace_with_retry(part_path, dest)

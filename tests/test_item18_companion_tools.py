@@ -332,6 +332,10 @@ async def test_debrief_sync_client_prunes_when_cart_empty_cleans_parts_and_stops
         assert debrief._sha256_cache == {}
 
     # Verify stop() exits run() promptly and cleans startup .part files
+    async def _noop_sync() -> int:
+        return 0
+
+    debrief.sync_once = _noop_sync  # type: ignore[method-assign]
     stale_run_part = tablet_root / "2026_Manor" / ".leftover.part"
     stale_run_part.parent.mkdir(parents=True, exist_ok=True)
     stale_run_part.write_bytes(b"leftover")
