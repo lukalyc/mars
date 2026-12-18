@@ -27,8 +27,9 @@ def test_ci_workflow_gates_and_matrix() -> None:
     py_steps = py_job["steps"]
     install_cmd = "\n".join(s.get("run", "") for s in py_steps)
     assert "--no-input --disable-pip-version-check" in install_cmd
-    assert "ruff check shared cart-hub/backend pit-agent tools tests e2e" in install_cmd
-    assert "pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v" in install_cmd
+    assert "-e ./debrief-agent" in install_cmd
+    assert "ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e" in install_cmd
+    assert "pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v" in install_cmd
     bash_steps = [s for s in py_steps if "bash -n cart-hub/system/install-ubuntu.sh" in s.get("run", "")]
     assert len(bash_steps) == 1
     assert bash_steps[0].get("if") == "matrix.os == 'ubuntu-latest'"
@@ -37,6 +38,10 @@ def test_ci_workflow_gates_and_matrix() -> None:
     fe_runs = "\n".join(s.get("run", "") for s in fe_job["steps"])
     assert "cmp -s cart-hub/frontend/src/index.css pit-agent/dashboard/src/index.css" in fe_runs
     assert "cmp -s cart-hub/frontend/src/sky.ts pit-agent/dashboard/src/sky.ts" in fe_runs
+    debrief_fe_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "debrief-agent/player"]
+    assert len(debrief_fe_steps) == 1
+    assert "npm ci" in debrief_fe_steps[0]["run"]
+    assert "npm run build" in debrief_fe_steps[0]["run"]
     web_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "web-portal"]
     assert len(web_steps) == 1
     for cmd in ("npm ci", "npm run test:patch", "npm run test:api", "npm run build"):
@@ -50,8 +55,10 @@ def test_ci_workflow_gates_and_matrix() -> None:
     e2e_job = jobs["playwright-e2e"]
     assert e2e_job["runs-on"] == "ubuntu-latest"
     e2e_runs = "\n".join(s.get("run", "") for s in e2e_job["steps"])
+    assert "-e ./debrief-agent" in e2e_runs
     assert "npm --prefix cart-hub/frontend run build" in e2e_runs
     assert "npm --prefix pit-agent/dashboard run build" in e2e_runs
+    assert "npm --prefix debrief-agent/player run build" in e2e_runs
     assert "npx playwright install --with-deps chromium" in e2e_runs
     test_steps = [s for s in e2e_job["steps"] if s.get("working-directory") == "e2e" and s.get("run") == "npm test"]
     assert len(test_steps) == 1
@@ -68,7 +75,9 @@ def test_release_workflow_verify_and_package_assertions() -> None:
 
     verify = jobs["verify"]
     verify_runs = "\n".join(s.get("run", "") for s in verify["steps"])
-    assert "ruff check shared cart-hub/backend pit-agent tools tests e2e" in verify_runs
+    assert "-e ./debrief-agent" in verify_runs
+    assert "ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e" in verify_runs
+    assert "pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v" in verify_runs
     assert "test-lan-policy.ps1" in verify_runs
     web_steps = [s for s in verify["steps"] if s.get("working-directory") == "web-portal"]
     assert len(web_steps) == 1
@@ -91,20 +100,26 @@ def test_release_workflow_verify_and_package_assertions() -> None:
         "deploy/cart-config-migrations.json",
         "deploy/provision-cart-win11.ps1",
         "deploy/provision-pit-win11.ps1",
+        "deploy/provision-debrief-win11.ps1",
         "deploy/enable-cart-kiosk.ps1",
         "deploy/verify-node.ps1",
         "deploy/update.ps1",
         "deploy/uninstall.ps1",
         "deploy/winsw/Team118-CartHub.xml",
         "deploy/winsw/Team118-PitAgent.xml",
+        "deploy/winsw/Team118-DebriefAgent.xml",
         "frontend/cart-hub/index.html",
         "frontend/pit-agent/index.html",
+        "frontend/debrief-agent/index.html",
         "python/python.exe",
         "wheelhouse/frc_match_core-",
         "wheelhouse/cart_hub-",
         "wheelhouse/pit_agent-",
+        "wheelhouse/debrief_agent-",
     ):
         assert required_entry in build_runs
+    assert "-Role Debrief" in build_runs
+    assert "http://127.0.0.1:18095/api/health" in build_runs
 
 
 def test_build_release_and_cut_release_structure() -> None:
@@ -126,12 +141,13 @@ def test_build_release_and_cut_release_structure() -> None:
         "/releases/download/$PythonStandaloneTag/SHA256SUMS",
         "Resolve-GitHubAssetSha256 -ReleaseApiUrl $PythonStandaloneReleaseApiUrl",
         "tool_sha256",
+        "debrief-agent",
     ):
         assert token in build_ps1
     assert '"$PythonStandaloneUrl.sha256"' not in build_ps1
 
     cut_ps1 = (REPO_ROOT / "tools" / "cut-release.ps1").read_text(encoding="utf-8")
-    assert "ruff check shared cart-hub/backend pit-agent tools tests e2e" in cut_ps1
+    assert "ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e" in cut_ps1
     for token in (
         "npm run test:patch",
         "npm run test:api",
@@ -139,6 +155,8 @@ def test_build_release_and_cut_release_structure() -> None:
         r"web-portal\package.json",
         r"cart-hub\backend\cart_hub\__init__.py",
         r"pit-agent\pit_agent\__init__.py",
+        r"debrief-agent\debrief_agent\__init__.py",
+        r"debrief-agent\player\package.json",
         r"deploy\build-release.ps1",
     ):
         assert token in cut_ps1

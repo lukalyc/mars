@@ -7,7 +7,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Cart", "Pit")]
+    [ValidateSet("Cart", "Pit", "Debrief")]
     [string]$Role,
     [string]$Package = "",
     [string]$InstallRoot = "C:\Team118",
@@ -51,7 +51,11 @@ function Write-OtaProgress {
 }
 
 if ($Port -eq 0) {
-    $Port = if ($Role -eq "Cart") { 8080 } else { 8090 }
+    $Port = switch ($Role) {
+        "Cart" { 8080 }
+        "Debrief" { 8095 }
+        default { 8090 }
+    }
 }
 
 if ($SshTarget) {
@@ -79,7 +83,11 @@ if ($SshTarget) {
     exit $LASTEXITCODE
 }
 
-$ServiceName = if ($Role -eq "Cart") { "Team118-CartHub" } else { "Team118-PitAgent" }
+$ServiceName = switch ($Role) {
+    "Cart" { "Team118-CartHub" }
+    "Debrief" { "Team118-DebriefAgent" }
+    default { "Team118-PitAgent" }
+}
 $CurrentLink = Join-Path $InstallRoot "current"
 $PreviousFile = Join-Path $InstallRoot "previous.txt"
 
@@ -287,16 +295,25 @@ $SrcDir = Join-Path $TargetReleaseDir "src"
 
 $pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check")
 Write-OtaProgress -Stage "installing" -Percent 78 -Detail "Installing application packages..."
+$wheelPkgs = @("frc-match-core", "cart-hub", "pit-agent")
+if (Get-ChildItem -Path $WheelDir -Filter "debrief_agent-*.whl" -ErrorAction SilentlyContinue) {
+    $wheelPkgs += "debrief-agent"
+}
+$srcPkgs = @((Join-Path $SrcDir "shared"), (Join-Path $SrcDir "cart-hub-backend"), (Join-Path $SrcDir "pit-agent"))
+$debriefSrc = Join-Path $SrcDir "debrief-agent"
+if (Test-Path $debriefSrc) {
+    $srcPkgs += $debriefSrc
+}
 if (Test-Path $WheelDir) {
     Write-Host "Installing prebuilt wheels offline from wheelhouse..."
-    & $VenvPython @pipArgs --no-index --find-links $WheelDir frc-match-core cart-hub pit-agent
+    & $VenvPython @pipArgs --no-index --find-links $WheelDir @wheelPkgs
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Offline wheelhouse install failed (Python ABI mismatch?); attempting source install..."
-        & $VenvPython @pipArgs (Join-Path $SrcDir "shared") (Join-Path $SrcDir "cart-hub-backend") (Join-Path $SrcDir "pit-agent")
+        & $VenvPython @pipArgs @srcPkgs
     }
 }
 else {
-    & $VenvPython @pipArgs (Join-Path $SrcDir "shared") (Join-Path $SrcDir "cart-hub-backend") (Join-Path $SrcDir "pit-agent")
+    & $VenvPython @pipArgs @srcPkgs
 }
 if ($LASTEXITCODE -ne 0) { throw "pip install into release venv failed" }
 

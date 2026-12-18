@@ -375,7 +375,8 @@ function Resolve-PythonExe {
 if (-not $SkipFrontendBuild) {
     $cartFrontend = Join-Path (Join-Path $RepoRoot "cart-hub") "frontend"
     $pitDashboard = Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard"
-    foreach ($feDir in @($cartFrontend, $pitDashboard)) {
+    $debriefPlayer = Join-Path (Join-Path $RepoRoot "debrief-agent") "player"
+    foreach ($feDir in @($cartFrontend, $pitDashboard, $debriefPlayer)) {
         if (Test-Path (Join-Path $feDir "package.json")) {
             Write-Host "Building frontend in $feDir..."
             Push-Location $feDir
@@ -407,8 +408,10 @@ $CopySources = @(
     (Join-Path $RepoRoot "shared"),
     (Join-Path (Join-Path $RepoRoot "cart-hub") "backend"),
     (Join-Path $RepoRoot "pit-agent"),
+    (Join-Path $RepoRoot "debrief-agent"),
     (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend"),
-    (Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard")
+    (Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard"),
+    (Join-Path (Join-Path $RepoRoot "debrief-agent") "player")
 )
 foreach ($src in $CopySources) {
     if (Test-PathInside $StageRoot $src) {
@@ -591,16 +594,19 @@ try {
     $sharedSrc = Join-Path $RepoRoot "shared"
     $cartBackendSrc = Join-Path (Join-Path $RepoRoot "cart-hub") "backend"
     $pitSrc = Join-Path $RepoRoot "pit-agent"
+    $debriefSrc = Join-Path $RepoRoot "debrief-agent"
 
     $srcExclude = @("__pycache__", ".pytest_cache", ".ruff_cache", "node_modules", "tests", "build", "dist", "*.egg-info")
     Invoke-Robocopy $sharedSrc (Join-Path $SrcStage "shared") -ExcludeDirs $srcExclude
     Invoke-Robocopy $cartBackendSrc (Join-Path $SrcStage "cart-hub-backend") -ExcludeDirs $srcExclude
     Invoke-Robocopy $pitSrc (Join-Path $SrcStage "pit-agent") -ExcludeDirs ($srcExclude + @("dashboard", "windows"))
+    Invoke-Robocopy $debriefSrc (Join-Path $SrcStage "debrief-agent") -ExcludeDirs ($srcExclude + @("player"))
 
     Write-Host "Staging built frontend assets..."
     $FrontendStage = Join-Path $StageRoot "frontend"
     $CartDist = Join-Path (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend") "dist"
     $PitDist = Join-Path (Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard") "dist"
+    $DebriefDist = Join-Path (Join-Path (Join-Path $RepoRoot "debrief-agent") "player") "dist"
     if (Test-Path $CartDist) {
         $destCartDist = Join-Path $FrontendStage "cart-hub"
         New-Item -ItemType Directory -Path $destCartDist -Force | Out-Null
@@ -610,6 +616,11 @@ try {
         $destPitDist = Join-Path $FrontendStage "pit-agent"
         New-Item -ItemType Directory -Path $destPitDist -Force | Out-Null
         Copy-Item -Path (Join-Path $PitDist "*") -Destination $destPitDist -Recurse -Force
+    }
+    if (Test-Path $DebriefDist) {
+        $destDebriefDist = Join-Path $FrontendStage "debrief-agent"
+        New-Item -ItemType Directory -Path $destDebriefDist -Force | Out-Null
+        Copy-Item -Path (Join-Path $DebriefDist "*") -Destination $destDebriefDist -Recurse -Force
     }
 
     Write-Host "Staging deploy scripts and WinSW configs..."
@@ -626,7 +637,7 @@ try {
         Write-Host "Building offline wheelhouse using Python $BuildPythonVersion..."
         $WheelDir = Join-Path $StageRoot "wheelhouse"
         New-Item -ItemType Directory -Path $WheelDir -Force | Out-Null
-        & $PythonExe -m pip wheel --wheel-dir $WheelDir --find-links $WheelDir (Join-Path $SrcStage "shared") (Join-Path $SrcStage "cart-hub-backend") (Join-Path $SrcStage "pit-agent")
+        & $PythonExe -m pip wheel --wheel-dir $WheelDir --find-links $WheelDir (Join-Path $SrcStage "shared") (Join-Path $SrcStage "cart-hub-backend") (Join-Path $SrcStage "pit-agent") (Join-Path $SrcStage "debrief-agent")
         if ($LASTEXITCODE -ne 0) { throw "pip wheel failed for release packages" }
 
         # Strip pip/setuptools build artifacts inside staged sources

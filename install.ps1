@@ -2,8 +2,9 @@
 .SYNOPSIS
 Team 118 MARS (Match Archive & Robot Sync) - One-Command Installer & Interactive Setup Wizard.
 Downloads the latest (or specified) official GitHub Release, verifies SHA-256,
-installs the self-contained Python 3.12 runtime + packages, configures the Pit Station
-or Cart Hub interactively, registers background services, and creates Desktop & Start Menu shortcuts.
+installs the self-contained Python 3.12 runtime + packages, configures the Pit Station,
+Cart Hub, or Debrief Laptop interactively, registers background services, and creates
+Desktop & Start Menu shortcuts.
 
 Works with zero tokens on the public lukalyc/mars repository (also supports optional
 -GitHubToken / $env:GITHUB_TOKEN for private forks, or offline -Package path\to\release.zip).
@@ -13,7 +14,7 @@ Windows PowerShell 5.1 compatible.
 param(
     [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
-    [ValidateSet("", "Pit", "Cart")]
+    [ValidateSet("", "Pit", "Cart", "Debrief")]
     [string]$Role = "",
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
@@ -90,6 +91,7 @@ function Get-InstalledRoleFallback {
     # Older releases (and interrupted runs) may have no install-meta.json even though a role
     # config exists on disk; infer the role so the menu never shows "Unknown".
     if (Test-Path (Join-Path $DataRoot "cart-config.yaml")) { return "Cart" }
+    if (Test-Path (Join-Path $DataRoot "debrief-config.yaml")) { return "Debrief" }
     if (Test-Path (Join-Path $DataRoot "pit-config.yaml")) { return "Pit" }
     return "Unknown"
 }
@@ -757,6 +759,10 @@ if ($UpdateOnly) {
     if (-not $Role -and $ExistingMeta -and $ExistingMeta.role) {
         $Role = $ExistingMeta.role
     }
+    if (-not $Role) {
+        $fbRole = Get-InstalledRoleFallback
+        if ($fbRole -ne "Unknown") { $Role = $fbRole }
+    }
     if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) {
         $Repo = $ExistingMeta.repo
     }
@@ -780,18 +786,18 @@ elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
     switch ($actionChoice) {
         "1" {
             $Mode = "Update"
-            if (-not $Role -and $curRole -in @("Pit", "Cart")) { $Role = $curRole }
+            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief")) { $Role = $curRole }
             if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
             if (-not $PSBoundParameters.ContainsKey("ArchiveRoot") -and $ExistingMeta -and $ExistingMeta.archive_root) { $ArchiveRoot = $ExistingMeta.archive_root }
         }
         "2" {
             $Mode = "Reconfigure"
             $ForceConfig = $true
-            if (-not $Role -and $curRole -in @("Pit", "Cart")) { $Role = $curRole }
+            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief")) { $Role = $curRole }
             if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
         }
         "3" {
-            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart")) { $curRole } else { "Pit" }
+            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart", "Debrief")) { $curRole } else { "Pit" }
             $deployScript = Join-Path (Join-Path $InstallRoot "current") "deploy\deploy.ps1"
             & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript -Role $rbRole -Rollback -InstallRoot $InstallRoot -DataRoot $DataRoot
             exit $LASTEXITCODE
@@ -812,11 +818,19 @@ if (-not $Role) {
     }
     else {
         Write-Host "`nStep 1: Select Machine Role" -ForegroundColor Cyan
-        Write-Host "  [1] Pit Station  - Pit computer (AdvantageScope, Cart/Shuttle sync, Google Drive upload)"
-        Write-Host "  [2] Cart Hub     - Robot Cart PC (roboRIO/Limelight/Video offload, Shuttle SSD, Kiosk)"
+        Write-Host "  [1] Pit Station    - Pit computer (AdvantageScope, Cart/Shuttle sync, Google Drive upload)"
+        Write-Host "  [2] Cart Hub       - Robot Cart PC (roboRIO/Limelight/Video offload, Shuttle SSD, Kiosk)"
+        Write-Host "  [3] Debrief Laptop - Flight crew laptop (ThinkPad X12 headless sync + touch Video Browser)"
         $roleChoice = Read-Default -Prompt "Select role" -Default "1"
-        $Role = if ($roleChoice -eq "2") { "Cart" } else { "Pit" }
+        $Role = switch ($roleChoice) {
+            "2" { "Cart" }
+            "3" { "Debrief" }
+            default { "Pit" }
+        }
     }
+}
+if ((-not $PSBoundParameters.ContainsKey("ArchiveRoot")) -and ($Role -eq "Debrief") -and ($ArchiveRoot -eq "C:\FRC_MatchData")) {
+    $ArchiveRoot = "C:\FRC_DebriefData"
 }
 Write-Host "`nSelected Role : $Role" -ForegroundColor Green
 
@@ -955,8 +969,16 @@ try {
     # WinSW refresh, leaves the running service alive until deploy.ps1 swaps current\,
     # and auto-rolls back if provisioning, service startup, or health verification fails.
     if ($Mode -eq "Update" -and (Test-Path (Join-Path $InstallRoot "current"))) {
-        $ServiceName = if ($Role -eq "Cart") { "Team118-CartHub" } else { "Team118-PitAgent" }
-        $ServicePort = if ($Role -eq "Cart") { 8080 } else { 8090 }
+        $ServiceName = switch ($Role) {
+            "Cart" { "Team118-CartHub" }
+            "Debrief" { "Team118-DebriefAgent" }
+            default { "Team118-PitAgent" }
+        }
+        $ServicePort = switch ($Role) {
+            "Cart" { 8080 }
+            "Debrief" { 8095 }
+            default { 8090 }
+        }
 
         Write-Host "`nStep 3: Applying atomic update for $Role..." -ForegroundColor Cyan
         $deployArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $DeployScript, "-Role", $Role, "-Package", $ResolvedPackage, "-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot, "-NoStart")
@@ -968,27 +990,26 @@ try {
         }
 
         Write-OtaProgress -Stage "configuring" -Percent 86 -Detail "Applying config migrations..."
-        $provScript = if ($Role -eq "Cart") {
-            Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1"
-        }
-        else {
-            Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
+        $provScript = switch ($Role) {
+            "Cart" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1" }
+            "Debrief" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-debrief-win11.ps1" }
+            default { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1" }
         }
 
         $previousFile = Join-Path $InstallRoot "previous.txt"
         try {
             if (Test-Path $provScript) {
                 $provArgs = @{
-                    InstallRoot  = $InstallRoot
-                    DataRoot     = $DataRoot
-                    SkipPower    = $true
-                    SkipFirewall = $true
-                    SkipSsh      = $true
+                    InstallRoot = $InstallRoot
+                    DataRoot    = $DataRoot
+                    SkipPower   = $true
                 }
                 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
                     $provArgs["ConfigOverridesJson"] = $ConfigOverridesJson
                 }
                 if ($Role -eq "Pit") {
+                    $provArgs["SkipFirewall"] = $true
+                    $provArgs["SkipSsh"] = $true
                     $provArgs["ArchiveRoot"] = $ArchiveRoot
                     if ($SkipShortcuts -or $NonInteractive) {
                         $provArgs["CreateDesktopShortcuts"] = $false
@@ -998,7 +1019,16 @@ try {
                     $detectedAscope = Find-AdvantageScopeLocal
                     if ($detectedAscope) { $provArgs["AdvantageScopeExe"] = $detectedAscope }
                 }
+                elseif ($Role -eq "Debrief") {
+                    $provArgs["ArchiveRoot"] = $ArchiveRoot
+                    if ($SkipShortcuts -or $NonInteractive) {
+                        $provArgs["CreateDesktopShortcuts"] = $false
+                        $provArgs["CreateStartMenuShortcuts"] = $false
+                    }
+                }
                 else {
+                    $provArgs["SkipFirewall"] = $true
+                    $provArgs["SkipSsh"] = $true
                     $provArgs["SkipWirelessDisable"] = $true
                     $provArgs["SkipKiosk"] = $true
                     if ($SkipShortcuts -or $NonInteractive) {
@@ -1026,6 +1056,11 @@ try {
             Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update to $ResolvedVersion complete" -Completed $true
 
             Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
+            if ($Role -eq "Debrief") {
+                Write-Host ""
+                Write-Host "  COMPETITION REMINDER: Turn Airplane Mode ON (Wi-Fi & Bluetooth OFF)" -ForegroundColor Yellow
+                Write-Host "  before returning this debrief laptop to the field or pit." -ForegroundColor Yellow
+            }
             exit 0
         }
         catch {
@@ -1065,7 +1100,11 @@ try {
     # Decide keep-vs-overwrite BEFORE asking, so nobody answers a page of questions that are
     # then discarded. This matters most for a fresh install after uninstall.ps1, which
     # deliberately leaves the config behind.
-    $ExistingConfigPath = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
+    $ExistingConfigPath = Join-Path $DataRoot $(switch ($Role) {
+        "Cart" { "cart-config.yaml" }
+        "Debrief" { "debrief-config.yaml" }
+        default { "pit-config.yaml" }
+    })
     if ((Test-Path $ExistingConfigPath) -and -not $ForceConfig) {
         Write-Host ""
         Write-Host "  Existing config found: $ExistingConfigPath" -ForegroundColor Yellow
@@ -1100,8 +1139,16 @@ try {
     }
     if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
 
-    $ServiceName = if ($Role -eq "Cart") { "Team118-CartHub" } else { "Team118-PitAgent" }
-    $ServicePort = if ($Role -eq "Cart") { 8080 } else { 8090 }
+    $ServiceName = switch ($Role) {
+        "Cart" { "Team118-CartHub" }
+        "Debrief" { "Team118-DebriefAgent" }
+        default { "Team118-PitAgent" }
+    }
+    $ServicePort = switch ($Role) {
+        "Cart" { 8080 }
+        "Debrief" { 8095 }
+        default { 8090 }
+    }
 
     if ($Role -eq "Pit") {
         $ArchiveRoot = Read-Default -Prompt "Local match archive folder" -Default $ArchiveRoot
@@ -1177,6 +1224,32 @@ try {
             $ProvisionArgs["SkipSsh"] = $true
         }
     }
+    elseif ($Role -eq "Debrief") {
+        $unitRaw = Read-Default -Prompt "Debrief laptop unit number (1 = .245, 2 = .246, 3 = .247)" -Default "1"
+        $unitNum = 1
+        if (-not [int]::TryParse($unitRaw, [ref]$unitNum) -or $unitNum -lt 1 -or $unitNum -gt 9) {
+            $unitNum = 1
+        }
+        $defaultDebriefIp = "$defaultTeamSubnet.$(244 + $unitNum)"
+        $defaultCartUrl = "http://${defaultCartIp}:8080"
+
+        $ArchiveRoot = Read-Default -Prompt "Local match archive folder" -Default $ArchiveRoot
+        $cartUrl = Read-Default -Prompt "Cart Hub URL" -Default $defaultCartUrl
+
+        $ProvisionArgs["UnitNumber"] = $unitNum
+        $ProvisionArgs["DebriefIp"] = $defaultDebriefIp
+        $ProvisionArgs["CartUrl"] = $cartUrl
+        $ProvisionArgs["ArchiveRoot"] = $ArchiveRoot
+        $ProvisionArgs["BatteryScreenTimeoutMin"] = 15
+
+        if ($IsAdmin -and -not $NonInteractive) {
+            $debriefNic = Select-EthernetAdapter -PurposeLabel "Cart USB-C Ethernet (optional - auto-configured on dock)" -TargetIp $defaultDebriefIp
+            if ($debriefNic) {
+                $ProvisionArgs["DebriefNicName"] = $debriefNic
+                if ($ReplaceAddress) { $ProvisionArgs["ReplaceAddress"] = $true }
+            }
+        }
+    }
     else {
         $ProvisionArgs["EventCode"] = Read-EventCode -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
         $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default $defaultCartIp
@@ -1226,11 +1299,10 @@ try {
 
     # Step 5: Provision config, networking, service, and shortcuts
     Write-Host "`nStep 5: Provisioning $Role station & creating shortcuts..." -ForegroundColor Cyan
-    $ProvScript = if ($Role -eq "Cart") {
-        Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1"
-    }
-    else {
-        Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1"
+    $ProvScript = switch ($Role) {
+        "Cart" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1" }
+        "Debrief" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-debrief-win11.ps1" }
+        default { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1" }
     }
     $global:LASTEXITCODE = 0
     $provisionWarning = $null
@@ -1273,16 +1345,25 @@ try {
 
     # Final Summary
     $DashUrl = "http://127.0.0.1:$ServicePort"
-    $CfgFile = Join-Path $DataRoot $(if ($Role -eq "Cart") { "cart-config.yaml" } else { "pit-config.yaml" })
+    $CfgFile = Join-Path $DataRoot $(switch ($Role) {
+        "Cart" { "cart-config.yaml" }
+        "Debrief" { "debrief-config.yaml" }
+        default { "pit-config.yaml" }
+    })
     Write-Host ""
     Write-Host "================================================================" -ForegroundColor Green
     Write-Host "  Team 118 MARS $Role Station Setup Complete!" -ForegroundColor Green
     Write-Host "================================================================" -ForegroundColor Green
     Write-Host "  Release     : $ResolvedVersion"
-    Write-Host "  Dashboard   : $DashUrl"
+    if ($Role -eq "Debrief") {
+        Write-Host "  Video Browser: $DashUrl"
+    }
+    else {
+        Write-Host "  Dashboard   : $DashUrl"
+    }
     Write-Host "  Install Dir : $InstallRoot\current"
     Write-Host "  Config File : $CfgFile"
-    if ($Role -eq "Pit") {
+    if ($Role -in @("Pit", "Debrief")) {
         Write-Host "  Archive Dir : $ArchiveRoot"
     }
     Write-Host "  Service     : $ServiceName"
@@ -1291,16 +1372,32 @@ try {
     }
     # A skipped NIC step is easy to miss in the provisioning scroll, but it is the difference
     # between a working station and one that cannot see the robot at all. Re-check for real.
-    $roleSideIp = if ($Role -eq "Cart") { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } } else { $defaultPitIp }
+    $roleSideIp = switch ($Role) {
+        "Cart" { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } }
+        "Debrief" { if ($ProvisionArgs["DebriefIp"]) { $ProvisionArgs["DebriefIp"] } else { "$defaultTeamSubnet.245" } }
+        default { $defaultPitIp }
+    }
     $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -eq $roleSideIp }).Count -gt 0
     if (-not $hasRoleSideIp) {
+        if ($Role -eq "Debrief") {
+            Write-Host "  Cart USB NIC : Auto-configures $roleSideIp automatically whenever docked to Cart" -ForegroundColor DarkCyan
+        }
+        else {
+            Write-Host ""
+            Write-Warning "ACTION REQUIRED: this PC has no $roleSideIp address."
+            Write-Warning "The $Role station cannot reach $(if ($Role -eq 'Cart') { 'the roboRIO, radio or Limelights' } else { 'the Cart Hub on the 10.TE.AM.0/24 link' }) until it is added."
+            Write-Host "  Add it now (keeps the internet up):" -ForegroundColor Yellow
+            Write-Host "    .\lan-address.ps1 -> Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $roleSideIp" -ForegroundColor Yellow
+            Write-Host "  (from $InstallRoot\current\deploy, or re-run this wizard and pick the adapter)" -ForegroundColor DarkGray
+        }
+    }
+
+    if ($Role -eq "Debrief") {
         Write-Host ""
-        Write-Warning "ACTION REQUIRED: this PC has no $roleSideIp address."
-        Write-Warning "The $Role station cannot reach $(if ($Role -eq 'Cart') { 'the roboRIO, radio or Limelights' } else { 'the Cart Hub on the 10.TE.AM.0/24 link' }) until it is added."
-        Write-Host "  Add it now (keeps the internet up):" -ForegroundColor Yellow
-        Write-Host "    .\lan-address.ps1 -> Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $roleSideIp" -ForegroundColor Yellow
-        Write-Host "  (from $InstallRoot\current\deploy, or re-run this wizard and pick the adapter)" -ForegroundColor DarkGray
+        Write-Host "  COMPETITION REMINDER: Turn Airplane Mode ON (Wi-Fi & Bluetooth OFF)" -ForegroundColor Yellow
+        Write-Host "  before returning this debrief laptop to the field or pit. Turn Wi-Fi" -ForegroundColor Yellow
+        Write-Host "  back on and re-run install.ps1 later whenever you want to pull updates." -ForegroundColor Yellow
     }
 
     if ($provisionWarning) {

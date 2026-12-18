@@ -13,10 +13,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import cart_hub
+import debrief_agent
 import pit_agent
 import pytest
 import yaml
 from cart_hub.config import CartConfig
+from debrief_agent.config import DebriefConfig
 from frc_match_core import MatchManifest, decide_file_bundle, parse_wpilog_filename
 from frc_match_core.config import Team118Defaults
 from pit_agent.config import PitConfig
@@ -32,6 +34,7 @@ def test_package_and_script_versions_are_aligned() -> None:
     for rel in (
         "cart-hub/backend/pyproject.toml",
         "pit-agent/pyproject.toml",
+        "debrief-agent/pyproject.toml",
     ):
         data = tomllib.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
         assert data["project"]["version"] == expected, rel
@@ -39,12 +42,14 @@ def test_package_and_script_versions_are_aligned() -> None:
     for rel in (
         "cart-hub/frontend/package.json",
         "pit-agent/dashboard/package.json",
+        "debrief-agent/player/package.json",
     ):
         data = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
         assert data["version"] == expected, rel
 
     assert cart_hub.__version__ == expected
     assert pit_agent.__version__ == expected
+    assert debrief_agent.__version__ == expected
 
     build_ps1 = (REPO_ROOT / "deploy/build-release.ps1").read_text(encoding="utf-8")
     assert f'[string]$Version = "{expected}"' in build_ps1
@@ -76,6 +81,14 @@ def test_shared_defaults_and_example_configs_validate() -> None:
     assert pit_cfg.allowed_hosts == []
     assert pit_cfg.allowed_cart_hosts == []
     assert pit_cfg.pairing_token == ""
+
+    debrief_raw = yaml.safe_load((REPO_ROOT / "debrief-agent/config.example.yaml").read_text(encoding="utf-8"))
+    debrief_cfg = DebriefConfig.model_validate(debrief_raw)
+    assert debrief_cfg.include_test_runs is False
+    assert debrief_cfg.auto_open_on_disconnect is True
+    assert debrief_cfg.player_host == "127.0.0.1"
+    assert debrief_cfg.player_port == 8095
+    assert debrief_cfg.debrief_ip == "10.1.18.245"
 
 
 def test_ubuntu_provisioning_units_and_environment_yml() -> None:

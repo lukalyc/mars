@@ -42,16 +42,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed (exit $LASTEXITCODE)." }
           python -m pip install --no-input --disable-pip-version-check pytest pytest-asyncio ruff
           if ($LASTEXITCODE -ne 0) { throw "test dependency install failed (exit $LASTEXITCODE)." }
-          python -m pip install --no-input --disable-pip-version-check -e ./shared -e ./cart-hub/backend -e ./pit-agent
+          python -m pip install --no-input --disable-pip-version-check -e ./shared -e ./cart-hub/backend -e ./pit-agent -e ./debrief-agent
           if ($LASTEXITCODE -ne 0) { throw "workspace package install failed (exit $LASTEXITCODE)." }
 
       - name: Run Ruff linter
         shell: pwsh
-        run: ruff check shared cart-hub/backend pit-agent tools tests e2e
+        run: ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e
 
       - name: Run Pytest suite
         shell: pwsh
-        run: pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+        run: pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v
 
       - name: Validate PowerShell 5.1 script syntax
         shell: powershell
@@ -179,14 +179,17 @@ jobs:
                   "deploy/cart-config-migrations.json",
                   "deploy/provision-cart-win11.ps1",
                   "deploy/provision-pit-win11.ps1",
+                  "deploy/provision-debrief-win11.ps1",
                   "deploy/enable-cart-kiosk.ps1",
                   "deploy/verify-node.ps1",
                   "deploy/update.ps1",
                   "deploy/uninstall.ps1",
                   "deploy/winsw/Team118-CartHub.xml",
                   "deploy/winsw/Team118-PitAgent.xml",
+                  "deploy/winsw/Team118-DebriefAgent.xml",
                   "frontend/cart-hub/index.html",
                   "frontend/pit-agent/index.html",
+                  "frontend/debrief-agent/index.html",
                   "python/python.exe",
                   "release-manifest.json",
                   "bin/winsw.exe",
@@ -199,7 +202,7 @@ jobs:
               foreach ($required in $requiredPaths) {
                   if ($names -notcontains $required) { throw "Release zip is missing $required." }
               }
-              foreach ($wheelPrefix in @("wheelhouse/frc_match_core-", "wheelhouse/cart_hub-", "wheelhouse/pit_agent-")) {
+              foreach ($wheelPrefix in @("wheelhouse/frc_match_core-", "wheelhouse/cart_hub-", "wheelhouse/pit_agent-", "wheelhouse/debrief_agent-")) {
                   if (-not ($names | Where-Object { $_ -like "$wheelPrefix*.whl" })) {
                       throw "Release zip is missing wheelhouse package matching $wheelPrefix*.whl."
                   }
@@ -342,6 +345,59 @@ jobs:
               if (-not $cartProc.HasExited) { Stop-Process -Id $cartProc.Id -Force -ErrorAction SilentlyContinue }
           }
 
+          # Verify Debrief Agent deploys cleanly from wheelhouse and serves Video Browser HTML
+          $smokeDebriefInstall = Join-Path $env:RUNNER_TEMP "smoke_debrief_install"
+          $smokeDebriefArchive = Join-Path $env:RUNNER_TEMP "smoke_debrief_archive"
+          New-Item -ItemType Directory -Path $smokeDebriefArchive -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 `
+            -Role Debrief `
+            -Package $zipPath `
+            -InstallRoot $smokeDebriefInstall `
+            -DataRoot $smokeData `
+            -NoStart
+          if ($LASTEXITCODE -ne 0) { throw "deploy.ps1 Debrief smoke deploy failed (exit $LASTEXITCODE)." }
+
+          $debriefCurrent = Join-Path $smokeDebriefInstall "current"
+          $debriefVenvPy = Join-Path $debriefCurrent "venv\Scripts\python.exe"
+          $debriefCfg = Join-Path $smokeData "debrief-smoke.yaml"
+          @"
+          team_number: 118
+          unit_number: 1
+          archive_root: $smokeDebriefArchive
+          data_dir: $smokeData\debrief_agent
+          player_host: 127.0.0.1
+          player_port: 18095
+          player_dist_dir: $debriefCurrent\frontend\debrief-agent
+          auto_open_on_disconnect: false
+          auto_configure_usb_nic: false
+          "@ | Set-Content -Path $debriefCfg -Encoding utf8NoBOM
+
+          $debriefProc = Start-Process -FilePath $debriefVenvPy -ArgumentList "-m debrief_agent.app --config `"$debriefCfg`"" -PassThru -NoNewWindow
+          try {
+              $ok = $false
+              for ($i = 0; $i -lt 25; $i++) {
+                  try {
+                      $h = Invoke-WebRequest -Uri "http://127.0.0.1:18095/api/health" -UseBasicParsing -TimeoutSec 2
+                      if ($h.StatusCode -eq 200) { $ok = $true; break }
+                  } catch {}
+                  Start-Sleep -Seconds 1
+              }
+              if (-not $ok) { throw "Debrief Agent failed to become healthy during smoke test." }
+              $evResp = Invoke-WebRequest -Uri "http://127.0.0.1:18095/api/events" -UseBasicParsing -TimeoutSec 5
+              if ($evResp.StatusCode -ne 200) { throw "Debrief /api/events returned HTTP $($evResp.StatusCode)." }
+              $playerResp = Invoke-WebRequest -Uri "http://127.0.0.1:18095/" -UseBasicParsing -TimeoutSec 5
+              if ($playerResp.StatusCode -ne 200 -or $playerResp.Content -notmatch "<html") {
+                  throw "Debrief Agent failed to serve built Video Browser HTML."
+              }
+              powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $debriefCurrent "deploy\verify-node.ps1") `
+                -Role Debrief -Port 18095 -InstallRoot $smokeDebriefInstall -DataRoot $smokeData -ArchiveRoot $smokeDebriefArchive
+              if ($LASTEXITCODE -ne 0) { throw "verify-node.ps1 failed for Debrief smoke test." }
+              Write-Host "[PASS] Debrief Agent smoke test succeeded." -ForegroundColor Green
+          }
+          finally {
+              if (-not $debriefProc.HasExited) { Stop-Process -Id $debriefProc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
       - name: Generate Release Notes & Publish GitHub Release
         shell: pwsh
         env:
@@ -363,10 +419,10 @@ jobs:
           $notesTemplate = @'
           ## Team 118 MARS (Match Archive & Robot Sync) __TAG__
 
-          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`) and **Cart Hub** (`cart-hub`).
+          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`), **Cart Hub** (`cart-hub`), and **Debrief Laptop** (`debrief-agent`).
           Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, and **WinSW v2.12.0** — **zero prerequisites** and **zero GitHub tokens** required on the target PC.
 
-          ### Quick Install / Update on Pit or Cart Windows 11 PC
+          ### Quick Install / Update on Pit, Cart, or Debrief Windows 11 PC
 
           Run in PowerShell:
           ```powershell

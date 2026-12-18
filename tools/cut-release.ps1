@@ -74,9 +74,9 @@ try {
         $pyExe = if (Test-Path $condaPy) { $condaPy } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
         if ($pyExe) {
             Write-Host "[2/4] Running ruff & pytest..." -ForegroundColor Cyan
-            & $pyExe -m ruff check shared cart-hub/backend pit-agent tools tests e2e
+            & $pyExe -m ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e
             if ($LASTEXITCODE -ne 0) { throw "ruff check failed." }
-            & $pyExe -m pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -q
+            & $pyExe -m pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -q
             if ($LASTEXITCODE -ne 0) { throw "pytest failed." }
             Write-Host "  [OK] Python lint and tests passed." -ForegroundColor Green
         }
@@ -99,7 +99,7 @@ try {
                 throw "Shared UI theme mismatch: cart-hub/frontend/src/$sharedAsset differs from pit-agent/dashboard/src/$sharedAsset"
             }
         }
-        foreach ($feRel in @("cart-hub\frontend", "pit-agent\dashboard")) {
+        foreach ($feRel in @("cart-hub\frontend", "pit-agent\dashboard", "debrief-agent\player")) {
             $feDir = Join-Path $RepoRoot ($feRel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
             Push-Location $feDir
             try {
@@ -139,16 +139,19 @@ try {
     $pyprojects = @(
         "shared\pyproject.toml",
         "cart-hub\backend\pyproject.toml",
-        "pit-agent\pyproject.toml"
+        "pit-agent\pyproject.toml",
+        "debrief-agent\pyproject.toml"
     )
     $pkgJsons = @(
         "cart-hub\frontend\package.json",
         "pit-agent\dashboard\package.json",
+        "debrief-agent\player\package.json",
         "web-portal\package.json"
     )
     $pyInits = @(
         "cart-hub\backend\cart_hub\__init__.py",
-        "pit-agent\pit_agent\__init__.py"
+        "pit-agent\pit_agent\__init__.py",
+        "debrief-agent\debrief_agent\__init__.py"
     )
     $buildScripts = @(
         "deploy\build-release.ps1"
