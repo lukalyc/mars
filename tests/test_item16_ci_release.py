@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -107,8 +108,11 @@ def test_release_workflow_verify_and_package_assertions() -> None:
 
 
 def test_build_release_and_cut_release_structure() -> None:
+    expected_version = tomllib.loads((REPO_ROOT / "shared" / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["version"]
     build_ps1 = (REPO_ROOT / "deploy" / "build-release.ps1").read_text(encoding="utf-8")
-    assert '[string]$Version = "1.2.0"' in build_ps1
+    assert f'[string]$Version = "{expected_version}"' in build_ps1
     for token in (
         "$ToolChecksumsFile",
         "$RequirePinnedChecksums",

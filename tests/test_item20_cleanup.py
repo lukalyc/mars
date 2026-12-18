@@ -23,10 +23,12 @@ from pit_agent.config import PitConfig
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_package_and_script_versions_are_aligned_to_120() -> None:
-    expected = "1.2.0"
+def test_package_and_script_versions_are_aligned() -> None:
+    expected = tomllib.loads((REPO_ROOT / "shared/pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["version"]
+    assert expected != "0.1.0"
     for rel in (
-        "shared/pyproject.toml",
         "cart-hub/backend/pyproject.toml",
         "pit-agent/pyproject.toml",
     ):
