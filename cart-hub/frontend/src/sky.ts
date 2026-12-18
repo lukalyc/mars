@@ -290,22 +290,50 @@ function mountStarfieldCanvas() {
 
   let rafId = 0;
   let timerId = 0;
+  let attachObserver: MutationObserver | null = null;
   let lastNow = performance.now();
   const startTime = lastNow;
   const IDLE_FRAME_MS = 100; // ~10 FPS when idle (stars drift 2-4.5 px/s)
+  const lifecycleListeners = new Set<() => void>();
+
+  const notifyLifecycle = () => {
+    for (const cb of lifecycleListeners) cb();
+  };
 
   const satellites: SatelliteEvent[] = [];
   const meteors: MeteorEvent[] = [];
   const twinkles: TwinkleEvent[] = [];
 
+  const isAttached = (): boolean =>
+    canvas.isConnected && Boolean(canvas.parentElement?.classList.contains("stars"));
+
+  const disconnectAttachObserver = () => {
+    if (attachObserver) {
+      attachObserver.disconnect();
+      attachObserver = null;
+    }
+  };
+
   const ensureAttached = (): boolean => {
-    if (canvas.isConnected && canvas.parentElement?.classList.contains("stars")) {
+    if (isAttached()) {
       return true;
     }
     const root = document.querySelector<HTMLElement>(".stars");
     if (!root) return false;
     root.prepend(canvas);
     return true;
+  };
+
+  const watchForAttach = () => {
+    if (attachObserver) return;
+    attachObserver = new MutationObserver(() => {
+      if (ensureAttached()) {
+        disconnectAttachObserver();
+        startLoop();
+        notifyLifecycle();
+      }
+    });
+    attachObserver.observe(document.documentElement, { childList: true, subtree: true });
   };
 
   const resize = () => {
@@ -496,6 +524,12 @@ function mountStarfieldCanvas() {
 
   const scheduleNext = () => {
     if (reducedMotion || document.hidden) return;
+    if (!ensureAttached()) {
+      stopLoop();
+      watchForAttach();
+      notifyLifecycle();
+      return;
+    }
     const parallaxActive =
       Math.abs(targetPx - curPx) > 0.002 || Math.abs(targetPy - curPy) > 0.002;
     const eventsActive = satellites.length > 0 || meteors.length > 0 || twinkles.length > 0;
@@ -505,6 +539,13 @@ function mountStarfieldCanvas() {
       timerId = window.setTimeout(() => {
         timerId = 0;
         if (!reducedMotion && !document.hidden) {
+          if (!ensureAttached()) {
+            stopLoop();
+            watchForAttach();
+            notifyLifecycle();
+            return;
+          }
+          lastNow = performance.now();
           rafId = requestAnimationFrame(tick);
         }
       }, IDLE_FRAME_MS);
@@ -514,7 +555,12 @@ function mountStarfieldCanvas() {
   const tick = (now: number) => {
     rafId = 0;
     if (reducedMotion || document.hidden) return;
-    ensureAttached();
+    if (!ensureAttached()) {
+      stopLoop();
+      watchForAttach();
+      notifyLifecycle();
+      return;
+    }
     const dtSec = Math.max(0, (now - lastNow) * 0.001);
     lastNow = now;
     drawFrame(now, dtSec);
@@ -523,16 +569,28 @@ function mountStarfieldCanvas() {
 
   const wakeLoop = () => {
     if (reducedMotion || document.hidden || rafId) return;
+    if (!ensureAttached()) {
+      stopLoop();
+      watchForAttach();
+      notifyLifecycle();
+      return;
+    }
     if (timerId) {
       window.clearTimeout(timerId);
       timerId = 0;
     }
+    lastNow = performance.now();
     rafId = requestAnimationFrame(tick);
   };
 
   const startLoop = () => {
     stopLoop();
-    if (!ensureAttached()) return;
+    if (!ensureAttached()) {
+      watchForAttach();
+      notifyLifecycle();
+      return;
+    }
+    disconnectAttachObserver();
     resize();
     if (reducedMotion) {
       drawFrame(performance.now(), 0);
@@ -580,6 +638,7 @@ function mountStarfieldCanvas() {
         twinkles.length = 0;
         wakeLoop();
       }
+      notifyLifecycle();
     }
   });
 
@@ -592,6 +651,7 @@ function mountStarfieldCanvas() {
       twinkles.length = 0;
       wakeLoop();
     }
+    notifyLifecycle();
   });
 
   window.addEventListener("resize", resize, { passive: true });
@@ -600,8 +660,10 @@ function mountStarfieldCanvas() {
     if (document.hidden) {
       stopLoop();
     } else {
+      lastNow = performance.now();
       startLoop();
     }
+    notifyLifecycle();
   });
 
   const onMotionChange = (e: MediaQueryListEvent) => {
@@ -613,30 +675,34 @@ function mountStarfieldCanvas() {
       targetPy = 0;
     }
     startLoop();
+    notifyLifecycle();
   };
   reduceMotionMq.addEventListener("change", onMotionChange);
 
   // React renders `.stars` after `main.tsx` calls `startSkyEvents()`, so watch until it appears
   if (!ensureAttached()) {
-    const observer = new MutationObserver(() => {
-      if (ensureAttached()) {
-        observer.disconnect();
-        startLoop();
-      }
-    });
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    watchForAttach();
   } else {
     startLoop();
   }
 
   return {
+    canSpawnEvents() {
+      return !document.hidden && !reducedMotion && skyEventsEnabled && ensureAttached();
+    },
+    onLifecycleChange(cb: () => void) {
+      lifecycleListeners.add(cb);
+      return () => {
+        lifecycleListeners.delete(cb);
+      };
+    },
     addSatellite(ev: SatelliteEvent) {
-      if (reducedMotion || !skyEventsEnabled || document.hidden) return;
+      if (reducedMotion || !skyEventsEnabled || document.hidden || !ensureAttached()) return;
       satellites.push(ev);
       wakeLoop();
     },
     addMeteor(ev: MeteorEvent) {
-      if (reducedMotion || !skyEventsEnabled || document.hidden) return;
+      if (reducedMotion || !skyEventsEnabled || document.hidden || !ensureAttached()) return;
       meteors.push(ev);
       wakeLoop();
     },
@@ -646,7 +712,7 @@ function mountStarfieldCanvas() {
 // ---- Random sky events: satellites & shooting stars (rendered on canvas) ----
 
 function spawnSatellite(host: ReturnType<typeof mountStarfieldCanvas>) {
-  if (!host || document.hidden) return;
+  if (!host || !host.canSpawnEvents()) return;
   const w = window.innerWidth;
   const h = window.innerHeight;
   const leftToRight = Math.random() < 0.5;
@@ -667,7 +733,7 @@ function spawnSatellite(host: ReturnType<typeof mountStarfieldCanvas>) {
 }
 
 function spawnShootingStar(host: ReturnType<typeof mountStarfieldCanvas>) {
-  if (!host || document.hidden) return;
+  if (!host || !host.canSpawnEvents()) return;
   const w = window.innerWidth;
   const h = window.innerHeight;
   const length = rand(80, 160);
@@ -701,12 +767,42 @@ function spawnShootingStar(host: ReturnType<typeof mountStarfieldCanvas>) {
   });
 }
 
-function every(minMs: number, maxMs: number, fn: () => void) {
-  const tick = () => {
-    fn();
-    window.setTimeout(tick, rand(minMs, maxMs));
+function every(
+  minMs: number,
+  maxMs: number,
+  canRun: () => boolean,
+  fn: () => void
+) {
+  let id: number | null = null;
+
+  const stop = () => {
+    if (id !== null) {
+      window.clearTimeout(id);
+      id = null;
+    }
   };
-  window.setTimeout(tick, rand(minMs * 0.3, maxMs));
+
+  const schedule = (initial: boolean) => {
+    if (id !== null || !canRun()) return;
+    const delay = initial ? rand(minMs * 0.3, maxMs) : rand(minMs, maxMs);
+    id = window.setTimeout(() => {
+      id = null;
+      if (!canRun()) return;
+      fn();
+      schedule(false);
+    }, delay);
+  };
+
+  const sync = (initial = false) => {
+    if (canRun()) {
+      schedule(initial);
+    } else {
+      stop();
+    }
+  };
+
+  sync(true);
+  return { sync, stop };
 }
 
 let started = false;
@@ -715,12 +811,14 @@ export function startSkyEvents() {
   if (started) return;
   started = true;
   const host = mountStarfieldCanvas();
-  // Checked on every spawn, not once at startup, so turning reduced motion on or off
-  // while the page is open stops or resumes satellites and shooting stars.
-  const reduceMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const unlessReducedMotion = (spawn: () => void) => () => {
-    if (!reduceMotionMq.matches && getSkyEventsEnabled()) spawn();
-  };
-  every(9000, 22000, unlessReducedMotion(() => spawnSatellite(host)));
-  every(3500, 9000, unlessReducedMotion(() => spawnShootingStar(host)));
+  if (!host) return;
+  // Checked on every lifecycle transition and spawn so background timers pause completely
+  // when hidden, under prefers-reduced-motion, disabled in settings, or detached.
+  const canRun = () => host.canSpawnEvents();
+  const satTimer = every(9000, 22000, canRun, () => spawnSatellite(host));
+  const meteorTimer = every(3500, 9000, canRun, () => spawnShootingStar(host));
+  host.onLifecycleChange(() => {
+    satTimer.sync();
+    meteorTimer.sync();
+  });
 }

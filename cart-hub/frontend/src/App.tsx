@@ -21,6 +21,7 @@ import {
 import { TopNavBar, type CartViewTab } from "./components/TopNavBar";
 import { UnsortedVaultModal } from "./components/UnsortedVaultModal";
 import { DEMO_BUNDLES, DEMO_CONFIG, DEMO_DIAG, DEMO_STATUS } from "./demoData";
+import { apiDelete, apiPost, apiPut } from "./api";
 import type {
   CartConfig,
   CartLiveStatus,
@@ -33,7 +34,6 @@ import {
   formatTime,
   limelightMp4Sibling,
   playCompletionChime,
-  readErrorDetail,
 } from "./utils";
 
 function mapShuttleVisualState(status: CartLiveStatus | null): UsbVisualState {
@@ -120,12 +120,32 @@ export function App() {
     suggestedMatchLabel?: string | null;
   } | null>(null);
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
+  const [wsReconnecting, setWsReconnecting] = useState(false);
   const seenStagedIdsRef = useRef<Set<string>>(new Set());
+  const toastTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
-  const showToast = (message: string, isError = false) => {
+  const showToast = useCallback((message: string, isError = false) => {
     setToast({ message, isError });
-    window.setTimeout(() => setToast(null), 4000);
-  };
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const prevSafeRobotRef = useRef(false);
   const prevSafeMediaRef = useRef(false);
@@ -134,6 +154,61 @@ export function App() {
 
   const lastBundlesRawRef = useRef<string>("");
   const lastStatusKeyRef = useRef<string>("");
+  const wsStatusSeqRef = useRef<number>(0);
+
+  const handleNewStatus = useCallback((next: CartLiveStatus) => {
+    if (!mountedRef.current) return;
+    if (next.audio_chimes) {
+      if (!prevSafeMediaRef.current && next.media_safe_to_unplug) {
+        playCompletionChime("media");
+      }
+      if (!prevSafeRobotRef.current && next.robot_safe_to_power_off) {
+        playCompletionChime("robot");
+      }
+      if (!prevDebriefReadyRef.current && next.debrief_any_ready) {
+        playCompletionChime("debrief");
+      }
+    }
+    // Surface confirmation toast automatically when shuttle finishes ejecting
+    if (
+      prevShuttleStateRef.current !== "safe_to_pull" &&
+      next.shuttle_state === "safe_to_pull"
+    ) {
+      setUsbPopoverOpen(true);
+    }
+    prevShuttleStateRef.current = next.shuttle_state;
+    prevSafeRobotRef.current = next.robot_safe_to_power_off;
+    prevSafeMediaRef.current = next.media_safe_to_unplug;
+    prevDebriefReadyRef.current = Boolean(next.debrief_any_ready);
+    const comparableKey = JSON.stringify({ ...next, updated_at: "" });
+    if (comparableKey !== lastStatusKeyRef.current) {
+      lastStatusKeyRef.current = comparableKey;
+      setStatus(next);
+    }
+    const currentStagedIds = new Set((next.staged_runs ?? []).map((r) => r.group_id));
+    if (currentStagedIds.size === 0) {
+      seenStagedIdsRef.current = new Set();
+      setShowStagedTriage(false);
+    } else if (next.robot_card_status === "transferring") {
+      // Keep only still-present seen IDs; leave newly arrived staged runs unseen so
+      // triage auto-opens cleanly as soon as robot transfers finish.
+      seenStagedIdsRef.current = new Set(
+        Array.from(seenStagedIdsRef.current).filter((gid) => currentStagedIds.has(gid))
+      );
+    } else {
+      let hasNewStaged = false;
+      for (const gid of currentStagedIds) {
+        if (!seenStagedIdsRef.current.has(gid)) {
+          hasNewStaged = true;
+          break;
+        }
+      }
+      seenStagedIdsRef.current = currentStagedIds;
+      if (hasNewStaged) {
+        setShowStagedTriage(true);
+      }
+    }
+  }, []);
 
   const refreshBundles = useCallback(async (manual = false) => {
     if (isDemo) return;
@@ -160,36 +235,48 @@ export function App() {
     }
   }, [isDemo]);
 
-  const refreshConfigAndDiag = async () => {
+  const refreshConfigAndDiag = useCallback(async () => {
     if (isDemo) return;
     setCheckingDiag(true);
+    const seqAtStart = wsStatusSeqRef.current;
     try {
-      const [cfgResp, diagResp, pitResp] = await Promise.all([
-        fetch("/api/config"),
-        fetch("/api/diagnostics"),
-        fetch("/api/pit/recheck", { method: "POST" }),
-      ]);
-      if (cfgResp.ok) setConfig(await cfgResp.json());
-      if (diagResp.ok) setDiag(await diagResp.json());
-      if (pitResp.ok) setStatus(await pitResp.json());
+      const cfgPromise = fetch("/api/config")
+        .then(async (resp) => {
+          if (resp.ok && mountedRef.current) setConfig(await resp.json());
+        })
+        .catch(() => {});
+      const diagPromise = fetch("/api/diagnostics")
+        .then(async (resp) => {
+          if (resp.ok && mountedRef.current) setDiag(await resp.json());
+        })
+        .catch(() => {});
+      const statusPromise = fetch("/api/status")
+        .then(async (resp) => {
+          if (resp.ok && mountedRef.current && wsStatusSeqRef.current === seqAtStart) {
+            handleNewStatus(await resp.json());
+          }
+        })
+        .catch(() => {});
+      await Promise.all([cfgPromise, diagPromise, statusPromise]);
     } catch {
-      // ignore
+      // ignore transient network errors
     } finally {
-      setCheckingDiag(false);
+      if (mountedRef.current) setCheckingDiag(false);
     }
-  };
+  }, [isDemo, handleNewStatus]);
 
   const handleRecheckPit = async () => {
     if (isDemo) return;
     setRecheckingPit(true);
     try {
-      const resp = await fetch("/api/pit/recheck", { method: "POST" });
-      if (resp.ok) {
-        const next: CartLiveStatus = await resp.json();
-        setStatus(next);
-      }
-    } catch {
-      // ignore
+      const next = await apiPost<CartLiveStatus>(
+        "/api/pit/recheck",
+        undefined,
+        "Could not recheck Pit PC link."
+      );
+      handleNewStatus(next);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not recheck Pit PC link.", true);
     } finally {
       setRecheckingPit(false);
     }
@@ -200,79 +287,77 @@ export function App() {
     let active = true;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let watchdogTimer: number | null = null;
+    let lastMessageAt = Date.now();
 
-    const handleNewStatus = (next: CartLiveStatus) => {
-      if (!active) return;
-      if (next.audio_chimes) {
-        if (!prevSafeMediaRef.current && next.media_safe_to_unplug) {
-          playCompletionChime("media");
-        }
-        if (!prevSafeRobotRef.current && next.robot_safe_to_power_off) {
-          playCompletionChime("robot");
-        }
-        if (!prevDebriefReadyRef.current && next.debrief_any_ready) {
-          playCompletionChime("debrief");
-        }
+    const clearSocketTimers = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
       }
-      // Surface confirmation toast automatically when shuttle finishes ejecting
-      if (
-        prevShuttleStateRef.current !== "safe_to_pull" &&
-        next.shuttle_state === "safe_to_pull"
-      ) {
-        setUsbPopoverOpen(true);
-      }
-      prevShuttleStateRef.current = next.shuttle_state;
-      prevSafeRobotRef.current = next.robot_safe_to_power_off;
-      prevSafeMediaRef.current = next.media_safe_to_unplug;
-      prevDebriefReadyRef.current = Boolean(next.debrief_any_ready);
-      const comparableKey = JSON.stringify({ ...next, updated_at: "" });
-      if (comparableKey !== lastStatusKeyRef.current) {
-        lastStatusKeyRef.current = comparableKey;
-        setStatus(next);
-      }
-      const currentStagedIds = new Set((next.staged_runs ?? []).map((r) => r.group_id));
-      let hasNewStaged = false;
-      for (const gid of currentStagedIds) {
-        if (!seenStagedIdsRef.current.has(gid)) {
-          hasNewStaged = true;
-          break;
-        }
-      }
-      seenStagedIdsRef.current = currentStagedIds;
-      if (hasNewStaged && currentStagedIds.size > 0) {
-        setShowStagedTriage(true);
-      } else if (currentStagedIds.size === 0) {
-        setShowStagedTriage(false);
+      if (watchdogTimer !== null) {
+        window.clearInterval(watchdogTimer);
+        watchdogTimer = null;
       }
     };
 
     const connectWs = () => {
+      if (!active) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${window.location.host}/ws/status`);
+      ws.onopen = () => {
+        if (!active) return;
+        lastMessageAt = Date.now();
+        setWsReconnecting(false);
+        clearSocketTimers();
+        heartbeatTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send("ping");
+            } catch {
+              ws.close();
+            }
+          }
+        }, 10_000);
+        watchdogTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN && Date.now() - lastMessageAt > 24_000) {
+            ws.close();
+          }
+        }, 5_000);
+      };
       ws.onmessage = (ev) => {
+        if (!active) return;
+        lastMessageAt = Date.now();
+        if (ev.data === "pong") return;
         try {
-          handleNewStatus(JSON.parse(ev.data));
+          const next = JSON.parse(ev.data);
+          wsStatusSeqRef.current += 1;
+          handleNewStatus(next);
         } catch {
           // ignore malformed payload
         }
       };
       ws.onclose = () => {
+        clearSocketTimers();
         if (active) {
+          setWsReconnecting(true);
           reconnectTimer = window.setTimeout(connectWs, 2000);
         }
       };
     };
 
+    const initSeq = wsStatusSeqRef.current;
     fetch("/api/status")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d) handleNewStatus(d);
+        if (d && active && wsStatusSeqRef.current === initSeq) handleNewStatus(d);
       })
       .catch(() => {});
 
     connectWs();
-    refreshBundles();
-    refreshConfigAndDiag();
+    void refreshBundles();
+    void refreshConfigAndDiag();
     const onVisibility = () => {
       if (!document.hidden) void refreshBundles();
     };
@@ -283,21 +368,25 @@ export function App() {
 
     return () => {
       active = false;
+      clearSocketTimers();
       ws?.close();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.clearInterval(archiveTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [isDemo]);
+  }, [isDemo, handleNewStatus, refreshBundles, refreshConfigAndDiag]);
 
   useEffect(() => {
-    if (!usbPopoverOpen) return;
+    if (!usbPopoverOpen && !pitPopoverOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setUsbPopoverOpen(false);
+      if (e.key === "Escape") {
+        setUsbPopoverOpen(false);
+        setPitPopoverOpen(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [usbPopoverOpen]);
+  }, [usbPopoverOpen, pitPopoverOpen]);
 
   const handleSetMatch = async (matchLabel: string, eventCode: string) => {
     if (isDemo) {
@@ -312,22 +401,32 @@ export function App() {
       );
       return;
     }
-    await fetch("/api/session/match", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ match_label: matchLabel, event_code: eventCode }),
-    });
-    await refreshBundles();
+    try {
+      await apiPost(
+        "/api/session/match",
+        { match_label: matchLabel, event_code: eventCode },
+        "Could not set active match."
+      );
+      await refreshBundles();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not set active match.", true);
+      throw err;
+    }
   };
 
   const handleReassignBundle = async (matchLabel: string, eventCode: string) => {
     if (!reassignBundle) return;
     if (!isDemo) {
-      await fetch(`/api/bundles/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ match_label: matchLabel, event_code: eventCode }),
-      });
+      try {
+        await apiPost(
+          `/api/bundles/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+          { match_label: matchLabel, event_code: eventCode },
+          "Could not reassign bundle."
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Could not reassign bundle.", true);
+        throw err;
+      }
     }
     setReassignBundle(null);
     setSelectedBundleDetail(null);
@@ -336,27 +435,27 @@ export function App() {
 
   const handleConvertAvi = async (relativePath: string) => {
     if (!selectedBundleDetail || convertingPath) return;
+    if (isDemo) {
+      showToast("Queued Limelight .avi → .mp4 conversion (demo)");
+      setSelectedBundleDetail(null);
+      return;
+    }
     setConvertingPath(relativePath);
     setConvertError(null);
     try {
-      const resp = await fetch(
+      await apiPost(
         `/api/bundles/${encodeURIComponent(selectedBundleDetail.bundle_id)}/transcode`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ relative_path: relativePath }),
-        }
+        { relative_path: relativePath },
+        "Could not start the conversion."
       );
-      if (!resp.ok) {
-        setConvertError((await readErrorDetail(resp)) ?? "Could not start the conversion.");
-        return;
-      }
       // `already_converted` / `already_queued` are no-op successes, so every OK response
       // closes the dialog and refreshes the archive.
       setSelectedBundleDetail(null);
       await refreshBundles();
-    } catch {
-      setConvertError("Could not reach the cart backend.");
+    } catch (err) {
+      setConvertError(
+        err instanceof Error ? err.message : "Could not start the conversion."
+      );
     } finally {
       setConvertingPath(null);
     }
@@ -367,25 +466,40 @@ export function App() {
       setStatus((prev) => (prev ? { ...prev, shuttle_state: "safe_to_pull" } : prev));
       return;
     }
-    await fetch("/api/shuttle/eject", { method: "POST" });
+    try {
+      await apiPost("/api/shuttle/eject", undefined, "Could not eject USB shuttle.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not eject USB shuttle.", true);
+    }
   };
 
   const handleSelectEvent = async (eventCode: string, seasonYear?: number) => {
     if (isDemo) return;
-    await fetch("/api/session/event", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ event_code: eventCode, season_year: seasonYear }),
-    });
-    await refreshConfigAndDiag();
-    await refreshBundles();
+    try {
+      await apiPost(
+        "/api/session/event",
+        { event_code: eventCode, season_year: seasonYear },
+        "Could not switch active event."
+      );
+      await refreshConfigAndDiag();
+      await refreshBundles();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not switch active event.", true);
+      throw err;
+    }
   };
 
   const handleDismissArrival = async (arrivalId: string) => {
     if (isDemo) return;
-    await fetch(`/api/arrivals/${encodeURIComponent(arrivalId)}/dismiss`, {
-      method: "POST",
-    });
+    try {
+      await apiPost(
+        `/api/arrivals/${encodeURIComponent(arrivalId)}/dismiss`,
+        undefined,
+        "Could not dismiss arrival notice."
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not dismiss arrival notice.", true);
+    }
   };
 
   const handleAssignStagedPaths = async (
@@ -400,142 +514,172 @@ export function App() {
     }
   ) => {
     if (isDemo) return;
-    await fetch("/api/staging/assign", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        relative_paths: relativePaths,
-        target_mode: targetMode,
-        match_label: options?.matchLabel ?? null,
-        event_code: options?.eventCode ?? null,
-        switch_active_match: Boolean(options?.switchActiveMatch),
-        also_move_recent_from_bundle_id: options?.alsoMoveRecentFromBundleId ?? null,
-        also_move_recent_paths: options?.alsoMoveRecentPaths ?? null,
-      }),
-    });
-    await refreshBundles();
+    try {
+      await apiPost(
+        "/api/staging/assign",
+        {
+          relative_paths: relativePaths,
+          target_mode: targetMode,
+          match_label: options?.matchLabel ?? null,
+          event_code: options?.eventCode ?? null,
+          switch_active_match: Boolean(options?.switchActiveMatch),
+          also_move_recent_from_bundle_id: options?.alsoMoveRecentFromBundleId ?? null,
+          also_move_recent_paths: options?.alsoMoveRecentPaths ?? null,
+        },
+        "Could not assign staged files."
+      );
+      await refreshBundles();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not assign staged files.", true);
+      throw err;
+    }
   };
 
   const handleParkRemainingStaged = async () => {
     if (isDemo) return;
-    await fetch("/api/staging/park-remaining", { method: "POST" });
-    await refreshBundles();
+    try {
+      await apiPost(
+        "/api/staging/park-remaining",
+        undefined,
+        "Could not park remaining staged files."
+      );
+      await refreshBundles();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not park remaining staged files.",
+        true
+      );
+      throw err;
+    }
   };
 
   const handleMoveFile = async (matchLabel: string, eventCode: string) => {
     if (!moveFileTarget || isDemo) return;
     const paths = moveFileTarget.relativePaths;
-    if (paths.length === 1) {
-      await fetch(
-        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+    try {
+      if (paths.length === 1) {
+        await apiPost(
+          `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
+          {
             relative_path: paths[0],
             match_label: matchLabel,
             event_code: eventCode,
-          }),
-        }
-      );
-    } else {
-      await fetch(
-        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-files`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+          },
+          "Could not move file."
+        );
+      } else {
+        await apiPost(
+          `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-files`,
+          {
             relative_paths: paths,
             match_label: matchLabel,
             event_code: eventCode,
-          }),
-        }
-      );
+          },
+          "Could not move files."
+        );
+      }
+      setMoveFileTarget(null);
+      setSelectedDetailPaths(new Set());
+      await refreshBundles();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not move file(s).", true);
+      throw err;
     }
-    setMoveFileTarget(null);
-    setSelectedDetailPaths(new Set());
-    await refreshBundles();
   };
 
   const handleMoveFileToTestRun = async () => {
     if (!moveFileTarget || isDemo) return;
     const paths = moveFileTarget.relativePaths;
-    if (paths.length === 1) {
-      await fetch(
-        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+    try {
+      if (paths.length === 1) {
+        await apiPost(
+          `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-file`,
+          {
             relative_path: paths[0],
             bundle_kind: "test",
-          }),
-        }
-      );
-    } else {
-      await fetch(
-        `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-files`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+          },
+          "Could not move file to Test Run."
+        );
+      } else {
+        await apiPost(
+          `/api/bundles/${encodeURIComponent(moveFileTarget.bundleId)}/move-files`,
+          {
             relative_paths: paths,
             bundle_kind: "test",
-          }),
-        }
+          },
+          "Could not move files to Test Run."
+        );
+      }
+      setMoveFileTarget(null);
+      setSelectedDetailPaths(new Set());
+      await refreshBundles();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not move file(s) to Test Run.",
+        true
       );
+      throw err;
     }
-    setMoveFileTarget(null);
-    setSelectedDetailPaths(new Set());
-    await refreshBundles();
   };
 
   const handleQuickAssignArrival = async (arrival: RecentArrival) => {
     if (!arrival.suggested_match_label || isDemo) return;
-    await fetch(
-      `/api/bundles/${encodeURIComponent(arrival.bundle_id)}/move-file`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+    try {
+      await apiPost(
+        `/api/bundles/${encodeURIComponent(arrival.bundle_id)}/move-file`,
+        {
           relative_path: arrival.relative_path,
           match_label: arrival.suggested_match_label,
-          event_code: status?.event_code ?? config?.default_event_code ?? "TXMAN",
-        }),
-      }
-    );
-    await handleDismissArrival(arrival.id);
-    await refreshBundles();
+          event_code: status?.event_code ?? config?.default_event_code ?? "",
+        },
+        "Could not move arrival file."
+      );
+      await handleDismissArrival(arrival.id);
+      await refreshBundles();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not move arrival file.", true);
+    }
   };
 
   const handleConfirmBundle = async (bundleId: string) => {
     if (isDemo) return;
-    await fetch(`/api/bundles/${encodeURIComponent(bundleId)}/confirm`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    setSelectedBundleDetail(null);
-    await refreshBundles();
+    try {
+      await apiPost(
+        `/api/bundles/${encodeURIComponent(bundleId)}/confirm`,
+        {},
+        "Could not confirm match bundle."
+      );
+      setSelectedBundleDetail(null);
+      await refreshBundles();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not confirm match bundle.", true);
+    }
   };
 
   const handleReassignToTestRun = async () => {
     if (!reassignBundle || isDemo) return;
-    await fetch(
-      `/api/bundles/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bundle_kind: "test" }),
-      }
-    );
-    setReassignBundle(null);
-    setSelectedBundleDetail(null);
-    await refreshBundles();
+    try {
+      await apiPost(
+        `/api/bundles/${encodeURIComponent(reassignBundle.bundle_id)}/reassign`,
+        { bundle_kind: "test" },
+        "Could not reassign bundle to Test Run."
+      );
+      setReassignBundle(null);
+      setSelectedBundleDetail(null);
+      await refreshBundles();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not reassign bundle to Test Run.",
+        true
+      );
+      throw err;
+    }
   };
 
   const handleToggleSetting = async (field: keyof CartConfig, val: boolean) => {
     if (!config) return;
+    const prevConfigVal = config[field];
+    const prevStatusAudioChimes = status?.audio_chimes;
     // Optimistic update for zero-latency touchscreen switch response
     setConfig((prev) => (prev ? { ...prev, [field]: val } : prev));
     if (field === "audio_chimes") {
@@ -543,15 +687,23 @@ export function App() {
     }
     if (isDemo) return;
     try {
-      const resp = await fetch("/api/config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [field]: val }),
-      });
-      if (resp.ok) setConfig(await resp.json());
-    } catch {
-      // revert on failure via refresh
-      refreshConfigAndDiag();
+      const updated = await apiPut<CartConfig>(
+        "/api/config",
+        { [field]: val },
+        "Could not save Cart Hub setting."
+      );
+      setConfig(updated);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not save Cart Hub setting.", true);
+      // Revert optimistic update immediately and bypass handleNewStatus dedup on refresh
+      setConfig((prev) => (prev ? { ...prev, [field]: prevConfigVal } : prev));
+      if (field === "audio_chimes") {
+        lastStatusKeyRef.current = "";
+        if (prevStatusAudioChimes !== undefined) {
+          setStatus((prev) => (prev ? { ...prev, audio_chimes: prevStatusAudioChimes } : prev));
+        }
+      }
+      void refreshConfigAndDiag();
     }
   };
 
@@ -571,16 +723,24 @@ export function App() {
         : prev
     );
     if (isDemo) return;
-    const resp = await fetch("/api/config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        team_number: teamNumber,
-        default_event_code: defaultEventCode.toUpperCase(),
-        roborio_host: roborioHost,
-      }),
-    });
-    if (resp.ok) setConfig(await resp.json());
+    try {
+      const updated = await apiPut<CartConfig>(
+        "/api/config",
+        {
+          team_number: teamNumber,
+          default_event_code: defaultEventCode.toUpperCase(),
+          roborio_host: roborioHost,
+        },
+        "Could not save Cart identity settings."
+      );
+      setConfig(updated);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not save Cart identity settings.",
+        true
+      );
+      void refreshConfigAndDiag();
+    }
   };
 
   const handleRequestUpdate = async () => {
@@ -596,7 +756,11 @@ export function App() {
       );
       return;
     }
-    await fetch("/api/update/request", { method: "POST" });
+    try {
+      await apiPost("/api/update/request", undefined, "Could not request Cart update.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not request Cart update.", true);
+    }
   };
 
   const handleDismissUpdate = async () => {
@@ -604,7 +768,11 @@ export function App() {
       setStatus((prev) => (prev ? { ...prev, update_dismissed: true } : prev));
       return;
     }
-    await fetch("/api/update/dismiss", { method: "POST" });
+    try {
+      await apiPost("/api/update/dismiss", undefined, "Could not dismiss update notice.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not dismiss update notice.", true);
+    }
   };
 
   const pendingPitCount =
@@ -618,17 +786,19 @@ export function App() {
   const pitVisualState = mapPitVisualState(status, effectivePendingPit);
   const dsVisualState = mapDsVisualState(status);
   const usbRemainingFiles = Math.max(
-    1,
-    (status?.match_count ?? 14) - (status?.shuttle_mirrored_matches ?? 14)
+    0,
+    (status?.match_count ?? 0) - (status?.shuttle_mirrored_matches ?? 0)
   );
-  const usbProgressPct = status?.shuttle_device?.progress_pct ?? 68;
+  const usbProgressPct = status?.shuttle_device?.progress_pct ?? 0;
   const matchCount = status?.match_count ?? bundles.length;
+  const fallbackEventCode = status?.event_code ?? config?.default_event_code ?? "";
 
   const handleSelectTab = (next: CartViewTab) => {
     setUsbPopoverOpen(false);
+    setPitPopoverOpen(false);
     setTab(next);
-    if (next === "archive") refreshBundles();
-    if (next === "system") refreshConfigAndDiag();
+    if (next === "archive") void refreshBundles();
+    if (next === "system") void refreshConfigAndDiag();
   };
 
   return (
@@ -637,7 +807,7 @@ export function App() {
         activeTab={tab}
         onSelectTab={handleSelectTab}
         teamNumber={status?.team_number ?? config?.team_number ?? 118}
-        eventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+        eventCode={fallbackEventCode || "—"}
         onEventClick={() => setShowEventPicker(true)}
         matchCount={matchCount}
         usbState={usbVisualState}
@@ -660,7 +830,7 @@ export function App() {
         chimesEnabled={Boolean(status?.audio_chimes ?? config?.audio_chimes ?? true)}
         onChimesToggle={() => {
           const curr = Boolean(config?.audio_chimes ?? status?.audio_chimes ?? true);
-          handleToggleSetting("audio_chimes", !curr);
+          void handleToggleSetting("audio_chimes", !curr);
         }}
         hasUpdate={Boolean(
           status?.pit_connected &&
@@ -671,6 +841,17 @@ export function App() {
           handleSelectTab(tab === "system" ? "live" : "system")
         }
       />
+
+      {!isDemo && wsReconnecting && (
+        <div
+          role="alert"
+          data-testid="ws-reconnecting-banner"
+          className="flex shrink-0 items-center justify-center gap-2 border-b border-hig-warn-border bg-hig-warn-surface px-4 py-2 text-[13px] font-semibold text-hig-warn-text"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>Connection to Cart Hub lost — reconnecting automatically…</span>
+        </div>
+      )}
 
       {/* Contextual USB Shuttle Top-Right Popover (zero permanent clutter) */}
       {usbPopoverOpen && (
@@ -687,13 +868,13 @@ export function App() {
               remainingFiles={usbRemainingFiles}
               progressPct={usbProgressPct}
               etaText={
-                status?.shuttle_device?.eta_seconds
+                status?.shuttle_device?.eta_seconds != null
                   ? `~${Math.max(1, Math.round(status.shuttle_device.eta_seconds))}s left`
-                  : "~4s left"
+                  : ""
               }
               onEject={handleEjectShuttle}
               onRescan={() => {
-                refreshConfigAndDiag();
+                void refreshConfigAndDiag();
                 setUsbPopoverOpen(false);
               }}
               onDismiss={() => setUsbPopoverOpen(false)}
@@ -745,13 +926,13 @@ export function App() {
                 setCopyError(null);
                 setShowBrowseLogs(true);
               }}
-              className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+              className="flex h-12 min-h-[48px] shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
             >
               Browse logs
             </PressableButton>
             <PressableButton
               onClick={() => setCopyError(null)}
-              className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+              className="flex h-12 min-h-[48px] shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
             >
               Dismiss
             </PressableButton>
@@ -781,7 +962,7 @@ export function App() {
                 relativePaths: [arr.relative_path],
                 eventCode:
                   arr.event_code === "UNMATCHED"
-                    ? status?.event_code ?? "TXMAN"
+                    ? fallbackEventCode
                     : arr.event_code,
                 displayName: arr.bundle_display_name,
                 suggestedMatchLabel: arr.suggested_match_label,
@@ -804,7 +985,7 @@ export function App() {
               setSelectedBundleDetail(b);
             }}
             onRefresh={() => void refreshBundles(true)}
-            freeGb={status?.disk_cart_free_gb ?? 394}
+            freeGb={status?.disk_cart_free_gb ?? null}
             pendingPitCount={effectivePendingPit}
             refreshing={refreshingBundles}
           />
@@ -812,10 +993,11 @@ export function App() {
 
         {tab === "system" && (
           <SystemView
+            isDemo={isDemo}
             status={status}
             config={config}
             diag={diag}
-            onRunDiagnostics={refreshConfigAndDiag}
+            onRunDiagnostics={() => void refreshConfigAndDiag()}
             onRecheckPit={handleRecheckPit}
             recheckingPit={recheckingPit}
             onBackToLive={() => handleSelectTab("live")}
@@ -831,15 +1013,13 @@ export function App() {
                 return;
               }
               try {
-                const resp = await fetch("/api/system/restart", { method: "POST" });
-                if (resp.ok) {
-                  showToast("Cart Hub is restarting…");
-                } else {
-                  const detail = await readErrorDetail(resp);
-                  showToast(detail ?? "Could not restart Cart Hub", true);
-                }
-              } catch {
-                showToast("Could not reach the cart backend.", true);
+                await apiPost("/api/system/restart", undefined, "Could not restart Cart Hub.");
+                showToast("Cart Hub is restarting…");
+              } catch (err) {
+                showToast(
+                  err instanceof Error ? err.message : "Could not restart Cart Hub.",
+                  true
+                );
               }
             }}
             checking={checkingDiag}
@@ -850,7 +1030,7 @@ export function App() {
       {/* Modals */}
       {showEventPicker && (
         <EventPickerModal
-          activeEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          activeEventCode={fallbackEventCode}
           seasonYear={status?.session.season_year ?? new Date().getFullYear()}
           localEventCodes={Array.from(new Set(bundles.map((b) => b.event_code)))}
           onClose={() => setShowEventPicker(false)}
@@ -861,7 +1041,7 @@ export function App() {
       {showMatchKeypad && (
         <MatchKeypadModal
           title="Switch active match"
-          initialEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          initialEventCode={fallbackEventCode}
           initialMatchLabel={
             status?.session.mode === "active" ? status.session.display_name : "Q1"
           }
@@ -873,10 +1053,11 @@ export function App() {
       {showStagedTriage && (status?.staged_runs?.length ?? 0) > 0 && (
         <StagedTriageModal
           runs={status?.staged_runs ?? []}
+          robotSafeToPowerOff={Boolean(status?.robot_safe_to_power_off)}
           activeMatchLabel={
             status?.session.mode === "active" ? status.session.display_name : null
           }
-          activeEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          activeEventCode={fallbackEventCode}
           onAssignPaths={handleAssignStagedPaths}
           onOpenCustomAssign={(relativePaths, initialLabel) =>
             setStagedCustomAssign({ relativePaths, initialLabel })
@@ -889,7 +1070,7 @@ export function App() {
       {stagedCustomAssign && (
         <MatchKeypadModal
           title={`Assign ${stagedCustomAssign.relativePaths.length} staged file(s)`}
-          initialEventCode={status?.event_code ?? config?.default_event_code ?? "TXMAN"}
+          initialEventCode={fallbackEventCode}
           initialMatchLabel={stagedCustomAssign.initialLabel}
           showTestRunOption
           onSelectTestRun={async () => {
@@ -910,22 +1091,36 @@ export function App() {
 
       {showUnsortedVault && (
         <UnsortedVaultModal
+          isDemo={isDemo}
           onClose={() => setShowUnsortedVault(false)}
           onMoveFiles={(bundleId, relativePaths, suggestedLabel) => {
             setShowUnsortedVault(false);
             setMoveFileTarget({
               bundleId,
               relativePaths,
-              eventCode: status?.event_code ?? config?.default_event_code ?? "TXMAN",
+              eventCode: fallbackEventCode,
               displayName: suggestedLabel || "Q1",
               suggestedMatchLabel: suggestedLabel,
             });
           }}
           onDeleteBundle={async (bundleId) => {
-            await fetch(`/api/bundles/${encodeURIComponent(bundleId)}`, {
-              method: "DELETE",
-            });
-            await refreshBundles();
+            if (isDemo) {
+              showToast("Deleted unsorted bundle (demo)");
+              return;
+            }
+            try {
+              await apiDelete(
+                `/api/bundles/${encodeURIComponent(bundleId)}`,
+                "Could not delete bundle."
+              );
+              await refreshBundles();
+            } catch (err) {
+              showToast(
+                err instanceof Error ? err.message : "Could not delete bundle.",
+                true
+              );
+              throw err;
+            }
           }}
         />
       )}
@@ -935,7 +1130,7 @@ export function App() {
           title={`Reassign bundle (${reassignBundle.display_name})`}
           initialEventCode={
             reassignBundle.event_code === "UNMATCHED"
-              ? status?.event_code ?? "TXMAN"
+              ? fallbackEventCode
               : reassignBundle.event_code
           }
           initialMatchLabel={reassignBundle.display_name}
@@ -966,9 +1161,10 @@ export function App() {
 
       {showBrowseLogs && (
         <BrowseLogsModal
+          isDemo={isDemo}
           onClose={() => setShowBrowseLogs(false)}
           onDownloadComplete={(error) => {
-            refreshBundles();
+            void refreshBundles();
             if (error) setCopyError(error);
           }}
         />
@@ -976,8 +1172,9 @@ export function App() {
 
       {showPickMedia && (
         <PickMediaModal
+          isDemo={isDemo}
           onClose={() => setShowPickMedia(false)}
-          onDone={refreshBundles}
+          onDone={() => void refreshBundles()}
         />
       )}
 
@@ -1009,7 +1206,7 @@ export function App() {
                       const allSelected = all.every((p) => selectedDetailPaths.has(p));
                       setSelectedDetailPaths(allSelected ? new Set() : new Set(all));
                     }}
-                    className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                    className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
                   >
                     {selectedBundleDetail.files.every((f) =>
                       selectedDetailPaths.has(f.relative_path)
@@ -1026,12 +1223,12 @@ export function App() {
                         relativePaths: Array.from(selectedDetailPaths),
                         eventCode:
                           selectedBundleDetail.event_code === "UNMATCHED"
-                            ? status?.event_code ?? "TXMAN"
+                            ? fallbackEventCode
                             : selectedBundleDetail.event_code,
                         displayName: selectedBundleDetail.display_name,
                       })
                     }
-                    className="hig-btn-primary h-10 rounded-hig-control px-3.5 text-[13px]"
+                    className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                   >
                     Move selected ({selectedDetailPaths.size})
                   </PressableButton>
@@ -1071,29 +1268,43 @@ export function App() {
                     (other) => other.relative_path === mp4Path
                   );
                 const isChecked = selectedDetailPaths.has(f.relative_path);
+                const toggleDetailPath = () => {
+                  setSelectedDetailPaths((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(f.relative_path)) next.delete(f.relative_path);
+                    else next.add(f.relative_path);
+                    return next;
+                  });
+                };
                 return (
                   <div
                     key={f.relative_path}
-                    className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline hig-glass px-4 py-3"
+                    onClick={toggleDetailPath}
+                    className={`flex min-h-[60px] cursor-pointer items-center justify-between gap-3 rounded-hig-sm border px-3 py-2.5 transition-colors ${
+                      isChecked
+                        ? "border-hig-active-border bg-hig-active-surface"
+                        : "border-hig-sep-hairline hig-glass hig-hover-row"
+                    }`}
                   >
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 items-center gap-2">
                       <PressableButton
-                        onClick={() => {
-                          setSelectedDetailPaths((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(f.relative_path)) next.delete(f.relative_path);
-                            else next.add(f.relative_path);
-                            return next;
-                          });
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleDetailPath();
                         }}
                         aria-label={`Select ${f.original_filename}`}
-                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded border ${
-                          isChecked
-                            ? "border-hig-active bg-hig-active text-hig-ink-inverse"
-                            : "border-hig-sep-strong bg-hig-inset"
-                        }`}
+                        aria-pressed={isChecked}
+                        className="flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-hig-control"
                       >
-                        {isChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                        <span
+                          className={`flex h-6 w-6 items-center justify-center rounded border ${
+                            isChecked
+                              ? "border-hig-active bg-hig-active text-hig-ink-inverse"
+                              : "border-hig-sep-strong bg-hig-inset"
+                          }`}
+                        >
+                          {isChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                        </span>
                       </PressableButton>
                       <div className="min-w-0">
                         <div className="truncate font-mono text-[14px] font-medium text-hig-ink-primary">
@@ -1111,27 +1322,31 @@ export function App() {
                         {formatBytes(f.size_bytes)}
                       </div>
                       <PressableButton
-                        onClick={() =>
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setMoveFileTarget({
                             bundleId: selectedBundleDetail.bundle_id,
                             relativePaths: [f.relative_path],
                             eventCode:
                               selectedBundleDetail.event_code === "UNMATCHED"
-                                ? status?.event_code ?? "TXMAN"
+                                ? fallbackEventCode
                                 : selectedBundleDetail.event_code,
                             displayName: selectedBundleDetail.display_name,
                             suggestedMatchLabel: f.suggested_match_label,
-                          })
-                        }
-                        className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                          });
+                        }}
+                        className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                       >
                         Move
                       </PressableButton>
                       {showConvert && (
                         <PressableButton
-                          onClick={() => handleConvertAvi(f.relative_path)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleConvertAvi(f.relative_path);
+                          }}
                           disabled={convertingPath !== null}
-                          className="flex h-9 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
+                          className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                         >
                           {convertingPath === f.relative_path
                             ? "Converting…"

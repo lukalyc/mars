@@ -332,7 +332,12 @@ export const LiveView = memo(function LiveView({
             <div className="min-w-0">
               <div className="truncate text-[15px] font-bold text-hig-ink-primary">
                 {stagedRuns.length} run{stagedRuns.length === 1 ? "" : "s"} ({stagedFileCount} file
-                {stagedFileCount === 1 ? "" : "s"}) ready to sort — Robot safe to power off
+                {stagedFileCount === 1 ? "" : "s"}) ready to sort —{" "}
+                {robotSafe
+                  ? "Robot safe to power off"
+                  : robotError
+                    ? "Channel error — verify before powering off"
+                    : "Transfers still in progress — do not power off yet"}
               </div>
               <div className="truncate text-[13px] text-hig-ink-secondary">
                 {stagedRuns[0]?.reason || "Assign staged runs to matches"}
@@ -342,7 +347,7 @@ export const LiveView = memo(function LiveView({
           <PressableButton
             onClick={onOpenStagedTriage}
             data-testid="open-staged-triage-btn"
-            className="hig-btn-primary h-11 shrink-0 rounded-hig-control px-5 text-[14px]"
+            className="hig-btn-primary h-12 min-h-[48px] shrink-0 rounded-hig-control px-5 text-[14px]"
           >
             Sort Now
           </PressableButton>
@@ -394,7 +399,7 @@ export const LiveView = memo(function LiveView({
               onQuickAssignArrival && (
                 <PressableButton
                   onClick={() => onQuickAssignArrival(latestArrival)}
-                  className="hig-btn-primary h-10 rounded-hig-control px-4 text-[13px]"
+                  className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                 >
                   Move to Active ({latestArrival.suggested_match_label})
                 </PressableButton>
@@ -403,7 +408,7 @@ export const LiveView = memo(function LiveView({
               <PressableButton
                 onClick={() => onMoveArrival(latestArrival)}
                 data-testid="arrival-move-btn"
-                className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
               >
                 Move
               </PressableButton>
@@ -411,7 +416,7 @@ export const LiveView = memo(function LiveView({
             {onDismissArrival && (
               <PressableButton
                 onClick={() => onDismissArrival(latestArrival.id)}
-                className="h-10 rounded-hig-control bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                className="h-12 min-h-[48px] rounded-hig-control bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
               >
                 OK
               </PressableButton>
@@ -600,7 +605,7 @@ export const LiveView = memo(function LiveView({
                     : "border-hig-active-border bg-hig-active-surface text-hig-active-text"
                 }`}
               >
-                {verifiedCount} of {robotDevices.length || 3} verified
+                {verifiedCount} of {robotDevices.length} verified
               </span>
             </div>
 
@@ -770,9 +775,9 @@ export const LiveView = memo(function LiveView({
             </span>
           </div>
 
-          <div className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
             {debriefDevices.length > 0 ? (
-              debriefDevices.slice(0, 2).map((dev) => (
+              debriefDevices.map((dev) => (
                 <DebriefTile key={dev.device_id} device={dev} />
               ))
             ) : (

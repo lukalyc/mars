@@ -6,6 +6,7 @@ import { PressableButton } from "./PressableButton";
 
 interface Props {
   runs: StagedRunGroup[];
+  robotSafeToPowerOff: boolean;
   activeMatchLabel: string | null;
   activeEventCode: string;
   onAssignPaths: (
@@ -18,14 +19,15 @@ interface Props {
       alsoMoveRecentFromBundleId?: string;
       alsoMoveRecentPaths?: string[];
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onOpenCustomAssign: (relativePaths: string[], initialLabel: string) => void;
-  onParkRemaining: () => Promise<void>;
+  onParkRemaining: () => Promise<boolean | void>;
   onClose: () => void;
 }
 
 export function StagedTriageModal({
   runs,
+  robotSafeToPowerOff,
   activeMatchLabel,
   activeEventCode,
   onAssignPaths,
@@ -37,6 +39,8 @@ export function StagedTriageModal({
   const [unchecked, setUnchecked] = useState<Set<string>>(new Set());
   const [rescueDisabled, setRescueDisabled] = useState<Set<string>>(new Set());
   const [busyGroup, setBusyGroup] = useState<string | null>(null);
+  const [parking, setParking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const selectedPathsForGroup = (g: StagedRunGroup) =>
     g.files.map((f) => f.relative_path).filter((rel) => !unchecked.has(rel));
@@ -68,6 +72,7 @@ export function StagedTriageModal({
     const paths = selectedPathsForGroup(g);
     if (paths.length === 0) return;
     setBusyGroup(g.group_id);
+    setError(null);
     try {
       const includeRescue =
         switchActiveMatch &&
@@ -84,6 +89,8 @@ export function StagedTriageModal({
           ? g.recent_active_files.map((r) => r.relative_path)
           : undefined,
       });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not assign staged files.");
     } finally {
       setBusyGroup(null);
     }
@@ -103,9 +110,15 @@ export function StagedTriageModal({
               Sort downloaded runs ({runs.length})
             </h2>
             <p className="text-[13px] text-hig-ink-secondary">
-              All files are safely on Cart NVMe — robot is safe to power off.
+              {robotSafeToPowerOff ? (
+                "All files are safely on Cart NVMe — robot is safe to power off."
+              ) : (
+                <span className="font-semibold text-hig-warn-text">
+                  Transfers still in progress — do not power off the robot yet.
+                </span>
+              )}
               {activeMatchLabel
-                ? ` Active Match: ${activeMatchLabel} (${activeEventCode})`
+                ? ` Active Match: ${activeMatchLabel}${activeEventCode ? ` (${activeEventCode})` : ""}`
                 : " Active Match: Unset"}
             </p>
           </div>
@@ -117,6 +130,15 @@ export function StagedTriageModal({
             <X className="h-5 w-5" />
           </PressableButton>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-3 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            {error}
+          </div>
+        )}
 
         <div className="flex-1 space-y-3 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
           {runs.map((g) => {
@@ -154,7 +176,7 @@ export function StagedTriageModal({
                           className={`rounded-full border px-2.5 py-0.5 text-[12px] font-semibold ${
                             g.was_enabled
                               ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
                           }`}
                         >
                           {g.was_enabled
@@ -185,7 +207,7 @@ export function StagedTriageModal({
                         [g.group_id]: !prev[g.group_id],
                       }))
                     }
-                    className="flex h-9 items-center gap-1 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-3 text-[12px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                    className="flex h-12 min-h-[48px] items-center gap-1.5 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-3.5 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
                   >
                     <span>{isExp ? "Hide files" : "Files"}</span>
                     {isExp ? (
@@ -199,7 +221,7 @@ export function StagedTriageModal({
                 {g.is_mismatch && g.recent_active_files.length > 0 && (
                   <PressableButton
                     onClick={() => toggleRescue(g.group_id)}
-                    className="mt-3 flex w-full items-center gap-2.5 rounded-hig-control border border-hig-warn-border bg-hig-inset px-3.5 py-2.5 text-left"
+                    className="mt-3 flex min-h-[48px] w-full items-center gap-2.5 rounded-hig-control border border-hig-warn-border bg-hig-inset px-3.5 py-2.5 text-left"
                   >
                     <span
                       className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${
@@ -227,7 +249,7 @@ export function StagedTriageModal({
                         <PressableButton
                           key={f.relative_path}
                           onClick={() => toggleFile(f.relative_path)}
-                          className="flex w-full items-center justify-between gap-2 rounded-hig-sm px-2.5 py-1.5 text-left hig-hover-row"
+                          className="flex min-h-[48px] w-full items-center justify-between gap-2 rounded-hig-sm px-3 py-2.5 text-left hig-hover-row"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <span
@@ -243,7 +265,7 @@ export function StagedTriageModal({
                               {f.original_filename}
                             </span>
                           </div>
-                          <span className="shrink-0 font-mono text-[12px] text-hig-ink-tertiary hig-tabular">
+                          <span className="shrink-0 font-mono text-[12px] text-hig-ink-secondary hig-tabular">
                             {formatBytes(f.size_bytes)}
                           </span>
                         </PressableButton>
@@ -255,7 +277,7 @@ export function StagedTriageModal({
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   {g.suggested_match_label && (
                     <PressableButton
-                      disabled={isBusy || selPaths.length === 0}
+                      disabled={isBusy || parking || selPaths.length === 0}
                       onClick={() =>
                         handleAction(
                           g,
@@ -264,7 +286,7 @@ export function StagedTriageModal({
                           !activeMatchLabel || g.is_mismatch
                         )
                       }
-                      className="hig-btn-primary h-10 rounded-hig-control px-4 text-[13px]"
+                      className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                     >
                       {!activeMatchLabel || g.is_mismatch
                         ? `Switch to ${g.suggested_match_label} & Save`
@@ -274,39 +296,39 @@ export function StagedTriageModal({
 
                   {activeMatchLabel && !g.matches_active && (
                     <PressableButton
-                      disabled={isBusy || selPaths.length === 0}
+                      disabled={isBusy || parking || selPaths.length === 0}
                       onClick={() => handleAction(g, "active")}
-                      className="h-10 rounded-hig-control border border-hig-active-border bg-hig-active-surface px-4 text-[13px] font-semibold text-hig-active-text"
+                      className="h-12 min-h-[48px] rounded-hig-control border border-hig-active-border bg-hig-active-surface px-4 text-[14px] font-semibold text-hig-active-text"
                     >
                       Send to Active ({activeMatchLabel})
                     </PressableButton>
                   )}
 
                   <PressableButton
-                    disabled={isBusy || selPaths.length === 0}
+                    disabled={isBusy || parking || selPaths.length === 0}
                     onClick={() =>
                       onOpenCustomAssign(
                         selPaths,
                         g.suggested_match_label || activeMatchLabel || "Q1"
                       )
                     }
-                    className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                    className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-4 text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
                   >
                     Assign…
                   </PressableButton>
 
                   <PressableButton
-                    disabled={isBusy || selPaths.length === 0}
+                    disabled={isBusy || parking || selPaths.length === 0}
                     onClick={() => handleAction(g, "test")}
-                    className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3.5 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                    className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
                   >
                     Test Run
                   </PressableButton>
 
                   <PressableButton
-                    disabled={isBusy || selPaths.length === 0}
+                    disabled={isBusy || parking || selPaths.length === 0}
                     onClick={() => handleAction(g, "unsorted")}
-                    className="h-10 rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-3.5 text-[13px] font-medium text-hig-ink-tertiary hig-hover-surface"
+                    className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-hairline bg-hig-inset px-4 text-[14px] font-medium text-hig-ink-secondary hig-hover-surface"
                   >
                     Park in Unsorted
                   </PressableButton>
@@ -318,13 +340,26 @@ export function StagedTriageModal({
 
         <div className="mt-4 flex items-center justify-between gap-3">
           <PressableButton
+            disabled={parking || busyGroup !== null}
             onClick={async () => {
-              await onParkRemaining();
-              onClose();
+              setParking(true);
+              setError(null);
+              try {
+                const ok = await onParkRemaining();
+                if (ok !== false) {
+                  onClose();
+                }
+              } catch (err) {
+                setError(
+                  err instanceof Error ? err.message : "Could not park remaining staged runs."
+                );
+              } finally {
+                setParking(false);
+              }
             }}
-            className="h-12 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface"
+            className="h-12 min-h-[48px] rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[14px] font-semibold text-hig-ink-secondary hig-hover-surface disabled:opacity-60"
           >
-            Park Remaining in Unsorted &amp; Close
+            {parking ? "Parking…" : "Park Remaining in Unsorted & Close"}
           </PressableButton>
 
           <PressableButton

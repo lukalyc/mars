@@ -1,33 +1,51 @@
 import { useEffect, useState } from "react";
-import { Check, RefreshCw, Upload, X } from "lucide-react";
+import { AlertTriangle, Check, RefreshCw, Upload, X } from "lucide-react";
+import { apiJson, apiPost } from "../api";
 import type { MediaClipItem } from "../types";
 import { formatBytes } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
+  isDemo?: boolean;
   onClose: () => void;
   onDone: () => void;
 }
 
-export function PickMediaModal({ onClose, onDone }: Props) {
+export function PickMediaModal({ isDemo = false, onClose, onDone }: Props) {
   const [clips, setClips] = useState<MediaClipItem[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const loadClips = async () => {
+    if (isDemo) {
+      setClips([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
+    setError(null);
     try {
-      const resp = await fetch("/api/media/clips");
-      if (resp.ok) setClips(await resp.json());
+      const data = await apiJson<MediaClipItem[]>(
+        "/api/media/clips",
+        undefined,
+        "Could not load clips from connected media devices."
+      );
+      setClips(data);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not load clips from media devices."
+      );
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadClips();
-  }, []);
+    void loadClips();
+  }, [isDemo]);
 
   const toggle = (clipId: string) => {
     setSelected((prev) => {
@@ -40,15 +58,23 @@ export function PickMediaModal({ onClose, onDone }: Props) {
 
   const pullSelected = async () => {
     if (selected.size === 0) return;
-    setUploading(true);
-    try {
-      await fetch("/api/media/download", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clip_ids: Array.from(selected) }),
-      });
+    if (isDemo) {
       onDone();
       onClose();
+      return;
+    }
+    setUploading(true);
+    setError(null);
+    try {
+      await apiPost(
+        "/api/media/download",
+        { clip_ids: Array.from(selected) },
+        "Could not copy selected clips."
+      );
+      onDone();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not copy selected clips.");
     } finally {
       setUploading(false);
     }
@@ -56,13 +82,21 @@ export function PickMediaModal({ onClose, onDone }: Props) {
 
   const handleManualFileUpload = async (file: File | undefined) => {
     if (!file) return;
+    if (isDemo) {
+      onDone();
+      onClose();
+      return;
+    }
     setUploading(true);
+    setError(null);
     try {
       const fd = new FormData();
       fd.append("file", file);
-      await fetch("/api/media/upload", { method: "POST", body: fd });
+      await apiPost("/api/media/upload", fd, "Could not upload video file.");
       onDone();
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not upload video file.");
     } finally {
       setUploading(false);
     }
@@ -104,6 +138,16 @@ export function PickMediaModal({ onClose, onDone }: Props) {
             </PressableButton>
           </div>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-3 flex items-center gap-2.5 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
 
         <div className="flex-1 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-2.5">
           {clips.length === 0 && !loading ? (
@@ -171,7 +215,11 @@ export function PickMediaModal({ onClose, onDone }: Props) {
               type="file"
               accept="video/*"
               className="hidden"
-              onChange={(e) => handleManualFileUpload(e.target.files?.[0])}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.currentTarget.value = "";
+                void handleManualFileUpload(file);
+              }}
             />
           </label>
 

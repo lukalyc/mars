@@ -1,31 +1,53 @@
 import { useEffect, useState } from "react";
-import { Check, RefreshCw, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, RefreshCw, Trash2, X } from "lucide-react";
+import { apiJson } from "../api";
 import type { MatchManifest } from "../types";
 import { formatBytes, formatTime } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
+  isDemo?: boolean;
   onClose: () => void;
   onMoveFiles: (
     bundleId: string,
     relativePaths: string[],
     suggestedLabel?: string | null
   ) => void;
-  onDeleteBundle: (bundleId: string) => Promise<void>;
+  onDeleteBundle: (bundleId: string) => Promise<boolean | void>;
 }
 
-export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Props) {
+export function UnsortedVaultModal({
+  isDemo = false,
+  onClose,
+  onMoveFiles,
+  onDeleteBundle,
+}: Props) {
   const [bundles, setBundles] = useState<MatchManifest[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedByBundle, setSelectedByBundle] = useState<Record<string, Set<string>>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const loadUnsorted = async () => {
+    setConfirmDeleteId(null);
+    if (isDemo) {
+      setBundles([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
+    setError(null);
     try {
-      const resp = await fetch("/api/unsorted");
-      if (resp.ok) {
-        setBundles(await resp.json());
-      }
+      const data = await apiJson<MatchManifest[]>(
+        "/api/unsorted",
+        undefined,
+        "Could not load unsorted vault."
+      );
+      setBundles(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load unsorted vault.");
     } finally {
       setLoading(false);
     }
@@ -33,7 +55,7 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
 
   useEffect(() => {
     void loadUnsorted();
-  }, []);
+  }, [isDemo]);
 
   const toggleFile = (bundleId: string, rel: string) => {
     setSelectedByBundle((prev) => {
@@ -79,6 +101,16 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
           </div>
         </div>
 
+        {error && (
+          <div
+            role="alert"
+            className="mb-3 flex items-center gap-2.5 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
         <div className="flex-1 space-y-3 overflow-y-auto rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3">
           {bundles.length === 0 && !loading ? (
             <div className="p-6 text-center text-[14px] text-hig-ink-tertiary">
@@ -87,12 +119,14 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
           ) : (
             bundles.map((b) => {
               const sel = selectedByBundle[b.bundle_id] ?? new Set<string>();
+              const confirmingDelete = confirmDeleteId === b.bundle_id;
+              const isDeleting = deletingId === b.bundle_id;
               return (
                 <div
                   key={b.bundle_id}
                   className="rounded-hig-tile border border-hig-sep-hairline bg-hig-surface-raised p-4"
                 >
-                  <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="text-[16px] font-bold text-hig-ink-primary">
                         {b.display_name}
@@ -101,8 +135,9 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
                         {b.files.length} files · Updated {formatTime(b.updated_at)}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-3">
                       <PressableButton
+                        disabled={isDeleting}
                         onClick={() =>
                           onMoveFiles(
                             b.bundle_id,
@@ -111,20 +146,63 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
                               : b.files.map((f) => f.relative_path)
                           )
                         }
-                        className="hig-btn-primary h-9 rounded-hig-control px-3.5 text-[13px]"
+                        className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                       >
                         {sel.size > 0 ? `Assign (${sel.size})` : "Assign all"}
                       </PressableButton>
-                      <PressableButton
-                        onClick={async () => {
-                          await onDeleteBundle(b.bundle_id);
-                          await loadUnsorted();
-                        }}
-                        aria-label={`Delete ${b.display_name}`}
-                        className="flex h-9 w-9 items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-hig-ink-tertiary hig-hover-surface"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </PressableButton>
+                      <div className="ml-2 flex items-center gap-2 border-l border-hig-sep-hairline pl-4">
+                        {confirmingDelete ? (
+                          <div
+                            data-testid={`confirm-delete-row-${b.bundle_id}`}
+                            className="flex flex-wrap items-center gap-2 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-3 py-1.5"
+                          >
+                            <span className="text-[13px] font-semibold text-hig-err-text">
+                              Delete permanently?
+                            </span>
+                            <PressableButton
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                            >
+                              Cancel
+                            </PressableButton>
+                            <PressableButton
+                              disabled={isDeleting}
+                              onClick={async () => {
+                                setDeletingId(b.bundle_id);
+                                setError(null);
+                                try {
+                                  const ok = await onDeleteBundle(b.bundle_id);
+                                  if (ok !== false) {
+                                    setConfirmDeleteId(null);
+                                    await loadUnsorted();
+                                  }
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Could not delete unsorted bundle."
+                                  );
+                                } finally {
+                                  setDeletingId(null);
+                                }
+                              }}
+                              className="flex h-12 min-h-[48px] items-center justify-center rounded-hig-control bg-hig-alert px-4 text-[13px] font-bold text-hig-ink-primary"
+                            >
+                              {isDeleting ? "Deleting…" : "Confirm Delete"}
+                            </PressableButton>
+                          </div>
+                        ) : (
+                          <PressableButton
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteId(b.bundle_id)}
+                            aria-label={`Delete ${b.display_name}`}
+                            className="flex h-12 w-12 min-h-[48px] min-w-[48px] items-center justify-center rounded-hig-control border border-hig-sep-hairline bg-hig-inset text-hig-ink-tertiary hig-hover-surface"
+                          >
+                            <Trash2 className="h-5 w-5" />
+                          </PressableButton>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -135,7 +213,7 @@ export function UnsortedVaultModal({ onClose, onMoveFiles, onDeleteBundle }: Pro
                         <PressableButton
                           key={f.relative_path}
                           onClick={() => toggleFile(b.bundle_id, f.relative_path)}
-                          className="flex w-full items-center justify-between gap-2 rounded-hig-sm px-2.5 py-1.5 text-left hig-hover-row"
+                          className="flex min-h-[48px] w-full items-center justify-between gap-2 rounded-hig-sm px-3 py-2.5 text-left hig-hover-row"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <span

@@ -12,6 +12,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { apiPost, apiPut } from "../api";
 import { PressableButton } from "../motion/spring";
 import {
   getParallaxEnabled,
@@ -32,7 +33,9 @@ export interface PitConfigPayload {
 }
 
 interface PitSettingsModalProps {
+  isDemo?: boolean;
   unsortedFileCount: number;
+  rclonePath?: string | null;
   onClose: () => void;
   onOpenUnsortedVault: () => void;
   onRestartPitAgent?: () => Promise<void> | void;
@@ -95,7 +98,9 @@ function SettingsSwitch({
 }
 
 export function PitSettingsModal({
+  isDemo = false,
   unsortedFileCount,
+  rclonePath = null,
   onClose,
   onOpenUnsortedVault,
   onRestartPitAgent,
@@ -103,7 +108,7 @@ export function PitSettingsModal({
 }: PitSettingsModalProps) {
   const [parallax, setParallax] = useState<boolean>(() => getParallaxEnabled());
   const [skyEvents, setSkyEvents] = useState<boolean>(() => getSkyEventsEnabled());
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!isDemo);
   const [saving, setSaving] = useState(false);
   const [recheckingRclone, setRecheckingRclone] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
@@ -112,11 +117,16 @@ export function PitSettingsModal({
   const [archiveRoot, setArchiveRoot] = useState("C:\\FRC_MatchData");
   const [ascopeInput, setAscopeInput] = useState("");
   const [resolvedAscope, setResolvedAscope] = useState<string | null>(null);
+  const [resolvedRclonePath, setResolvedRclonePath] = useState<string | null>(rclonePath);
   const [cartHubUrl, setCartHubUrl] = useState("");
   const [rcloneEnabled, setRcloneEnabled] = useState(true);
   const [rcloneRemote, setRcloneRemote] = useState("team118-gdrive:");
   const [rcloneRootFolder, setRcloneRootFolder] = useState("FRC_MatchData");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (rclonePath) setResolvedRclonePath(rclonePath);
+  }, [rclonePath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -127,6 +137,10 @@ export function PitSettingsModal({
   }, [onClose]);
 
   useEffect(() => {
+    if (isDemo) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     (async () => {
       try {
@@ -149,9 +163,12 @@ export function PitSettingsModal({
           if (diag.advantagescope_exe) {
             setResolvedAscope(diag.advantagescope_exe);
           }
+          if (diag.rclone_path !== undefined) {
+            setResolvedRclonePath(diag.rclone_path ?? null);
+          }
         }
       } catch {
-        // Demo mode or offline fallback
+        if (!cancelled) setErrorMsg("Could not load Pit settings from backend.");
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -159,49 +176,77 @@ export function PitSettingsModal({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isDemo]);
 
   const saveConfigPatch = async (patch: Record<string, unknown>, message: string) => {
+    if (isDemo) {
+      if ("advantagescope_exe" in patch) {
+        const nextPath = String(patch.advantagescope_exe ?? "");
+        setAscopeInput(nextPath);
+        setResolvedAscope(nextPath || "AdvantageScope (demo)");
+      }
+      onConfigSaved?.(message);
+      return;
+    }
     setSaving(true);
     setErrorMsg(null);
     try {
-      const resp = await fetch("/api/config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: "Failed to save settings" }));
-        setErrorMsg(err.detail || "Failed to save settings");
-        return;
+      const updated = await apiPut<PitConfigPayload>(
+        "/api/config",
+        patch,
+        "Failed to save settings"
+      );
+      // Only synchronize fields included in the saved patch so saving one section
+      // (e.g., AdvantageScope) never overwrites dirty edits in another section.
+      if ("advantagescope_exe" in patch) {
+        setAscopeInput(updated.advantagescope_exe || "");
+        setResolvedAscope(updated.resolved_advantagescope_exe ?? null);
       }
-      const updated: PitConfigPayload = await resp.json();
-      setAscopeInput(updated.advantagescope_exe || "");
-      setResolvedAscope(updated.resolved_advantagescope_exe ?? null);
-      setCartHubUrl(updated.cart_hub_url || "");
-      setRcloneEnabled(Boolean(updated.rclone_enabled));
-      setRcloneRemote(updated.rclone_remote || "team118-gdrive:");
-      setRcloneRootFolder(updated.rclone_root_folder || "FRC_MatchData");
+      if ("cart_hub_url" in patch) {
+        setCartHubUrl(updated.cart_hub_url || "");
+      }
+      if ("rclone_enabled" in patch) {
+        setRcloneEnabled(Boolean(updated.rclone_enabled));
+      }
+      if ("rclone_remote" in patch) {
+        setRcloneRemote(updated.rclone_remote || "team118-gdrive:");
+      }
+      if ("rclone_root_folder" in patch) {
+        setRcloneRootFolder(updated.rclone_root_folder || "FRC_MatchData");
+      }
       onConfigSaved?.(message);
-    } catch {
-      setErrorMsg("Could not reach Pit Agent backend");
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not reach Pit Agent backend"
+      );
     } finally {
       setSaving(false);
     }
   };
 
   const handleRecheckRclone = async () => {
+    if (isDemo) {
+      onConfigSaved?.("rclone online and ready (demo)");
+      return;
+    }
     setRecheckingRclone(true);
+    setErrorMsg(null);
     try {
-      const resp = await fetch("/api/diagnostics/recheck", { method: "POST" });
-      if (resp.ok) {
-        const data = await resp.json();
-        onConfigSaved?.(
-          data.rclone_available
-            ? "rclone online and ready"
-            : "rclone not found on PATH or config"
-        );
+      const data = await apiPost<{ rclone_available?: boolean; rclone_path?: string | null }>(
+        "/api/diagnostics/recheck",
+        undefined,
+        "Failed to recheck rclone"
+      );
+      if (data.rclone_path !== undefined) {
+        setResolvedRclonePath(data.rclone_path ?? null);
       }
+      onConfigSaved?.(
+        data.rclone_available
+          ? "rclone online and ready"
+          : "rclone not found on PATH or config"
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to recheck rclone");
     } finally {
       setRecheckingRclone(false);
     }
@@ -353,7 +398,7 @@ export function PitSettingsModal({
                 type="text"
                 value={cartHubUrl}
                 onChange={(e) => setCartHubUrl(e.target.value)}
-                placeholder="http://10.1.18.250:8080"
+                placeholder="http://<cart-hub-ip>:8080"
                 className="h-10 w-full rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active"
               />
             </div>
@@ -389,6 +434,16 @@ export function PitSettingsModal({
                   className="h-10 w-full rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active"
                 />
               </div>
+            </div>
+
+            <div
+              data-testid="pit-rclone-path"
+              className="truncate font-mono text-[12px] text-hig-ink-secondary"
+            >
+              rclone binary:{" "}
+              {loading
+                ? "Checking…"
+                : resolvedRclonePath || "Not detected on PATH"}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -459,7 +514,7 @@ export function PitSettingsModal({
                         }
                       }}
                       disabled={restarting}
-                      className="flex h-10 items-center gap-1.5 rounded-hig-control bg-hig-err px-3.5 text-[13px] font-bold text-hig-ink-primary"
+                      className="flex h-10 items-center gap-1.5 rounded-hig-control bg-hig-alert px-3.5 text-[13px] font-bold text-hig-ink-primary"
                     >
                       <Power className="h-4 w-4" />
                       <span>{restarting ? "Restarting…" : "Confirm restart"}</span>

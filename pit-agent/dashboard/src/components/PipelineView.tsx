@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpCircle,
   Calendar,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleAlert,
   CircleCheck,
   CloudUpload,
+  Copy,
   Cpu,
   Download,
   HardDrive,
@@ -16,6 +18,7 @@ import {
   Network,
   Power,
   RefreshCw,
+  Settings,
 } from "lucide-react";
 import { PressableButton } from "../motion/spring";
 import type {
@@ -36,15 +39,48 @@ interface PipelineViewProps {
   onApplyPitUpdate: () => void;
   onApplyCartUpdate: () => void;
   onApplyAllUpdates: () => void;
-  onSaveCartConfigOverrides?: (overrides: Record<string, unknown>) => Promise<void>;
+  onSaveCartConfigOverrides?: (
+    overrides: Record<string, unknown>
+  ) => Promise<boolean | void>;
   onRestartPitAgent?: () => Promise<void> | void;
   onBackToMatches: () => void;
   onSetActiveEvent?: (eventCode: string) => Promise<void>;
   onOpenEventPicker?: () => void;
   onOpenUnsortedVault?: () => void;
+  onOpenSettings?: () => void;
   syncingCart?: boolean;
   scanningShuttle?: boolean;
   checkingUpdates?: boolean;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (e.g. non-HTTPS LAN HTTP contexts)
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
 }
 
 export function PipelineView({
@@ -65,6 +101,7 @@ export function PipelineView({
   onSetActiveEvent,
   onOpenEventPicker,
   onOpenUnsortedVault,
+  onOpenSettings,
   syncingCart = false,
   scanningShuttle = false,
   checkingUpdates = false,
@@ -75,19 +112,37 @@ export function PipelineView({
   const [restarting, setRestarting] = useState(false);
   const [showCartConfigPrep, setShowCartConfigPrep] = useState(false);
   const [cartOverridesDraft, setCartOverridesDraft] = useState<Record<string, unknown>>({});
+  const [overridesError, setOverridesError] = useState<string | null>(null);
   const [savingOverrides, setSavingOverrides] = useState(false);
+  const [uploadErrorExpanded, setUploadErrorExpanded] = useState(false);
+  const [copiedUploadError, setCopiedUploadError] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
   const cartOnline = Boolean(status?.cart_connected);
-  const shuttleSafe = Boolean(status?.shuttle_safe_to_remove);
-  const shuttleSyncing = Boolean(status?.shuttle_syncing);
+  const shuttleSyncing = Boolean(
+    status?.shuttle_syncing || (status?.shuttle_connected && !status?.shuttle_safe_to_remove)
+  );
+  const shuttleSafe = Boolean(
+    status?.shuttle_connected && status?.shuttle_safe_to_remove && !status?.shuttle_syncing
+  );
   const driveFault = (status?.upload_failed_count ?? 0) > 0;
   const driveUploading = Boolean(status?.upload_active_file);
   const rcloneAvailable = Boolean(status?.rclone_available);
+  const rcloneDisabledByConfig = status?.rclone_enabled === false;
+  const driveDisabled = rcloneDisabledByConfig || !rcloneAvailable;
   // Mirrors the update overlay's guard so the in-page buttons cannot start a second run.
   const updateBusy =
     ["checking", "downloading", "transferring", "installing", "restarting"].includes(
       updates?.state ?? ""
     ) ||
-    ["requested", "transferring", "installing", "restarting"].includes(
+    ["requested", "transferring", "downloading", "installing", "restarting"].includes(
       updates?.cart_update_state ?? ""
     );
 
@@ -169,7 +224,7 @@ export function PipelineView({
                 }`}
               >
                 {status?.cart_detail ||
-                  "Waiting for Cart Hub on Pit Ethernet (10.1.18.250:8080)"}
+                  "Waiting for Cart Hub on Pit Ethernet"}
               </p>
             </div>
 
@@ -178,7 +233,7 @@ export function PipelineView({
                 type="text"
                 value={manualCartUrl}
                 onChange={(e) => onManualCartUrlChange(e.target.value)}
-                placeholder="Optional Cart URL override (default 10.1.18.250:8080)"
+                placeholder="Optional Cart URL override (auto-discovered via mDNS)"
                 aria-label="Optional Cart URL override"
                 className="h-[52px] min-w-0 flex-1 rounded-hig-control border border-hig-sep-subtle bg-ink px-4 font-mono text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none focus:border-hig-active"
               />
@@ -201,10 +256,10 @@ export function PipelineView({
           >
             <div
               className={`flex flex-1 flex-col justify-between gap-4 rounded-hig-tile p-6 ${
-                shuttleSafe
-                  ? "hig-verdict-ok"
-                  : shuttleSyncing
-                    ? "hig-verdict-active"
+                shuttleSyncing
+                  ? "hig-verdict-active"
+                  : shuttleSafe
+                    ? "hig-verdict-ok"
                     : " bg-hig-inset"
               }`}
             >
@@ -218,15 +273,15 @@ export function PipelineView({
                 </span>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[13px] font-bold hig-tabular ${
-                    shuttleSafe
-                      ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
-                      : shuttleSyncing
-                        ? "bg-hig-active text-hig-ink-inverse"
+                    shuttleSyncing
+                      ? "bg-hig-active text-hig-ink-inverse"
+                      : shuttleSafe
+                        ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
                         : "bg-hig-control text-hig-ink-secondary"
                   }`}
                 >
-                  {(shuttleSafe || shuttleSyncing) && (
-                    <span className="hig-lamp" data-state={shuttleSafe ? "safe" : "hold"} aria-hidden />
+                  {(shuttleSyncing || shuttleSafe) && (
+                    <span className="hig-lamp" data-state={shuttleSyncing ? "hold" : "safe"} aria-hidden />
                   )}
                   {status?.shuttle_mount
                     ? `${status.shuttle_mount} · ${status.matches_total} matches`
@@ -235,10 +290,10 @@ export function PipelineView({
               </div>
 
               <div className="flex items-center gap-3">
-                {shuttleSafe ? (
-                  <CircleCheck className="h-8 w-8 shrink-0 text-hig-ok-ink" />
-                ) : shuttleSyncing ? (
+                {shuttleSyncing ? (
                   <HardDrive className="h-8 w-8 shrink-0 text-hig-active" />
+                ) : shuttleSafe ? (
+                  <CircleCheck className="h-8 w-8 shrink-0 text-hig-ok-ink" />
                 ) : (
                   <HardDrive className="h-8 w-8 shrink-0 text-hig-ink-disabled" />
                 )}
@@ -247,25 +302,29 @@ export function PipelineView({
                     shuttleSafe ? "text-hig-ok-ink" : "text-hig-ink-primary"
                   }`}
                 >
-                  {shuttleSafe
-                    ? "Safe to remove shuttle"
-                    : shuttleSyncing
+                  {shuttleSyncing
+                    ? status?.shuttle_syncing
                       ? "Copying from shuttle…"
+                      : "Do not remove shuttle"
+                    : shuttleSafe
+                      ? "Safe to remove shuttle"
                       : "Insert FRC_SHUTTLE to import"}
                 </h2>
               </div>
 
               <p
                 className={`text-[15px] font-medium ${
-                  shuttleSafe
-                    ? "text-hig-ok-ink/90"
-                    : shuttleSyncing
-                      ? "text-hig-active-text"
+                  shuttleSyncing
+                    ? "text-hig-active-text"
+                    : shuttleSafe
+                      ? "text-hig-ok-ink/90"
                       : "text-hig-ink-tertiary"
                 }`}
               >
                 {status?.shuttle_detail ||
-                  "Plug in detachable exFAT shuttle drive if Pit Ethernet is unavailable."}
+                  (shuttleSyncing
+                    ? "Wait until import finishes before unplugging FRC_SHUTTLE."
+                    : "Plug in detachable exFAT shuttle drive if Pit Ethernet is unavailable.")}
               </p>
             </div>
 
@@ -294,7 +353,7 @@ export function PipelineView({
                 <div className="flex items-center gap-2.5">
                   <CloudUpload
                     className={`h-[22px] w-[22px] ${
-                      !rcloneAvailable
+                      driveDisabled
                         ? "text-hig-ink-tertiary"
                         : driveFault
                           ? "text-hig-err"
@@ -309,7 +368,7 @@ export function PipelineView({
                 </div>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[12px] font-bold ${
-                    !rcloneAvailable
+                    driveDisabled
                       ? "border-hig-sep-subtle bg-hig-control text-hig-ink-secondary"
                       : driveFault
                         ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
@@ -318,15 +377,17 @@ export function PipelineView({
                           : "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                   }`}
                 >
-                  {driveFault && rcloneAvailable && <CircleAlert className="h-3.5 w-3.5 text-hig-err" />}
+                  {driveFault && !driveDisabled && <CircleAlert className="h-3.5 w-3.5 text-hig-err" />}
                   <span>
-                    {!rcloneAvailable
-                      ? "Disabled / Not configured"
-                      : driveFault
-                        ? "ATTENTION"
-                        : driveUploading
-                          ? `SYNCING · rclone${status?.upload_active_pct != null ? ` (${Math.round(status.upload_active_pct)}%)` : ""}`
-                          : "SYNCED"}
+                    {rcloneDisabledByConfig
+                      ? "Disabled in Settings"
+                      : !rcloneAvailable
+                        ? "rclone missing / not configured"
+                        : driveFault
+                          ? "ATTENTION"
+                          : driveUploading
+                            ? `SYNCING · rclone${status?.upload_active_pct != null ? ` (${Math.round(status.upload_active_pct)}%)` : ""}`
+                            : "SYNCED"}
                   </span>
                 </span>
               </div>
@@ -334,11 +395,13 @@ export function PipelineView({
               <div className="flex flex-col gap-2.5 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-5 py-4">
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono text-[15px] font-semibold text-hig-ink-primary">
-                    {!rcloneAvailable
-                      ? "Google Shared Drive sync disabled"
-                      : status?.upload_active_file
-                        ? `Uploading ${status.upload_active_file}`
-                        : "All bundles uploaded"}
+                    {rcloneDisabledByConfig
+                      ? "Google Shared Drive disabled in Pit Settings"
+                      : !rcloneAvailable
+                        ? "rclone missing or not configured"
+                        : status?.upload_active_file
+                          ? `Uploading ${status.upload_active_file}`
+                          : "All bundles uploaded"}
                   </span>
                   <span className="shrink-0 font-mono text-[13px] font-semibold text-hig-active-text hig-tabular">
                     {status?.upload_pending_count ?? 0} pending ·{" "}
@@ -347,9 +410,55 @@ export function PipelineView({
                 </div>
 
                 {status?.upload_last_error && (
-                  <p className="truncate font-mono text-[12px] text-hig-err-text">
-                    {status.upload_last_error}
-                  </p>
+                  <div
+                    data-testid="pit-upload-last-error"
+                    className="flex flex-col gap-2 rounded-hig-sm border border-hig-err-border bg-hig-err-surface px-3 py-2"
+                  >
+                    <p
+                      className={`font-mono text-[12px] text-hig-err-text ${
+                        uploadErrorExpanded ? "whitespace-pre-wrap break-words" : "truncate"
+                      }`}
+                    >
+                      {status.upload_last_error}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setUploadErrorExpanded((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-hig-sm border border-hig-err-border bg-hig-surface-raised px-2.5 py-1 text-[11px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        {uploadErrorExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        <span>{uploadErrorExpanded ? "Collapse error" : "Show full error"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const copied = await copyTextToClipboard(status.upload_last_error ?? "");
+                          if (copied) {
+                            setCopiedUploadError(true);
+                            if (copyTimerRef.current !== null) {
+                              window.clearTimeout(copyTimerRef.current);
+                            }
+                            copyTimerRef.current = window.setTimeout(() => {
+                              copyTimerRef.current = null;
+                              setCopiedUploadError(false);
+                            }, 2000);
+                          } else {
+                            setCopiedUploadError(false);
+                            setUploadErrorExpanded(true);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-hig-sm border border-hig-sep-subtle bg-hig-surface-raised px-2.5 py-1 text-[11px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>{copiedUploadError ? "Copied" : "Copy error"}</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -367,13 +476,25 @@ export function PipelineView({
               </div>
             </div>
 
-            <PressableButton
-              onClick={onRetryUploads}
-              className="flex h-[52px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
-            >
-              <RefreshCw className="h-[18px] w-[18px] text-hig-ink-secondary" />
-              <span>Retry pending uploads</span>
-            </PressableButton>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <PressableButton
+                onClick={onRetryUploads}
+                className="flex h-[52px] min-w-[200px] flex-1 items-center justify-center gap-2.5 rounded-hig-control bg-hig-surface-raised px-4 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
+              >
+                <RefreshCw className="h-[18px] w-[18px] text-hig-ink-secondary" />
+                <span>Retry pending uploads</span>
+              </PressableButton>
+              {onOpenSettings && (
+                <PressableButton
+                  onClick={onOpenSettings}
+                  data-testid="pipeline-open-settings"
+                  className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-4 text-[15px] font-semibold text-hig-ink-primary hig-hover-surface"
+                >
+                  <Settings className="h-[18px] w-[18px] text-hig-ink-secondary" />
+                  <span>Open Settings</span>
+                </PressableButton>
+              )}
+            </div>
           </section>
 
           {/* Software & OTA Updates Card (Pit + Connected Cart) */}
@@ -440,7 +561,7 @@ export function PipelineView({
                         }}
                         disabled={restarting}
                         data-testid="confirm-restart-pit"
-                        className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-err px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
+                        className="flex h-11 items-center gap-1.5 rounded-hig-control bg-hig-alert px-4 text-[14px] font-bold text-hig-ink-primary shadow-hig-control"
                       >
                         <Power className="h-4 w-4" />
                         <span>{restarting ? "Restarting…" : "Confirm restart"}</span>
@@ -532,7 +653,7 @@ export function PipelineView({
                     Up to date
                   </span>
                 ) : (
-                  <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-tertiary">
+                  <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-[12px] font-semibold text-hig-ink-secondary">
                     Offline
                   </span>
                 )}
@@ -575,11 +696,14 @@ export function PipelineView({
                       </p>
                       {(updates.cart_config_schema ?? []).map((field) => {
                         const currentVal =
-                          cartOverridesDraft[field.key] ??
-                          updates.cart_config_overrides?.[field.key] ??
-                          updates.cart_config?.[field.key] ??
-                          field.default;
+                          field.key in cartOverridesDraft
+                            ? cartOverridesDraft[field.key]
+                            : (updates.cart_config_overrides?.[field.key] ??
+                              updates.cart_config?.[field.key] ??
+                              field.default);
                         const isMissing = updates.cart_config_missing_keys?.includes(field.key);
+                        const isNumeric =
+                          field.type === "integer" || field.type === "number";
                         return (
                           <div
                             key={field.key}
@@ -600,46 +724,142 @@ export function PipelineView({
                             </div>
                             {field.type === "boolean" ? (
                               <PressableButton
-                                onClick={() =>
+                                onClick={() => {
+                                  setOverridesError(null);
                                   setCartOverridesDraft((prev) => ({
                                     ...prev,
                                     [field.key]: !Boolean(currentVal),
-                                  }))
-                                }
+                                  }));
+                                }}
                                 className={`h-8 shrink-0 rounded-hig-control border px-3 font-mono text-[12px] font-bold ${
                                   Boolean(currentVal)
                                     ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                                    : "border-hig-sep-subtle bg-hig-inset text-hig-ink-tertiary"
+                                    : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
                                 }`}
                               >
                                 {Boolean(currentVal) ? "ON" : "OFF"}
                               </PressableButton>
-                            ) : (
+                            ) : isNumeric ? (
                               <input
-                                type="text"
+                                type="number"
+                                inputMode={field.type === "integer" ? "numeric" : "decimal"}
+                                step={field.type === "integer" ? 1 : "any"}
+                                aria-label={field.label}
                                 value={String(currentVal ?? "")}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  setOverridesError(null);
                                   setCartOverridesDraft((prev) => ({
                                     ...prev,
                                     [field.key]: e.target.value,
-                                  }))
-                                }
+                                  }));
+                                }}
+                                className="h-8 w-36 shrink-0 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 font-mono text-[12px] text-hig-ink-primary outline-none focus:border-hig-active"
+                              />
+                            ) : (
+                              <input
+                                type="text"
+                                aria-label={field.label}
+                                value={String(currentVal ?? "")}
+                                onChange={(e) => {
+                                  setOverridesError(null);
+                                  setCartOverridesDraft((prev) => ({
+                                    ...prev,
+                                    [field.key]: e.target.value,
+                                  }));
+                                }}
                                 className="h-8 w-36 shrink-0 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 font-mono text-[12px] text-hig-ink-primary outline-none focus:border-hig-active"
                               />
                             )}
                           </div>
                         );
                       })}
+                      {overridesError && (
+                        <p
+                          role="alert"
+                          className="rounded-hig-sm border border-hig-err-border bg-hig-err-surface px-3 py-2 text-[12px] font-semibold text-hig-err-text"
+                        >
+                          {overridesError}
+                        </p>
+                      )}
                       <div className="flex justify-end pt-1">
                         <PressableButton
                           disabled={savingOverrides}
                           onClick={async () => {
+                            const schema = updates.cart_config_schema ?? [];
+                            const missingKeys = new Set(
+                              updates.cart_config_missing_keys ?? []
+                            );
+                            const existingOverrides =
+                              updates.cart_config_overrides ?? {};
+                            const payload: Record<string, unknown> = {
+                              ...existingOverrides,
+                            };
+
+                            for (const field of schema) {
+                              const inDraft = field.key in cartOverridesDraft;
+                              const inExisting = field.key in existingOverrides;
+                              const isMissing = missingKeys.has(field.key);
+                              if (!inDraft && !inExisting && !isMissing) continue;
+
+                              const raw = inDraft
+                                ? cartOverridesDraft[field.key]
+                                : (existingOverrides[field.key] ??
+                                  updates.cart_config?.[field.key] ??
+                                  field.default);
+
+                              if (field.type === "boolean") {
+                                payload[field.key] = Boolean(raw);
+                              } else if (
+                                field.type === "integer" ||
+                                field.type === "number"
+                              ) {
+                                const text =
+                                  typeof raw === "number"
+                                    ? String(raw)
+                                    : String(raw ?? "").trim();
+                                if (!text) {
+                                  setOverridesError(
+                                    `"${field.label}" must be a valid ${field.type === "integer" ? "whole number" : "number"}.`
+                                  );
+                                  return;
+                                }
+                                if (field.type === "integer") {
+                                  if (!/^-?\d+$/.test(text)) {
+                                    setOverridesError(
+                                      `"${field.label}" must be a valid whole number.`
+                                    );
+                                    return;
+                                  }
+                                  const parsed = Number.parseInt(text, 10);
+                                  if (!Number.isSafeInteger(parsed)) {
+                                    setOverridesError(
+                                      `"${field.label}" must be a valid whole number.`
+                                    );
+                                    return;
+                                  }
+                                  payload[field.key] = parsed;
+                                } else {
+                                  const parsed = Number(text);
+                                  if (!Number.isFinite(parsed)) {
+                                    setOverridesError(
+                                      `"${field.label}" must be a valid number.`
+                                    );
+                                    return;
+                                  }
+                                  payload[field.key] = parsed;
+                                }
+                              } else {
+                                payload[field.key] = String(raw ?? "");
+                              }
+                            }
+
+                            setOverridesError(null);
                             setSavingOverrides(true);
                             try {
-                              await onSaveCartConfigOverrides({
-                                ...(updates.cart_config_overrides ?? {}),
-                                ...cartOverridesDraft,
-                              });
+                              const ok = await onSaveCartConfigOverrides(payload);
+                              if (ok !== false) {
+                                setCartOverridesDraft({});
+                              }
                             } finally {
                               setSavingOverrides(false);
                             }
@@ -717,10 +937,10 @@ export function PipelineView({
                 const clean = eventInput.trim().replace(/\s+/g, "_");
                 if (e.key === "Enter" && clean && !savingEvent) {
                   setSavingEvent(true);
-                  void onSetActiveEvent(clean).finally(() => {
-                    setEventInput("");
-                    setSavingEvent(false);
-                  });
+                  void onSetActiveEvent(clean)
+                    .then(() => setEventInput(""))
+                    .catch(() => {})
+                    .finally(() => setSavingEvent(false));
                 }
               }}
               placeholder="Type active event name (e.g. Manor)"
@@ -736,6 +956,8 @@ export function PipelineView({
                 try {
                   await onSetActiveEvent(clean);
                   setEventInput("");
+                } catch {
+                  // Parent shows error toast
                 } finally {
                   setSavingEvent(false);
                 }

@@ -53,10 +53,12 @@ export function useSpringValue(
   immediate = false
 ): number {
   const reducedMotion = useReducedMotion();
-  const [value, setValue] = useState(target);
-  const posRef = useRef(target);
+  const safeInitial = Number.isFinite(target) ? target : 0;
+  const [value, setValue] = useState(safeInitial);
+  const posRef = useRef(safeInitial);
   const velRef = useRef(0);
-  const targetRef = useRef(target);
+  const startRef = useRef(safeInitial);
+  const targetRef = useRef(safeInitial);
   const rafRef = useRef<number | null>(null);
   const lastTimeRef = useRef<number | null>(null);
 
@@ -65,11 +67,16 @@ export function useSpringValue(
   const precision = config.precision ?? 0.01;
 
   useEffect(() => {
-    targetRef.current = target;
+    if (!Number.isFinite(target)) return;
+    if (targetRef.current !== target) {
+      startRef.current = posRef.current;
+      targetRef.current = target;
+    }
     if (reducedMotion || immediate) {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
       posRef.current = target;
+      startRef.current = target;
       velRef.current = 0;
       setValue(target);
       return;
@@ -107,10 +114,18 @@ export function useSpringValue(
         posRef.current += velRef.current * h;
       }
 
-      // Safety net: even a future regression in the integrator must never reach the DOM
-      // as an exploding transform. Legitimate overshoot on these presets is < 1%.
-      const low = Math.min(1, targetRef.current) - 0.05;
-      const high = Math.max(1, targetRef.current) + 0.05;
+      if (!Number.isFinite(posRef.current) || !Number.isFinite(velRef.current)) {
+        posRef.current = targetRef.current;
+        velRef.current = 0;
+      }
+
+      // Dynamic relative safety net: bounds any future integrator regression around the
+      // active [start, target] range so both unit scales (0.965 <-> 1) and pixel ranges
+      // (0 <-> 28px toggles) animate smoothly without snapping or exploding.
+      const span = Math.max(1, Math.abs(targetRef.current - startRef.current));
+      const margin = span * 0.05;
+      const low = Math.min(startRef.current, targetRef.current) - margin;
+      const high = Math.max(startRef.current, targetRef.current) + margin;
       if (posRef.current < low) {
         posRef.current = low;
         velRef.current = 0;
@@ -125,6 +140,7 @@ export function useSpringValue(
 
       if (settled) {
         posRef.current = targetRef.current;
+        startRef.current = targetRef.current;
         velRef.current = 0;
         lastTimeRef.current = null;
         rafRef.current = null;
@@ -144,7 +160,10 @@ export function useSpringValue(
 
   useEffect(() => {
     return () => {
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
     };
   }, []);
 

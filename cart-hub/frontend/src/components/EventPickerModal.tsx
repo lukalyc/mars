@@ -7,7 +7,7 @@ interface Props {
   seasonYear?: number;
   localEventCodes: string[];
   onClose: () => void;
-  onSelectEvent: (eventCode: string, seasonYear?: number) => Promise<void>;
+  onSelectEvent: (eventCode: string, seasonYear?: number) => Promise<boolean | void>;
 }
 
 export function EventPickerModal({
@@ -19,14 +19,20 @@ export function EventPickerModal({
 }: Props) {
   const [saving, setSaving] = useState(false);
   const [customCode, setCustomCode] = useState("");
+  const [error, setError] = useState<string | null>(null);
 
   const handlePick = async (code: string) => {
     const clean = code.trim().replace(/\s+/g, "_");
     if (!clean) return;
     setSaving(true);
+    setError(null);
     try {
-      await onSelectEvent(clean, seasonYear);
-      onClose();
+      const ok = await onSelectEvent(clean, seasonYear);
+      if (ok !== false) {
+        onClose();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not switch active event.");
     } finally {
       setSaving(false);
     }
@@ -62,6 +68,15 @@ export function EventPickerModal({
             <X className="h-5 w-5" />
           </PressableButton>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-3 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-3.5 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            {error}
+          </div>
+        )}
 
         <div className="mb-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-3.5">
           <label className="block text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">

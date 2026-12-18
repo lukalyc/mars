@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Delete, Wrench, X } from "lucide-react";
 import { PressableButton } from "../motion/spring";
 
@@ -6,9 +6,9 @@ interface Props {
   title: string;
   initialEventCode: string;
   initialMatchLabel: string;
-  onSelectTestRun?: () => Promise<void>;
+  onSelectTestRun?: () => Promise<boolean | void>;
   onClose: () => void;
-  onSubmit: (matchLabel: string, eventCode: string) => Promise<void>;
+  onSubmit: (matchLabel: string, eventCode: string) => Promise<boolean | void>;
 }
 
 export function PitMatchPickerModal({
@@ -30,36 +30,73 @@ export function PitMatchPickerModal({
   const [digits, setDigits] = useState<string>(initialDigits);
   const [eventCode, setEventCode] = useState<string>(initialEventCode);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const appendDigit = (d: string) => {
+  const appendDigit = useCallback((d: string) => {
     setDigits((prev) => (prev.length >= 3 ? prev : prev === "0" ? d : prev + d));
-  };
+  }, []);
 
-  const handleSave = async () => {
-    if (!digits || Number(digits) <= 0) return;
+  const handleSave = useCallback(async () => {
+    if (!digits || Number(digits) <= 0 || saving) return;
     const targetLabel = `${matchType}${Number(digits)}`;
     setSaving(true);
+    setError(null);
     try {
-      await onSubmit(
+      const ok = await onSubmit(
         targetLabel,
         eventCode.trim().replace(/\s+/g, "_") || initialEventCode
       );
-      onClose();
+      if (ok !== false) {
+        onClose();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save match assignment.");
     } finally {
       setSaving(false);
     }
-  };
+  }, [digits, saving, matchType, onSubmit, eventCode, initialEventCode, onClose]);
 
   const handleTestRun = async () => {
     if (!onSelectTestRun) return;
     setSaving(true);
+    setError(null);
     try {
-      await onSelectTestRun();
-      onClose();
+      const ok = await onSelectTestRun();
+      if (ok !== false) {
+        onClose();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not move to Test Run.");
     } finally {
       setSaving(false);
     }
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return;
+      }
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        appendDigit(e.key);
+      } else if (e.key === "Backspace") {
+        e.preventDefault();
+        setDigits((d) => d.slice(0, -1));
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        void handleSave();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [appendDigit, handleSave, onClose]);
 
   return (
     <div
@@ -68,7 +105,7 @@ export function PitMatchPickerModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-lg flex-col rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
+      <div className="hig-modal-sheet flex max-h-[88vh] w-full max-w-lg flex-col overflow-y-auto rounded-hig-card border border-hig-sep-subtle hig-glass p-6 text-left">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary">
@@ -147,6 +184,15 @@ export function PitMatchPickerModal({
             </PressableButton>
           ))}
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-4 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-3.5 py-2.5 text-[13px] font-semibold text-hig-err-text"
+          >
+            {error}
+          </div>
+        )}
 
         <PressableButton
           disabled={!digits || Number(digits) <= 0 || saving}

@@ -6,6 +6,7 @@ type StepPhase = "completed" | "active" | "future";
 
 const BUSY_PIT_STATES: UpdateWorkflowState[] = [
   "downloading",
+  "transferring",
   "installing",
   "restarting",
 ];

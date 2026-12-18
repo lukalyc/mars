@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpDown,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   CircleCheck,
@@ -9,7 +11,9 @@ import {
   ExternalLink,
   FolderOpen,
   RefreshCw,
+  Search,
   Trash2,
+  X,
 } from "lucide-react";
 import { useHasOverflow, useRubberBand } from "../hooks/useSmartScroll";
 import { PressableButton } from "../motion/spring";
@@ -31,6 +35,8 @@ interface MatchesViewProps {
   onOpenAdvantageScope: (bundleId: string, relativePath?: string) => void;
   onOpenFolder: (bundleId: string) => void;
   onApproveDrive?: (bundleId: string) => void;
+  onApproveAllReview?: (bundleIds: string[]) => Promise<void> | void;
+  approvingAllReview?: boolean;
   onReassignBundle?: (bundle: MatchManifest) => void;
   onMoveFile?: (bundle: MatchManifest, file: BundleFileEntry) => void;
   onMoveFilesBatch?: (bundle: MatchManifest, relativePaths: string[]) => void;
@@ -78,6 +84,8 @@ export function MatchesView({
   onOpenAdvantageScope,
   onOpenFolder,
   onApproveDrive,
+  onApproveAllReview,
+  approvingAllReview = false,
   onReassignBundle,
   onMoveFile,
   onMoveFilesBatch,
@@ -88,12 +96,15 @@ export function MatchesView({
   advantagescopeAvailable = true,
 }: MatchesViewProps) {
   const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sortMode, setSortMode] = useState<"match" | "newest">("match");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
   const listScrollRef = useRef<HTMLDivElement>(null);
   const listContentRef = useRef<HTMLDivElement>(null);
   const detailScrollRef = useRef<HTMLDivElement>(null);
   const detailContentRef = useRef<HTMLDivElement>(null);
+  const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   useEffect(() => {
     setSelectedFiles(new Set());
@@ -107,19 +118,84 @@ export function MatchesView({
     m.drive_approval === "local_only" || m.bundle_kind === "test";
 
   const reviewCount = matches.filter(isBundleReview).length;
+  const approvableReviewIds = useMemo(
+    () =>
+      matches
+        .filter((m) => isBundleReview(m) && m.event_code !== "UNMATCHED")
+        .map((m) => m.bundle_id),
+    [matches]
+  );
   const testCount = matches.filter(isBundleLocalOnly).length;
 
-  const filteredMatches = matches.filter((m) => {
-    if (filterMode === "matches") return !isBundleLocalOnly(m) && m.event_code !== "UNMATCHED";
-    if (filterMode === "review") return isBundleReview(m);
-    if (filterMode === "test") return isBundleLocalOnly(m);
-    return true;
-  });
+  const filteredMatches = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    const filtered = matches.filter((m) => {
+      if (filterMode === "matches" && (isBundleLocalOnly(m) || m.event_code === "UNMATCHED")) {
+        return false;
+      }
+      if (filterMode === "review" && !isBundleReview(m)) return false;
+      if (filterMode === "test" && !isBundleLocalOnly(m)) return false;
+      if (!query) return true;
+      if (m.display_name.toLowerCase().includes(query)) return true;
+      if (m.bundle_id.toLowerCase().includes(query)) return true;
+      if (m.event_code.toLowerCase().includes(query)) return true;
+      if (m.event_dir.toLowerCase().includes(query)) return true;
+      if (m.custom_label && m.custom_label.toLowerCase().includes(query)) return true;
+      return m.files.some(
+        (f) =>
+          f.original_filename.toLowerCase().includes(query) ||
+          f.relative_path.toLowerCase().includes(query)
+      );
+    });
+
+    if (sortMode === "newest") {
+      return [...filtered].sort((a, b) => {
+        const ta = Date.parse(a.updated_at) || 0;
+        const tb = Date.parse(b.updated_at) || 0;
+        return tb - ta;
+      });
+    }
+    const matchTypeRank: Record<string, number> = { P: 0, Q: 1, E: 2 };
+    return [...filtered].sort((a, b) => {
+      if (a.season_year !== b.season_year) return b.season_year - a.season_year;
+      if (a.event_dir !== b.event_dir) return a.event_dir.localeCompare(b.event_dir);
+      const ra = a.match_type ? (matchTypeRank[a.match_type] ?? 3) : 3;
+      const rb = b.match_type ? (matchTypeRank[b.match_type] ?? 3) : 3;
+      if (ra !== rb) return ra - rb;
+      const na = a.match_number ?? Number.MAX_SAFE_INTEGER;
+      const nb = b.match_number ?? Number.MAX_SAFE_INTEGER;
+      if (na !== nb) return na - nb;
+      const ta = Date.parse(a.updated_at) || 0;
+      const tb = Date.parse(b.updated_at) || 0;
+      return tb - ta;
+    });
+  }, [matches, filterMode, searchQuery, sortMode]);
 
   const selected =
     filteredMatches.find((m) => m.bundle_id === selectedBundleId) ??
     filteredMatches[0] ??
     null;
+
+  const selectedFilesKey = selected
+    ? selected.files.map((f) => f.relative_path).join("\0")
+    : "";
+
+  useEffect(() => {
+    if (!selected) {
+      setSelectedFiles(new Set());
+      return;
+    }
+    const valid = new Set(selected.files.map((f) => f.relative_path));
+    setSelectedFiles((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (valid.has(p)) next.add(p);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selected?.bundle_id, selectedFilesKey]);
 
   const uploadedCount = matches.filter(
     (m) => m.sync_state.google_drive === "complete"
@@ -147,6 +223,8 @@ export function MatchesView({
     filteredMatches.length,
     filterMode,
     eventFilter,
+    searchQuery,
+    sortMode,
   ]);
   useRubberBand(listScrollRef, listContentRef, listHasOverflow);
 
@@ -155,6 +233,39 @@ export function MatchesView({
     selected?.files.length,
   ]);
   useRubberBand(detailScrollRef, detailContentRef, detailHasOverflow);
+
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (filteredMatches.length === 0) return;
+    const currentIndex = selected
+      ? filteredMatches.findIndex((m) => m.bundle_id === selected.bundle_id)
+      : -1;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const nextIdx =
+        currentIndex < 0 ? 0 : Math.min(filteredMatches.length - 1, currentIndex + 1);
+      const nextBundle = filteredMatches[nextIdx];
+      onSelectBundle(nextBundle);
+      const nextRow = rowRefs.current[nextBundle.bundle_id];
+      nextRow?.scrollIntoView({ block: "nearest" });
+      nextRow?.focus({ preventScroll: true });
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const nextIdx = currentIndex <= 0 ? 0 : currentIndex - 1;
+      const nextBundle = filteredMatches[nextIdx];
+      onSelectBundle(nextBundle);
+      const nextRow = rowRefs.current[nextBundle.bundle_id];
+      nextRow?.scrollIntoView({ block: "nearest" });
+      nextRow?.focus({ preventScroll: true });
+    } else if (e.key === "Enter" && selected) {
+      e.preventDefault();
+      if (!ascopeDisabled) {
+        onOpenAdvantageScope(selected.bundle_id);
+      } else {
+        onOpenFolder(selected.bundle_id);
+      }
+    }
+  };
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col gap-4 overflow-hidden p-6">
@@ -202,28 +313,80 @@ export function MatchesView({
         </div>
       </div>
 
-      {/* Filter Pills */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        {(
-          [
-            ["all", `All (${matches.length})`],
-            ["matches", "Matches"],
-            ["review", `Needs Review (${reviewCount})`],
-            ["test", `Test Runs (${testCount})`],
-          ] as const
-        ).map(([key, label]) => (
+      {/* Filter Pills, Search, Sort & Bulk Approve */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              ["all", `All (${matches.length})`],
+              ["matches", "Matches"],
+              ["review", `Needs Review (${reviewCount})`],
+              ["test", `Test Runs (${testCount})`],
+            ] as const
+          ).map(([key, label]) => (
+            <PressableButton
+              key={key}
+              onClick={() => setFilterMode(key)}
+              className={`h-10 rounded-full border px-4 text-[13px] font-semibold ${
+                filterMode === key
+                  ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
+                  : "border-hig-sep-hairline bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
+              }`}
+            >
+              {label}
+            </PressableButton>
+          ))}
+
+          {approvableReviewIds.length > 0 && onApproveAllReview && (
+            <PressableButton
+              disabled={approvingAllReview}
+              onClick={() => onApproveAllReview(approvableReviewIds)}
+              data-testid="pit-approve-all-review"
+              className="flex h-10 items-center gap-1.5 rounded-full border border-hig-ok-border bg-hig-ok-surface px-4 text-[13px] font-bold text-hig-ok-text hig-hover-surface disabled:opacity-60"
+            >
+              <CheckCheck className="h-4 w-4 shrink-0 text-hig-ok" />
+              <span>
+                {approvingAllReview
+                  ? "Approving…"
+                  : `Approve all Needs Review (${approvableReviewIds.length})`}
+              </span>
+            </PressableButton>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex h-10 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 focus-within:border-hig-active">
+            <Search className="h-4 w-4 shrink-0 text-hig-ink-tertiary" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search matches, labels, files…"
+              aria-label="Search matches"
+              data-testid="pit-search-matches"
+              className="w-48 bg-transparent text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none sm:w-56"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                aria-label="Clear match search"
+                className="flex h-6 w-6 items-center justify-center rounded text-hig-ink-tertiary hover:text-hig-ink-primary"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
           <PressableButton
-            key={key}
-            onClick={() => setFilterMode(key)}
-            className={`h-10 rounded-full border px-4 text-[13px] font-semibold ${
-              filterMode === key
-                ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
-                : "border-hig-sep-hairline bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
-            }`}
+            onClick={() => setSortMode((m) => (m === "match" ? "newest" : "match"))}
+            data-testid="pit-sort-toggle"
+            className="flex h-10 items-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
           >
-            {label}
+            <ArrowUpDown className="h-3.5 w-3.5 text-hig-ink-secondary" />
+            <span>{sortMode === "match" ? "Sort: Match order" : "Sort: Newest"}</span>
           </PressableButton>
-        ))}
+        </div>
       </div>
 
       {/* Master-Detail Split (viewport-locked: each pane scrolls independently only on overflow) */}
@@ -236,15 +399,19 @@ export function MatchesView({
           <div
             ref={listScrollRef}
             role="listbox"
+            tabIndex={0}
             aria-label="Pit synced matches"
-            className={`min-h-0 flex-1 ${
+            onKeyDown={handleListKeyDown}
+            className={`min-h-0 flex-1 outline-none focus-visible:ring-2 focus-visible:ring-hig-active ${
               listHasOverflow ? "hig-scroll-clean pr-1" : "hig-scroll-locked"
             }`}
           >
             <div ref={listContentRef} className="flex flex-col gap-1.5">
             {filteredMatches.length === 0 ? (
               <div className="flex flex-1 items-center justify-center rounded-hig-tile bg-hig-inset p-8 text-center text-[15px] text-hig-ink-tertiary">
-                No match bundles in this filter.
+                {searchQuery.trim()
+                  ? `No match bundles matching "${searchQuery.trim()}".`
+                  : "No match bundles in this filter."}
               </div>
             ) : (
               filteredMatches.map((m, idx) => {
@@ -253,9 +420,13 @@ export function MatchesView({
                 const isUnmatched = m.event_code === "UNMATCHED";
                 const mReview = isBundleReview(m);
                 const mLocal = isBundleLocalOnly(m);
+                const isNeutralLocal = mLocal && !mReview && !isUnmatched;
                 return (
                   <PressableButton
                     key={m.bundle_id}
+                    ref={(el) => {
+                      rowRefs.current[m.bundle_id] = el;
+                    }}
                     role="option"
                     aria-selected={isSel}
                     data-testid={`pit-match-${m.display_name.toLowerCase()}`}
@@ -265,7 +436,7 @@ export function MatchesView({
                       isSel
                         ? "border border-hig-sep-strong bg-hig-surface-raised pl-3"
                         : `pl-7 hig-hover-row ${
-                            idx < matches.length - 1
+                            idx < filteredMatches.length - 1
                               ? "border-b border-hig-sep-hairline rounded-b-none"
                               : ""
                           }`
@@ -283,9 +454,11 @@ export function MatchesView({
                         className={`flex h-[46px] min-w-[76px] max-w-[140px] shrink-0 items-center justify-center overflow-hidden rounded-hig-badge border font-mono text-[17px] font-bold hig-tabular ${
                           isSel && !isUnmatched
                             ? "border-hig-brand bg-hig-brand text-hig-ink-inverse"
-                            : !isUploaded || isUnmatched
-                              ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
-                              : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
+                            : isNeutralLocal
+                              ? "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
+                              : !isUploaded || isUnmatched
+                                ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                                : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
                         }`}
                       >
                         <span className="truncate px-2 leading-none">{m.display_name}</span>
@@ -399,7 +572,9 @@ export function MatchesView({
                     className={`flex h-11 items-center justify-between rounded-hig-control border px-3.5 ${
                       driveUploaded
                         ? "border-hig-ok-border bg-hig-ok-surface"
-                        : "border-hig-warn-border bg-hig-warn-surface"
+                        : selectedLocalOnly && !selectedNeedsReview
+                          ? "border-hig-sep-subtle bg-hig-inset"
+                          : "border-hig-warn-border bg-hig-warn-surface"
                     }`}
                   >
                     <span className="text-[13px] font-medium text-hig-ink-secondary">
@@ -407,12 +582,16 @@ export function MatchesView({
                     </span>
                     <span
                       className={`inline-flex items-center gap-1.5 text-[13px] font-bold ${
-                        driveUploaded ? "text-hig-ok-text" : "text-hig-warn-text"
+                        driveUploaded
+                          ? "text-hig-ok-text"
+                          : selectedLocalOnly && !selectedNeedsReview
+                            ? "text-hig-ink-secondary"
+                            : "text-hig-warn-text"
                       }`}
                     >
                       {driveUploaded ? (
                         <CircleCheck className="h-[15px] w-[15px] text-hig-ok" />
-                      ) : (
+                      ) : selectedLocalOnly && !selectedNeedsReview ? null : (
                         <AlertTriangle className="h-[15px] w-[15px] text-hig-warn" />
                       )}
                       <span>
