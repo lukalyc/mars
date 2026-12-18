@@ -104,6 +104,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
             had_auto = False
             had_teleop = False
             fms_attached: bool | None = None
+            truncated = False
 
             def _apply_state(ts_us: int, next_enabled: bool, next_auto: bool) -> None:
                 nonlocal cur_enabled, enabled_start_us, enabled_total_us, cur_auto, had_auto, had_teleop
@@ -133,6 +134,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
 
                 meta = fh.read(entry_len + size_len + ts_len)
                 if len(meta) < entry_len + size_len + ts_len:
+                    truncated = True
                     break
 
                 entry_id = _read_uint_le(meta[:entry_len])
@@ -141,6 +143,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
 
                 pos = fh.tell()
                 if payload_size < 0 or pos + payload_size > file_size:
+                    truncated = True
                     break
 
                 if min_ts_us is None or ts_us < min_ts_us:
@@ -151,6 +154,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                 if entry_id == 0 and payload_size >= 1:
                     payload = fh.read(payload_size)
                     if len(payload) < payload_size:
+                        truncated = True
                         break
                     # Control Start record (type == 0)
                     if payload[0] == 0 and len(payload) >= 13:
@@ -175,6 +179,7 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                 ):
                     payload = fh.read(payload_size)
                     if len(payload) < payload_size:
+                        truncated = True
                         break
                     if entry_id in enabled_ids and len(payload) >= 1:
                         saw_ds_record = True
@@ -208,9 +213,15 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                 else 0.0
             )
             enabled_s = round(enabled_total_us / 1_000_000.0, 3)
-            was_enabled: bool | None = (
-                (enabled_total_us > 0 or had_auto or had_teleop) if saw_ds_record else None
-            )
+            was_enabled: bool | None
+            if enabled_total_us > 0 or had_auto or had_teleop:
+                was_enabled = True
+            elif truncated:
+                was_enabled = None
+            elif saw_ds_record:
+                was_enabled = False
+            else:
+                was_enabled = None
             return WpilogInspection(
                 valid_wpilog=True,
                 was_enabled=was_enabled,

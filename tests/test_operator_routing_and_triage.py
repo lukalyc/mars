@@ -156,11 +156,12 @@ def test_clustering_groups_reboot_logs_hoot_ds_and_bogus_limelight() -> None:
 async def test_pit_active_event_sync_disabled_unsorted_vault_and_rescue(tmp_path: Path) -> None:
     rio_logs = tmp_path / "rio_logs"
     rio_logs.mkdir()
-    # 1 disabled-only FMS log and 1 enabled FMS log
+    # 1 disabled-only non-FMS bench-boot log and 1 enabled FMS log
     build_synthetic_wpilog(
-        rio_logs / "FRC_20260329_140000_TXMAN_Q42.wpilog",
+        rio_logs / "FRC_20260329_140000.wpilog",
         enabled_segments=[],
         total_duration_s=20.0,
+        fms_attached=False,
     )
     build_synthetic_wpilog(
         rio_logs / "FRC_20260329_143000_TXMAN_Q42.wpilog",
@@ -468,3 +469,189 @@ async def test_limelight_single_clip_with_skewed_clock_routes_to_active_match(tm
         q12 = ctrl.store.get_bundle("2026_Manor_Q12")
         assert q12 is not None
         assert any(f.category == "limelight_video" for f in q12[1].files)
+
+
+def test_truncated_wpilog_returns_was_enabled_none(tmp_path: Path) -> None:
+    # 1) Disabled-start log truncated mid-payload -> was_enabled MUST be None (not False!)
+    base_log = build_synthetic_wpilog(
+        tmp_path / "base_disabled.wpilog",
+        enabled_segments=[],
+        total_duration_s=20.0,
+        fms_attached=True,
+    )
+    raw = base_log.read_bytes()
+
+    # Append a record claiming 500 bytes of payload, but only write 10 bytes (mid-payload truncation)
+    hdr = 3 | (3 << 2) | (7 << 4)
+    trunc_payload_rec = (
+        bytes([hdr])
+        + (99).to_bytes(4, "little")
+        + (500).to_bytes(4, "little")
+        + (25_000_000).to_bytes(8, "little")
+        + b"\xab" * 10
+    )
+    trunc_payload = tmp_path / "trunc_payload.wpilog"
+    trunc_payload.write_bytes(raw + trunc_payload_rec)
+    insp1 = inspect_wpilog(trunc_payload)
+    assert insp1.valid_wpilog is True
+    assert insp1.was_enabled is None
+
+    # 2) Disabled-start log truncated mid-header -> was_enabled MUST be None
+    trunc_hdr = tmp_path / "trunc_hdr.wpilog"
+    trunc_hdr.write_bytes(raw + bytes([hdr]) + b"\x01\x02\x03")
+    insp2 = inspect_wpilog(trunc_hdr)
+    assert insp2.valid_wpilog is True
+    assert insp2.was_enabled is None
+
+    # 3) Enabled log truncated later mid-file -> STILL returns was_enabled=True
+    enabled_log = build_synthetic_wpilog(
+        tmp_path / "enabled_then_trunc.wpilog",
+        enabled_segments=[(2.0, 45.0, False)],
+        total_duration_s=50.0,
+        fms_attached=True,
+    )
+    enabled_log.write_bytes(enabled_log.read_bytes() + trunc_payload_rec)
+    insp3 = inspect_wpilog(enabled_log)
+    assert insp3.valid_wpilog is True
+    assert insp3.was_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_zero_enabled_fms_log_not_buried_in_unsorted_and_tagged_warning(
+    tmp_path: Path,
+) -> None:
+    rio_logs = tmp_path / "rio_logs"
+    rio_logs.mkdir()
+    fms_zero = rio_logs / "FRC_20260329_150000_TXMAN_Q42.wpilog"
+    build_synthetic_wpilog(fms_zero, enabled_segments=[], total_duration_s=30.0, fms_attached=True)
+    fms_zero.write_bytes(fms_zero.read_bytes() + b"\x00" * (60_000 - fms_zero.stat().st_size))
+
+    async with MockRoboRioServer(logs_dir=rio_logs) as rio_srv:
+        cfg = CartConfig(
+            data_dir=str(tmp_path / "cart_data"),
+            roborio_host=rio_srv.host,
+            roborio_port=rio_srv.port,
+            limelights=[],
+            shuttle_mount_paths=[],
+            scan_system_drives=False,
+            enable_mdns=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+        )
+        ctrl = CartHubController(cfg)
+        await ctrl.initialize()
+        await ctrl.state.set_active_event("Manor", season_year=2026, source="pit")
+        await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=42)
+
+        pulled = await ctrl.robot_worker.sync_once()
+        assert pulled == 1
+
+        # Must NOT be buried in _UNSORTED
+        assert [b for b in ctrl.store.list_bundles() if b.bundle_kind == "unsorted"] == []
+
+        # Routed to Active Match Q42 with '0s enabled' warning
+        q42 = ctrl.store.get_bundle("2026_Manor_Q42")
+        assert q42 is not None
+        assert len(q42[1].files) == 1
+        assert "0s enabled" in (q42[1].files[0].sort_reason or "")
+        assert any("0s enabled" in (a.sort_reason or "") for a in ctrl.state.recent_arrivals)
+
+        # Also test 0s-enabled FMS log that mismatches Active Match -> stays in _STAGING_INBOX with warning
+        fms_mismatch = rio_logs / "FRC_20260329_151000_TXMAN_Q43.wpilog"
+        build_synthetic_wpilog(
+            fms_mismatch, enabled_segments=[], total_duration_s=30.0, fms_attached=True
+        )
+        fms_mismatch.write_bytes(
+            fms_mismatch.read_bytes() + b"\x00" * (60_000 - fms_mismatch.stat().st_size)
+        )
+        ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
+        assert await ctrl.robot_worker.sync_once() == 1
+        assert [b for b in ctrl.store.list_bundles() if b.bundle_kind == "unsorted"] == []
+        staged = ctrl.state.list_staged_runs()
+        assert len(staged) == 1
+        assert staged[0].suggested_match_label == "Q43"
+        assert "0s enabled" in staged[0].reason
+
+
+@pytest.mark.asyncio
+async def test_hoot_prefers_enabled_cluster_and_never_buried_in_unsorted(tmp_path: Path) -> None:
+    now = datetime.now(timezone.utc)
+    t_boot = now - timedelta(minutes=2)
+    t_match = now - timedelta(minutes=1)
+
+    # 1) Clustering unit check: .hoot closer to disabled bench-boot still attaches to enabled match
+    files = [
+        StagedFileItem(
+            relative_path="robot/FRC_20260329_140000.wpilog",
+            original_filename="FRC_20260329_140000.wpilog",
+            category="robot_log",
+            source_device="roborio",
+            size_bytes=60_000,
+            captured_at=t_boot,
+            wpilog_was_enabled=False,
+            wpilog_enabled_seconds=0.0,
+        ),
+        StagedFileItem(
+            relative_path="robot/FRC_20260329_140100_TXMAN_Q10.wpilog",
+            original_filename="FRC_20260329_140100_TXMAN_Q10.wpilog",
+            category="robot_log",
+            source_device="roborio",
+            size_bytes=90_000,
+            captured_at=t_match,
+            fms_match_label="Q10",
+            wpilog_was_enabled=True,
+            wpilog_enabled_seconds=140.0,
+        ),
+        StagedFileItem(
+            relative_path="robot/closer_to_boot.hoot",
+            original_filename="closer_to_boot.hoot",
+            category="hoot_log",
+            source_device="roborio",
+            size_bytes=70_000,
+            captured_at=t_boot + timedelta(seconds=5),
+        ),
+    ]
+    groups = group_staged_runs(files, active_match_label="Q10", now=now)
+    q10_g = next(g for g in groups if g.suggested_match_label == "Q10")
+    assert any(f.category == "hoot_log" for f in q10_g.files)
+    boot_g = next(g for g in groups if g.group_kind == "non_fms_run")
+    assert not any(f.category == "hoot_log" for f in boot_g.files)
+
+    # 2) Even if ONLY a disabled bench-boot .wpilog + a .hoot arrive together, .hoot is NEVER buried in _UNSORTED
+    rio_logs = tmp_path / "rio_logs"
+    rio_logs.mkdir()
+    bench_boot = rio_logs / "FRC_20260329_140000.wpilog"
+    build_synthetic_wpilog(bench_boot, enabled_segments=[], total_duration_s=10.0, fms_attached=False)
+    bench_boot.write_bytes(bench_boot.read_bytes() + b"\x00" * (60_000 - bench_boot.stat().st_size))
+    hoot_file = rio_logs / "rio_2026-03-29_14-00-05.hoot"
+    hoot_file.write_bytes(b"HOOT" + b"\x11" * 60_000)
+    ts_epoch = time.time() - 30
+    os.utime(bench_boot, (ts_epoch, ts_epoch))
+    os.utime(hoot_file, (ts_epoch + 5, ts_epoch + 5))
+
+    async with MockRoboRioServer(logs_dir=rio_logs) as rio_srv:
+        cfg = CartConfig(
+            data_dir=str(tmp_path / "cart_data"),
+            roborio_host=rio_srv.host,
+            roborio_port=rio_srv.port,
+            limelights=[],
+            shuttle_mount_paths=[],
+            scan_system_drives=False,
+            enable_mdns=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+        )
+        ctrl = CartHubController(cfg)
+        await ctrl.initialize()
+        await ctrl.state.set_active_event("Manor", season_year=2026, source="pit")
+        await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=10)
+
+        assert await ctrl.robot_worker.sync_once() == 2
+
+        unsorted = [b for b in ctrl.store.list_bundles() if b.bundle_kind == "unsorted"]
+        assert len(unsorted) == 1
+        assert all(f.category != "hoot_log" for f in unsorted[0].files)
+        q10 = ctrl.store.get_bundle("2026_Manor_Q10")
+        assert q10 is not None
+        assert any(f.category == "hoot_log" for f in q10[1].files)
+

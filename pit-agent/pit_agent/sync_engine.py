@@ -8,6 +8,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -203,7 +204,7 @@ class PitSyncEngine:
 
                 # 2) Push Pit-originated edit ops to Cart
                 try:
-                    local_edits = await self.ledger.list_edits()
+                    local_edits = await self.ledger.list_edits(origin="pit")
                     if local_edits:
                         await client.post(
                             f"{base}/api/edits",
@@ -257,13 +258,19 @@ class PitSyncEngine:
                 for rmanifest in remote_manifests:
                     if not rmanifest.files:
                         continue
-                    if await self.ledger.is_bundle_superseded(rmanifest.bundle_id):
+                    if await self.ledger.is_bundle_superseded(
+                        rmanifest.bundle_id, bundle_updated_at=rmanifest.updated_at
+                    ):
                         continue
                     active_remote_files = [
                         e
                         for e in rmanifest.files
                         if not await self.ledger.is_file_moved_or_deleted(
-                            rmanifest.bundle_id, e.relative_path, e.sha256
+                            rmanifest.bundle_id,
+                            e.relative_path,
+                            e.sha256,
+                            ingested_at=e.ingested_at,
+                            bundle_updated_at=rmanifest.updated_at,
                         )
                     ]
                     if not active_remote_files:
@@ -421,6 +428,18 @@ class PitSyncEngine:
         except Exception:
             return None
 
+    @staticmethod
+    def _write_json_if_changed(path: Path, payload: dict[str, Any]) -> bool:
+        """Write JSON atomically only when missing or content actually changed."""
+        if path.is_file():
+            try:
+                if json.loads(path.read_text(encoding="utf-8")) == payload:
+                    return False
+            except Exception:
+                pass
+        atomic_write_json(path, payload)
+        return True
+
     async def sync_from_shuttle_dir(self, shuttle_root: Path) -> int:
         """Ingest new bundles from an attached `FRC_SHUTTLE` volume."""
         marker = self.validate_shuttle_marker(shuttle_root)
@@ -436,80 +455,131 @@ class PitSyncEngine:
             )
             self.status.shuttle_connected = True
             self.status.shuttle_mount = mount_str
-
-            shuttle_store = BundleStore(shuttle_root)
-            shuttle_manifests = shuttle_store.list_bundles()
             pulled_count = 0
+            had_file_error = False
 
-            # Write Active Event (and optional dormant TBA schedule) to shuttle SSD for offline Cart
-            if self._get_active_event is not None:
-                ev_state = self._get_active_event()
-                if ev_state is not None:
-                    try:
-                        atomic_write_json(
-                            shuttle_root / ".frc-event.json", ev_state.model_dump(mode="json")
+            try:
+                shuttle_store = BundleStore(shuttle_root)
+                shuttle_manifests = shuttle_store.list_bundles()
+
+                # Write Active Event (and optional dormant TBA schedule) to shuttle SSD only when changed
+                if self._get_active_event is not None:
+                    ev_state = self._get_active_event()
+                    if ev_state is not None:
+                        try:
+                            await asyncio.to_thread(
+                                self._write_json_if_changed,
+                                shuttle_root / ".frc-event.json",
+                                ev_state.model_dump(mode="json"),
+                            )
+                        except Exception as exc:
+                            logger.debug("Writing shuttle event file skipped: %s", exc)
+
+                if self.config.tba_enabled and self._get_schedule is not None:
+                    sched = self._get_schedule()
+                    if sched is not None:
+                        try:
+                            await asyncio.to_thread(
+                                self._write_json_if_changed,
+                                shuttle_root / ".frc-schedule.json",
+                                sched.model_dump(mode="json"),
+                            )
+                        except Exception as exc:
+                            logger.debug("Writing shuttle schedule skipped: %s", exc)
+
+                for smanifest in shuttle_manifests:
+                    if not smanifest.files:
+                        continue
+                    if await self.ledger.is_bundle_superseded(
+                        smanifest.bundle_id, bundle_updated_at=smanifest.updated_at
+                    ):
+                        continue
+                    active_shuttle_files = [
+                        e
+                        for e in smanifest.files
+                        if not await self.ledger.is_file_moved_or_deleted(
+                            smanifest.bundle_id,
+                            e.relative_path,
+                            e.sha256,
+                            ingested_at=e.ingested_at,
+                            bundle_updated_at=smanifest.updated_at,
                         )
-                    except Exception as exc:
-                        logger.debug("Writing shuttle event file skipped: %s", exc)
-
-            if self.config.tba_enabled and self._get_schedule is not None:
-                sched = self._get_schedule()
-                if sched is not None:
+                    ]
+                    if not active_shuttle_files:
+                        continue
                     try:
-                        atomic_write_json(
-                            shuttle_root / ".frc-schedule.json", sched.model_dump(mode="json")
+                        sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
+                        bdir, existing_local = self.store.ensure_bundle(
+                            event_code=smanifest.event_code,
+                            season_year=smanifest.season_year,
+                            match_type=smanifest.match_type,
+                            match_number=smanifest.match_number,
+                            display_name=smanifest.display_name,
+                            event_dir=smanifest.event_dir,
+                            match_dir=smanifest.match_dir,
+                            bundle_id=smanifest.bundle_id,
+                            bundle_kind=smanifest.bundle_kind,
+                            drive_approval=smanifest.drive_approval,
+                            custom_label=smanifest.custom_label,
                         )
-                    except Exception as exc:
-                        logger.debug("Writing shuttle schedule skipped: %s", exc)
-
-            for smanifest in shuttle_manifests:
-                if not smanifest.files:
-                    continue
-                if await self.ledger.is_bundle_superseded(smanifest.bundle_id):
-                    continue
-                active_shuttle_files = [
-                    e
-                    for e in smanifest.files
-                    if not await self.ledger.is_file_moved_or_deleted(
-                        smanifest.bundle_id, e.relative_path, e.sha256
-                    )
-                ]
-                if not active_shuttle_files:
-                    continue
-                try:
-                    sdir = shuttle_store.bundle_path(smanifest.event_dir, smanifest.match_dir)
-                    bdir, existing_local = self.store.ensure_bundle(
-                        event_code=smanifest.event_code,
-                        season_year=smanifest.season_year,
-                        match_type=smanifest.match_type,
-                        match_number=smanifest.match_number,
-                        display_name=smanifest.display_name,
-                        event_dir=smanifest.event_dir,
-                        match_dir=smanifest.match_dir,
-                        bundle_id=smanifest.bundle_id,
-                        bundle_kind=smanifest.bundle_kind,
-                        drive_approval=smanifest.drive_approval,
-                        custom_label=smanifest.custom_label,
-                    )
-                except UnsafePathError as exc:
-                    logger.warning("Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc)
-                    continue
-
-                newly_added: list[BundleFileEntry] = []
-                for entry in active_shuttle_files:
-                    try:
-                        src = safe_join(sdir, entry.relative_path)
-                        dest = safe_join(bdir, entry.relative_path)
                     except UnsafePathError as exc:
-                        logger.warning("Skipping unsafe shuttle file in %s: %s", smanifest.bundle_id, exc)
+                        logger.warning(
+                            "Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc
+                        )
                         continue
-                    if not src.is_file():
-                        continue
-                    if await self.ledger.is_synced(
-                        smanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
-                    ) and dest.is_file():
-                        continue
-                    if await self._local_file_valid(dest, entry):
+
+                    newly_added: list[BundleFileEntry] = []
+                    bundle_had_error = False
+                    for entry in active_shuttle_files:
+                        try:
+                            src = safe_join(sdir, entry.relative_path)
+                            dest = safe_join(bdir, entry.relative_path)
+                        except UnsafePathError as exc:
+                            logger.warning(
+                                "Skipping unsafe shuttle file in %s: %s", smanifest.bundle_id, exc
+                            )
+                            continue
+                        if not src.is_file():
+                            continue
+                        if await self.ledger.is_synced(
+                            smanifest.bundle_id, entry.relative_path, "pit_local", entry.sha256
+                        ) and dest.is_file():
+                            continue
+                        if await self._local_file_valid(dest, entry):
+                            await self.ledger.mark_sync_status(
+                                bundle_id=smanifest.bundle_id,
+                                relative_path=entry.relative_path,
+                                target="pit_local",
+                                sha256=entry.sha256,
+                                status="complete",
+                            )
+                            self.store.record_file(bdir, entry)
+                            newly_added.append(entry)
+                            continue
+
+                        self.status.shuttle_syncing = True
+                        self.status.shuttle_safe_to_remove = False
+                        self.status.shuttle_detail = (
+                            f"Copying {smanifest.display_name}: {entry.original_filename}"
+                        )
+                        await self._notify()
+
+                        try:
+                            await self._copy_verified_file(
+                                src, dest, entry.size_bytes, entry.sha256
+                            )
+                        except Exception as exc:
+                            bundle_had_error = True
+                            had_file_error = True
+                            logger.warning(
+                                "Failed copying shuttle file %s/%s: %s",
+                                smanifest.bundle_id,
+                                entry.relative_path,
+                                exc,
+                            )
+                            continue
+
+                        self.store.record_file(bdir, entry)
                         await self.ledger.mark_sync_status(
                             bundle_id=smanifest.bundle_id,
                             relative_path=entry.relative_path,
@@ -517,48 +587,74 @@ class PitSyncEngine:
                             sha256=entry.sha256,
                             status="complete",
                         )
-                        self.store.record_file(bdir, entry)
+                        pulled_count += 1
                         newly_added.append(entry)
+
+                    local_manifest = self.store.load_manifest(bdir) or existing_local
+                    if bundle_had_error and local_manifest is not None and not local_manifest.files:
+                        self.store.delete_bundle(smanifest.bundle_id)
                         continue
+                    if local_manifest is not None:
+                        candidate_approval = compute_drive_approval(
+                            local_manifest.model_copy(
+                                update={"bundle_kind": smanifest.bundle_kind}
+                            )
+                        )
+                        target_approval = (
+                            local_manifest.drive_approval
+                            if local_manifest.drive_approval == "approved"
+                            else (
+                                smanifest.drive_approval
+                                if smanifest.drive_approval == "approved"
+                                else candidate_approval
+                            )
+                        )
+                        meta_changed = (
+                            local_manifest.bundle_kind != smanifest.bundle_kind
+                            or local_manifest.match_started_at != smanifest.match_started_at
+                            or local_manifest.match_ended_at != smanifest.match_ended_at
+                            or local_manifest.custom_label != smanifest.custom_label
+                            or local_manifest.drive_approval != target_approval
+                        )
+                        if meta_changed:
+                            local_manifest.bundle_kind = smanifest.bundle_kind
+                            local_manifest.match_started_at = smanifest.match_started_at
+                            local_manifest.match_ended_at = smanifest.match_ended_at
+                            local_manifest.custom_label = smanifest.custom_label
+                            local_manifest.drive_approval = target_approval
+                            self.store.save_manifest(bdir, local_manifest)
 
-                    self.status.shuttle_syncing = True
-                    self.status.shuttle_safe_to_remove = False
+                    if not bundle_had_error and (
+                        newly_added or existing_local.sync_state.shuttle_ssd != "complete"
+                    ):
+                        updated = self.store.update_sync_state(
+                            smanifest.bundle_id, shuttle_ssd="complete", pit_pc="complete"
+                        )
+                        if updated is not None:
+                            local_manifest = updated
+                    if local_manifest and newly_added and self._on_files_ingested is not None:
+                        await self._on_files_ingested(bdir, local_manifest, newly_added)
+
+                self.status.shuttle_syncing = False
+                self.status.shuttle_safe_to_remove = not had_file_error
+                if already_ready and pulled_count == 0 and not had_file_error:
+                    return pulled_count
+                if had_file_error:
                     self.status.shuttle_detail = (
-                        f"Copying {smanifest.display_name}: {entry.original_filename}"
+                        f"Shuttle sync incomplete (+{pulled_count} file"
+                        f"{'s' if pulled_count != 1 else ''}; check logs)"
                     )
-                    await self._notify()
-
-                    await self._copy_verified_file(src, dest, entry.size_bytes, entry.sha256)
-                    self.store.record_file(bdir, entry)
-                    await self.ledger.mark_sync_status(
-                        bundle_id=smanifest.bundle_id,
-                        relative_path=entry.relative_path,
-                        target="pit_local",
-                        sha256=entry.sha256,
-                        status="complete",
+                else:
+                    self.status.shuttle_detail = (
+                        f"SAFE TO REMOVE SHUTTLE · +{pulled_count} file"
+                        f"{'s' if pulled_count != 1 else ''}"
                     )
-                    pulled_count += 1
-                    newly_added.append(entry)
-
-                local_manifest = existing_local
-                if newly_added or existing_local.sync_state.shuttle_ssd != "complete":
-                    updated = self.store.update_sync_state(
-                        smanifest.bundle_id, shuttle_ssd="complete", pit_pc="complete"
-                    )
-                    if updated is not None:
-                        local_manifest = updated
-                if local_manifest and newly_added and self._on_files_ingested is not None:
-                    await self._on_files_ingested(bdir, local_manifest, newly_added)
-
-            self.status.shuttle_syncing = False
-            self.status.shuttle_safe_to_remove = True
-            if already_ready and pulled_count == 0:
+                await self._notify()
                 return pulled_count
-            self.status.shuttle_detail = (
-                f"SAFE TO REMOVE SHUTTLE · +{pulled_count} file{'s' if pulled_count != 1 else ''}"
-            )
-            await self._notify()
-            return pulled_count
+            finally:
+                if self.status.shuttle_syncing:
+                    self.status.shuttle_syncing = False
+                    await self._notify()
 
     async def _copy_verified_file(
         self, src: Path, dest: Path, expected_size: int, expected_sha256: str

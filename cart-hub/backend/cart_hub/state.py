@@ -40,10 +40,13 @@ from frc_match_core import (
     normalize_event_name,
     parse_manual_match_label,
     read_ota_progress,
+    resolve_edit_op_target_dirs,
     save_yaml_dict,
+    validate_event_code,
 )
-from frc_match_core.models import utc_now
+from frc_match_core.models import BundleKind, utc_now
 from frc_match_core.parser import MatchType
+from frc_match_core.storage import _SPECIAL_EVENT_DIRS
 from pydantic import BaseModel, Field
 
 from .config import CartConfig
@@ -227,6 +230,9 @@ class CartRuntimeState:
         self.ledger = ledger
         self.session_lock = asyncio.Lock()
         self.shuttle_sync_event = asyncio.Event()
+        self.limelight_probe_event = asyncio.Event()
+        self.robot_connect_gen: int = 0
+        self.limelight_probed_gen: dict[str, int] = {}
 
         self.roborio_state = DeviceTransferState(
             id="roborio",
@@ -305,6 +311,18 @@ class CartRuntimeState:
     def set_broadcast_callback(self, cb: BroadcastFn) -> None:
         self._broadcast_cb = cb
 
+    def trigger_limelight_probe(self, *, bump_connect_gen: bool = False) -> None:
+        """Wake LimelightWorker immediately; optionally require a fresh post-connect probe."""
+        if bump_connect_gen:
+            self.robot_connect_gen += 1
+        self.limelight_probe_event.set()
+
+    def mark_limelight_probed(self, ll_name: str, probe_gen: int) -> None:
+        """Record that enabled Limelight ``ll_name`` completed a probe for ``probe_gen``."""
+        prev = self.limelight_probed_gen.get(ll_name, -1)
+        if probe_gen > prev:
+            self.limelight_probed_gen[ll_name] = probe_gen
+
     def rebuild_limelight_states(self) -> None:
         existing = self.limelight_states
         self.limelight_states = {
@@ -318,6 +336,10 @@ class CartRuntimeState:
                 ),
             )
             for ll in self.config.limelights
+        }
+        active_names = {ll.name for ll in self.config.limelights}
+        self.limelight_probed_gen = {
+            name: gen for name, gen in self.limelight_probed_gen.items() if name in active_names
         }
         self.roborio_state.name = f"roboRIO ({self.config.roborio_host})"
 
@@ -555,6 +577,12 @@ class CartRuntimeState:
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         ev = self.active_event.event_code
+        if ev in _SPECIAL_EVENT_DIRS:
+            ev = (
+                self.config.default_event_code
+                if self.config.default_event_code not in _SPECIAL_EVENT_DIRS
+                else "LOCAL"
+            )
         yr = self.active_event.season_year
         tag = f"Test_{ts.strftime('%Y%m%d_%H%M%S')}"
         disp = f"Test {ts.strftime('%m-%d %H:%M')}"
@@ -704,11 +732,28 @@ class CartRuntimeState:
                 if parsed_m is None:
                     raise ValueError(f"Invalid match label: {match_label!r}")
                 t_type, t_num = parsed_m
-                t_ev = (
-                    normalize_event_name(event_code, season_year=yr)
-                    if event_code
-                    else self.active_event.event_code
+                raw_ev = (event_code or "").strip() or None
+                explicit_ev: str | None = None
+                if raw_ev is not None:
+                    norm_req = normalize_event_name(raw_ev, season_year=yr)
+                    if norm_req not in _SPECIAL_EVENT_DIRS:
+                        explicit_ev = norm_req
+                active_ev = (
+                    self.active_event.event_code
+                    if self.active_event.event_code not in _SPECIAL_EVENT_DIRS
+                    else None
                 )
+                default_ev = (
+                    self.config.default_event_code
+                    if self.config.default_event_code not in _SPECIAL_EVENT_DIRS
+                    else None
+                )
+                t_ev = normalize_event_name(
+                    explicit_ev or active_ev or default_ev or "LOCAL",
+                    season_year=yr,
+                )
+                if t_ev in _SPECIAL_EVENT_DIRS:
+                    t_ev = "LOCAL"
                 t_disp = f"{t_type}{t_num}"
                 t_ev_dir = f"{yr}_{t_ev}"
                 t_m_dir = t_disp
@@ -754,6 +799,10 @@ class CartRuntimeState:
                 and also_move_recent_paths
                 and also_move_recent_from_bundle_id != target_manifest.bundle_id
             ):
+                src_sha_by_rel: dict[str, str] = {}
+                src_found = self.store.get_bundle(also_move_recent_from_bundle_id)
+                if src_found is not None:
+                    src_sha_by_rel = {f.relative_path: f.sha256 for f in src_found[1].files}
                 _, target_manifest, rescued_pairs = self.store.move_files_batch(
                     also_move_recent_from_bundle_id,
                     also_move_recent_paths,
@@ -769,6 +818,7 @@ class CartRuntimeState:
                     sort_reason="Moved with match switch",
                     include_limelight_siblings=True,
                 )
+                dst_sha_by_rel = {f.relative_path: f.sha256 for f in target_manifest.files}
                 for src_rel, dst_rel in rescued_pairs:
                     await self.ledger.move_file_records(
                         also_move_recent_from_bundle_id,
@@ -783,12 +833,15 @@ class CartRuntimeState:
                             op_type="move_file",
                             src_bundle_id=also_move_recent_from_bundle_id,
                             src_relative_path=src_rel,
+                            file_sha256=src_sha_by_rel.get(src_rel) or dst_sha_by_rel.get(dst_rel),
                             target_bundle_id=target_manifest.bundle_id,
                             target_event_code=t_ev,
                             target_season_year=yr,
                             target_match_type=t_type,
                             target_match_number=t_num,
                             target_display_name=t_disp,
+                            target_event_dir=t_ev_dir,
+                            target_match_dir=t_m_dir,
                             target_bundle_kind=t_kind,  # type: ignore[arg-type]
                         )
                     )
@@ -1051,24 +1104,34 @@ class CartRuntimeState:
 
     async def apply_edit_op(self, op: BundleEditOp, *, record: bool = True) -> bool:
         """Apply a BundleEditOp idempotently to Cart store + ledger."""
-        if await self.ledger.has_edit(op.op_id):
-            return False
-
         async with self.session_lock:
+            if await self.ledger.has_edit(op.op_id):
+                return False
+
+            resolved_target: tuple[int, str, str, BundleKind] | None = None
+            if op.op_type in ("move_file", "reassign_bundle"):
+                if op.target_event_code and op.target_event_code not in _SPECIAL_EVENT_DIRS:
+                    validate_event_code(op.target_event_code)
+                if (
+                    (op.target_event_code and op.target_display_name)
+                    or op.target_event_dir
+                    or op.target_match_dir
+                ):
+                    resolved_target = resolve_edit_op_target_dirs(
+                        op,
+                        fallback_season_year=self.session.season_year,
+                        store=self.store,
+                    )
+
             if op.op_type == "move_file" and op.src_relative_path:
                 found = self.store.get_bundle(op.src_bundle_id)
-                if found is not None and op.target_event_code and op.target_display_name:
-                    yr = op.target_season_year or self.session.season_year
-                    ev_dir = (
-                        "UNMATCHED"
-                        if op.target_event_code == "UNMATCHED"
-                        else f"{yr}_{op.target_event_code}"
-                    )
-                    m_dir = (
-                        f"{op.target_match_type}{op.target_match_number}"
-                        if op.target_match_type and op.target_match_number is not None
-                        else op.target_display_name
-                    )
+                if (
+                    found is not None
+                    and op.target_event_code
+                    and op.target_display_name
+                    and resolved_target is not None
+                ):
+                    yr, ev_dir, m_dir, t_kind = resolved_target
                     try:
                         _, target_manifest, moved_pairs = self.store.move_file(
                             op.src_bundle_id,
@@ -1078,9 +1141,7 @@ class CartRuntimeState:
                             target_match_type=op.target_match_type,
                             target_match_number=op.target_match_number,
                             target_display_name=op.target_display_name,
-                            target_bundle_kind=op.target_bundle_kind or (
-                                "test" if op.target_event_code == "UNMATCHED" else "match"
-                            ),
+                            target_bundle_kind=t_kind,
                             target_event_dir=ev_dir,
                             target_match_dir=m_dir,
                             sort_confidence="verified",
@@ -1103,21 +1164,13 @@ class CartRuntimeState:
 
             elif op.op_type == "reassign_bundle":
                 found = self.store.get_bundle(op.src_bundle_id)
-                if found is not None and op.target_event_code and op.target_display_name:
-                    yr = op.target_season_year or self.session.season_year
-                    ev_dir = (
-                        "UNMATCHED"
-                        if op.target_event_code == "UNMATCHED"
-                        else f"{yr}_{op.target_event_code}"
-                    )
-                    m_dir = (
-                        f"{op.target_match_type}{op.target_match_number}"
-                        if op.target_match_type and op.target_match_number is not None
-                        else op.target_display_name
-                    )
-                    t_kind = op.target_bundle_kind or (
-                        "test" if op.target_event_code == "UNMATCHED" else "match"
-                    )
+                if (
+                    found is not None
+                    and op.target_event_code
+                    and op.target_display_name
+                    and resolved_target is not None
+                ):
+                    yr, ev_dir, m_dir, t_kind = resolved_target
                     _, target_manifest = self.store.merge_bundle(
                         op.src_bundle_id,
                         target_event_code=op.target_event_code,
@@ -1342,7 +1395,17 @@ class CartRuntimeState:
         await self.notify(force=True)
 
     def _compute_robot_card(self) -> tuple[CardStatus, bool]:
-        devices = [self.roborio_state, *self.limelight_states.values()]
+        enabled_ll_names = (
+            [ll.name for ll in self.config.limelights]
+            if self.config.auto_pull_limelights
+            else []
+        )
+        ll_devices = [
+            self.limelight_states[name]
+            for name in enabled_ll_names
+            if name in self.limelight_states
+        ]
+        devices = [self.roborio_state, *ll_devices]
         statuses = {d.status for d in devices}
 
         if "error" in statuses:
@@ -1353,13 +1416,23 @@ class CartRuntimeState:
             return "attention", False
 
         rio_done = self.roborio_state.status == "complete"
-        ll_devices = list(self.limelight_states.values())
-        # Safe to power off once roboRIO completed AND every Limelight that connected finished (or none attached when auto-pulling)
-        ll_all_done_or_idle = all(d.status in ("complete", "idle") for d in ll_devices)
-        any_ll_complete = any(d.status == "complete" for d in ll_devices)
-        if rio_done and (ll_all_done_or_idle or any_ll_complete):
-            return "complete", True
+        if rio_done:
+            if not ll_devices:
+                return "complete", True
+            # Require EVERY enabled Limelight to complete a post-connect probe before claiming safe to power off
+            required_gen = self.robot_connect_gen
+            all_ll_probed = all(
+                self.limelight_probed_gen.get(name, -1) >= required_gen
+                for name in enabled_ll_names
+                if name in self.limelight_states
+            )
+            if not all_ll_probed:
+                return "transferring", False
+            if all(d.status in ("complete", "idle") for d in ll_devices):
+                return "complete", True
+            return "transferring", False
 
+        any_ll_complete = any(d.status == "complete" for d in ll_devices)
         if any_ll_complete and self.roborio_state.status == "idle":
             return "transferring", False
         return "idle", False

@@ -23,21 +23,24 @@ class ShuttleDriveWatcher:
         self._stop_event = asyncio.Event()
         self._last_seen_mount: Path | None = None
 
-    async def scan_once(self) -> int:
+    def _find_shuttle_root_sync(self) -> Path | None:
         candidates = list_candidate_volume_roots(
             self.config.extra_shuttle_watch_dirs,
             scan_system_drives=self.config.scan_system_drives,
         )
-        shuttle_root: Path | None = None
         for root in candidates:
             if self.sync_engine.validate_shuttle_marker(root) is not None:
-                shuttle_root = root
-                break
+                return root
+        return None
+
+    async def scan_once(self) -> int:
+        shuttle_root = await asyncio.to_thread(self._find_shuttle_root_sync)
 
         if shuttle_root is None:
-            if self._last_seen_mount is not None:
+            if self._last_seen_mount is not None or self.sync_engine.status.shuttle_syncing:
                 self._last_seen_mount = None
                 self.sync_engine.status.shuttle_connected = False
+                self.sync_engine.status.shuttle_syncing = False
                 self.sync_engine.status.shuttle_mount = None
                 self.sync_engine.status.shuttle_safe_to_remove = False
                 self.sync_engine.status.shuttle_detail = "Insert FRC_SHUTTLE SSD if cart is rushed"
