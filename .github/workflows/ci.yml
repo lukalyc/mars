@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   python-tests:
-    name: Python Lint & Tests (${{ matrix.os }})
+    name: Python Lint & Tests (${{ matrix.os == 'windows-latest' && 'Windows' || 'Ubuntu' }})
     strategy:
       fail-fast: false
       matrix:
