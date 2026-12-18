@@ -121,9 +121,14 @@ def test_build_release_and_cut_release_structure() -> None:
         "function Import-ToolChecksumOverrides",
         "function Resolve-RemoteSha256",
         "function Resolve-GitHubAssetSha256",
+        "function Enable-Tls12Plus",
+        "-DisableKeepAlive",
+        "/releases/download/$PythonStandaloneTag/SHA256SUMS",
+        "Resolve-GitHubAssetSha256 -ReleaseApiUrl $PythonStandaloneReleaseApiUrl",
         "tool_sha256",
     ):
         assert token in build_ps1
+    assert '"$PythonStandaloneUrl.sha256"' not in build_ps1
 
     cut_ps1 = (REPO_ROOT / "tools" / "cut-release.ps1").read_text(encoding="utf-8")
     assert "ruff check shared cart-hub/backend pit-agent tools tests e2e" in cut_ps1

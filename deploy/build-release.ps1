@@ -34,7 +34,8 @@ $PythonStandaloneTag = "20261201"
 $PythonStandaloneVersion = "3.12.16"
 $PythonStandaloneFile = "cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 $PythonStandaloneUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
-$PythonStandaloneSha256Url = "$PythonStandaloneUrl.sha256"
+$PythonStandaloneSha256Url = "https://github.com/astral-sh/python-build-standalone/releases/download/$PythonStandaloneTag/SHA256SUMS"
+$PythonStandaloneReleaseApiUrl = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/$PythonStandaloneTag"
 $FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 $FfmpegSha256Url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
 $PlatformToolsUrl = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
@@ -175,16 +176,35 @@ function Import-ToolChecksumOverrides {
     }
 }
 
+function Enable-Tls12Plus {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 -bor 12288
+    }
+    catch {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+}
+
 function Resolve-RemoteSha256 {
     param(
         [Parameter(Mandatory = $true)][string]$SidecarUrl,
         [string]$FileName = ""
     )
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Enable-Tls12Plus
     $prevProgress = $ProgressPreference
     $ProgressPreference = "SilentlyContinue"
     try {
-        $resp = Invoke-WebRequest -Uri $SidecarUrl -UseBasicParsing -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+        $resp = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $resp = Invoke-WebRequest -Uri $SidecarUrl -UseBasicParsing -DisableKeepAlive -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+                break
+            }
+            catch {
+                if ($attempt -ge 3) { throw }
+                Start-Sleep -Seconds (2 * $attempt)
+            }
+        }
     }
     finally {
         $ProgressPreference = $prevProgress
@@ -218,7 +238,7 @@ function Resolve-GitHubAssetSha256 {
         [Parameter(Mandatory = $true)][string]$ReleaseApiUrl,
         [Parameter(Mandatory = $true)][string]$AssetName
     )
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Enable-Tls12Plus
     $headers = @{
         "User-Agent" = "Team118-BuildRelease"
         "Accept"     = "application/vnd.github+json"
@@ -226,11 +246,16 @@ function Resolve-GitHubAssetSha256 {
     if ($env:GITHUB_TOKEN) {
         $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
     }
-    try {
-        $release = Invoke-RestMethod -Uri $ReleaseApiUrl -UseBasicParsing -Headers $headers
-    }
-    catch {
-        return ""
+    $release = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $release = Invoke-RestMethod -Uri $ReleaseApiUrl -UseBasicParsing -DisableKeepAlive -Headers $headers
+            break
+        }
+        catch {
+            if ($attempt -ge 3) { return "" }
+            Start-Sleep -Seconds (2 * $attempt)
+        }
     }
     if (-not $release -or -not $release.assets) { return "" }
     $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
@@ -247,7 +272,7 @@ function Invoke-DownloadFile {
         [string]$ExpectedSha256 = "",
         [string]$ChecksumLabel = ""
     )
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Enable-Tls12Plus
     $parent = Split-Path -Parent $DestPath
     if (-not (Test-Path $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
@@ -258,7 +283,17 @@ function Invoke-DownloadFile {
     $prevProgress = $ProgressPreference
     $ProgressPreference = "SilentlyContinue"
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -DisableKeepAlive -Headers @{ "User-Agent" = "Team118-BuildRelease" }
+                break
+            }
+            catch {
+                if (Test-Path $tmp) { Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue }
+                if ($attempt -ge 3) { throw }
+                Start-Sleep -Seconds (2 * $attempt)
+            }
+        }
         if ($ExpectedSha256) {
             $label = if ($ChecksumLabel) { $ChecksumLabel } else { Split-Path -Leaf $DestPath }
             Assert-FileSha256 -Path $tmp -ExpectedSha256 $ExpectedSha256 -Label $label | Out-Null
@@ -482,7 +517,15 @@ try {
             if (-not (Test-Path $cachedPyArchive)) {
                 $pySha = $PinnedToolSha256["python_standalone"]
                 if (-not $pySha) {
-                    $pySha = Resolve-RemoteSha256 -SidecarUrl $PythonStandaloneSha256Url -FileName $PythonStandaloneFile
+                    try {
+                        $pySha = Resolve-RemoteSha256 -SidecarUrl $PythonStandaloneSha256Url -FileName $PythonStandaloneFile
+                    }
+                    catch {
+                        Write-Warning ("Could not fetch standalone Python SHA256SUMS ({0}): {1}" -f $PythonStandaloneSha256Url, $_.Exception.Message)
+                    }
+                }
+                if (-not $pySha) {
+                    $pySha = Resolve-GitHubAssetSha256 -ReleaseApiUrl $PythonStandaloneReleaseApiUrl -AssetName $PythonStandaloneFile
                 }
                 if ($RequirePinnedChecksums -and -not $pySha) {
                     throw "Missing pinned SHA-256 checksum for $PythonStandaloneFile."

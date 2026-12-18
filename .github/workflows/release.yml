@@ -146,6 +146,8 @@ jobs:
 
       - name: Build self-contained release zip + SHA-256
         shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 `
             -Version "${{ steps.meta.outputs.version }}" `
