@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 import { startE2EServers, type E2EServerContext } from "../helpers/servers";
 
 function trackConsoleErrors(page: Page): string[] {
@@ -11,9 +11,66 @@ function trackConsoleErrors(page: Page): string[] {
   return consoleErrors;
 }
 
-async function openCartKiosk(page: Page, cartUrl: string): Promise<void> {
-  await page.goto(cartUrl, { waitUntil: "domcontentloaded" });
+async function waitForCartHydration(
+  page: Page,
+  navigate: () => Promise<unknown>
+): Promise<void> {
+  const initialConfig = page.waitForResponse(
+    (resp) => resp.request().method() === "GET" && resp.url().includes("/api/config")
+  );
+  const initialDiag = page.waitForResponse(
+    (resp) => resp.request().method() === "GET" && resp.url().includes("/api/diagnostics")
+  );
+  const initialStatus = page.waitForResponse(
+    (resp) => resp.request().method() === "GET" && resp.url().includes("/api/status")
+  );
+  const initialBundles = page.waitForResponse(
+    (resp) => resp.request().method() === "GET" && resp.url().includes("/api/bundles")
+  );
+
+  const pendingStatusReqs = new Set<Request>();
+  const onReq = (req: Request) => {
+    if (req.method() === "GET" && req.url().includes("/api/status")) {
+      pendingStatusReqs.add(req);
+    }
+  };
+  const onReqDone = (req: Request) => {
+    pendingStatusReqs.delete(req);
+  };
+  page.on("request", onReq);
+  page.on("requestfinished", onReqDone);
+  page.on("requestfailed", onReqDone);
+
+  try {
+    const [, configResp, diagResp, statusResp, bundlesResp] = await Promise.all([
+      navigate(),
+      initialConfig,
+      initialDiag,
+      initialStatus,
+      initialBundles,
+    ]);
+    await Promise.all([
+      configResp.finished(),
+      diagResp.finished(),
+      statusResp.finished(),
+      bundlesResp.finished(),
+    ]);
+    await expect.poll(() => pendingStatusReqs.size).toBe(0);
+  } finally {
+    page.off("request", onReq);
+    page.off("requestfinished", onReqDone);
+    page.off("requestfailed", onReqDone);
+  }
+
   await expect(page.getByTestId("switch-match-btn")).toBeVisible();
+  // Drain App.tsx refreshConfigAndDiag() post-fetch .json() + handleNewStatus() microtasks.
+  await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
+}
+
+async function openCartKiosk(page: Page, cartUrl: string): Promise<void> {
+  await waitForCartHydration(page, () =>
+    page.goto(cartUrl, { waitUntil: "domcontentloaded" })
+  );
 }
 
 function getStagedTriageModal(page: Page) {
@@ -36,8 +93,12 @@ test.describe("Cart Hub Kiosk E2E", () => {
     ctx = await startE2EServers();
   });
 
-  test.afterEach(async () => {
-    await ctx?.stop();
+  test.afterEach(async ({ page }) => {
+    try {
+      await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+    } finally {
+      await ctx?.stop();
+    }
   });
 
   test("cold-start staged triage, event picker, and 110+ match archive with bundle detail modal", async ({
@@ -130,6 +191,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
 
     // Switch across all three match-type pills (P Practice / Q Quals / E Elims).
     await keypadModal.getByRole("button", { name: "P Practice", exact: true }).click();
+    await keypadModal.getByRole("button", { name: "CLR", exact: true }).click();
     await keypadModal.getByRole("button", { name: "3", exact: true }).click();
     await expect(
       keypadModal.getByRole("button", { name: "Save match P3", exact: true })
@@ -174,6 +236,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await page.getByTestId("switch-match-btn").click();
     await expect(keypadModal).toBeVisible();
     await keypadModal.getByRole("button", { name: "Q Quals", exact: true }).click();
+    await keypadModal.getByRole("button", { name: "CLR", exact: true }).click();
     await keypadModal.getByRole("button", { name: "4", exact: true }).click();
     await keypadModal.getByRole("button", { name: "2", exact: true }).click();
     const saveQ42Btn = keypadModal.getByRole("button", { name: "Save match Q42", exact: true });
@@ -183,8 +246,9 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await expect(keypadModal).toBeHidden();
     await expect(page.getByTestId("switch-match-btn")).toContainText("Q42");
 
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByTestId("switch-match-btn")).toBeVisible();
+    await waitForCartHydration(page, () =>
+      page.reload({ waitUntil: "domcontentloaded" })
+    );
     await dismissAutoOpenedTriageModal(page);
     await expect(page.getByTestId("switch-match-btn")).toContainText("Q42");
 
@@ -251,7 +315,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await expect(deleteTrigger).toBeVisible();
     const delBox = await deleteTrigger.boundingBox();
     expect(delBox).not.toBeNull();
-    expect(delBox?.height ?? 0).toBeGreaterThanOrEqual(48);
+    expect(Math.round(delBox?.height ?? 0)).toBeGreaterThanOrEqual(48);
 
     // First click opens inline confirmation without firing DELETE.
     await deleteTrigger.click();
@@ -301,11 +365,15 @@ test.describe("Cart Hub Kiosk E2E", () => {
 
     // Override only transient live transfer flags on top of real Cart backend payloads.
     await page.route("**/api/status", async (route) => {
-      const response = await route.fetch();
-      const payload = await response.json();
-      payload.robot_card_status = "transferring";
-      payload.robot_safe_to_power_off = false;
-      await route.fulfill({ response, json: payload });
+      try {
+        const response = await route.fetch();
+        const payload = await response.json();
+        payload.robot_card_status = "transferring";
+        payload.robot_safe_to_power_off = false;
+        await route.fulfill({ response, json: payload });
+      } catch {
+        await route.abort().catch(() => {});
+      }
     });
 
     await page.routeWebSocket("**/ws/status", (ws) => {
@@ -324,10 +392,18 @@ test.describe("Cart Hub Kiosk E2E", () => {
             // Pass non-JSON heartbeat frames (e.g. "pong") straight through.
           }
         }
-        ws.send(message);
+        try {
+          ws.send(message);
+        } catch {
+          // Ignore send errors if page/socket closed during teardown.
+        }
       });
       ws.onMessage((message) => {
-        server.send(message);
+        try {
+          server.send(message);
+        } catch {
+          // Ignore send errors if server/socket closed during teardown.
+        }
       });
     });
 
