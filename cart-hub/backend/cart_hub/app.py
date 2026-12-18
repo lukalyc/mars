@@ -283,6 +283,10 @@ class DebriefHeartbeatRequest(BaseModel):
     progress_pct: float = 0.0
     files_synced: int = 0
     detail: str = ""
+    disk_free_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    evicted_count: int = 0
+    agent_version: str | None = None
 
 
 class DebriefAckRequest(BaseModel):
@@ -290,6 +294,10 @@ class DebriefAckRequest(BaseModel):
     label: str = ""
     bundle_id: str
     files_synced: int = 0
+    disk_free_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    evicted_count: int = 0
+    agent_version: str | None = None
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -898,10 +906,17 @@ def create_app(
                 continue
             if m.bundle_kind == "unsorted" and not can_see_unsorted:
                 continue
+            if client_role == "debrief" and m.bundle_kind != "match":
+                continue
             filtered.append(m)
         payload = [m.model_dump(mode="json") for m in filtered]
         pending = ctrl.transcode_worker.pending_bundle_ids()
-        headers = {"X-Cart-Transcode-Pending-Bundles": ",".join(pending)} if pending else {}
+        headers: dict[str, str] = {}
+        if pending:
+            headers["X-Cart-Transcode-Pending-Bundles"] = ",".join(pending)
+        active_ev = ctrl.state.active_event
+        if active_ev and active_ev.event_code:
+            headers["X-Cart-Active-Event"] = f"{active_ev.season_year}_{active_ev.event_code}"
         response = JSONResponse(content=payload, headers=headers)
         if client_role == "pit" and ctrl.config.pairing_token.strip():
             response.headers[PAIRING_RESPONSE_HEADER] = compute_cart_response_mac(
@@ -1740,6 +1755,10 @@ def create_app(
             progress_pct=body.progress_pct,
             files_synced=body.files_synced,
             detail=body.detail,
+            disk_free_bytes=body.disk_free_bytes,
+            disk_total_bytes=body.disk_total_bytes,
+            evicted_count=body.evicted_count,
+            agent_version=body.agent_version,
         )
         await ctrl.state.notify(force=False)
         return dev.model_dump(mode="json")
@@ -1762,6 +1781,10 @@ def create_app(
             progress_pct=100.0,
             files_synced=body.files_synced,
             detail=f"{display_name} synced · Ready to grab",
+            disk_free_bytes=body.disk_free_bytes,
+            disk_total_bytes=body.disk_total_bytes,
+            evicted_count=body.evicted_count,
+            agent_version=body.agent_version,
         )
         logger.info("Debrief device '%s' (%s) ready for %s", dev.label, client_ip, body.bundle_id)
         await ctrl.state.notify(force=True)
