@@ -751,8 +751,35 @@ class TestTier1FeatureCoverage:
         assert 'src="/ascope/index.html"' in portal_app
         assert "encodeURIComponent(selectedLogPath)" not in portal_app
         assert "ascope-ready" in portal_app
-        assert "bundle_id" in portal_app and ('"DELETE"' in portal_app or "'DELETE'" in portal_app)
-        assert 'original_filename.endsWith(".mp4")' not in portal_app and '.toLowerCase().endsWith(".mp4")' in portal_app
+        assert '"DELETE"' in portal_app or "'DELETE'" in portal_app
+        assert "key={v.relative_path}" not in portal_app
+        video_matches = list(re.finditer(r"<video\b[^>]*>", portal_app, re.DOTALL))
+        keyed_video_matches = [m for m in video_matches if re.search(r"\bkey=\{", m.group(0))]
+        assert len(keyed_video_matches) >= 4 and len(keyed_video_matches) == len(video_matches), (
+            "Every <video> element in web-portal/src/App.tsx must declare an explicit React key"
+        )
+        for idx, vid_m in enumerate(video_matches, start=1):
+            key_m = re.search(r"\bkey=\{((?:[^{}]|\{[^{}]*\})+)\}", vid_m.group(0))
+            assert key_m is not None, f"<video> #{idx} missing React key prop"
+            key_expr = key_m.group(1).strip() if key_m is not None else ""
+            if "bundle_id" in key_expr and "relative_path" in key_expr:
+                continue
+            defs = (
+                list(
+                    re.finditer(
+                        rf"\b(?:const|let)\s+{re.escape(key_expr)}\s*=([^\n;]+)",
+                        portal_app[: vid_m.start()],
+                    )
+                )
+                if key_expr
+                else []
+            )
+            key_rhs = defs[-1].group(1) if defs else ""
+            assert "bundle_id" in key_rhs and "relative_path" in key_rhs, (
+                f"<video> #{idx} key={{{key_expr}}} must compose bundle_id and relative_path"
+            )
+        assert 'original_filename.endsWith(".mp4")' not in portal_app
+        assert portal_app.count('.toLowerCase().endsWith(".mp4")') >= 2
         assert "h-dvh" in portal_app
         assert "backdrop-blur" not in portal_app
         # will-change: transform was in web-portal/src/index.css, not App.tsx
@@ -764,7 +791,8 @@ class TestTier1FeatureCoverage:
         assert "min-h-screen" not in ds_view
         assert re.search(r"(?<![a-z-])h-screen\b", ds_view) and "select-text" in ds_view
         assert "/api/status" in ds_view and "_STAGING_INBOX" in ds_view
-        assert "files/${f.relative_path}" not in ds_view and "encodeURIComponent" in ds_view
+        assert "files/${f.relative_path}" not in ds_view
+        assert re.search(r"""split\(\s*["']/["']\s*\)[\s\S]{0,160}encodeURIComponent""", ds_view)
         assert "catch" in ds_view.split("const load", 1)[1].split("useEffect", 1)[0]
         assert "127.0.0.1" in ds_view and ("searchQuery" in ds_view or 'type="search"' in ds_view)
 
@@ -1092,15 +1120,15 @@ class TestTier1FeatureCoverage:
             drive_approval="local_only",
         )
         with TestClient(pit_app, client=LOOPBACK_CLIENT) as client:
+            with client.websocket_connect("/ws/status") as ws:
+                ws_status = ws.receive_json()
             http_status = client.get("/api/status").json()
             assert "rclone_enabled" in http_status
             assert "rclone_path" in http_status
-            with client.websocket_connect("/ws/status") as ws:
-                ws_status = ws.receive_json()
-                assert ws_status["rclone_enabled"] == http_status["rclone_enabled"]
-                assert "rclone_path" in ws_status
-                assert http_status["matches_total"] == ws_status["matches_total"] == 1
-                assert http_status["unsorted_file_count"] == ws_status["unsorted_file_count"] == 1
+            assert ws_status["rclone_enabled"] == http_status["rclone_enabled"]
+            assert "rclone_path" in ws_status
+            assert http_status["matches_total"] == ws_status["matches_total"] == 1
+            assert http_status["unsorted_file_count"] == ws_status["unsorted_file_count"] == 1
 
     def test_item16_ci_release_workflows_and_e2e_harness_contracts(self) -> None:
         ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -1317,8 +1345,7 @@ class TestTier1FeatureCoverage:
         assert "build_synthetic_wpilog" in sandbox_ctl and "active_event.json" in sandbox_ctl
 
         comp_sim = (REPO_ROOT / "tools" / "competition_sim.py").read_text(encoding="utf-8")
-        assert '@app.on_event("startup")' not in comp_sim
-        assert "@app.on_event('startup')" not in comp_sim
+        assert not re.search(r"""@app\.on_event\(\s*["']startup["']\s*\)""", comp_sim)
         assert "build_synthetic_wpilog" in comp_sim
         assert '"schedule_status") == "fresh"' not in comp_sim
 
@@ -1772,7 +1799,7 @@ class TestTier2BoundaryAndCornerCases:
         assert '.join(" or ")' in gdrive_ts
         assert "MAX_DRIVE_CONCURRENCY" in gdrive_ts and "mapWithConcurrency" in gdrive_ts
         assert "rootFolderCache" in gdrive_ts and "eventMatchesCache" in gdrive_ts
-        assert "parsedManifestCache" in gdrive_ts and "expiresAtMs" in gdrive_ts
+        assert "parsedManifestCache" in gdrive_ts and "pathItemCache" in gdrive_ts
         assert (
             "inFlightTokenPromise" in gdrive_ts
             and "401" in gdrive_ts
@@ -2877,5 +2904,12 @@ class TestTier3CrossFeatureCombinations:
         assert not re.search(r"(?<!/ds)(?<!/media)/upload\b", stack_doc)
         assert "Remove-Item" in deploy_doc and "Test-Path" in deploy_doc
         assert re.search(r"ruff\s+check[^\r\n]*\be2e\b", deploy_doc)
-        assert "stays in the bundle for CTRE Tuner X" not in quick_doc
-        assert any(".hoot" in line and "AdvantageScope" in line for line in quick_doc.splitlines())
+        assert "stays in the bundle" not in quick_doc
+        assert "Tuner X" not in quick_doc
+        assert any(
+            ".hoot" in line
+            and "AdvantageScope" in line
+            and "Tuner X" not in line
+            and "stays in the bundle" not in line
+            for line in quick_doc.splitlines()
+        )
