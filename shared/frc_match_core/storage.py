@@ -559,6 +559,8 @@ class BundleStore:
         entry: BundleFileEntry,
         *,
         reset_downstream_sync: bool = True,
+        preserve_local_only: bool = True,
+        preserve_approval: bool = False,
     ) -> MatchManifest:
         """Append or update a file entry by relative_path without overwriting other files."""
         with self._lock:
@@ -585,7 +587,16 @@ class BundleStore:
                 changed = True
 
             manifest.sync_state.cart_nvme = "complete"
-            manifest.drive_approval = compute_drive_approval(manifest)
+            prev_approval = manifest.drive_approval
+            computed_approval = compute_drive_approval(manifest)
+            if manifest.bundle_kind == "staged" or manifest.event_code == "_STAGING":
+                manifest.drive_approval = computed_approval
+            elif preserve_local_only and prev_approval == "local_only":
+                manifest.drive_approval = "local_only"
+            elif preserve_approval and prev_approval == "pending_review":
+                manifest.drive_approval = "pending_review"
+            else:
+                manifest.drive_approval = computed_approval
             if reset_downstream_sync and changed:
                 if manifest.sync_state.debrief_devices == "complete":
                     manifest.sync_state.debrief_devices = "pending"
@@ -643,6 +654,8 @@ class BundleStore:
                 drive_approval=target_drive_approval,
                 custom_label=custom_label,
             )
+            target_prev_kind = target_manifest.bundle_kind
+            target_prev_approval = target_manifest.drive_approval
 
             if src_dir.resolve() == target_dir.resolve():
                 return target_dir, target_manifest
@@ -674,7 +687,17 @@ class BundleStore:
                 target_manifest.bundle_kind = target_bundle_kind
             if custom_label is not None:
                 target_manifest.custom_label = custom_label
-            target_manifest.drive_approval = target_drive_approval or compute_drive_approval(target_manifest)
+            if target_drive_approval is not None:
+                target_manifest.drive_approval = target_drive_approval
+            elif (
+                target_prev_approval == "local_only"
+                and target_manifest.bundle_kind == target_prev_kind
+                and target_manifest.bundle_kind != "staged"
+                and target_manifest.event_code != "_STAGING"
+            ):
+                target_manifest.drive_approval = "local_only"
+            else:
+                target_manifest.drive_approval = compute_drive_approval(target_manifest)
             self.save_manifest(target_dir, target_manifest)
 
             self._invalidate_bundle_cache(src_dir)
@@ -738,6 +761,8 @@ class BundleStore:
                 match_dir=target_match_dir,
                 bundle_kind=target_bundle_kind,
             )
+            target_prev_kind = target_manifest.bundle_kind
+            target_prev_approval = target_manifest.drive_approval
 
             if src_dir.resolve() == target_dir.resolve():
                 return target_dir, target_manifest, []
@@ -776,11 +801,26 @@ class BundleStore:
                 if src_dir.parent.exists() and not any(src_dir.parent.iterdir()):
                     src_dir.parent.rmdir()
             else:
-                src_manifest.drive_approval = compute_drive_approval(src_manifest)
+                if (
+                    src_manifest.drive_approval == "local_only"
+                    and src_manifest.bundle_kind != "staged"
+                    and src_manifest.event_code != "_STAGING"
+                ):
+                    src_manifest.drive_approval = "local_only"
+                else:
+                    src_manifest.drive_approval = compute_drive_approval(src_manifest)
                 self.save_manifest(src_dir, src_manifest)
 
             target_manifest.bundle_kind = target_bundle_kind
-            target_manifest.drive_approval = compute_drive_approval(target_manifest)
+            if (
+                target_prev_approval == "local_only"
+                and target_prev_kind == target_bundle_kind
+                and target_bundle_kind != "staged"
+                and target_manifest.event_code != "_STAGING"
+            ):
+                target_manifest.drive_approval = "local_only"
+            else:
+                target_manifest.drive_approval = compute_drive_approval(target_manifest)
             self.save_manifest(target_dir, target_manifest)
             return target_dir, target_manifest, moved_pairs
 
@@ -870,7 +910,14 @@ class BundleStore:
                 if bdir.parent.exists() and not any(bdir.parent.iterdir()):
                     bdir.parent.rmdir()
             else:
-                manifest.drive_approval = compute_drive_approval(manifest)
+                if (
+                    manifest.drive_approval == "local_only"
+                    and manifest.bundle_kind != "staged"
+                    and manifest.event_code != "_STAGING"
+                ):
+                    manifest.drive_approval = "local_only"
+                else:
+                    manifest.drive_approval = compute_drive_approval(manifest)
                 self.save_manifest(bdir, manifest)
             return True
 

@@ -335,6 +335,39 @@ class TransferLedger:
 
         await asyncio.to_thread(_write)
 
+    async def delete_file_records(
+        self,
+        bundle_id: str,
+        relative_path: str,
+        *,
+        target: str | None = None,
+    ) -> None:
+        """Remove sync_records for a deleted file while preserving ingested_files dedup."""
+        norm_rel = relative_path.replace("\\", "/")
+
+        def _write() -> None:
+            with self._lock:
+                db = self._get_conn_sync()
+                if target is not None:
+                    db.execute(
+                        """
+                        DELETE FROM sync_records
+                        WHERE bundle_id = ? AND relative_path = ? AND target = ?
+                        """,
+                        (bundle_id, norm_rel, target),
+                    )
+                else:
+                    db.execute(
+                        """
+                        DELETE FROM sync_records
+                        WHERE bundle_id = ? AND relative_path = ?
+                        """,
+                        (bundle_id, norm_rel),
+                    )
+                db.commit()
+
+        await asyncio.to_thread(_write)
+
     async def has_any_synced(self, bundle_id: str, target: str) -> bool:
         """Return True iff at least one record for bundle_id and target reached 'complete'."""
 

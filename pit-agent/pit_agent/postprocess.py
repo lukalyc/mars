@@ -85,12 +85,19 @@ class PostProcessWorker:
             return None
         current_dir, current_manifest = resolved_pre
 
-        dest_rel = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
+        norm_src_rel = entry.relative_path.replace("\\", "/")
+        if not any(
+            f.relative_path == norm_src_rel and (not entry.sha256 or f.sha256 == entry.sha256)
+            for f in current_manifest.files
+        ):
+            return None
+
+        dest_rel = str(Path(norm_src_rel).with_suffix(".mp4")).replace("\\", "/")
         if any(f.relative_path == dest_rel for f in current_manifest.files):
             return None
 
         try:
-            src = safe_join(current_dir, entry.relative_path)
+            src = safe_join(current_dir, norm_src_rel)
             dest = safe_join(current_dir, dest_rel)
         except UnsafePathError:
             return None
@@ -171,24 +178,73 @@ class PostProcessWorker:
             if resolved_post is None:
                 part_dest.unlink(missing_ok=True)
                 return None
-            final_dir, _ = resolved_post
-            final_dest = safe_join(final_dir, dest_rel)
+            final_dir, final_manifest = resolved_post
+            try:
+                post_src = safe_join(final_dir, norm_src_rel)
+                final_dest = safe_join(final_dir, dest_rel)
+            except UnsafePathError:
+                part_dest.unlink(missing_ok=True)
+                return None
+            if (
+                not any(
+                    f.relative_path == norm_src_rel
+                    and (not entry.sha256 or f.sha256 == entry.sha256)
+                    for f in final_manifest.files
+                )
+                or not post_src.is_file()
+                or any(f.relative_path == dest_rel for f in final_manifest.files)
+            ):
+                part_dest.unlink(missing_ok=True)
+                return None
             final_dest.parent.mkdir(parents=True, exist_ok=True)
 
-            await asyncio.to_thread(_replace_with_retry, part_dest, final_dest)
-            sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
+            try:
+                await asyncio.to_thread(_replace_with_retry, part_dest, final_dest)
+                sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
+                file_size = final_dest.stat().st_size
+            except FileNotFoundError:
+                part_dest.unlink(missing_ok=True)
+                return None
+
+            pre_commit = self.store.get_bundle(bundle_id)
+            if pre_commit is None:
+                final_dest.unlink(missing_ok=True)
+                return None
+            commit_dir, commit_manifest = pre_commit
+            try:
+                commit_src = safe_join(commit_dir, norm_src_rel)
+            except UnsafePathError:
+                final_dest.unlink(missing_ok=True)
+                return None
+            if (
+                not any(
+                    f.relative_path == norm_src_rel
+                    and (not entry.sha256 or f.sha256 == entry.sha256)
+                    for f in commit_manifest.files
+                )
+                or not commit_src.is_file()
+            ):
+                final_dest.unlink(missing_ok=True)
+                return None
+            if any(f.relative_path == dest_rel for f in commit_manifest.files):
+                return None
+
             mp4_entry = BundleFileEntry(
                 relative_path=dest_rel,
                 category="limelight_video",
                 source_device=f"{entry.source_device}:ffmpeg",
                 original_filename=final_dest.name,
-                size_bytes=final_dest.stat().st_size,
+                size_bytes=file_size,
                 sha256=sha256,
                 ingested_at=utc_now(),
             )
-            updated_manifest = self.store.record_file(final_dir, mp4_entry)
+            try:
+                updated_manifest = self.store.record_file(commit_dir, mp4_entry)
+            except FileNotFoundError:
+                final_dest.unlink(missing_ok=True)
+                return None
             if self._on_mp4_ready is not None:
-                await self._on_mp4_ready(final_dir, updated_manifest, mp4_entry)
+                await self._on_mp4_ready(commit_dir, updated_manifest, mp4_entry)
             return mp4_entry
         finally:
             self._in_flight_keys.discard(in_flight_key)

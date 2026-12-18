@@ -496,6 +496,9 @@ class PitAgentController:
                             await self.cloud_uploader.cleanup_moved_or_deleted(
                                 old_manifest, moved_paths=[op.src_relative_path]
                             )
+                            await self.ledger.delete_file_records(
+                                op.src_bundle_id, op.src_relative_path
+                            )
 
             elif op.op_type == "set_drive_approval":
                 found = self.store.get_bundle(op.src_bundle_id)

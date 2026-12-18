@@ -1282,13 +1282,20 @@ class CartRuntimeState:
                 ]
 
             elif op.op_type == "delete_file" and op.src_relative_path:
-                self.store.delete_file(op.src_bundle_id, op.src_relative_path)
+                if self.store.delete_file(op.src_bundle_id, op.src_relative_path):
+                    if self.store.get_bundle(op.src_bundle_id) is None:
+                        await self.ledger.delete_bundle_records(op.src_bundle_id)
+                    else:
+                        await self.ledger.delete_file_records(
+                            op.src_bundle_id, op.src_relative_path
+                        )
+                norm_rel = op.src_relative_path.replace("\\", "/")
                 self.recent_arrivals = [
                     a
                     for a in self.recent_arrivals
                     if not (
                         a.bundle_id == op.src_bundle_id
-                        and a.relative_path == op.src_relative_path
+                        and a.relative_path == norm_rel
                     )
                 ]
 

@@ -236,13 +236,42 @@ class CartTranscodeWorker:
         if resolved is None:
             return None
         bundle_dir, manifest = resolved
+        if (
+            manifest.bundle_id != bundle_id
+            and manifest.bundle_kind in ("staged", "unsorted")
+        ):
+            return None
 
-        dest_rel = self._mp4_relative_path(entry)
+        norm_src_rel = entry.relative_path.replace("\\", "/")
+        matched_pre = next(
+            (
+                f
+                for f in manifest.files
+                if f.relative_path == norm_src_rel
+                and (not entry.sha256 or f.sha256 == entry.sha256)
+            ),
+            None,
+        )
+        if matched_pre is None and manifest.bundle_id != bundle_id:
+            matched_pre = next(
+                (
+                    f
+                    for f in manifest.files
+                    if f.sha256 == entry.sha256
+                    and f.original_filename == entry.original_filename
+                ),
+                None,
+            )
+        if matched_pre is None:
+            return None
+
+        effective_pre_rel = matched_pre.relative_path
+        dest_rel = str(Path(effective_pre_rel).with_suffix(".mp4")).replace("\\", "/")
         if any(f.relative_path == dest_rel for f in manifest.files):
             return None
 
         try:
-            src = safe_join(bundle_dir, entry.relative_path)
+            src = safe_join(bundle_dir, effective_pre_rel)
             dest = safe_join(bundle_dir, dest_rel)
         except UnsafePathError:
             return None
@@ -278,28 +307,104 @@ class CartTranscodeWorker:
                 part_dest.unlink(missing_ok=True)
                 return None
             final_dir, final_manifest = post_resolved
-            final_dest = safe_join(final_dir, dest_rel)
+            if (
+                final_manifest.bundle_id != manifest.bundle_id
+                and final_manifest.bundle_kind in ("staged", "unsorted")
+            ):
+                part_dest.unlink(missing_ok=True)
+                return None
+
+            matched_post = next(
+                (
+                    f
+                    for f in final_manifest.files
+                    if f.relative_path == effective_pre_rel
+                    and (not entry.sha256 or f.sha256 == entry.sha256)
+                ),
+                None,
+            )
+            if matched_post is None and final_manifest.bundle_id != manifest.bundle_id:
+                matched_post = next(
+                    (
+                        f
+                        for f in final_manifest.files
+                        if f.sha256 == entry.sha256
+                        and f.original_filename == entry.original_filename
+                    ),
+                    None,
+                )
+            if matched_post is None:
+                part_dest.unlink(missing_ok=True)
+                return None
+
+            effective_src_rel = matched_post.relative_path
+            effective_dest_rel = str(Path(effective_src_rel).with_suffix(".mp4")).replace("\\", "/")
+            if any(f.relative_path == effective_dest_rel for f in final_manifest.files):
+                part_dest.unlink(missing_ok=True)
+                return None
+            try:
+                post_src = safe_join(final_dir, effective_src_rel)
+                final_dest = safe_join(final_dir, effective_dest_rel)
+            except UnsafePathError:
+                part_dest.unlink(missing_ok=True)
+                return None
+            if not post_src.is_file():
+                part_dest.unlink(missing_ok=True)
+                return None
             final_dest.parent.mkdir(parents=True, exist_ok=True)
 
-            await asyncio.to_thread(_replace_with_retry, part_dest, final_dest)
-            sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
+            try:
+                await asyncio.to_thread(_replace_with_retry, part_dest, final_dest)
+                sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
+                file_size = final_dest.stat().st_size
+            except FileNotFoundError:
+                part_dest.unlink(missing_ok=True)
+                return None
+
+            pre_commit = self.state.store.get_bundle(final_manifest.bundle_id)
+            if pre_commit is None:
+                final_dest.unlink(missing_ok=True)
+                return None
+            commit_dir, commit_manifest = pre_commit
+            try:
+                commit_src = safe_join(commit_dir, effective_src_rel)
+            except UnsafePathError:
+                final_dest.unlink(missing_ok=True)
+                return None
+            if (
+                not any(
+                    f.relative_path == effective_src_rel
+                    and (not entry.sha256 or f.sha256 == entry.sha256)
+                    for f in commit_manifest.files
+                )
+                or not commit_src.is_file()
+            ):
+                final_dest.unlink(missing_ok=True)
+                return None
+            if any(f.relative_path == effective_dest_rel for f in commit_manifest.files):
+                return None
+
             mp4_entry = BundleFileEntry(
-                relative_path=dest_rel,
+                relative_path=effective_dest_rel,
                 category="limelight_video",
                 source_device=f"{entry.source_device}:ffmpeg",
                 original_filename=final_dest.name,
-                size_bytes=final_dest.stat().st_size,
+                size_bytes=file_size,
                 sha256=sha256,
                 ingested_at=utc_now(),
             )
-            self.state.store.record_file(final_dir, mp4_entry)
+            try:
+                self.state.store.record_file(commit_dir, mp4_entry)
+            except FileNotFoundError:
+                final_dest.unlink(missing_ok=True)
+                return None
             self.state.shuttle_sync_event.set()
             logger.info(
                 "Cart converted Limelight clip %s -> %s (%.1f MB) in %s",
                 src.name,
                 final_dest.name,
                 mp4_entry.size_bytes / (1024 * 1024),
-                final_manifest.bundle_id,
+                commit_manifest.bundle_id,
             )
             return mp4_entry
         finally:

@@ -468,9 +468,7 @@ class CloudUploadWorker:
                 if not (ek[0] == old_manifest.bundle_id and ek[1] == norm_rel)
             }
             entry = next((e for e in old_manifest.files if e.relative_path == norm_rel), None)
-            if entry is None:
-                continue
-            if await self.ledger.is_synced(
+            if entry is not None and await self.ledger.is_synced(
                 old_manifest.bundle_id, norm_rel, "google_drive", entry.sha256
             ):
                 try:
@@ -480,6 +478,9 @@ class CloudUploadWorker:
                     await self._run_rclone_delete(remote_file, is_dir=False)
                 except Exception as exc:
                     logger.debug("Remote file delete skipped: %s", exc)
+            await self.ledger.delete_file_records(
+                old_manifest.bundle_id, norm_rel, target="google_drive"
+            )
         self.status.upload_failed_count = len(self._failed_keys)
 
     async def _run_rclone_copyto(self, local_path: Path, remote_dest: str) -> None:

@@ -31,6 +31,7 @@ from cart_hub.workers.robot_worker import (
 from cart_hub.workers.transcode_worker import CartTranscodeWorker
 from frc_match_core import (
     ActiveEventState,
+    BundleEditOp,
     BundleFileEntry,
     BundleStore,
     LimelightConfig,
@@ -686,3 +687,291 @@ async def test_shuttle_timestamp_check_metadata_sync_oserror_and_eject_failure(
         await worker.mirror_once()
     assert state.shuttle_state_obj == "error"
     await state.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_transcode_worker_aborts_on_partial_move_delete_or_unsorted_mid_transcode(
+    tmp_path: Path,
+) -> None:
+    state = await _make_cart_state(tmp_path, ffmpeg_enabled=True)
+    try:
+        # Subcase A: Partial move_file of .avi while another file keeps Q10 alive
+        await state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=10)
+        b10, m10 = state.ensure_active_match_bundle()
+        log10 = b10 / "robot/a.wpilog"
+        log10.parent.mkdir(parents=True, exist_ok=True)
+        log10.write_bytes(b"WPILOG10")
+        state.store.record_file(
+            b10,
+            BundleFileEntry(
+                relative_path="robot/a.wpilog",
+                category="robot_log",
+                source_device="roborio",
+                original_filename="a.wpilog",
+                size_bytes=8,
+                sha256=compute_file_sha256(log10),
+                ingested_at=utc_now(),
+            ),
+        )
+        avi10 = b10 / "limelight/front/q10.avi"
+        avi10.parent.mkdir(parents=True, exist_ok=True)
+        avi10.write_bytes(b"AVI_Q10")
+        avi10_entry = BundleFileEntry(
+            relative_path="limelight/front/q10.avi",
+            category="limelight_video",
+            source_device="limelight:front",
+            original_filename="q10.avi",
+            size_bytes=7,
+            sha256=compute_file_sha256(avi10),
+            ingested_at=utc_now(),
+        )
+        state.store.record_file(b10, avi10_entry)
+
+        async def move_mid_exec(_src: Path, part_dest: Path) -> bool:
+            part_dest.write_bytes(b"MP4_BYTES")
+            state.store.move_file(
+                m10.bundle_id,
+                "limelight/front/q10.avi",
+                target_event_code="TXMAN",
+                target_season_year=2026,
+                target_match_type="Q",
+                target_match_number=11,
+                target_display_name="Q11",
+            )
+            return True
+
+        tw_move = CartTranscodeWorker(state, transcode_executor=move_mid_exec)
+        res_move = await tw_move.process_one(m10.bundle_id, avi10_entry)
+        assert res_move is None
+        q10_after = state.store.get_bundle(m10.bundle_id)
+        assert q10_after is not None
+        assert [f.relative_path for f in q10_after[1].files] == ["robot/a.wpilog"]
+        assert not (b10 / "limelight/front/q10.mp4").exists()
+        assert list(b10.rglob("*.part")) == []
+        q11_after = state.store.get_bundle("2026_TXMAN_Q11")
+        assert q11_after is not None
+        assert [f.relative_path for f in q11_after[1].files] == ["limelight/front/q10.avi"]
+        assert tw_move._in_flight_keys == set()
+        assert state.ffmpeg_active_file is None
+
+        # Subcase B: Partial delete_file of .avi while another file keeps Q12 alive
+        await state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=12)
+        b12, m12 = state.ensure_active_match_bundle()
+        log12 = b12 / "robot/b.wpilog"
+        log12.parent.mkdir(parents=True, exist_ok=True)
+        log12.write_bytes(b"WPILOG12")
+        state.store.record_file(
+            b12,
+            BundleFileEntry(
+                relative_path="robot/b.wpilog",
+                category="robot_log",
+                source_device="roborio",
+                original_filename="b.wpilog",
+                size_bytes=8,
+                sha256=compute_file_sha256(log12),
+                ingested_at=utc_now(),
+            ),
+        )
+        avi12 = b12 / "limelight/front/q12.avi"
+        avi12.parent.mkdir(parents=True, exist_ok=True)
+        avi12.write_bytes(b"AVI_Q12")
+        avi12_entry = BundleFileEntry(
+            relative_path="limelight/front/q12.avi",
+            category="limelight_video",
+            source_device="limelight:front",
+            original_filename="q12.avi",
+            size_bytes=7,
+            sha256=compute_file_sha256(avi12),
+            ingested_at=utc_now(),
+        )
+        state.store.record_file(b12, avi12_entry)
+
+        async def delete_mid_exec(_src: Path, part_dest: Path) -> bool:
+            part_dest.write_bytes(b"MP4_BYTES")
+            state.store.delete_file(m12.bundle_id, "limelight/front/q12.avi")
+            return True
+
+        tw_del = CartTranscodeWorker(state, transcode_executor=delete_mid_exec)
+        res_del = await tw_del.process_one(m12.bundle_id, avi12_entry)
+        assert res_del is None
+        q12_after = state.store.get_bundle(m12.bundle_id)
+        assert q12_after is not None
+        assert [f.relative_path for f in q12_after[1].files] == ["robot/b.wpilog"]
+        assert not (b12 / "limelight/front/q12.mp4").exists()
+        assert list(b12.rglob("*.part")) == []
+
+        # Subcase C: Sole-file Q13 moved to _UNSORTED mid-transcode must NOT follow into _UNSORTED
+        await state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=13)
+        b13, m13 = state.ensure_active_match_bundle()
+        avi13 = b13 / "limelight/front/q13.avi"
+        avi13.parent.mkdir(parents=True, exist_ok=True)
+        avi13.write_bytes(b"AVI_Q13")
+        avi13_entry = BundleFileEntry(
+            relative_path="limelight/front/q13.avi",
+            category="limelight_video",
+            source_device="limelight:front",
+            original_filename="q13.avi",
+            size_bytes=7,
+            sha256=compute_file_sha256(avi13),
+            ingested_at=utc_now(),
+        )
+        state.store.record_file(b13, avi13_entry)
+
+        async def move_unsorted_mid_exec(_src: Path, part_dest: Path) -> bool:
+            part_dest.write_bytes(b"MP4_BYTES")
+            state.store.move_file(
+                m13.bundle_id,
+                "limelight/front/q13.avi",
+                target_event_code="_UNSORTED",
+                target_season_year=2026,
+                target_match_type=None,
+                target_match_number=None,
+                target_display_name="Unsorted",
+                target_bundle_kind="unsorted",
+                target_event_dir="_UNSORTED",
+                target_match_dir="Run_13",
+            )
+            return True
+
+        tw_unsorted = CartTranscodeWorker(state, transcode_executor=move_unsorted_mid_exec)
+        res_unsorted = await tw_unsorted.process_one(m13.bundle_id, avi13_entry)
+        assert res_unsorted is None
+        assert state.store.get_bundle(m13.bundle_id) is None
+        unsorted_after = state.store.get_bundle("_UNSORTED_Run_13")
+        assert unsorted_after is not None
+        assert [f.relative_path for f in unsorted_after[1].files] == ["limelight/front/q13.avi"]
+        assert not (unsorted_after[0] / "limelight/front/q13.mp4").exists()
+
+        # Subcase D: Pre-commit disappearance during to_thread yield cleans up final_dest
+        await state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=14)
+        b14, m14 = state.ensure_active_match_bundle()
+        log14 = b14 / "robot/c.wpilog"
+        log14.parent.mkdir(parents=True, exist_ok=True)
+        log14.write_bytes(b"WPILOG14")
+        state.store.record_file(
+            b14,
+            BundleFileEntry(
+                relative_path="robot/c.wpilog",
+                category="robot_log",
+                source_device="roborio",
+                original_filename="c.wpilog",
+                size_bytes=8,
+                sha256=compute_file_sha256(log14),
+                ingested_at=utc_now(),
+            ),
+        )
+        avi14 = b14 / "limelight/front/q14.avi"
+        avi14.parent.mkdir(parents=True, exist_ok=True)
+        avi14.write_bytes(b"AVI_Q14")
+        avi14_entry = BundleFileEntry(
+            relative_path="limelight/front/q14.avi",
+            category="limelight_video",
+            source_device="limelight:front",
+            original_filename="q14.avi",
+            size_bytes=7,
+            sha256=compute_file_sha256(avi14),
+            ingested_at=utc_now(),
+        )
+        state.store.record_file(b14, avi14_entry)
+
+        async def ok_exec(_src: Path, part_dest: Path) -> bool:
+            part_dest.write_bytes(b"MP4_BYTES")
+            return True
+
+        def delete_during_hash(path: Path) -> str:
+            digest = compute_file_sha256(path)
+            if path.name == "q14.mp4":
+                state.store.delete_file(m14.bundle_id, "limelight/front/q14.avi")
+            return digest
+
+        tw_precommit = CartTranscodeWorker(state, transcode_executor=ok_exec)
+        with patch(
+            "cart_hub.workers.transcode_worker.compute_file_sha256",
+            side_effect=delete_during_hash,
+        ):
+            res_precommit = await tw_precommit.process_one(m14.bundle_id, avi14_entry)
+        assert res_precommit is None
+        q14_after = state.store.get_bundle(m14.bundle_id)
+        assert q14_after is not None
+        assert [f.relative_path for f in q14_after[1].files] == ["robot/c.wpilog"]
+        assert not (b14 / "limelight/front/q14.mp4").exists()
+    finally:
+        await state.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_cart_apply_edit_op_delete_file_cleans_sync_records_preserving_ingested(
+    tmp_path: Path,
+) -> None:
+    state = await _make_cart_state(tmp_path)
+    try:
+        await state.set_manual_match(event_code="TXMAN", match_type="Q", match_number=15)
+        b15, m15 = state.ensure_active_match_bundle()
+        f1 = b15 / "robot/f1.wpilog"
+        f2 = b15 / "robot/f2.wpilog"
+        f1.parent.mkdir(parents=True, exist_ok=True)
+        f1.write_bytes(b"F1")
+        f2.write_bytes(b"F2")
+        for rel, path in [("robot/f1.wpilog", f1), ("robot/f2.wpilog", f2)]:
+            sha = compute_file_sha256(path)
+            state.store.record_file(
+                b15,
+                BundleFileEntry(
+                    relative_path=rel,
+                    category="robot_log",
+                    source_device="roborio",
+                    original_filename=path.name,
+                    size_bytes=path.stat().st_size,
+                    sha256=sha,
+                    ingested_at=utc_now(),
+                ),
+            )
+            await state.ledger.mark_sync_status(
+                bundle_id=m15.bundle_id,
+                relative_path=rel,
+                target="shuttle_ssd",
+                sha256=sha,
+                status="complete",
+            )
+        await state.ledger.mark_ingested(
+            source_id="roborio",
+            original_name="f1.wpilog",
+            size_bytes=2,
+            mtime_epoch=1.0,
+            sha256=compute_file_sha256(f1),
+            bundle_id=m15.bundle_id,
+            relative_path="robot/f1.wpilog",
+        )
+
+        # Partial delete removes f1 sync_records while preserving f2 and ingested_files
+        await state.apply_edit_op(
+            BundleEditOp(
+                op_id="cart-del-f1",
+                origin="cart",
+                op_type="delete_file",
+                src_bundle_id=m15.bundle_id,
+                src_relative_path="robot/f1.wpilog",
+            )
+        )
+        assert await state.ledger.get_sync_status(m15.bundle_id, "robot/f1.wpilog", "shuttle_ssd") is None
+        assert (
+            await state.ledger.get_sync_status(m15.bundle_id, "robot/f2.wpilog", "shuttle_ssd")
+            == "complete"
+        )
+        assert await state.ledger.is_ingested("roborio", "f1.wpilog", 2) is True
+
+        # Emptying delete removes remaining bundle sync_records
+        await state.apply_edit_op(
+            BundleEditOp(
+                op_id="cart-del-f2",
+                origin="cart",
+                op_type="delete_file",
+                src_bundle_id=m15.bundle_id,
+                src_relative_path="robot/f2.wpilog",
+            )
+        )
+        assert state.store.get_bundle(m15.bundle_id) is None
+        assert await state.ledger.get_sync_status(m15.bundle_id, "robot/f2.wpilog", "shuttle_ssd") is None
+    finally:
+        await state.ledger.close()
+
