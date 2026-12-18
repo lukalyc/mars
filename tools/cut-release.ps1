@@ -28,6 +28,7 @@ try {
 
     # 1. Check git working tree
     $dirty = (& git status --porcelain)
+    if ($LASTEXITCODE -ne 0) { throw "git status failed (exit $LASTEXITCODE)." }
     if ($dirty -and -not $AllowDirty) {
         Write-Host "Working tree has uncommitted changes:" -ForegroundColor Yellow
         $dirty | ForEach-Object { Write-Host "  $_" }
@@ -36,6 +37,7 @@ try {
 
     # Check tag doesn't already exist
     $existingTag = (& git tag -l $Tag)
+    if ($LASTEXITCODE -ne 0) { throw "git tag lookup failed (exit $LASTEXITCODE)." }
     if ($existingTag) {
         throw "Git tag '$Tag' already exists! Choose a higher version."
     }
@@ -210,10 +212,12 @@ try {
     foreach ($rel in ($pyprojects + $pkgJsons + $pyInits + $buildScripts)) {
         $gitRel = $rel.Replace('\', '/')
         $st = (& git status --porcelain $gitRel)
+        if ($LASTEXITCODE -ne 0) { throw "git status failed for $gitRel (exit $LASTEXITCODE)." }
         if ($st) { $changedManifests += $gitRel }
     }
     if ($changedManifests.Count -gt 0) {
         & git add $changedManifests
+        if ($LASTEXITCODE -ne 0) { throw "git add failed (exit $LASTEXITCODE)." }
         & git commit -m "Release $Tag"
         if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
     }
@@ -228,7 +232,9 @@ try {
     }
 
     if ($shouldPush) {
-        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+        $branchOut = (& git rev-parse --abbrev-ref HEAD)
+        if ($LASTEXITCODE -ne 0 -or -not $branchOut) { throw "git rev-parse failed (exit $LASTEXITCODE)." }
+        $branch = ($branchOut | Select-Object -First 1).ToString().Trim()
         & git push origin $branch
         if ($LASTEXITCODE -ne 0) { throw "git push origin $branch failed." }
         & git push origin $Tag

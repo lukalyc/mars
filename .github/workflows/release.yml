@@ -34,14 +34,24 @@ jobs:
           cache: "pip"
           cache-dependency-path: "**/pyproject.toml"
 
-      - name: Install & test Python packages
+      - name: Install Python packages & test dependencies
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pytest pytest-asyncio ruff
-          python -m pip install -e ./shared -e ./cart-hub/backend -e ./pit-agent
-          ruff check shared cart-hub/backend pit-agent tools tests e2e
-          pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade pip --no-input --disable-pip-version-check
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed (exit $LASTEXITCODE)." }
+          python -m pip install --no-input --disable-pip-version-check pytest pytest-asyncio ruff
+          if ($LASTEXITCODE -ne 0) { throw "test dependency install failed (exit $LASTEXITCODE)." }
+          python -m pip install --no-input --disable-pip-version-check -e ./shared -e ./cart-hub/backend -e ./pit-agent
+          if ($LASTEXITCODE -ne 0) { throw "workspace package install failed (exit $LASTEXITCODE)." }
+
+      - name: Run Ruff linter
+        shell: pwsh
+        run: ruff check shared cart-hub/backend pit-agent tools tests e2e
+
+      - name: Run Pytest suite
+        shell: pwsh
+        run: pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
 
       - name: Validate PowerShell 5.1 script syntax
         shell: powershell
@@ -96,6 +106,7 @@ jobs:
         id: meta
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_name }}".StartsWith("v")) {
               $tag = "${{ github.ref_name }}"
               $ver = $tag.TrimStart("v")
@@ -242,6 +253,7 @@ jobs:
             -InstallRoot $smokeInstall `
             -DataRoot $smokeData `
             -NoStart
+          if ($LASTEXITCODE -ne 0) { throw "deploy.ps1 smoke deploy failed (exit $LASTEXITCODE)." }
 
           $currentDir = Join-Path $smokeInstall "current"
           $bundledPy = Join-Path $currentDir "python\python.exe"
@@ -384,6 +396,7 @@ jobs:
           if ($exists) {
               Write-Host "Release $tag already exists; updating assets and notes..."
               & gh release upload $tag $zipPath $shaPath $sigPath .\install.ps1 --clobber --repo $repo
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed (exit $LASTEXITCODE)." }
               & gh release edit $tag --notes-file $notesPath --repo $repo
           }
           else {

@@ -527,12 +527,16 @@ try {
         Invoke-Robocopy $PythonRuntimeDir (Join-Path $StageRoot "python") -ExcludeDirs @("__pycache__", "test", "tests")
         $StagedPythonExe = Join-Path (Join-Path $StageRoot "python") "python.exe"
         $PythonBundled = $true
-        $BundledPythonVersion = (& $StagedPythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
+        $bundledPyVerOut = (& $StagedPythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
+        if ($LASTEXITCODE -ne 0 -or -not $bundledPyVerOut) { throw "Failed to query bundled Python version from $StagedPythonExe (exit $LASTEXITCODE)." }
+        $BundledPythonVersion = ([string]$bundledPyVerOut).Trim()
     }
 
     $PythonExe = Resolve-PythonExe -PreferredExe $StagedPythonExe
     Write-Host "Using Python interpreter: $PythonExe"
-    $BuildPythonVersion = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
+    $buildPyVerOut = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
+    if ($LASTEXITCODE -ne 0 -or -not $buildPyVerOut) { throw "Failed to query Python version from $PythonExe (exit $LASTEXITCODE)." }
+    $BuildPythonVersion = ([string]$buildPyVerOut).Trim()
     if (-not $BundledPythonVersion -and $PythonBundled) {
         $BundledPythonVersion = $BuildPythonVersion
     }
