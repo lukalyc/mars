@@ -313,9 +313,9 @@ test.describe("Cart Hub Kiosk E2E", () => {
       .getByRole("button", { name: /^(?!.*cancel).*delete/i })
       .first();
     await expect(deleteTrigger).toBeVisible();
-    const delBox = await deleteTrigger.boundingBox();
-    expect(delBox).not.toBeNull();
-    expect(Math.round(delBox?.height ?? 0)).toBeGreaterThanOrEqual(48);
+    await expect
+      .poll(async () => Math.round((await deleteTrigger.boundingBox())?.height ?? 0))
+      .toBeGreaterThanOrEqual(48);
 
     // First click opens inline confirmation without firing DELETE.
     await deleteTrigger.click();

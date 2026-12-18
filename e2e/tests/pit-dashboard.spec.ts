@@ -489,9 +489,9 @@ test.describe("Pit Agent Dashboard E2E", () => {
       .getByRole("button", { name: /^(?!.*cancel).*delete/i })
       .first();
     await expect(deleteTrigger).toBeVisible();
-    const delBox = await deleteTrigger.boundingBox();
-    expect(delBox).not.toBeNull();
-    expect(Math.round(delBox?.height ?? 0)).toBeGreaterThanOrEqual(48);
+    await expect
+      .poll(async () => Math.round((await deleteTrigger.boundingBox())?.height ?? 0))
+      .toBeGreaterThanOrEqual(48);
 
     // Step 1: initial click reveals Cancel and fires ZERO DELETE requests.
     await deleteTrigger.click();
