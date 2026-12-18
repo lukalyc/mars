@@ -147,14 +147,14 @@ On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), op
 
 ```powershell
 # Option A — Public 1-line PowerShell installer (zero tokens or extra tools required):
-$p="$env:TEMP\team118-install.ps1"; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; & $p
+$p = "$env:TEMP\team118-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; if (Test-Path $p) { & $p }
 
 # Option B — 100% Offline USB Install:
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
 ```
 
 The wizard handles everything in order:
-- Downloads & SHA-256 verifies the latest release from GitHub Releases (or consumes a local `-Package` zip).
+- Requires the `.sha256` and 64-byte `.sig` release assets from GitHub Releases (verifying the SHA-256 checksum and `.sig` format on fresh installs, plus full cryptographic Ed25519 signature verification via Python when updating an existing install), or consumes a local `-Package` zip.
 - Prompts for Role (**Pit** or **Cart**), Team Number, Archive path, wired Ethernet NIC (`10.1.18.240/24` for Pit, `10.1.18.250/24` for Cart via `deploy/lan-address.ps1` `Set-TeamLanAddress` — preserving internet routes via `alias`/`repaired`/`pinned` modes recorded in `C:\ProgramData\Team118\network-state.json`), Google Shared Drive (`rclone`), AdvantageScope Desktop path, and optional `ffmpeg` / Android `platform-tools` (`adb`) installation.
 - Installs the isolated bundled Python 3.12 venv into `C:\Team118\releases\<version>`, updates the `C:\Team118\current` junction, and records `C:\ProgramData\Team118\install-meta.json`.
 - Registers the WinSW Windows Service (`Team118-CartHub` or `Team118-PitAgent`, with Scheduled Task fallback) and creates Desktop & Start Menu shortcuts (**Dashboard**, **Match Archive**, **Update to Latest Release**, **Setup Wizard & Reconfigure**, **Run Health Check**, **Uninstall**).

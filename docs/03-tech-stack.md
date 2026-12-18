@@ -23,7 +23,7 @@ This stack optimizes for **competition reliability**, **fast transfers**, **low 
 | **Robot `.hoot` Logs** | Same SFTP worker as `.wpilog` (`auto_pull_hoot_logs: true`) | Pulls every available robot log source into `robot/`. |
 | **Field Video Match Tagging** | Tagged filenames (`TXMAN_Q42_...mp4`) or `<clip>.match.json` sidecar + operator-set **Active Match** (`P`/`Q`/`E` + `#`) | Lets the Cart Hub file incoming video straight into the matching bundle without TBA schedule lookups; stages ambiguous or `UNSET` runs in `StagedTriageModal`. |
 | **Cart Debrief Devices** | 2–3 Windows 11 x86-64 (via `tools/debrief_sync_client.py`) or Android tablets | Flight crew post-match debrief offline using Desktop AdvantageScope + synced video. |
-| **Web/Mobile AdvantageScope** | **AdvantageScope Lite (`ASCOPE_DISTRIBUTION=LITE`)** + Match Portal Wrapper on **Cloudflare Pages + Workers**, attached to a **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`) | Serverless static + edge deployment compatible with Wix domains, native `.wpilog` playback + HTML5 video player, and self-contained [SETUP.md](../web-portal/SETUP.md) guide. |
+| **Web/Mobile AdvantageScope** | **AdvantageScope Lite (`ASCOPE_DISTRIBUTION=LITE`)** + Match Portal Wrapper on **Cloudflare Pages + Functions**, attached to a **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`) | Serverless static + edge deployment compatible with Wix domains, native `.wpilog` playback + HTML5 video player, and self-contained [SETUP.md](../web-portal/SETUP.md) guide. |
 
 ---
 

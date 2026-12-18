@@ -19,7 +19,7 @@ This document defines the hardware requirements, port allocation, supporting per
 
 > [!NOTE]
 > **v1.2+ Cart Processing & Keyboardless Operation:**
-> - **Limelight H.264 Transcoding on Cart Hub:** `CartTranscodeWorker` (`ffmpeg_enabled: true`) converts Limelight MJPEG `.avi` clips to browser/tablet-ready H.264 (`yuv420p`) `.mp4` directly on the Cart Hub so debrief tablets receive playable clips over Gigabit Ethernet immediately (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). `install.ps1` installs/resolves `ffmpeg.exe` into `C:\ProgramData\Team118\bin` (or WinGet) for the `Team118-CartHub` service.
+> - **Limelight H.264 Transcoding on Cart Hub:** `CartTranscodeWorker` (`ffmpeg_enabled: true`) converts Limelight MJPEG `.avi` clips to browser/tablet-ready H.264 (`yuv420p`) `.mp4` directly on the Cart Hub so debrief tablets receive playable clips over Gigabit Ethernet immediately (`pit-agent` keeps FFmpeg disabled by default as an opt-in fallback). `install.ps1` installs/resolves `ffmpeg.exe` into `C:\Team118\current\bin` or `C:\ProgramData\Team118\bin` (or WinGet) for the `Team118-CartHub` service.
 > - **Headless Touchscreen (No Keyboard Required):** Competition setup, Active Match selection (`MatchKeypadModal`), multi-run triage (`StagedTriageModal`), `_UNSORTED` recovery, and **Pit-to-Cart OTA bundle updates** are 100% touch-driven (`deploy/enable-cart-kiosk.ps1`). When docked at the Pit, the Pit PC downloads and verifies the signed release `.zip` (`.sha256` + Ed25519 `.sig`) and pushes the offline update bundle + any Pit-prepped Cart config overrides (`deploy/cart-config-migrations.json`) over `PIT UPLINK` once confirmed on the Cart touchscreen.
 
 > [!WARNING]
@@ -204,17 +204,17 @@ flowchart LR
         HUB <--> B_PIT
     end
 
-    subgraph PIT["Team Pit (Flat 10.1.18.0/24 Wired LAN — No Router/DHCP)"]
+    subgraph PIT["Team Pit (10.1.18.0/24 Wired LAN + Optional Shared LAN Uplink)"]
         PIT_WALL["Pit AC Power Strip"]
-        PSW["Pit Unmanaged Gigabit Switch<br/>(Local Only)"]
-        PIT1["Pit PC #1 (Windows 11)<br/>Wired: 10.1.18.240 (+ Pinned/DHCP Uplink)<br/>AdvantageScope + Drive Sync"]
-        PIT2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241 (No Gateway)"]
+        PSW["Pit Unmanaged Gigabit Switch<br/>(Cart + Pit PCs + Optional LAN Uplink)"]
+        PIT1["Pit PC #1 (Windows 11)<br/>Wired: 10.1.18.240 (+ Pinned/DHCP LAN if Uplinked)<br/>AdvantageScope + Drive Sync"]
+        PIT2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241 (+ Pinned/DHCP LAN if Uplinked)"]
         MON1["Monitor 1<br/>AdvantageScope"]
         MON2["Monitor 2<br/>Secondary Pit Display"]
     end
 
     subgraph CLOUD["Internet & Stands (Pit Uplink)"]
-        INET["Venue/Lab Wired Uplink (or Cellular)<br/>(Shared NIC or Dedicated Uplink on Pit)"]
+        INET["Pit Internet Uplink<br/>(Shared Wired LAN or Wi-Fi / Cellular)"]
         GD["Team Google Shared Drive<br/>(Central Archive)"]
         WEB["Team Website Portal<br/>AdvantageScope Lite + Downloads"]
     end
@@ -230,7 +230,8 @@ flowchart LR
     PIT2 -->|"HDMI / DP"| MON2
 
     %% Cloud upload
-    PIT1 -.->|"Wi-Fi / Cellular (Auto-Sync)"| INET
+    PSW -.->|"Shared Wired Uplink (Optional)"| INET
+    PIT1 -.->|"Or Wi-Fi / Cellular (Auto-Sync)"| INET
     INET --> GD
     GD --> WEB
 ```

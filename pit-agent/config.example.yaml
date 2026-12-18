@@ -3,8 +3,11 @@ archive_root: C:\FRC_MatchData
 data_dir: C:\FRC_MatchData\.pit_agent
 dashboard_host: 127.0.0.1
 dashboard_port: 8090
+allowed_hosts: []
 
 cart_hub_url: null
+allowed_cart_hosts: []
+pairing_token: ""
 enable_mdns: true
 poll_interval_seconds: 2.0
 

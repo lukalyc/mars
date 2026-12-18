@@ -35,14 +35,15 @@ flowchart TB
         DEB["2-3 Debrief Tablets<br/>(Ethernet + PD via Switch, or USB via Hub)"] --- SW
     end
 
-    subgraph PitLAN["Pit Local Wired Switch (10.1.18.0/24 — No Router/DHCP)"]
+    subgraph PitLAN["Pit Wired Switch (10.1.18.0/24 + Optional Shared LAN Uplink)"]
         PSW["Pit Unmanaged Gigabit Switch"]
-        PITPC1["Pit PC #1 (AdvantageScope + Sync)<br/>Wired: 10.1.18.240/24 (+ Pinned/DHCP Uplink)"]
-        PITPC2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241/24 (No Gateway)"]
-        WAN["Venue/Lab Wired Uplink or Wi-Fi/Cellular<br/>(Shared NIC or Client Uplink)"]
+        PITPC1["Pit PC #1 (AdvantageScope + Sync)<br/>Wired: 10.1.18.240/24 (+ Pinned/DHCP LAN if Uplinked)"]
+        PITPC2["Pit PC #2 (Optional)<br/>Wired: 10.1.18.241/24 (+ Pinned/DHCP LAN if Uplinked)"]
+        WAN["Pit Internet Uplink<br/>(Shared Wired LAN or Wi-Fi / Cellular)"]
         PSW --- PITPC1
         PSW --- PITPC2
-        PITPC1 -.->|"Uplink (Alias / Pinned / Wi-Fi)"| WAN
+        PSW -.->|"Shared Wired Uplink (Optional)"| WAN
+        PITPC1 -.->|"Or Wi-Fi / Cellular"| WAN
     end
 
     SW -.->|"Pit Uplink Bulkhead RJ45<br/>(Plugged in when docked)"| PSW
@@ -247,7 +248,7 @@ Every synced layer of the system (Cart NVMe, Detachable Shuttle SSD, Pit PC Arch
 
 To guarantee that yanking a cable, powering off the robot early, or pulling the Shuttle SSD never leaves half-written corrupt files:
 
-1. **Staging Suffix:** Every incoming copy writes to `.<filename>.part` on the destination disk.
+1. **Staging Suffix:** Every incoming copy writes to a unique hidden `.part` file (`.<filename>.<id>.part`) on the destination disk.
 2. **Verification:** On completion, the receiver verifies byte count (and computes streaming SHA-256 while writing — zero second read pass!).
-3. **Atomic Promote:** Once verified, `os.replace(".<filename>.part", "<filename>")` atomically commits the file, followed by an atomic update to `manifest.json` and the local SQLite transfer ledger (`state.db`).
+3. **Atomic Promote:** Once verified, `os.replace(".<filename>.<id>.part", "<filename>")` atomically commits the file, followed by an atomic update to `manifest.json` and the local SQLite transfer ledger (`cart_state.db` on Cart Hub; `pit_state.db` on Pit Agent).
 4. **Idempotent Sync & Edit Replication:** When the Pit PC connects to the Cart (or mounts `FRC_SHUTTLE`), it exchanges idempotent `BundleEditOp` records (`GET`/`POST /api/edits`) so file moves, bundle reassignments, deletions, and Drive approvals converge across Cart NVMe, Shuttle SSD, and Pit PC. It then compares `manifest.json` file lists and hashes against its own local archive and pulls **only missing or updated files** (including `Test_*` and `_UNSORTED` bundles, while skipping transient `_STAGING/INBOX`). Partial transfers are cleaned up automatically on startup.

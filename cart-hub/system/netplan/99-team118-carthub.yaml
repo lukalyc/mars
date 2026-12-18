@@ -1,13 +1,14 @@
 # Team 118 Cart Hub Netplan Configuration (Single-NIC 10.1.18.250/24 default)
-# Copy to /etc/netplan/99-team118-carthub.yaml and adjust the `match.name` pattern
-# to match `ip link` (or bind by MAC address).
+# Copy to /etc/netplan/99-team118-carthub.yaml and set `match.name` to your exact
+# wired NIC from `ip link` (or bind by MAC address) - never use an Ethernet wildcard.
 network:
   version: 2
   renderer: networkd
   ethernets:
     eth-cart:
       match:
-        name: en*
+        # Replace eth0 with your wired NIC from 'ip link' (e.g., enp1s0 or eno1)
+        name: eth0
       dhcp4: false
       dhcp6: false
       addresses:

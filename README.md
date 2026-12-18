@@ -35,7 +35,7 @@ For a 100% offline USB install using a downloaded release zip:
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
 ```
 
-The interactive wizard verifies the SHA-256 checksum and Ed25519 signature, prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
+The interactive wizard requires the `.sha256` and 64-byte `.sig` release assets (verifying the SHA-256 checksum and `.sig` encoding on fresh online installs, plus full cryptographic Ed25519 verification via Python when `C:\Team118\current\venv\Scripts\python.exe` is already present on updates), prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
 
 > **NIC safety:** one wired NIC may carry both the pit/robot LAN address and this PC's internet configuration. The wizard does not trust that the two can coexist: after adding the address it verifies the default route, the gateway and a live DNS answer, re-enables DHCP if Windows dropped it, pins the current LAN lease as static when the OS refuses to hold both, and rolls the adapter back to DHCP rather than leaving the machine offline. What it decided (and how to reverse it) is recorded in `C:\ProgramData\Team118\network-state.json`; the previous IP config is saved to `network-backup.json` and restored by `uninstall.ps1`. To undo by hand: `netsh interface ipv4 set address name="<adapter>" source=dhcp`. **If the wizard reports `pinned`, reserve that LAN address for the PC in the DHCP server** so it can never be handed to another device.
 
@@ -48,9 +48,7 @@ Run all four backend services locally (mock roboRIO SFTP, mock Limelight HTTP, C
 ```powershell
 conda env create -f environment.yml
 conda activate mars
-pip install -e ./shared
-pip install --no-deps -e ./cart-hub/backend
-pip install --no-deps -e ./pit-agent
+pip install -e ./shared -e ./cart-hub/backend -e ./pit-agent
 
 powershell -ExecutionPolicy Bypass -File .\tools\run_sandbox.ps1
 ```

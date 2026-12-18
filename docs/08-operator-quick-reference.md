@@ -18,7 +18,7 @@
 ## 2. Before Every Match (Cart Operator)
 
 1. On the **Cart Kiosk** touchscreen (`http://127.0.0.1:8080`), look at the top **Active Match** bar (boots into `UNSET` after power-on).
-2. Tap **Practice (`P`)**, **Qual (`Q`)**, or **Elim (`E`)**, enter the match number (e.g. `Q42`), and tap **Set Match**.
+2. Tap **Practice (`P`)**, **Qual (`Q`)**, or **Elim (`E`)**, enter the match number (e.g. `Q42`), and tap **Save match**.
    - *Habit:* Set the match **before** going on the field so all post-match streams land in the right bundle immediately.
 
 ---
@@ -41,7 +41,7 @@
    - **Match bundles (`P/Q/E`)** → Synced to Pit **and** queued for Google Drive + Web Portal.
    - **Test runs (`Test_<stamp>`)** (non-FMS enabled runs from pit/practice) → Synced to Pit locally; **never** uploaded to Google Drive unless manually moved to a match.
    - **Unsorted Vault (`_UNSORTED`)** (disabled/parked runs) → Synced to Pit locally; hidden in **Cart System → Unsorted Vault** and **Pit Settings / Pipeline → Unsorted Vault** if you ever need to recover a file.
-3. In **Pit → Matches**, click any match to inspect files or launch **AdvantageScope** (`.wpilog` opens directly; `.hoot` stays in the bundle for CTRE Tuner X).
+3. In **Pit → Matches**, click any match to inspect files or launch **AdvantageScope** (both `.wpilog` and CTRE `.hoot` logs open directly in Desktop AdvantageScope; bundle-level launch selects `.wpilog` first and falls back to `.hoot` when no `.wpilog` is present).
 
 ---
 

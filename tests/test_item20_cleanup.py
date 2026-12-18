@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
 import shutil
 import subprocess
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cart_hub
@@ -13,6 +16,7 @@ import pit_agent
 import pytest
 import yaml
 from cart_hub.config import CartConfig
+from frc_match_core import MatchManifest, decide_file_bundle, parse_wpilog_filename
 from frc_match_core.config import Team118Defaults
 from pit_agent.config import PitConfig
 
@@ -57,12 +61,18 @@ def test_shared_defaults_and_example_configs_validate() -> None:
     assert "/U/ctre-logs" in cart_cfg.roborio_log_paths
     assert "/media/sda1/ctre-logs" in cart_cfg.roborio_log_paths
     assert "/home/lvuser/ctre-logs" in cart_cfg.roborio_log_paths
+    assert cart_cfg.allowed_hosts == []
+    assert cart_cfg.control_allowed_ips == []
+    assert cart_cfg.pairing_token == ""
 
     pit_raw = yaml.safe_load((REPO_ROOT / "pit-agent/config.example.yaml").read_text(encoding="utf-8"))
     pit_cfg = PitConfig.model_validate(pit_raw)
     assert pit_cfg.tba_enabled is False
     assert pit_cfg.ffmpeg_enabled is False
     assert pit_cfg.scan_system_drives is True
+    assert pit_cfg.allowed_hosts == []
+    assert pit_cfg.allowed_cart_hosts == []
+    assert pit_cfg.pairing_token == ""
 
 
 def test_ubuntu_provisioning_units_and_environment_yml() -> None:
@@ -89,16 +99,24 @@ def test_ubuntu_provisioning_units_and_environment_yml() -> None:
     assert "XDG_RUNTIME_DIR=/run/user/%U" in kiosk_unit
     assert "http://127.0.0.1:8080" in kiosk_unit
 
-    netplan = yaml.safe_load(
-        (REPO_ROOT / "cart-hub/system/netplan/99-team118-carthub.yaml").read_text(encoding="utf-8")
-    )
+    netplan_text = (REPO_ROOT / "cart-hub/system/netplan/99-team118-carthub.yaml").read_text(encoding="utf-8")
+    assert "en*" not in netplan_text
+    netplan = yaml.safe_load(netplan_text)
     eths = netplan["network"]["ethernets"]
     assert list(eths.keys()) == ["eth-cart"]
+    match_name = str(eths["eth-cart"]["match"]["name"])
+    assert match_name and "*" not in match_name and "?" not in match_name
     assert "10.1.18.250/24" in eths["eth-cart"]["addresses"]
 
     env_yml = yaml.safe_load((REPO_ROOT / "environment.yml").read_text(encoding="utf-8"))
     pip_deps = next(item["pip"] for item in env_yml["dependencies"] if isinstance(item, dict) and "pip" in item)
     assert any(dep.startswith("cryptography") for dep in pip_deps)
+    assert not any("pydantic-settings" in str(dep).lower() for dep in pip_deps)
+
+    shared_toml = tomllib.loads((REPO_ROOT / "shared/pyproject.toml").read_text(encoding="utf-8"))
+    shared_deps = shared_toml["project"]["dependencies"]
+    assert any(dep.startswith("cryptography") for dep in shared_deps)
+    assert not any("pydantic-settings" in dep.lower() for dep in shared_deps)
 
 
 def test_no_stale_personal_paths_dead_upload_urls_or_wrong_cart_ip() -> None:
@@ -128,6 +146,15 @@ def test_legacy_pit_installer_preserves_install_hint_and_loopback() -> None:
     assert "install.ps1" in ps1
     assert "http://127.0.0.1:8090" in ps1
     assert "http://localhost:8090" not in ps1
+    assert "--no-deps" not in ps1
+    assert ".Trim()" in ps1
+    assert not re.search(r'TargetPath\s*=\s*["\']?https?://', ps1, re.IGNORECASE)
+    assert "TargetPath = $DashboardUrl" not in ps1
+    assert "--app=$DashboardUrl" in ps1 or "--app=http://127.0.0.1:8090" in ps1
+    assert "[InternetShortcut]" in ps1
+    assert "URL=$DashboardUrl" in ps1 or "URL=http://127.0.0.1:8090" in ps1
+    assert "Gyan.FFmpeg" not in ps1
+    assert not re.search(r'Write-Warning\s+["\'][^"\']*ffmpeg', ps1, re.IGNORECASE)
     if shutil.which("pwsh"):
         proc = subprocess.run(
             [
@@ -168,3 +195,95 @@ def test_all_repo_ps1_pass_pwsh_ast_parse() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_matcher_no_duplicate_non_fms_branch_and_routing() -> None:
+    src = inspect.getsource(decide_file_bundle)
+    assert src.count("not parsed_wpilog.is_fms") == 1
+    assert src.count('reason="Non-FMS robot log"') == 1
+    assert src.index("not parsed_wpilog.is_fms") < src.index("is_plausible_capture_time")
+    assert "not parsed_wpilog.is_fms" not in src.split("_match_against_anchors", 1)[1]
+
+    parsed = parse_wpilog_filename("FRC_20260320_140215.wpilog")
+    assert parsed is not None and not parsed.is_fms
+    dec_new = decide_file_bundle(
+        category="robot_log",
+        filename="FRC_20260320_140215.wpilog",
+        captured_at=datetime(1970, 1, 1, tzinfo=timezone.utc),
+        capture_source="wpilog_filename",
+        manifests=[],
+        active_event_code="TXMAN",
+        season_year=2026,
+        parsed_wpilog=parsed,
+        now=parsed.started_at_utc,
+    )
+    assert dec_new.target_kind == "test"
+    assert dec_new.event_code == "UNMATCHED"
+    assert dec_new.reason == "Non-FMS robot log"
+
+    existing_test = MatchManifest(
+        bundle_id="2026_TXMAN_Test_20260320_140100",
+        event_code="TXMAN",
+        season_year=2026,
+        display_name="Test 03-20 14:01",
+        event_dir="2026_TXMAN",
+        match_dir="Test_20260320_140100",
+        bundle_kind="test",
+        drive_approval="local_only",
+        created_at=datetime(2026, 3, 20, 14, 1, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 3, 20, 14, 1, 0, tzinfo=timezone.utc),
+    )
+    dec_grouped = decide_file_bundle(
+        category="robot_log",
+        filename="FRC_20260320_140215.wpilog",
+        captured_at=datetime(1970, 1, 1, tzinfo=timezone.utc),
+        capture_source="wpilog_filename",
+        manifests=[existing_test],
+        active_event_code="TXMAN",
+        season_year=2026,
+        parsed_wpilog=parsed,
+        now=parsed.started_at_utc,
+    )
+    assert dec_grouped.target_kind == "test"
+    assert dec_grouped.bundle_id == existing_test.bundle_id
+    assert dec_grouped.reason == "Grouped with test run"
+
+
+def test_docs_and_readme_item20_accuracy() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "The interactive wizard verifies the SHA-256 checksum and Ed25519 signature," not in readme
+    assert "64-byte" in readme and ".sha256" in readme
+    assert "--no-deps" not in readme
+    assert not (REPO_ROOT / "LICENSE").exists()
+
+    doc01 = (REPO_ROOT / "docs/01-workflow-overview.md").read_text(encoding="utf-8")
+    assert "Cloudflare Pages + Workers" not in doc01
+    assert "Cloudflare Pages + Functions" in doc01
+
+    doc02 = (REPO_ROOT / "docs/02-architecture-and-networking.md").read_text(encoding="utf-8")
+    assert "No Router/DHCP" not in doc02
+    assert "(state.db)" not in doc02 and "`state.db`" not in doc02
+    assert "cart_state.db" in doc02 and "pit_state.db" in doc02
+
+    doc03 = (REPO_ROOT / "docs/03-tech-stack.md").read_text(encoding="utf-8")
+    assert "Cloudflare Pages + Workers" not in doc03
+    assert "Cloudflare Pages + Functions" in doc03
+
+    doc06 = (REPO_ROOT / "docs/06-testing-and-deployment.md").read_text(encoding="utf-8")
+    one_liner_lines = [line for line in doc06.splitlines() if "team118-install.ps1" in line]
+    assert len(one_liner_lines) == 1
+    assert "Remove-Item $p -ErrorAction SilentlyContinue" in one_liner_lines[0]
+    assert "if (Test-Path $p)" in one_liner_lines[0]
+    assert "64-byte" in doc06 and "Ed25519" in doc06
+
+    doc07 = (REPO_ROOT / "docs/07-cart-hardware-and-bom.md").read_text(encoding="utf-8")
+    assert "No Router/DHCP" not in doc07
+    assert "(Local Only)" not in doc07
+    assert 'PIT1 -.->|"Wi-Fi / Cellular (Auto-Sync)"|' not in doc07
+    assert "Shared Wired Uplink" in doc07
+    assert r"C:\Team118\current\bin" in doc07
+
+    doc08 = (REPO_ROOT / "docs/08-operator-quick-reference.md").read_text(encoding="utf-8")
+    assert "stays in the bundle for CTRE Tuner X" not in doc08
+    assert "CTRE `.hoot` logs open directly in Desktop AdvantageScope" in doc08
+    assert "**Set Match**" not in doc08 and "**Save match**" in doc08
