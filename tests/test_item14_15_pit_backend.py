@@ -5,12 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import httpx
 import pytest
+from cart_hub.app import CartHubController
+from cart_hub.app import create_app as create_cart_app
+from cart_hub.config import CartConfig
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.testclient import TestClient
 from frc_match_core import (
     BundleEditOp,
@@ -19,6 +25,7 @@ from frc_match_core import (
     MatchManifest,
     compute_file_sha256,
 )
+from frc_match_core.models import utc_now
 from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.config import PitConfig, load_pit_config, save_pit_config
@@ -996,3 +1003,1099 @@ async def test_approve_drive_upload_404_when_vanished_and_status_exposes_rclone_
             )
             assert res_approve.status_code == 404
             assert res_approve.json()["detail"] == "Match bundle not found"
+
+
+@pytest.mark.asyncio
+async def test_mid_sync_cloud_uploader_and_broadcast_race_on_local_only_bundle_http_and_shuttle(
+    tmp_path: Path,
+) -> None:
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        tba_enabled=False,
+        rclone_enabled=True,
+        rclone_remote="team118-gdrive:",
+        rclone_root_folder="FRC_MatchData",
+        scan_system_drives=False,
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+
+    uploaded_dests: list[str] = []
+
+    async def spy_upload(_local_path: Path, remote_dest: str) -> None:
+        uploaded_dests.append(remote_dest)
+
+    pit_ctrl.cloud_uploader._upload_executor = spy_upload
+
+    observed_local_only_counts: list[int] = []
+    orig_broadcast_status = pit_ctrl.broadcast_status
+
+    async def spy_broadcast_status() -> None:
+        await orig_broadcast_status()
+        observed_local_only_counts.append(pit_ctrl.status.local_only_count)
+
+    pit_ctrl.broadcast_status = spy_broadcast_status  # type: ignore[method-assign]
+    pit_ctrl.sync_engine._on_status_change = spy_broadcast_status
+
+    try:
+        pit_q5_dir, _ = _seed_bundle(
+            pit_ctrl.store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/orig.wpilog", "robot_log", b"orig-log", "verified")],
+        )
+
+        # Part A: Cart HTTP late ingestion on existing local_only Q5 + brand-new local_only Q8 + brand-new pending_review Q9
+        cart_store = BundleStore(tmp_path / "cart_archive")
+        _seed_bundle(
+            cart_store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/orig.wpilog", "robot_log", b"orig-log", "verified"),
+                ("robot/late1.wpilog", "robot_log", b"late1-log", "verified"),
+                ("limelight/late2.mp4", "limelight_video", b"late2-mp4", "verified"),
+            ],
+        )
+        _seed_bundle(
+            cart_store,
+            match_number=8,
+            display_name="Q8",
+            match_dir="Q8",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[
+                ("robot/n1.wpilog", "robot_log", b"n1-log", "verified"),
+                ("limelight/n2.mp4", "limelight_video", b"n2-mp4", "verified"),
+            ],
+        )
+        _seed_bundle(
+            cart_store,
+            match_number=9,
+            display_name="Q9",
+            match_dir="Q9",
+            bundle_kind="match",
+            drive_approval="pending_review",
+            files=[
+                ("robot/p1.wpilog", "robot_log", b"p1-log", "verified"),
+                ("robot/p2.wpilog", "robot_log", b"p2-log", "needs_review"),
+            ],
+        )
+
+        fake_cart = FastAPI()
+
+        @fake_cart.get("/api/bundles")
+        def _bundles() -> list[dict[str, Any]]:
+            return sorted(
+                [m.model_dump(mode="json") for m in cart_store.list_bundles()],
+                key=lambda m: m["bundle_id"],
+            )
+
+        @fake_cart.get("/api/edits")
+        def _edits() -> list[dict[str, Any]]:
+            return []
+
+        @fake_cart.post("/api/bundles/{bundle_id}/ack-pit-sync")
+        def _ack(bundle_id: str) -> dict[str, str]:
+            return {"status": "ok"}
+
+        @fake_cart.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+        def _file(bundle_id: str, rel_path: str) -> Any:
+            found = cart_store.get_bundle(bundle_id)
+            assert found is not None
+            fpath = found[0] / rel_path
+            if rel_path in ("limelight/late2.mp4", "limelight/n2.mp4", "robot/p2.wpilog"):
+                payload = fpath.read_bytes()
+
+                async def _stream_mid_check():
+                    yield payload[:4]
+                    fresh = BundleStore(pit_cfg.archive_path)
+                    if bundle_id == "2026_Manor_Q5":
+                        m = fresh.load_manifest(pit_q5_dir)
+                        assert m is not None and m.drive_approval == "local_only"
+                        await pit_ctrl.broadcast_status()
+                        assert pit_ctrl.status.local_only_count >= 1
+                    elif bundle_id == "2026_Manor_Q8":
+                        q8_loaded = fresh.get_bundle("2026_Manor_Q8")
+                        assert q8_loaded is not None and q8_loaded[1].drive_approval == "local_only"
+                    elif bundle_id == "2026_Manor_Q9":
+                        q9_loaded = fresh.get_bundle("2026_Manor_Q9")
+                        assert q9_loaded is not None and q9_loaded[1].drive_approval == "pending_review"
+                    enqueued = await pit_ctrl.cloud_uploader.enqueue_all_pending()
+                    await pit_ctrl.cloud_uploader.drain_queue()
+                    assert enqueued == 0
+                    assert uploaded_dests == []
+                    yield payload[4:]
+
+                return StreamingResponse(_stream_mid_check(), media_type="application/octet-stream")
+            return FileResponse(fpath)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fake_cart), base_url="http://cart-test"
+        ) as client:
+            pulled_http = await pit_ctrl.sync_engine.sync_from_cart_http(
+                "http://cart-test", http_client=client
+            )
+            assert pulled_http == 6
+
+        # Part B: Shuttle SSD late ingestion on Q5 + brand-new local_only Q10
+        shuttle_dir = tmp_path / "shuttle"
+        shuttle_dir.mkdir()
+        (shuttle_dir / ".frc-shuttle.json").write_text(
+            json.dumps({"label": "FRC_SHUTTLE", "team_number": 118, "shuttle_id": "sh-race"}),
+            encoding="utf-8",
+        )
+        shuttle_store = BundleStore(shuttle_dir)
+        _seed_bundle(
+            shuttle_store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/orig.wpilog", "robot_log", b"orig-log", "verified"),
+                ("robot/late1.wpilog", "robot_log", b"late1-log", "verified"),
+                ("limelight/late2.mp4", "limelight_video", b"late2-mp4", "verified"),
+                ("video/sh1.mp4", "field_video", b"sh1-mp4", "verified"),
+                ("video/sh2.mp4", "field_video", b"sh2-mp4", "verified"),
+            ],
+        )
+        _seed_bundle(
+            shuttle_store,
+            match_number=10,
+            display_name="Q10",
+            match_dir="Q10",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[
+                ("robot/s1.wpilog", "robot_log", b"s1-log", "verified"),
+                ("limelight/s2.mp4", "limelight_video", b"s2-mp4", "verified"),
+            ],
+        )
+
+        orig_copy = pit_ctrl.sync_engine._copy_verified_file
+
+        async def checked_copy(src: Path, dest: Path, expected_size: int, expected_sha256: str) -> None:
+            if src.name in ("sh2.mp4", "s2.mp4"):
+                fresh = BundleStore(pit_cfg.archive_path)
+                m5 = fresh.load_manifest(pit_q5_dir)
+                assert m5 is not None and m5.drive_approval == "local_only"
+                if src.name == "s2.mp4":
+                    q10_loaded = fresh.get_bundle("2026_Manor_Q10")
+                    assert q10_loaded is not None and q10_loaded[1].drive_approval == "local_only"
+                await pit_ctrl.broadcast_status()
+                assert pit_ctrl.status.local_only_count >= 1
+                enqueued = await pit_ctrl.cloud_uploader.enqueue_all_pending()
+                await pit_ctrl.cloud_uploader.drain_queue()
+                assert enqueued == 0
+                assert uploaded_dests == []
+            await orig_copy(src, dest, expected_size, expected_sha256)
+
+        pit_ctrl.sync_engine._copy_verified_file = checked_copy  # type: ignore[method-assign]
+        pulled_sh = await pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir)
+        assert pulled_sh == 4
+
+        assert uploaded_dests == []
+        assert observed_local_only_counts and all(c >= 1 for c in observed_local_only_counts)
+        final_q5 = pit_ctrl.store.load_manifest(pit_q5_dir)
+        assert final_q5 is not None
+        assert len(final_q5.files) == 5
+        assert final_q5.drive_approval == "local_only"
+        final_q8 = pit_ctrl.store.get_bundle("2026_Manor_Q8")
+        assert final_q8 is not None and final_q8[1].drive_approval == "local_only"
+        final_q9 = pit_ctrl.store.get_bundle("2026_Manor_Q9")
+        assert final_q9 is not None and final_q9[1].drive_approval == "pending_review"
+        final_q10 = pit_ctrl.store.get_bundle("2026_Manor_Q10")
+        assert final_q10 is not None and final_q10[1].drive_approval == "local_only"
+    finally:
+        await pit_ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_mid_bundle_preserves_local_only_on_disk_http_and_shuttle(
+    tmp_path: Path,
+) -> None:
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        tba_enabled=False,
+        rclone_enabled=True,
+        rclone_remote="team118-gdrive:",
+        rclone_root_folder="FRC_MatchData",
+        scan_system_drives=False,
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+
+    try:
+        q5_dir, _ = _seed_bundle(
+            pit_ctrl.store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/orig.wpilog", "robot_log", b"orig", "verified")],
+        )
+        q6_dir, _ = _seed_bundle(
+            pit_ctrl.store,
+            match_number=6,
+            display_name="Q6",
+            match_dir="Q6",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/orig.wpilog", "robot_log", b"orig6", "verified")],
+        )
+
+        # Part A & B: HTTP CancelledError mid-File-2 on existing Q5 + mid-File-1 on brand-new Q11
+        cart_store = BundleStore(tmp_path / "cart_archive")
+        _seed_bundle(
+            cart_store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/orig.wpilog", "robot_log", b"orig", "verified"),
+                ("robot/f1.wpilog", "robot_log", b"f1-bytes", "verified"),
+                ("limelight/f2.mp4", "limelight_video", b"f2-bytes", "verified"),
+            ],
+        )
+        _seed_bundle(
+            cart_store,
+            match_number=11,
+            display_name="Q11",
+            match_dir="Q11",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/b1.wpilog", "robot_log", b"b1-bytes", "verified")],
+        )
+
+        http_block_event = asyncio.Event()
+        block_target = ["limelight/f2.mp4"]
+        served_bundles: list[str] = ["2026_Manor_Q5"]
+
+        fake_cart = FastAPI()
+
+        @fake_cart.get("/api/bundles")
+        def _bundles() -> list[dict[str, Any]]:
+            return [
+                m.model_dump(mode="json")
+                for m in cart_store.list_bundles()
+                if m.bundle_id in served_bundles
+            ]
+
+        @fake_cart.get("/api/edits")
+        def _edits() -> list[dict[str, Any]]:
+            return []
+
+        @fake_cart.post("/api/bundles/{bundle_id}/ack-pit-sync")
+        def _ack(bundle_id: str) -> dict[str, str]:
+            return {"status": "ok"}
+
+        @fake_cart.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+        def _file(bundle_id: str, rel_path: str) -> Any:
+            found = cart_store.get_bundle(bundle_id)
+            assert found is not None
+            fpath = found[0] / rel_path
+            if rel_path == block_target[0]:
+                async def _hang():
+                    yield b"part"
+                    http_block_event.set()
+                    await asyncio.Future()
+
+                return StreamingResponse(_hang(), media_type="application/octet-stream")
+            return FileResponse(fpath)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fake_cart), base_url="http://cart-test"
+        ) as client:
+            task_q5 = asyncio.create_task(
+                pit_ctrl.sync_engine.sync_from_cart_http("http://cart-test", http_client=client)
+            )
+            await asyncio.wait_for(http_block_event.wait(), timeout=2.0)
+            task_q5.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_q5
+
+            disk_q5 = BundleStore(pit_cfg.archive_path).load_manifest(q5_dir)
+            assert disk_q5 is not None
+            assert disk_q5.drive_approval == "local_only"
+            assert any(f.relative_path == "robot/f1.wpilog" for f in disk_q5.files)
+            assert pit_ctrl.status.cart_syncing is False
+            assert list(q5_dir.rglob("*.part")) == []
+
+            # Cancel during File 1 of brand-new Q11 -> empty stub deleted
+            http_block_event.clear()
+            served_bundles[:] = ["2026_Manor_Q11"]
+            block_target[0] = "robot/b1.wpilog"
+            task_q11 = asyncio.create_task(
+                pit_ctrl.sync_engine.sync_from_cart_http("http://cart-test", http_client=client)
+            )
+            await asyncio.wait_for(http_block_event.wait(), timeout=2.0)
+            task_q11.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_q11
+            assert BundleStore(pit_cfg.archive_path).get_bundle("2026_Manor_Q11") is None
+            assert pit_ctrl.status.cart_syncing is False
+
+        # Part C & D: Shuttle CancelledError mid-File-2 on Q6 + mid-File-1 on brand-new Q12
+        shuttle_dir = tmp_path / "shuttle"
+        shuttle_dir.mkdir()
+        (shuttle_dir / ".frc-shuttle.json").write_text(
+            json.dumps({"label": "FRC_SHUTTLE", "team_number": 118, "shuttle_id": "sh-cancel"}),
+            encoding="utf-8",
+        )
+        shuttle_store = BundleStore(shuttle_dir)
+        _seed_bundle(
+            shuttle_store,
+            match_number=6,
+            display_name="Q6",
+            match_dir="Q6",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/orig.wpilog", "robot_log", b"orig6", "verified"),
+                ("robot/s1.wpilog", "robot_log", b"s1-bytes", "verified"),
+                ("limelight/s2.mp4", "limelight_video", b"s2-bytes", "verified"),
+            ],
+        )
+
+        sh_block_event = asyncio.Event()
+        sh_block_name = ["s2.mp4"]
+        orig_copy = pit_ctrl.sync_engine._copy_verified_file
+
+        async def cancelable_copy(src: Path, dest: Path, expected_size: int, expected_sha256: str) -> None:
+            if src.name == sh_block_name[0]:
+                sh_block_event.set()
+                await asyncio.Future()
+            await orig_copy(src, dest, expected_size, expected_sha256)
+
+        pit_ctrl.sync_engine._copy_verified_file = cancelable_copy  # type: ignore[method-assign]
+        task_q6 = asyncio.create_task(pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir))
+        await asyncio.wait_for(sh_block_event.wait(), timeout=2.0)
+        task_q6.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_q6
+
+        disk_q6 = BundleStore(pit_cfg.archive_path).load_manifest(q6_dir)
+        assert disk_q6 is not None
+        assert disk_q6.drive_approval == "local_only"
+        assert any(f.relative_path == "robot/s1.wpilog" for f in disk_q6.files)
+        assert pit_ctrl.status.shuttle_syncing is False
+        assert list(q6_dir.rglob("*.part")) == []
+
+        # Brand-new Q12 cancelled mid-File-1 -> empty stub deleted
+        _seed_bundle(
+            shuttle_store,
+            match_number=12,
+            display_name="Q12",
+            match_dir="Q12",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/c1.wpilog", "robot_log", b"c1-bytes", "verified")],
+        )
+        sh_block_event.clear()
+        sh_block_name[0] = "c1.wpilog"
+        task_q12 = asyncio.create_task(pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir))
+        await asyncio.wait_for(sh_block_event.wait(), timeout=2.0)
+        task_q12.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_q12
+        assert BundleStore(pit_cfg.archive_path).get_bundle("2026_Manor_Q12") is None
+        assert pit_ctrl.status.shuttle_syncing is False
+
+        assert await pit_ctrl.cloud_uploader.enqueue_all_pending() == 0
+    finally:
+        await pit_ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_http_and_shuttle_sync_on_same_local_only_bundle_preserves_local_only(
+    tmp_path: Path,
+) -> None:
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        tba_enabled=False,
+        rclone_enabled=True,
+        rclone_remote="team118-gdrive:",
+        rclone_root_folder="FRC_MatchData",
+        scan_system_drives=False,
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+
+    uploaded_dests: list[str] = []
+
+    async def spy_upload(_local_path: Path, remote_dest: str) -> None:
+        uploaded_dests.append(remote_dest)
+
+    pit_ctrl.cloud_uploader._upload_executor = spy_upload
+
+    try:
+        assert pit_ctrl.sync_engine._cart_sync_lock is not pit_ctrl.sync_engine._shuttle_sync_lock
+
+        # 1) Forward direction: Cart HTTP paused mid-Q5, Shuttle overlaps on Q5 + unrelated Q9
+        q5_dir, _ = _seed_bundle(
+            pit_ctrl.store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/orig.wpilog", "robot_log", b"orig", "verified")],
+        )
+        cart_store = BundleStore(tmp_path / "cart_archive")
+        _seed_bundle(
+            cart_store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/orig.wpilog", "robot_log", b"orig", "verified"),
+                ("robot/http1.wpilog", "robot_log", b"http1", "verified"),
+                ("limelight/http2.mp4", "limelight_video", b"http2", "verified"),
+            ],
+        )
+
+        shuttle_dir = tmp_path / "shuttle"
+        shuttle_dir.mkdir()
+        (shuttle_dir / ".frc-shuttle.json").write_text(
+            json.dumps({"label": "FRC_SHUTTLE", "team_number": 118, "shuttle_id": "sh-overlap"}),
+            encoding="utf-8",
+        )
+        shuttle_store = BundleStore(shuttle_dir)
+        _seed_bundle(
+            shuttle_store,
+            match_number=5,
+            display_name="Q5",
+            match_dir="Q5",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/orig.wpilog", "robot_log", b"orig", "verified"),
+                ("robot/sh1.wpilog", "robot_log", b"sh1", "verified"),
+            ],
+        )
+        _seed_bundle(
+            shuttle_store,
+            match_number=9,
+            display_name="Q9",
+            match_dir="Q9",
+            bundle_kind="match",
+            drive_approval="local_only",
+            files=[("robot/q9.wpilog", "robot_log", b"q9-only", "verified")],
+        )
+
+        cart_mid = asyncio.Event()
+        cart_release = asyncio.Event()
+        shuttle_release = asyncio.Event()
+        http_pause_file = ["limelight/http2.mp4"]
+        active_cart_ids = ["2026_Manor_Q5"]
+
+        fake_cart = FastAPI()
+
+        @fake_cart.get("/api/bundles")
+        def _bundles() -> list[dict[str, Any]]:
+            return [
+                m.model_dump(mode="json")
+                for m in cart_store.list_bundles()
+                if m.bundle_id in active_cart_ids
+            ]
+
+        @fake_cart.get("/api/edits")
+        def _edits() -> list[dict[str, Any]]:
+            return []
+
+        @fake_cart.post("/api/bundles/{bundle_id}/ack-pit-sync")
+        def _ack(bundle_id: str) -> dict[str, str]:
+            return {"status": "ok"}
+
+        @fake_cart.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+        def _file(bundle_id: str, rel_path: str) -> Any:
+            found = cart_store.get_bundle(bundle_id)
+            assert found is not None
+            fpath = found[0] / rel_path
+            if rel_path == http_pause_file[0]:
+                payload = fpath.read_bytes()
+
+                async def _pause_stream():
+                    yield payload[:2]
+                    cart_mid.set()
+                    await asyncio.wait_for(cart_release.wait(), timeout=5.0)
+                    yield payload[2:]
+
+                return StreamingResponse(_pause_stream(), media_type="application/octet-stream")
+            return FileResponse(fpath)
+
+        orig_copy = pit_ctrl.sync_engine._copy_verified_file
+        sh_pause_name = ["sh1.wpilog"]
+        sh_mid = asyncio.Event()
+
+        async def gated_copy(src: Path, dest: Path, expected_size: int, expected_sha256: str) -> None:
+            if src.name == sh_pause_name[0]:
+                sh_mid.set()
+                await asyncio.wait_for(shuttle_release.wait(), timeout=5.0)
+            await orig_copy(src, dest, expected_size, expected_sha256)
+
+        pit_ctrl.sync_engine._copy_verified_file = gated_copy  # type: ignore[method-assign]
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fake_cart), base_url="http://cart-test"
+        ) as client:
+            t_cart = asyncio.create_task(
+                pit_ctrl.sync_engine.sync_from_cart_http("http://cart-test", http_client=client)
+            )
+            await asyncio.wait_for(cart_mid.wait(), timeout=2.0)
+            t_shuttle = asyncio.create_task(pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir))
+            await asyncio.sleep(0.03)
+            # Release Cart BEFORE awaiting Shuttle -> deadlock-free with per-bundle lock
+            cart_release.set()
+            await asyncio.wait_for(t_cart, timeout=2.0)
+            shuttle_release.set()
+            await asyncio.wait_for(t_shuttle, timeout=2.0)
+
+            disk_q5 = BundleStore(pit_cfg.archive_path).load_manifest(q5_dir)
+            assert disk_q5 is not None
+            assert disk_q5.drive_approval == "local_only"
+            assert {f.relative_path for f in disk_q5.files} == {
+                "robot/orig.wpilog",
+                "robot/http1.wpilog",
+                "limelight/http2.mp4",
+                "robot/sh1.wpilog",
+            }
+            disk_q9 = BundleStore(pit_cfg.archive_path).get_bundle("2026_Manor_Q9")
+            assert disk_q9 is not None and disk_q9[1].drive_approval == "local_only"
+
+            # 2) Reverse direction: Shuttle paused mid-Q6, Cart HTTP overlaps on Q6
+            q6_dir, _ = _seed_bundle(
+                pit_ctrl.store,
+                match_number=6,
+                display_name="Q6",
+                match_dir="Q6",
+                bundle_kind="match",
+                drive_approval="local_only",
+                files=[("robot/orig6.wpilog", "robot_log", b"orig6", "verified")],
+            )
+            _seed_bundle(
+                shuttle_store,
+                match_number=6,
+                display_name="Q6",
+                match_dir="Q6",
+                bundle_kind="match",
+                drive_approval="auto",
+                files=[
+                    ("robot/orig6.wpilog", "robot_log", b"orig6", "verified"),
+                    ("robot/s1.wpilog", "robot_log", b"s1", "verified"),
+                    ("limelight/s2.mp4", "limelight_video", b"s2", "verified"),
+                ],
+            )
+            _seed_bundle(
+                cart_store,
+                match_number=6,
+                display_name="Q6",
+                match_dir="Q6",
+                bundle_kind="match",
+                drive_approval="auto",
+                files=[
+                    ("robot/orig6.wpilog", "robot_log", b"orig6", "verified"),
+                    ("robot/h1.wpilog", "robot_log", b"h1", "verified"),
+                ],
+            )
+            sh_mid.clear()
+            shuttle_release.clear()
+            cart_release.clear()
+            sh_pause_name[0] = "s2.mp4"
+            active_cart_ids[:] = ["2026_Manor_Q6"]
+            http_pause_file[0] = "robot/h1.wpilog"
+
+            t_sh2 = asyncio.create_task(pit_ctrl.sync_engine.sync_from_shuttle_dir(shuttle_dir))
+            await asyncio.wait_for(sh_mid.wait(), timeout=2.0)
+            t_cart2 = asyncio.create_task(
+                pit_ctrl.sync_engine.sync_from_cart_http("http://cart-test", http_client=client)
+            )
+            await asyncio.sleep(0.03)
+            shuttle_release.set()
+            await asyncio.wait_for(t_sh2, timeout=2.0)
+            cart_release.set()
+            await asyncio.wait_for(t_cart2, timeout=2.0)
+
+            disk_q6 = BundleStore(pit_cfg.archive_path).load_manifest(q6_dir)
+            assert disk_q6 is not None
+            assert disk_q6.drive_approval == "local_only"
+            assert {f.relative_path for f in disk_q6.files} == {
+                "robot/orig6.wpilog",
+                "robot/s1.wpilog",
+                "limelight/s2.mp4",
+                "robot/h1.wpilog",
+            }
+
+        assert await pit_ctrl.cloud_uploader.enqueue_all_pending() == 0
+        assert uploaded_dests == []
+    finally:
+        await pit_ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_postprocess_partial_move_delete_and_local_only_preservation_mid_transcode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = BundleStore(tmp_path / "pit_archive")
+    cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        ffmpeg_enabled=True,
+        ffmpeg_executable="ffmpeg",
+    )
+    status = PitLiveStatus()
+    mp4_ready_calls: list[str] = []
+
+    async def on_ready(_bdir: Path, manifest: MatchManifest, mp4_entry: BundleFileEntry) -> None:
+        mp4_ready_calls.append(f"{manifest.bundle_id}:{mp4_entry.relative_path}")
+
+    worker = PostProcessWorker(cfg, store, status, on_mp4_ready=on_ready)
+    monkeypatch.setattr("pit_agent.postprocess.shutil.which", lambda _exe: sys.executable)
+    real_create_subproc = asyncio.create_subprocess_exec
+
+    # Subcase A: Partial move_file of clip.avi to Q19 while keep.wpilog keeps Q18 alive
+    q18_dir, q18_m = _seed_bundle(
+        store,
+        match_number=18,
+        display_name="Q18",
+        match_dir="Q18",
+        files=[
+            ("robot/keep.wpilog", "robot_log", b"keep-log", "verified"),
+            ("limelight/clip.avi", "limelight_video", b"avi-bytes", "verified"),
+        ],
+    )
+    clip_entry = next(f for f in q18_m.files if f.relative_path == "limelight/clip.avi")
+
+    async def fake_ffmpeg_move(*args: Any, **_kwargs: Any) -> asyncio.subprocess.Process:
+        out_part = Path(args[-1])
+        out_part.parent.mkdir(parents=True, exist_ok=True)
+        out_part.write_bytes(b"fake-mp4")
+        store.move_file(
+            q18_m.bundle_id,
+            "limelight/clip.avi",
+            target_event_code="Manor",
+            target_season_year=2026,
+            target_match_type="Q",
+            target_match_number=19,
+            target_display_name="Q19",
+        )
+        return await real_create_subproc(
+            sys.executable,
+            "-c",
+            "import sys; sys.exit(0)",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    monkeypatch.setattr("pit_agent.postprocess.asyncio.create_subprocess_exec", fake_ffmpeg_move)
+    res_move = await worker.process_one(q18_dir, q18_m.bundle_id, clip_entry)
+    assert res_move is None
+    assert mp4_ready_calls == []
+    q18_after = store.get_bundle(q18_m.bundle_id)
+    assert q18_after is not None
+    assert [f.relative_path for f in q18_after[1].files] == ["robot/keep.wpilog"]
+    assert not (q18_dir / "limelight" / "clip.mp4").exists()
+    assert list(q18_dir.rglob("*.part")) == []
+    q19_after = store.get_bundle("2026_Manor_Q19")
+    assert q19_after is not None
+    assert [f.relative_path for f in q19_after[1].files] == ["limelight/clip.avi"]
+    assert worker._in_flight_keys == set()
+    assert status.ffmpeg_active_file is None
+
+    # Subcase B: Partial delete_file of del.avi mid-transcode while keep.wpilog keeps Q20 alive
+    q20_dir, q20_m = _seed_bundle(
+        store,
+        match_number=20,
+        display_name="Q20",
+        match_dir="Q20",
+        files=[
+            ("robot/keep.wpilog", "robot_log", b"keep-log-20", "verified"),
+            ("limelight/del.avi", "limelight_video", b"del-bytes", "verified"),
+        ],
+    )
+    del_entry = next(f for f in q20_m.files if f.relative_path == "limelight/del.avi")
+
+    async def fake_ffmpeg_del(*args: Any, **_kwargs: Any) -> asyncio.subprocess.Process:
+        out_part = Path(args[-1])
+        out_part.parent.mkdir(parents=True, exist_ok=True)
+        out_part.write_bytes(b"fake-mp4")
+        store.delete_file(q20_m.bundle_id, "limelight/del.avi")
+        return await real_create_subproc(
+            sys.executable,
+            "-c",
+            "import sys; sys.exit(0)",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    monkeypatch.setattr("pit_agent.postprocess.asyncio.create_subprocess_exec", fake_ffmpeg_del)
+    res_del = await worker.process_one(q20_dir, q20_m.bundle_id, del_entry)
+    assert res_del is None
+    assert mp4_ready_calls == []
+    q20_after = store.get_bundle(q20_m.bundle_id)
+    assert q20_after is not None
+    assert [f.relative_path for f in q20_after[1].files] == ["robot/keep.wpilog"]
+    assert not (q20_dir / "limelight" / "del.mp4").exists()
+
+    # Subcase C: pre_commit disappearance during compute_file_sha256 yield removes final_dest
+    q21_dir, q21_m = _seed_bundle(
+        store,
+        match_number=21,
+        display_name="Q21",
+        match_dir="Q21",
+        files=[
+            ("robot/keep.wpilog", "robot_log", b"keep-log-21", "verified"),
+            ("limelight/race.avi", "limelight_video", b"race-bytes", "verified"),
+        ],
+    )
+    race_entry = next(f for f in q21_m.files if f.relative_path == "limelight/race.avi")
+
+    async def fake_ffmpeg_ok(*args: Any, **_kwargs: Any) -> asyncio.subprocess.Process:
+        out_part = Path(args[-1])
+        out_part.parent.mkdir(parents=True, exist_ok=True)
+        out_part.write_bytes(b"fake-mp4")
+        return await real_create_subproc(
+            sys.executable,
+            "-c",
+            "import sys; sys.exit(0)",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    def delete_during_hash(path: Path) -> str:
+        digest = compute_file_sha256(path)
+        if path.name == "race.mp4":
+            store.delete_file(q21_m.bundle_id, "limelight/race.avi")
+        return digest
+
+    monkeypatch.setattr("pit_agent.postprocess.asyncio.create_subprocess_exec", fake_ffmpeg_ok)
+    monkeypatch.setattr("pit_agent.postprocess.compute_file_sha256", delete_during_hash)
+    res_precommit = await worker.process_one(q21_dir, q21_m.bundle_id, race_entry)
+    assert res_precommit is None
+    assert mp4_ready_calls == []
+    assert not (q21_dir / "limelight" / "race.mp4").exists()
+
+    # Subcase D: PostProcessWorker on a match local_only bundle preserves local_only after recording .mp4
+    monkeypatch.setattr("pit_agent.postprocess.compute_file_sha256", compute_file_sha256)
+    q22_dir, q22_m = _seed_bundle(
+        store,
+        match_number=22,
+        display_name="Q22",
+        match_dir="Q22",
+        bundle_kind="match",
+        drive_approval="local_only",
+        files=[("limelight/local.avi", "limelight_video", b"local-avi", "verified")],
+    )
+    local_entry = q22_m.files[0]
+    res_local = await worker.process_one(q22_dir, q22_m.bundle_id, local_entry)
+    assert res_local is not None
+    q22_after = store.get_bundle(q22_m.bundle_id)
+    assert q22_after is not None
+    assert q22_after[1].drive_approval == "local_only"
+    assert mp4_ready_calls == [f"{q22_m.bundle_id}:limelight/local.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_partial_delete_file_clears_drive_sync_records_so_reingest_reuploads(
+    tmp_path: Path,
+) -> None:
+    mock_drive = tmp_path / "mock_drive"
+    t0 = utc_now() - timedelta(minutes=10)
+    t1 = t0 + timedelta(minutes=5)
+    t2 = t1 + timedelta(minutes=5)
+
+    cart_cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        scan_system_drives=False,
+        enable_mdns=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        enable_mass_storage_adapter=False,
+        shuttle_mount_paths=[],
+        pairing_token="paired-secret",
+    )
+    cart_ctrl = CartHubController(cart_cfg)
+    await cart_ctrl.initialize()
+
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        tba_enabled=False,
+        rclone_enabled=True,
+        rclone_remote=f"local:{mock_drive}",
+        rclone_root_folder="FRC_MatchData",
+        scan_system_drives=False,
+        pairing_token="paired-secret",
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+
+    uploaded_dests: list[str] = []
+    orig_copyto = pit_ctrl.cloud_uploader._run_rclone_copyto
+
+    async def spy_copyto(local_path: Path, remote_dest: str) -> None:
+        uploaded_dests.append(remote_dest)
+        await orig_copyto(local_path, remote_dest)
+
+    pit_ctrl.cloud_uploader._run_rclone_copyto = spy_copyto  # type: ignore[method-assign]
+
+    try:
+        # 1) Seed Cart Q20 with e1.wpilog + e2.wpilog at t0 and sync/upload to mock_drive
+        cart_bdir, _ = cart_ctrl.store.ensure_bundle(
+            event_code="Manor",
+            season_year=2026,
+            match_type="Q",
+            match_number=20,
+            display_name="Q20",
+            event_dir="2026_Manor",
+            match_dir="Q20",
+            bundle_kind="match",
+            drive_approval="auto",
+        )
+        e1_bytes = b"same-e1-bytes"
+        e2_bytes = b"kept-e2-bytes"
+        for rel, data in [("robot/e1.wpilog", e1_bytes), ("robot/e2.wpilog", e2_bytes)]:
+            fp = cart_bdir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(data)
+            cart_ctrl.store.record_file(
+                cart_bdir,
+                BundleFileEntry(
+                    relative_path=rel,
+                    category="robot_log",
+                    source_device="roborio",
+                    original_filename=fp.name,
+                    size_bytes=len(data),
+                    sha256=compute_file_sha256(fp),
+                    ingested_at=t0,
+                    sort_confidence="verified",
+                ),
+            )
+        e1_sha = compute_file_sha256(cart_bdir / "robot/e1.wpilog")
+
+        cart_app = create_cart_app(cart_cfg, start_workers=False, controller=cart_ctrl)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=cart_app, client=("10.1.18.240", 50000)),
+            base_url="http://10.1.18.250:8080",
+        ) as cart_client:
+            pulled1 = await pit_ctrl.sync_engine.sync_from_cart_http(
+                "http://10.1.18.250:8080", http_client=cart_client
+            )
+            assert pulled1 == 2
+            await pit_ctrl.cloud_uploader.drain_queue()
+            drive_q20 = mock_drive / "FRC_MatchData" / "2026_Manor" / "Q20"
+            assert (drive_q20 / "robot" / "e1.wpilog").read_bytes() == e1_bytes
+            assert (drive_q20 / "robot" / "e2.wpilog").read_bytes() == e2_bytes
+            assert await pit_ctrl.ledger.is_synced("2026_Manor_Q20", "robot/e1.wpilog", "google_drive", e1_sha)
+
+            # 2) Partial delete_file at t1 clears e1 sync_records & Drive file, keeps e2 & manifest
+            await cart_ctrl.state.apply_edit_op(
+                BundleEditOp(
+                    op_id="del-e1",
+                    origin="cart",
+                    created_at=t1,
+                    op_type="delete_file",
+                    src_bundle_id="2026_Manor_Q20",
+                    src_relative_path="robot/e1.wpilog",
+                    file_sha256=e1_sha,
+                )
+            )
+            await pit_ctrl.sync_engine.sync_from_cart_http(
+                "http://10.1.18.250:8080", http_client=cart_client
+            )
+            assert not (drive_q20 / "robot" / "e1.wpilog").exists()
+            assert (drive_q20 / "robot" / "e2.wpilog").read_bytes() == e2_bytes
+            assert await pit_ctrl.ledger.get_sync_status("2026_Manor_Q20", "robot/e1.wpilog", "google_drive") is None
+            assert await pit_ctrl.ledger.get_sync_status("2026_Manor_Q20", "robot/e1.wpilog", "pit_local") is None
+            assert await pit_ctrl.ledger.get_sync_status("2026_Manor_Q20", "robot/e2.wpilog", "google_drive") == "complete"
+
+            # 3) Re-ingest identical e1.wpilog at t2 > t1 -> Pit pulls & re-uploads e1 without re-uploading e2
+            e1_path = cart_bdir / "robot/e1.wpilog"
+            e1_path.write_bytes(e1_bytes)
+            re_m = cart_ctrl.store.record_file(
+                cart_bdir,
+                BundleFileEntry(
+                    relative_path="robot/e1.wpilog",
+                    category="robot_log",
+                    source_device="roborio",
+                    original_filename="e1.wpilog",
+                    size_bytes=len(e1_bytes),
+                    sha256=e1_sha,
+                    ingested_at=t2,
+                    sort_confidence="verified",
+                ),
+            )
+            re_m.updated_at = t2
+            cart_ctrl.store.save_manifest(cart_bdir, re_m)
+
+            uploaded_dests.clear()
+            pulled2 = await pit_ctrl.sync_engine.sync_from_cart_http(
+                "http://10.1.18.250:8080", http_client=cart_client
+            )
+            assert pulled2 == 1
+            await pit_ctrl.cloud_uploader.drain_queue()
+            assert (drive_q20 / "robot" / "e1.wpilog").read_bytes() == e1_bytes
+            assert any(d.endswith("/2026_Manor/Q20/robot/e1.wpilog") for d in uploaded_dests)
+            assert not any(d.endswith("/2026_Manor/Q20/robot/e2.wpilog") for d in uploaded_dests)
+            assert await pit_ctrl.ledger.is_synced("2026_Manor_Q20", "robot/e1.wpilog", "google_drive", e1_sha)
+    finally:
+        await pit_ctrl.ledger.close()
+        await cart_ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_test_to_match_upgrade_triggers_drive_enqueue_when_metadata_only(
+    tmp_path: Path,
+) -> None:
+    mock_drive = tmp_path / "mock_drive"
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        tba_enabled=False,
+        rclone_enabled=True,
+        rclone_remote=f"local:{mock_drive}",
+        rclone_root_folder="FRC_MatchData",
+        scan_system_drives=False,
+    )
+    pit_ctrl = PitAgentController(pit_cfg)
+    await pit_ctrl.initialize()
+
+    try:
+        # 1) Metadata-only test -> match upgrade triggers Drive upload via became_uploadable
+        _, test_m = _seed_bundle(
+            pit_ctrl.store,
+            event_code="Manor",
+            match_type=None,
+            match_number=None,
+            display_name="Test 03-29 10:00",
+            match_dir="Test_20260329_100000",
+            bundle_kind="test",
+            drive_approval="local_only",
+            files=[("robot/test.wpilog", "robot_log", b"test-log", "verified")],
+        )
+        await pit_ctrl.ledger.mark_sync_status(
+            bundle_id=test_m.bundle_id,
+            relative_path="robot/test.wpilog",
+            target="pit_local",
+            sha256=test_m.files[0].sha256,
+            status="complete",
+        )
+
+        # 2) Multi-file test -> match upgrade where File 2 fails mid-sync must NOT promote/upload
+        _, err_m = _seed_bundle(
+            pit_ctrl.store,
+            event_code="Manor",
+            match_type=None,
+            match_number=None,
+            display_name="Test 03-29 10:05",
+            match_dir="Test_20260329_100500",
+            bundle_kind="test",
+            drive_approval="local_only",
+            files=[("robot/t1.wpilog", "robot_log", b"t1-log", "verified")],
+        )
+        await pit_ctrl.ledger.mark_sync_status(
+            bundle_id=err_m.bundle_id,
+            relative_path="robot/t1.wpilog",
+            target="pit_local",
+            sha256=err_m.files[0].sha256,
+            status="complete",
+        )
+
+        cart_store = BundleStore(tmp_path / "cart_archive")
+        _seed_bundle(
+            cart_store,
+            event_code="Manor",
+            match_type=None,
+            match_number=None,
+            display_name="Test 03-29 10:00",
+            match_dir="Test_20260329_100000",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[("robot/test.wpilog", "robot_log", b"test-log", "verified")],
+        )
+        _seed_bundle(
+            cart_store,
+            event_code="Manor",
+            match_type=None,
+            match_number=None,
+            display_name="Test 03-29 10:05",
+            match_dir="Test_20260329_100500",
+            bundle_kind="match",
+            drive_approval="auto",
+            files=[
+                ("robot/t1.wpilog", "robot_log", b"t1-log", "verified"),
+                ("robot/t2.wpilog", "robot_log", b"t2-fail", "verified"),
+            ],
+        )
+
+        fake_cart = FastAPI()
+
+        @fake_cart.get("/api/bundles")
+        def _bundles() -> list[dict[str, Any]]:
+            return [m.model_dump(mode="json") for m in cart_store.list_bundles()]
+
+        @fake_cart.get("/api/edits")
+        def _edits() -> list[dict[str, Any]]:
+            return []
+
+        @fake_cart.post("/api/bundles/{bundle_id}/ack-pit-sync")
+        def _ack(bundle_id: str) -> dict[str, str]:
+            return {"status": "ok"}
+
+        @fake_cart.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+        def _file(bundle_id: str, rel_path: str) -> Any:
+            if rel_path == "robot/t2.wpilog":
+                from fastapi import HTTPException
+
+                raise HTTPException(status_code=500, detail="simulated read failure")
+            found = cart_store.get_bundle(bundle_id)
+            assert found is not None
+            return FileResponse(found[0] / rel_path)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fake_cart), base_url="http://cart-test"
+        ) as client:
+            pulled = await pit_ctrl.sync_engine.sync_from_cart_http(
+                "http://cart-test", http_client=client
+            )
+            assert pulled == 0
+
+        await pit_ctrl.cloud_uploader.drain_queue()
+        assert (
+            mock_drive / "FRC_MatchData" / "2026_Manor" / "Test_20260329_100000" / "robot" / "test.wpilog"
+        ).read_bytes() == b"test-log"
+        assert not (
+            mock_drive / "FRC_MatchData" / "2026_Manor" / "Test_20260329_100500"
+        ).exists()
+        err_after = pit_ctrl.store.get_bundle(err_m.bundle_id)
+        assert err_after is not None
+        assert err_after[1].bundle_kind == "test"
+        assert err_after[1].drive_approval == "local_only"
+    finally:
+        await pit_ctrl.ledger.close()
+
