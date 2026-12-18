@@ -287,3 +287,34 @@ def test_docs_and_readme_item20_accuracy() -> None:
     assert "stays in the bundle for CTRE Tuner X" not in doc08
     assert "CTRE `.hoot` logs open directly in Desktop AdvantageScope" in doc08
     assert "**Set Match**" not in doc08 and "**Save match**" in doc08
+
+
+def test_dynamic_fastapi_versions_and_dead_state_helper_removed(tmp_path: Path) -> None:
+    from cart_hub.app import create_app as create_cart_app
+    from cart_hub.state import CartRuntimeState
+    from pit_agent.app import create_app as create_pit_app
+
+    assert not hasattr(CartRuntimeState, "resolve_bundle_for_fms_log")
+
+    cart_cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        enable_mdns=False,
+        scan_system_drives=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        limelights=[],
+        shuttle_mount_paths=[],
+    )
+    cart_app = create_cart_app(cart_cfg, start_workers=False)
+    assert cart_app.version == cart_app.state.controller.state.app_version
+    assert cart_app.version != "0.1.0"
+
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        scan_system_drives=False,
+    )
+    pit_app = create_pit_app(pit_cfg, start_workers=False)
+    assert pit_app.version == pit_app.state.controller.updater.pit_version
+    assert pit_app.version != "0.1.0"

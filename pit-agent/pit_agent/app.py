@@ -607,7 +607,7 @@ def create_app(
                 await ctrl.stop_background_workers()
             await ctrl.ledger.close()
 
-    app = FastAPI(title="Team 118 MARS Pit Agent API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Team 118 MARS Pit Agent API", version=ctrl.updater.pit_version, lifespan=lifespan)
     app.state.controller = ctrl
 
     @app.exception_handler(UnsafePathError)

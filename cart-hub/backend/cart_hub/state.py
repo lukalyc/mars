@@ -1327,20 +1327,6 @@ class CartRuntimeState:
         await self.notify(force=True)
         return True
 
-    async def resolve_bundle_for_fms_log(
-        self, parsed: ParsedWpilog, *, activate_session: bool = True
-    ) -> tuple[Path, MatchManifest]:
-        """Find or create the bundle for an FMS log, promoting any recent provisional session."""
-        bdir, manifest, _ = await self.resolve_bundle_for_file(
-            category="robot_log",
-            filename=parsed.filename,
-            captured_at=parsed.started_at_utc,
-            capture_source="wpilog_filename",
-            parsed_wpilog=parsed,
-            activate_session=activate_session,
-        )
-        return bdir, manifest
-
     async def get_or_create_active_bundle(self) -> tuple[Path, MatchManifest]:
         """Return the active match bundle, creating a provisional session if idle."""
         async with self.session_lock:
