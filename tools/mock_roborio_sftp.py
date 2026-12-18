@@ -12,6 +12,7 @@ import os
 import posixpath
 import sys
 import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import asyncssh
@@ -85,18 +86,59 @@ class _RoboRioSftpHandler(asyncssh.SFTPServer):
 
     def map_path(self, path: bytes) -> bytes:
         decoded = path.decode("utf-8", errors="replace").replace("\\", "/")
-        norm = posixpath.normpath(posixpath.join("/", decoded))
-        if norm in self._virtual_parents:
-            return _local_path_to_sftp_bytes(self._virtual_parents[norm])
-        for prefix, root in self._mounts:
-            if norm == prefix:
+        if "\x00" in decoded:
+            raise asyncssh.SFTPNoSuchFile("File not found")
+
+        raw_parts = [part for part in decoded.split("/") if part not in ("", ".")]
+
+        # Virtual root & parent directories (never allow '..' to escape or jump across paths)
+        if not raw_parts or raw_parts == [".."]:
+            return _local_path_to_sftp_bytes(self._virtual_parents["/"])
+
+        raw_virtual = "/" + "/".join(raw_parts)
+        if raw_virtual in self._virtual_parents:
+            return _local_path_to_sftp_bytes(self._virtual_parents[raw_virtual])
+
+        # Single trailing '..' on a virtual parent (needed by asyncssh SFTPServer.scandir)
+        if raw_parts[-1] == ".." and ".." not in raw_parts[:-1]:
+            parent_virtual = "/" + "/".join(raw_parts[:-1])
+            if parent_virtual in self._virtual_parents:
+                grandparent = posixpath.dirname(parent_virtual)
+                return _local_path_to_sftp_bytes(self._virtual_parents[grandparent])
+
+        # Match virtual mount prefix BEFORE resolving any '..' segments
+        mounts_by_virtual_depth = sorted(
+            self._mounts,
+            key=lambda item: len([p for p in item[0].split("/") if p]),
+            reverse=True,
+        )
+        for prefix, root in mounts_by_virtual_depth:
+            mount_parts = [p for p in prefix.split("/") if p]
+            if raw_parts[: len(mount_parts)] != mount_parts:
+                continue
+            rel_parts = raw_parts[len(mount_parts) :]
+            if not rel_parts:
                 return _local_path_to_sftp_bytes(root)
-            if norm.startswith(prefix + "/"):
-                rel = norm[len(prefix) :].lstrip("/")
-                candidate = (root / rel).resolve()
-                if candidate != root and not candidate.is_relative_to(root):
+            # Single trailing '..' on mount root itself maps to virtual parent for scandir lstat
+            if rel_parts == [".."]:
+                parent_prefix = "/" + "/".join(mount_parts[:-1])
+                vdir = self._virtual_parents.get(parent_prefix)
+                if vdir is not None:
+                    return _local_path_to_sftp_bytes(vdir)
+                raise asyncssh.SFTPNoSuchFile("File not found")
+
+            cur = root
+            for part in rel_parts:
+                if part == "..":
+                    if cur == root or not cur.is_dir():
+                        raise asyncssh.SFTPNoSuchFile("File not found")
+                    cur = cur.parent.resolve()
+                else:
+                    cur = (cur / part).resolve()
+                if cur != root and not cur.is_relative_to(root):
                     raise asyncssh.SFTPNoSuchFile("File not found")
-                return _local_path_to_sftp_bytes(candidate)
+            return _local_path_to_sftp_bytes(cur)
+
         raise asyncssh.SFTPNoSuchFile("File not found")
 
     def reverse_map_path(self, path: bytes) -> bytes:
@@ -104,13 +146,44 @@ class _RoboRioSftpHandler(asyncssh.SFTPServer):
         for prefix, vdir in self._virtual_parents.items():
             if local == vdir:
                 return prefix.encode("utf-8")
-        for prefix, root in self._mounts:
+        # Prefer the deepest/most-specific mount root (e.g. /U/ctre-logs before /U/logs when nested)
+        for prefix, root in sorted(
+            self._mounts,
+            key=lambda item: len(item[1].parts),
+            reverse=True,
+        ):
             if local == root:
                 return prefix.encode("utf-8")
             if local.is_relative_to(root):
                 rel = local.relative_to(root).as_posix()
                 return f"{prefix}/{rel}".encode("utf-8")
         raise asyncssh.SFTPNoSuchFile("File not found")
+
+    def _mount_root_for_local(self, local: Path) -> Path | None:
+        if local in self._virtual_parents.values():
+            return None
+        for _prefix, root in sorted(
+            self._mounts,
+            key=lambda item: len(item[1].parts),
+            reverse=True,
+        ):
+            if local == root or local.is_relative_to(root):
+                return root
+        return None
+
+    async def scandir(self, path: bytes) -> AsyncIterator[asyncssh.SFTPName]:
+        mapped = _sftp_bytes_to_local_path(self.map_path(path)).resolve()
+        mount_root = self._mount_root_for_local(mapped)
+        async for entry in super().scandir(path):
+            fname = os.fsdecode(entry.filename)
+            if fname in (".", ".."):
+                yield entry
+                continue
+            if mount_root is not None:
+                target = (mapped / fname).resolve()
+                if target != mount_root and not target.is_relative_to(mount_root):
+                    continue
+            yield entry
 
 
 class _RoboRioSshServer(asyncssh.SSHServer):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import socket
 import threading
 import time
@@ -24,15 +25,30 @@ class MockLimelightApp:
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         self.simulate_flush_seconds = simulate_flush_seconds
         self._first_seen: dict[str, float] = {}
+        self._file_signatures: dict[str, tuple[int, int, int, int, int]] = {}
         self.app = self._build_app()
 
-    def _effective_size(self, file_path: Path) -> int:
-        full_size = file_path.stat().st_size
+    def _effective_size(
+        self, file_path: Path, st: os.stat_result | None = None
+    ) -> int:
+        if st is None:
+            st = file_path.stat()
+        full_size = st.st_size
         if self.simulate_flush_seconds <= 0:
             return full_size
+        sig = (
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            getattr(st, "st_birthtime_ns", 0),
+            st.st_size,
+        )
         now = time.monotonic()
-        # Track simulated flush clock per filename so earlier clips don't fast-forward new ones
-        first_seen = self._first_seen.setdefault(file_path.name, now)
+        # Track simulated flush clock per filename & stat signature so unpolled delete+recreate resets
+        if self._file_signatures.get(file_path.name) != sig:
+            self._file_signatures[file_path.name] = sig
+            self._first_seen[file_path.name] = now
+        first_seen = self._first_seen[file_path.name]
         elapsed = now - first_seen
         if elapsed >= self.simulate_flush_seconds:
             return full_size
@@ -44,16 +60,28 @@ class MockLimelightApp:
         current_names = {p.name for p in avi_files}
         for stale_name in [k for k in self._first_seen if k not in current_names]:
             self._first_seen.pop(stale_name, None)
+            self._file_signatures.pop(stale_name, None)
 
         entries: list[dict[str, Any]] = []
         for avi_path in avi_files:
+            try:
+                st = avi_path.stat()
+            except FileNotFoundError:
+                self._first_seen.pop(avi_path.name, None)
+                self._file_signatures.pop(avi_path.name, None)
+                continue
             stem = avi_path.stem
             manifest_name = f"{stem}_manifest.jsonl"
             bootlog_name = f"{stem}_bootlog.txt.gz"
-            has_manifest = (self.recordings_dir / manifest_name).is_file()
+            manifest_path = self.recordings_dir / manifest_name
+            has_manifest = manifest_path.is_file()
             has_bootlog = (self.recordings_dir / bootlog_name).is_file()
-            video_size = self._effective_size(avi_path)
-            manifest_size = (self.recordings_dir / manifest_name).stat().st_size if has_manifest else 0
+            video_size = self._effective_size(avi_path, st=st)
+            try:
+                manifest_size = manifest_path.stat().st_size if has_manifest else 0
+            except FileNotFoundError:
+                has_manifest = False
+                manifest_size = 0
             entries.append(
                 {
                     "name": avi_path.name,

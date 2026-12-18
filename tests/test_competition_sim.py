@@ -450,10 +450,12 @@ async def test_mock_limelight_per_filename_flush_timer(tmp_path: Path) -> None:
             assert by_name["clip_1.avi"] == full_1
             assert by_name["clip_2.avi"] < full_2
 
+            assert "clip_1.avi" in srv.helper._first_seen
             # Removing clip_1 prunes its cached timer if re-created later
             (rec_dir / "clip_1.avi").unlink()
             await client.get("/recording-list")
             assert "clip_1.avi" not in srv.helper._first_seen
+            assert "clip_1.avi" not in srv.helper._file_signatures
 
 
 @pytest.mark.asyncio
@@ -533,3 +535,168 @@ async def test_run_hw_tests_closes_conn_and_quotes_remote_paths(
     target = await run_hw_tests._detect_rio_log_dir(QuoteCheckConn())  # type: ignore[arg-type]
     assert target == "/tmp/my dir;id"
     assert ran_cmds[-1] == f"mkdir -p {shlex.quote('/tmp/my dir;id')}"
+
+
+@pytest.mark.asyncio
+async def test_mock_limelight_unpolled_delete_recreate_resets_flush_timer(tmp_path: Path) -> None:
+    rec_dir = tmp_path / "ll_recreate"
+    seed_sample_recordings(rec_dir, clip_name="clip_1")
+    avi_path = rec_dir / "clip_1.avi"
+    manifest_size = (rec_dir / "clip_1_manifest.jsonl").stat().st_size
+    full_1 = avi_path.stat().st_size
+    assert full_1 == 64_012
+
+    async with MockLimelightServer(recordings_dir=rec_dir, simulate_flush_seconds=0.35) as srv:
+        base_url = f"http://{srv.host}:{srv.port}"
+        async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+            r1 = await client.get("/recording-list")
+            assert r1.status_code == 200
+            size_t0 = r1.json()[0]["size"]
+            assert size_t0 < full_1
+
+            await asyncio.sleep(0.15)
+            r_mid = await client.get("/recording-list")
+            size_mid = r_mid.json()[0]["size"]
+            assert size_t0 <= size_mid < full_1
+
+            await asyncio.sleep(0.30)
+            r_done = await client.get("/recording-list")
+            assert r_done.json()[0]["size"] == full_1
+
+            # Delete and immediately recreate with LARGER size without any intervening poll
+            avi_path.unlink()
+            avi_path.write_bytes(b"RIFF\x24\x00\x00\x00AVI " + b"\xcd" * 80_000)
+            full_2 = avi_path.stat().st_size
+            assert full_2 == 80_012
+            old_mtime = avi_path.stat().st_mtime
+
+            r_recreated = await client.get("/recording-list")
+            assert r_recreated.json()[0]["size"] < full_2
+            r_vlist = await client.get("/videolist")
+            assert r_vlist.json()[0]["size"] < full_2 + manifest_size
+
+            await asyncio.sleep(0.45)
+            r_recreated_done = await client.get("/recording-list")
+            assert r_recreated_done.json()[0]["size"] == full_2
+
+            # Delete and recreate with IDENTICAL size and backdated mtime without intervening poll
+            avi_path.unlink()
+            avi_path.write_bytes(b"RIFF\x24\x00\x00\x00AVI " + b"\xef" * 80_000)
+            os.utime(avi_path, (old_mtime, old_mtime))
+
+            r_same_size = await client.get("/recording-list")
+            assert r_same_size.json()[0]["size"] < full_2
+
+            await asyncio.sleep(0.45)
+            r_same_done = await client.get("/recording-list")
+            assert r_same_done.json()[0]["size"] == full_2
+
+
+@pytest.mark.asyncio
+async def test_mock_roborio_sftp_blocks_cross_mount_traversal_and_maps_nested_ctre(tmp_path: Path) -> None:
+    # Part A: Separate logs_dir & ctre_logs_dir + subdirs + symlink escape
+    rio_logs = tmp_path / "rio_logs"
+    ctre_logs = tmp_path / "ctre_logs"
+    (rio_logs / "sub").mkdir(parents=True)
+    (ctre_logs / "2026-03-29").mkdir(parents=True)
+
+    (rio_logs / "foo.wpilog").write_bytes(b"WPILOG_FOO")
+    (rio_logs / "sub" / "nested.hoot").write_bytes(b"HOOT_RIO_SUB")
+    (ctre_logs / "foo.hoot").write_bytes(b"HOOT_FOO")
+    (ctre_logs / "2026-03-29" / "sub.hoot").write_bytes(b"HOOT_CTRE_SUB")
+
+    symlink_created = False
+    try:
+        (ctre_logs / "sym_escape.wpilog").symlink_to(rio_logs / "foo.wpilog")
+        symlink_created = True
+    except OSError:
+        pass
+
+    async with MockRoboRioServer(logs_dir=rio_logs, ctre_logs_dir=ctre_logs) as srv:
+        async with asyncssh.connect(
+            srv.host, port=srv.port, username="lvuser", password="", known_hosts=None
+        ) as conn:
+            async with conn.start_sftp_client() as sftp:
+                async with await sftp.open("/U/logs/foo.wpilog", "rb") as f:
+                    assert await f.read() == b"WPILOG_FOO"
+                async with await sftp.open("/U/ctre-logs/foo.hoot", "rb") as f:
+                    assert await f.read() == b"HOOT_FOO"
+                assert "sub.hoot" in await sftp.listdir("/U/ctre-logs/2026-03-29")
+                assert await sftp.realpath("/U/logs/sub/..") == "/U/logs"
+                assert await sftp.realpath(".") == "/"
+
+                with pytest.raises(asyncssh.SFTPNoSuchFile):
+                    await sftp.open("/U/ctre-logs/../logs/foo.wpilog", "rb")
+                with pytest.raises(asyncssh.SFTPNoSuchFile):
+                    await sftp.stat("/U/ctre-logs/../logs/foo.wpilog")
+                with pytest.raises(asyncssh.SFTPNoSuchFile):
+                    await sftp.realpath("/U/ctre-logs/../logs/foo.wpilog")
+                with pytest.raises(asyncssh.SFTPNoSuchFile):
+                    await sftp.listdir("/U/ctre-logs/../logs")
+
+                for blocked in (
+                    "/U/logs/../ctre-logs/foo.hoot",
+                    "/U/logs/sub/../../ctre-logs/foo.hoot",
+                    "/U/logs/../logs/foo.wpilog",
+                    "/U/logs/../../etc/passwd",
+                    "/U/../U/logs/foo.wpilog",
+                    "\\U\\ctre-logs\\..\\logs\\foo.wpilog",
+                ):
+                    with pytest.raises(asyncssh.SFTPNoSuchFile):
+                        await sftp.open(blocked, "rb")
+
+                if symlink_created:
+                    with pytest.raises(asyncssh.SFTPNoSuchFile):
+                        await sftp.open("/U/ctre-logs/sym_escape.wpilog", "rb")
+                    with pytest.raises(asyncssh.SFTPNoSuchFile):
+                        await sftp.stat("/U/ctre-logs/sym_escape.wpilog")
+                    with pytest.raises(asyncssh.SFTPNoSuchFile):
+                        await sftp.lstat("/U/ctre-logs/sym_escape.wpilog")
+                    assert "sym_escape.wpilog" not in await sftp.listdir("/U/ctre-logs")
+
+        adapter = RoboRioSftpAdapter()
+        cfg = CartConfig(roborio_host=srv.host, roborio_port=srv.port, roborio_username="lvuser")
+        listed = await adapter.list_logs(cfg)
+        assert sorted(f.filename for f in listed) == [
+            "foo.hoot",
+            "foo.wpilog",
+            "nested.hoot",
+            "sub.hoot",
+        ]
+
+    # Part B: reverse_map_path when ctre_logs_dir=None and logs_dir/ctre-logs exists as subdir
+    nested_rio = tmp_path / "nested_rio"
+    nested_ctre = nested_rio / "ctre-logs"
+    nested_ctre.mkdir(parents=True)
+    wpilog_bytes = b"WPILOG\x00\x01\x00\x00\x00\x00" + b"\x00" * 60_000
+    hoot_bytes = b"HOOT\x00\x01\x00\x00" + b"\x00" * 60_000
+    (nested_rio / "FRC_20260329_143001_TXMAN_Q42.wpilog").write_bytes(wpilog_bytes)
+    (nested_ctre / "rio_2026-03-29_14-30-01.hoot").write_bytes(hoot_bytes)
+
+    async with MockRoboRioServer(logs_dir=nested_rio) as srv:
+        async with asyncssh.connect(
+            srv.host, port=srv.port, username="lvuser", password="", known_hosts=None
+        ) as conn:
+            async with conn.start_sftp_client() as sftp:
+                assert await sftp.realpath("/U/logs") == "/U/logs"
+                assert await sftp.realpath("/U/ctre-logs") == "/U/ctre-logs"
+                assert (
+                    await sftp.realpath("/U/ctre-logs/rio_2026-03-29_14-30-01.hoot")
+                    == "/U/ctre-logs/rio_2026-03-29_14-30-01.hoot"
+                )
+                assert (
+                    await sftp.realpath("/U/logs/FRC_20260329_143001_TXMAN_Q42.wpilog")
+                    == "/U/logs/FRC_20260329_143001_TXMAN_Q42.wpilog"
+                )
+                with pytest.raises(asyncssh.SFTPNoSuchFile):
+                    await sftp.open("/U/ctre-logs/../FRC_20260329_143001_TXMAN_Q42.wpilog", "rb")
+                with pytest.raises(asyncssh.SFTPNoSuchFile):
+                    await sftp.open("/U/ctre-logs/../logs/FRC_20260329_143001_TXMAN_Q42.wpilog", "rb")
+
+        adapter = RoboRioSftpAdapter()
+        cfg = CartConfig(roborio_host=srv.host, roborio_port=srv.port, roborio_username="lvuser")
+        listed = await adapter.list_logs(cfg)
+        assert sorted(f.filename for f in listed) == [
+            "FRC_20260329_143001_TXMAN_Q42.wpilog",
+            "rio_2026-03-29_14-30-01.hoot",
+        ]
