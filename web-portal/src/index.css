@@ -146,7 +146,6 @@
 
 .hig-pressable {
   transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 140ms var(--ease-out);
-  will-change: transform;
 }
 
 .hig-pressable:focus-visible {

@@ -1,25 +1,32 @@
 import { isAuthorized, serverErrorResponse, unauthorizedResponse, withSecurityHeaders, type Env } from "../_lib/auth";
-import { streamDriveFileByPath } from "../_lib/gdrive";
+import { decodeAndValidatePathSegments, streamDriveFileByPath } from "../_lib/gdrive";
 
 export const onRequestOptions: PagesFunction<Env> = async () => {
   return new Response(null, { status: 204, headers: withSecurityHeaders() });
 };
 
-export const onRequestGet: PagesFunction<Env> = async ({ request, env, params }) => {
-  if (!(await isAuthorized(request, env))) return unauthorizedResponse();
-  const raw = params.path;
-  let segments: string[];
-  try {
-    segments = Array.isArray(raw) ? raw.map(decodeURIComponent) : [decodeURIComponent(String(raw ?? ""))];
-  } catch {
-    return new Response("Malformed media path", { status: 400, headers: withSecurityHeaders() });
+const handleMediaFile: PagesFunction<Env> = async ({ request, env, params }) => {
+  const isHead = request.method.toUpperCase() === "HEAD";
+  if (!(await isAuthorized(request, env))) {
+    const resp = unauthorizedResponse();
+    return isHead ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
   }
-  if (segments.length === 0 || !segments[0]) {
-    return new Response("Missing media path", { status: 400, headers: withSecurityHeaders() });
+
+  const segments = decodeAndValidatePathSegments(params.path as string | string[] | undefined, request.url);
+  if (!segments) {
+    return new Response(isHead ? null : "Invalid media path", {
+      status: 400,
+      headers: withSecurityHeaders(),
+    });
   }
+
   try {
-    return await streamDriveFileByPath(env, segments, request);
+    return await streamDriveFileByPath(env, segments, request, "media");
   } catch (err) {
-    return serverErrorResponse(err, "Failed to load file");
+    const resp = serverErrorResponse(err, "Failed to load file");
+    return isHead ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
   }
 };
+
+export const onRequestGet: PagesFunction<Env> = handleMediaFile;
+export const onRequestHead: PagesFunction<Env> = handleMediaFile;

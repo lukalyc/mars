@@ -1,4 +1,5 @@
 import {
+  clearSessionCookie,
   expectedAccessCode,
   isAuthorized,
   isPublicPortal,
@@ -36,5 +37,19 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     await new Promise((resolve) => setTimeout(resolve, 750));
     return jsonResponse({ authorized: false, error: "Invalid access code" }, 401);
   }
-  return jsonResponse({ authorized: true }, 200, { "Set-Cookie": sessionCookie(await sessionToken(expected)) });
+  return jsonResponse({ authorized: true }, 200, {
+    "Set-Cookie": sessionCookie(await sessionToken(expected), request),
+  });
+};
+
+export const onRequestDelete: PagesFunction<Env> = async ({ request, env }) => {
+  const isPublic = isPublicPortal(env);
+  return jsonResponse(
+    {
+      authorized: isPublic,
+      authRequired: !isPublic,
+    },
+    200,
+    { "Set-Cookie": clearSessionCookie(request) }
+  );
 };
