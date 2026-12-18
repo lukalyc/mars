@@ -12,8 +12,8 @@ This document captures the full operational lifecycle of match data from the mom
 | **Driver Station (DS)** | Detachable laptop carried to the field. Plugs into the cart after the match and sends **Driver Station logs** (`.dslog`, `.dsevents`, and applicable DS telemetry) to the Cart Hub; can also pull cached match logs from the Cart Hub if needed. |
 | **Robot Cart ("The Hub")** | Rolling data mediator carrying a compact Windows 11 Pro computing hub (16 GB RAM, 512 GB SSD), touchscreen, wired Gigabit Ethernet switch, detachable Shuttle SSD, and 2–3 docked debrief tablets. Inherits its **Active Event** (`YYYY_<EventCode>`) from the Pit PC when docked, boots with Active Match **`UNSET`**, and lets the operator select the **Active Match** (`P`/`Q`/`E` + `#`) before each match. |
 | **Field-Side Media Rig & Lead** | Captures field-side match video (e.g., via a capture card to a tablet, or an SD/USB-C drive) and plugs into the Cart Hub after the match. Optional `<clip>.match.json` sidecar files or tagged filenames let the Cart identify the match immediately on ingest. |
-| **Cart Debrief Devices (2–3 Tablets)** | Two or three Windows 11 or Android tablets docked on the cart over wired Ethernet or USB. Once the Cart Hub finishes ingesting and transcoding the field video, robot logs, and DS logs, it serves that data to the debrief devices so flight crew can review match video and logs offline. |
-| **Flight Crew** | Places robot on cart, sets/verifies the **Active Match** (`P`/`Q`/`E` + `#`) on the Cart touchscreen, plugs in Robot + DS Ethernet, unplugs robot when the touchscreen shows **`SAFE TO POWER OFF ROBOT`**, resolves any multi-run prompts in `StagedTriageModal` if shown, and grabs any ready Debrief Tablet once its status turns green. |
+| **Debrief Laptops (`debrief-agent`, 2–3 ThinkPad X12 Gen 1 Units)** | Lenovo ThinkPad X12 Gen 1 Windows 11 laptops docked on the cart over wired USB-C Gigabit Ethernet (`10.1.18.245`–`.247`). Run the headless `Team118-DebriefAgent` background service with zero boot UI, sync **only real match bundles** (`P`/`Q`/`E`, never `Test_*` runs or `_UNSORTED`) into `C:\FRC_DebriefData\<YYYY>_<Event>\<Match>\`, retain at least 1–2 full events with automatic oldest-match eviction above a 20 GB floor, and auto-open the root loopback Video Browser (`http://127.0.0.1:8095/`) upon unplug without auto-loading any video or interfering with AdvantageScope. |
+| **Flight Crew** | Places robot on cart, sets/verifies the **Active Match** (`P`/`Q`/`E` + `#`) on the Cart touchscreen, plugs in Robot + DS Ethernet, unplugs robot when the touchscreen shows **`SAFE TO POWER OFF ROBOT`**, resolves any multi-run prompts in `StagedTriageModal` if shown, and grabs any ready Debrief Laptop once its status turns green. |
 | **Pit Computer(s) & Crew** | Stationary pit station with **1–2 linked Windows 11 computers** running **Desktop AdvantageScope** (`.wpilog`, `.hoot`, DS logs, and video) and the **Pit Agent** background service. Sets the authoritative **Active Event** (`YYYY_<EventCode>`), provides a split-pane Matches browser, **Pit Settings** modal, **Unsorted Vault**, 1-click **AdvantageScope** launch, **Pit-managed OTA updates** to Cart Hub, and priority uploads to Google Shared Drive whenever pit internet (Wi-Fi/cellular) is available. |
 | **Stands / Strategy / Mentors** | View organized match files on **Google Shared Drive** or inspect telemetry + video on phones, tablets, or laptops via the hosted **AdvantageScope Lite** web portal (with raw file download options). |
 | **Website Deployment** | Hosted on **Cloudflare Pages + Functions** and linked from a team **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`). Acts as a bridge between Google Shared Drive and users in the stands. |
@@ -28,7 +28,7 @@ sequenceDiagram
     participant D as Driver Station
     participant M as Field Media Tablet
     participant C as Cart Hub (Touchscreen)
-    participant DB as Debrief Tablets (2-3x)
+    participant DB as Debrief Laptops (debrief-agent)
     participant P as Pit Computer(s)
     participant G as Google Drive & Web Portal
 
@@ -47,9 +47,9 @@ sequenceDiagram
     C->>C: Inspect .wpilog (FMS match vs Active Match & enabled state); auto-route Test_* / _UNSORTED or stage multi-run triage
     C->>C: Transcode Limelight .avi -> H.264 .mp4 & mirror to Shuttle SSD
     F-->>C: Robot logs & Limelight done -> "SAFE TO POWER OFF ROBOT"
-    C->>DB: Serve matched video & key logs to 2-3 Debrief Tablets
-    DB-->>C: Debrief sync complete -> Touchscreen "DEBRIEF DEVICES READY TO UNPLUG"
-    Note over DB: Flight crew grabs any ready tablet for post-match debrief
+    C->>DB: Match-only sync (P/Q/E) to 2-3 ThinkPad X12 Debrief Laptops
+    DB-->>C: Debrief sync ACK -> Touchscreen "DEBRIEF DEVICES READY TO UNPLUG"
+    Note over DB: Unplug auto-opens root Video Browser (:8095); drivers pick Event -> Match -> Video (AdvantageScope stays independent)
 
     alt Normal Pit Arrival
         C->>P: Cart docks at Pit -> Plug in Pit Power + Pit Ethernet
@@ -96,10 +96,10 @@ The walk back from the field to the pit is usually **60–180 seconds** — our 
 4. **Robot Release:** As soon as robot logs and Limelight footage verify on the Cart Hub (even if Run Cards are still waiting in `StagedTriageModal`), the touchscreen shows **`SAFE TO POWER OFF ROBOT`** so the robot can be powered down immediately.
 5. **Background Media Normalization (Cart Hub):**
    - `CartTranscodeWorker` transcodes Limelight MJPEG `.avi` clips to H.264 (`yuv420p`) `.mp4` right on the Cart Hub so debrief tablets and mobile browsers receive immediately playable clips. (Pit Agent keeps FFmpeg disabled by default as an opt-in fallback.) Any clip that slips past the worker converts on demand per bundle via `POST /api/bundles/{id}/transcode` / the Cart archive file list; the Pit dashboard has no transcode UI.
-6. **Automated Sync to Cart Debrief Tablets (2–3 Devices):**
-   - Once the Cart Hub has the matched field-side video, robot logs, and DS logs, docked debrief tablets pull the bundle over Gigabit Ethernet (`tools/debrief_sync_client.py` for Windows 11 tablets running Desktop AdvantageScope) or receive USB pushes.
-   - When the transfer completes, the Cart touchscreen displays **`DEBRIEF DEVICES READY TO UNPLUG`** with per-device green status lamps.
-   - Flight crew takes a debrief tablet into their post-match huddle to review match video and robot logs offline.
+6. **Automated Sync to Cart Debrief Laptops (`debrief-agent`, 2–3 ThinkPad X12 Gen 1 Units):**
+   - Docked debrief laptops run headless `Team118-DebriefAgent` in Windows Session 0 (auto-configuring `10.1.18.245`–`.247` across any USB-C Ethernet port on the Cart switch).
+   - **Match-only sync:** Only real matches (`bundle_kind: "match"`, i.e., `P`/`Q`/`E`) pull onto debrief laptops—`Test_*`, `_STAGING`, and `_UNSORTED` never sync. The newest match syncs first and immediately ACKs `/api/debrief/ack` so the Cart touchscreen turns **`DEBRIEF DEVICES READY TO UNPLUG`** green while older matches backfill asynchronously.
+   - **Non-forcing Video Browser & AdvantageScope independence:** Unplugging from Cart opens only the loopback Video Browser (`http://127.0.0.1:8095/`) at the root **Events** folder (`Event` → `Match` → `Field Video` / `Limelight Cameras` / `Other Video`), without auto-loading any video. Playback mirrors iPhone Photos (`-5s`, `Play/Pause`, `+5s`, expandable/zoomable `1×`/`4×`/`10×` timeline scrubber). Drivers can keep Desktop AdvantageScope open independently and manually open `.wpilog` or drag `.mp4` clips from `C:\FRC_DebriefData\<YYYY>_<Event>\<Match>\` whenever needed; low disk space automatically evicts the oldest unlocked match bundle above the 20 GB safety floor.
 7. **Simultaneous Shuttle Mirroring:** As each file finishes landing on the Cart Hub's internal SSD, a background mirror worker copies it to the attached **Detachable Shuttle SSD** (excluding transient `_STAGING/INBOX`).
 
 ### Stage 4 — Pit Arrival & Handoff (Two Supported Paths)

@@ -21,7 +21,7 @@ Manual USB thumb-drive workflows stall robot turnaround and scatter logs across 
 
 ## Quick Install (Windows 11)
 
-Target Pit and Cart PCs need **no Python, Conda, Node.js, or Git**—only PowerShell and internet access to pull the latest release (or a USB copy of the release zip).
+Target Pit, Cart, and Debrief Windows 11 machines need **no Python, Conda, Node.js, or Git**—only PowerShell and internet access to pull the latest release (or a USB copy of the release zip). On a Debrief Laptop, turn Wi-Fi/internet on to run `install.ps1`, then switch **Airplane Mode ON** before returning to the field.
 
 Open **PowerShell as Administrator** and run:
 
@@ -35,7 +35,7 @@ For a 100% offline USB install using a downloaded release zip:
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
 ```
 
-The interactive wizard requires the `.sha256` and 64-byte `.sig` release assets (verifying the SHA-256 checksum and `.sig` encoding on fresh online installs, plus full cryptographic Ed25519 verification via Python when `C:\Team118\current\venv\Scripts\python.exe` is already present on updates), prompts for **Pit** or **Cart** role and wired NIC (`10.1.18.240/24` or `10.1.18.250/24`), sets up `rclone` / `ffmpeg` if desired, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service, and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
+The interactive wizard requires the `.sha256` and 64-byte `.sig` release assets (verifying the SHA-256 checksum and `.sig` encoding on fresh online installs, plus full cryptographic Ed25519 verification via Python when `C:\Team118\current\venv\Scripts\python.exe` is already present on updates), prompts for **Pit Station**, **Cart Hub**, or **Debrief Laptop** role and wired NIC (`10.1.18.240/24`, `10.1.18.250/24`, or `.245`–`.247`), sets up `rclone` / `ffmpeg` if desired, applies competition power/OS settings, installs the isolated runtime under `C:\Team118\current`, registers the WinSW background service (`Team118-PitAgent`, `Team118-CartHub`, or `Team118-DebriefAgent`), and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
 
 > **NIC safety:** one wired NIC may carry both the pit/robot LAN address and this PC's internet configuration. The wizard does not trust that the two can coexist: after adding the address it verifies the default route, the gateway and a live DNS answer, re-enables DHCP if Windows dropped it, pins the current LAN lease as static when the OS refuses to hold both, and rolls the adapter back to DHCP rather than leaving the machine offline. What it decided (and how to reverse it) is recorded in `C:\ProgramData\Team118\network-state.json`; the previous IP config is saved to `network-backup.json` and restored by `uninstall.ps1`. To undo by hand: `netsh interface ipv4 set address name="<adapter>" source=dhcp`. **If the wizard reports `pinned`, reserve that LAN address for the PC in the DHCP server** so it can never be handed to another device.
 
@@ -77,7 +77,7 @@ flowchart LR
         DS["Driver Station Laptop<br/>.dslog / .dsevents"] -->|Ethernet| SW
         SW -->|"Onboard GbE (10.1.18.250)"| HUB["Cart Computing Hub + Touchscreen<br/>Ingest + H.264 Transcode"]
         CAM["Field Camera Media"] -->|"USB-C / SD / HTTP"| HUB
-        HUB -->|"Ethernet / USB"| DEBRIEF["Docked Debrief Tablets"]
+        HUB -->|"USB-C GbE (.245-.247)"| DEBRIEF["Debrief Laptops (ThinkPad X12)<br/>Match-Only Sync + Touch Video Browser (:8095)"]
         HUB <-->|"Background Mirror"| SSD["Detachable Shuttle SSD (exFAT)"]
     end
 
@@ -100,6 +100,7 @@ flowchart LR
 | :--- | :--- |
 | `cart-hub/` | FastAPI Cart backend (`backend/`), React touchscreen kiosk UI (`frontend/`), and optional Linux systemd/udev provisioning (`system/`). |
 | `pit-agent/` | Windows 11 Pit sync service (`pit_agent/`), React status dashboard (`dashboard/`), and `rclone` Shared Drive setup notes (`windows/`). |
+| `debrief-agent/` | Headless ThinkPad X12 debrief sync service (`debrief_agent/`) and iPhone Photos-style touch Video Browser (`player/`). |
 | `shared/` | Shared `frc_match_core` models, WPILib/sidecar parsers, atomic streaming writers, SQLite ledger, OTA Ed25519 updater, and HTTP request guards. |
 | `web-portal/` | Mobile-friendly AdvantageScope Lite wrapper and Cloudflare Pages Functions streaming authenticated `.wpilog` and `.mp4` files from Google Shared Drive. |
 | `deploy/` | Self-contained release builder (`build-release.ps1`), Windows 11 provisioning, SSH deploy/rollback (`deploy.ps1`), diagnostics collector, and WinSW XML configs. |
@@ -112,11 +113,11 @@ flowchart LR
 | :--- | :--- |
 | [01 — Workflow Overview](docs/01-workflow-overview.md) | Stage-by-stage match data lifecycle, timing targets, and failure-handling behavior. |
 | [02 — Architecture & Networking](docs/02-architecture-and-networking.md) | Single-NIC `10.1.18.0/24` topology, bulkhead ports, canonical bundle schema, and atomic sync protocol. |
-| [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Shuttle SSD, and the AdvantageScope Lite portal. |
+| [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Debrief Agent, Shuttle SSD, and the AdvantageScope Lite portal. |
 | [04 — Cart UX & Touchscreen](docs/04-cart-ux-and-touchscreen.md) | High-Contrast Starfield UI states, Active Match Session state machine, and Driver Station browser view. |
 | [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Automated unit/chaos/Playwright E2E tests, local sandbox, bench rehearsal, official GitHub Releases, and Pit/Cart OTA updates. |
 | [07 — Cart Hardware Requirements & Cabling](docs/07-cart-hardware-and-bom.md) | Hardware specifications, port allocation, debrief device criteria, and physical cable-flow diagrams. |
-| [08 — Competition Operator Quick Reference](docs/08-operator-quick-reference.md) | **Printable 1-page laminated card** for Pit & Cart competition operators. |
+| [08 — Competition Operator Quick Reference](docs/08-operator-quick-reference.md) | **Printable 1-page laminated card** for Pit, Cart, and Debrief competition operators. |
 | [TBA Deprecation & Hardware Notes](docs/tba-deprecation-and-hardware-notes.md) | Rationale for retiring The Blue Alliance UI dependency in favor of operator-driven routing. |
 | [Web Portal Setup Guide](web-portal/SETUP.md) | Building AdvantageScope Lite, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |
 | [Mock Test Runbook](mock-test/README.md) | Running an offline hardware-in-the-loop bench test with a real roboRIO and Pit PC (plus [Flight-Crew Drill Runbook](mock-test/FLIGHT-CREW-DRILL-RUNBOOK.md)). |
@@ -126,8 +127,8 @@ flowchart LR
 Run the full CI verification suite locally:
 
 ```powershell
-ruff check shared cart-hub/backend pit-agent tools tests e2e
-pytest shared/tests cart-hub/backend/tests pit-agent/tests tests -v
+ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e
+pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v
 ```
 
 Build the React frontends (`Node 20+`) and run Playwright browser E2E tests:
@@ -135,6 +136,7 @@ Build the React frontends (`Node 20+`) and run Playwright browser E2E tests:
 ```powershell
 cd cart-hub/frontend; npm ci; npm run build
 cd ../../pit-agent/dashboard; npm ci; npm run build
+cd ../../debrief-agent/player; npm ci; npm run build
 cd ../../web-portal; npm ci; npm run test:patch; npm run test:api; npm run build
 cd ../e2e; npm ci; npx playwright test
 ```

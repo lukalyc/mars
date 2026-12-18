@@ -99,10 +99,11 @@ These are the **2–3 devices housed on the cart** that receive matched field vi
 | **Offline Battery & Ergonomics** | Stays charged on PD dock between matches | Light, instant-on, long standby | Varies |
 
 ### Technical Notes by Platform
-- **Windows 11 x86-64 Tablets:**
-  - Use **Intel/AMD x86-64** (avoid ARM Windows devices so native Desktop AdvantageScope and CTRE `.hoot` tooling run with full compatibility).
-  - Recommended minimum: **16 GB RAM** and **256 GB+ NVMe SSD** to open large `.wpilog`/`.hoot` logs alongside 1080p60 video smoothly, with an anti-glare screen suitable for arena lighting.
-  - Connect via **one USB-C cable** routed to a **USB-C to Gigabit Ethernet + PD pass-through dongle**, set Power Plan to **"Never sleep while plugged in"**, and keep **Airplane Mode** enabled at competitions (wired Ethernet continues working with Wi-Fi/Bluetooth off).
+- **Windows 11 x86-64 Laptops (Primary Team Standard — Lenovo ThinkPad X12 Detachable Gen 1):**
+  - Intel **x86-64** architecture with a 12.3" 3:2 anti-glare touchscreen ensures full native compatibility with **Desktop AdvantageScope**, CTRE `.hoot` tooling, and touchscreen Video Browser controls.
+  - **Storage Capacity vs. Competition Footprint (`256 GB` / `512 GB` NVMe):** At ~250–350 MB per match bundle (`.wpilog` + `.dslog` + field video + H.264 Limelight clips) and ~120 matches (~30–40 GB) per FRC event, after Windows 11 (~50–60 GB) and a `20 GB` free-space safety floor (`min_free_gb: 20.0`), a **256 GB X12 (~140 GB usable)** holds **~400–550 matches (~4–5 full events)** and a **512 GB X12 (~360 GB usable)** holds **~1,000+ matches (~9–10 events)** — comfortably exceeding the 1–2 event target, with automatic oldest-match eviction if space ever fills.
+  - Connect via **one USB-C cable** routed through a **USB-C to Gigabit Ethernet + PD pass-through dongle** (`debrief-agent` auto-assigns `10.1.18.245`–`.247` regardless of which dongle/switch port is plugged in).
+  - **ThinkPad X12 OS Power & Radio Settings (`provision-debrief-win11.ps1`):** Plugged in (AC) = **never sleep, hibernate, or turn off display** (`0`); Battery (DC) = **15-minute display timeout** (`monitor-timeout-dc 15`) with sleep, hibernation (`powercfg /h off`), USB selective suspend, and lid-close sleep all disabled. Keep **Airplane Mode ON** (Wi-Fi/Bluetooth off) during matches; toggle Wi-Fi back ON temporarily whenever rerunning `install.ps1` to pull updates.
 - **Android USB 3.2 Tablets:**
   - Require **USB 3.2 (5–10 Gbps)** over USB-C (avoid USB 2.0-only models capped at 480 Mbps), pre-authorized ADB key (`~/.android/adbkey`), and a screen lock disabled (`None/Swipe`) for zero-tap pushes.
 - **Physical Accessories (All Platforms):**
@@ -110,9 +111,9 @@ These are the **2–3 devices housed on the cart** that receive matched field vi
 
 ---
 
-## 5. Physical Cable Flow Diagrams (Single-NIC + Ethernet Windows Debrief Tablets)
+## 5. Physical Cable Flow Diagrams (Single-NIC + Ethernet ThinkPad X12 Debrief Laptops)
 
-These diagrams show the port-to-port physical cabling assuming **Single-NIC (`10.1.18.0/24`)** and **3× Windows 11 x86-64 Debrief Tablets** docked over single-cable **USB-C (Gigabit Ethernet + Power Delivery)**.
+These diagrams show the port-to-port physical cabling assuming **Single-NIC (`10.1.18.0/24`)** and **3× ThinkPad X12 Gen 1 Debrief Laptops** docked over single-cable **USB-C (Gigabit Ethernet + Power Delivery)**.
 
 ### 5.1 Robot Cart Internal & External Cable Flow
 

@@ -49,10 +49,12 @@ flowchart TB
     SW -.->|"Pit Uplink Bulkhead RJ45<br/>(Plugged in when docked)"| PSW
 ```
 
-### Cart Debrief Device Dock
-The cart houses **2–3 debrief devices** plugged into the cart over wired connections (no Wi-Fi):
-- **If Windows 11 x86-64 tablets (recommended):** Each tablet connects via a single USB-C cable through a USB-C Gigabit Ethernet + PD adapter into the Cart's **8-port Gigabit switch** (`10.1.18.245`–`.247`, static, no gateway) and runs `tools/debrief_sync_client.py` to pull matched bundles from `http://10.1.18.250:8080` and report completion to `/api/debrief/ack`.
-- **If USB 3.2 Android tablets:** Each tablet connects to the Cart Hub's powered USB 3.2 hub for pre-authorized ADB sync.
+### Cart Debrief Device Dock (`debrief-agent`)
+The cart houses **2–3 Flight Crew Debrief Laptops (Lenovo ThinkPad X12 Gen 1)** plugged into the cart over wired USB-C Gigabit Ethernet + PD (with **Airplane Mode ON** during competition, while keeping Wi-Fi toggleable for updates):
+- **Headless Sync & Loopback Video Browser (`debrief-agent`):** Each ThinkPad runs headless `Team118-DebriefAgent` as a boot-start WinSW service (`install.ps1 -Role Debrief`), serving a loopback-only touch Video Browser at `http://127.0.0.1:8095/`. When docked, `ensure_usb_ethernet_static_ip()` automatically assigns static `10.1.18.245`–`.247/24` (no gateway) to any newly enumerated APIPA USB Ethernet dongle regardless of which Cart switch port is used, pulls **only real match bundles** (`P`/`Q`/`E` from `/api/bundles?role=debrief`, excluding `Test_*` and `_UNSORTED`) into `C:\FRC_DebriefData\<YYYY>_<Event>\<Match>\`, and ACKs the newest match to `/api/debrief/ack` immediately before backfilling older matches.
+- **Retention & Oldest-Match Eviction:** Keeps the entire active event plus as many prior events as fit above `min_free_gb` (`20 GB` floor; `15 GB` on `<=160 GB` drives) — roughly **400–550 matches (4–5 full events)** on a **256 GB NVMe** X12 or **1,000+ matches (9–10 events)** on a **512 GB NVMe** X12 (~250–350 MB/match) — automatically evicting the oldest unlocked match bundle (prior events first, never deleting a `.wpilog` open in AdvantageScope) whenever free space runs low.
+- **Non-Forcing Review & AdvantageScope:** Unplugging auto-opens only `http://127.0.0.1:8095/` (Events folder list, zero auto-loaded video), while Desktop AdvantageScope stays completely un-automated against the pinned `C:\FRC_DebriefData` Explorer Quick Access folder.
+- **If USB 3.2 Android tablets are used instead:** Each tablet connects to the Cart Hub's powered USB 3.2 hub for pre-authorized ADB sync.
 
 ### Pit Internet & Pit Computers
 - The pit has **1–2 linked Windows computers** connected to a pit Gigabit Switch.
@@ -91,7 +93,7 @@ All wired cart/pit infrastructure lives in `.240`–`.250` (outside `.1`–`.19`
 | **Cart Computing Hub** | Onboard Gigabit RJ45 (single NIC) | Static `10.1.18.250/24` (**no gateway**, unless this NIC also carries the internet — then `pinned`) | Pulls robot/DS/media data; transcodes `.avi`; serves bundles to Pit PC & debrief devices |
 | **Pit PC #1** | Wired Gigabit RJ45 | Static `10.1.18.240/24` (**no gateway** on the team address; `pinned` when the same NIC carries the internet) | Pulls bundles from Cart Hub (`10.1.18.250`); internet on the same NIC when the pit switch has an uplink |
 | **Pit PC #2 (if used)** | Wired Gigabit RJ45 | Static `10.1.18.241/24` (**no gateway**) | Secondary pit station on the local wired LAN |
-| **Debrief Tablets (if Ethernet)** | USB-C GbE + PD dock | Static `10.1.18.245`–`.247/24` (**no gateway**) | Pulls matched bundle from Cart Hub for flight crew debrief |
+| **Debrief Laptops (ThinkPad X12 Gen 1)** | USB-C GbE + PD dock | Static `10.1.18.245`–`.247/24` (**no gateway**, auto-assigned by `debrief-agent`) | Headless match-only sync from Cart Hub (`:8080`) + loopback Video Browser (`127.0.0.1:8095`) |
 | **Cart Wi-Fi / BT** | Built-in wireless adapter | **Remove antenna; disable in BIOS & OS** | Guaranteed FRC competition radio compliance |
 
 ### Three Operational Rules for Single-NIC Simplicity
