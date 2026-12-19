@@ -372,7 +372,7 @@ if ($arp.Count -gt 0) {
 else { Write-Host "  no ARP entries for $robotPrefix.0/24" }
 
 if ($Scan) {
-    Write-Section "LAN scan for :8080 / :8090"
+    Write-Section "LAN scan for :8080 / :8090 / :8095"
     $candidates = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixLength -le 24 })
     $lan = $candidates | Where-Object { $_.IPAddress -match ('^' + [regex]::Escape("$robotPrefix.")) } | Select-Object -First 1
@@ -383,8 +383,8 @@ if ($Scan) {
     else {
         $prefix = ($lan.IPAddress -split '\.')[0..2] -join '.'
         Write-Host "  scanning $prefix.0/24 (this takes a few seconds)..."
-        $found = Test-TcpPorts -Prefix $prefix -Ports @(8080, 8090)
-        if ($found.Count -eq 0) { Write-Host "  nothing listening on 8080/8090" }
+        $found = Test-TcpPorts -Prefix $prefix -Ports @(8080, 8090, 8095)
+        if ($found.Count -eq 0) { Write-Host "  nothing listening on 8080/8090/8095" }
         else { $found | ForEach-Object { Write-Host "  $_ OPEN" -ForegroundColor Green } }
     }
 }

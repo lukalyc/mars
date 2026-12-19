@@ -40,11 +40,18 @@ if (-not $PSBoundParameters.ContainsKey("ArchiveRoot")) {
     if ($cfgEarlyPath -and (Test-Path $cfgEarlyPath)) {
         try {
             $earlyRaw = Get-Content -Path $cfgEarlyPath -Raw
-            if ($earlyRaw -match '(?m)^\s*archive_root\s*:\s*"?([^"\r\n#]+)"?') {
+            $parsedEarlyArchive = ""
+            if ($earlyRaw -match '(?m)^\s*archive_root\s*:\s*"([^"\r\n]*)"') {
                 $parsedEarlyArchive = ($Matches[1].Trim()) -replace '\\\\', '\'
-                if ($parsedEarlyArchive -and $parsedEarlyArchive -ne "null") {
-                    $ArchiveRoot = $parsedEarlyArchive
-                }
+            }
+            elseif ($earlyRaw -match "(?m)^\s*archive_root\s*:\s*'([^'\r\n]*)'") {
+                $parsedEarlyArchive = $Matches[1].Trim()
+            }
+            elseif ($earlyRaw -match '(?m)^\s*archive_root\s*:\s*([^\r\n#]+)') {
+                $parsedEarlyArchive = $Matches[1].Trim()
+            }
+            if ($parsedEarlyArchive -and $parsedEarlyArchive -ne "null") {
+                $ArchiveRoot = $parsedEarlyArchive
             }
         }
         catch {}
@@ -149,9 +156,9 @@ if ($null -ne $tz) {
 $BaseUrl = "http://127.0.0.1:$Port"
 
 # 1. Core HTTP Health Endpoints (Critical)
-$HealthEndpoints = @("/api/health", "/api/diagnostics/bundle")
+$HealthEndpoints = @("/api/health", "/api/events")
 if ($Role -ne "Debrief") {
-    $HealthEndpoints = @("/api/health", "/api/status", "/api/diagnostics/bundle")
+    $HealthEndpoints = @("/api/health", "/api/status")
 }
 $LiveVersion = ""
 foreach ($ep in $HealthEndpoints) {
@@ -168,6 +175,26 @@ foreach ($ep in $HealthEndpoints) {
     }
     catch {
         Add-Check -Name ("HTTP " + $ep) -Passed $false -Detail $_.Exception.Message -Critical $true
+    }
+}
+# Diagnostics bundle is advisory so older v1.3.1 Debrief laptops without it do not falsely fail.
+try {
+    $diagResp = Invoke-WebRequest -Uri ($BaseUrl + "/api/diagnostics/bundle") -UseBasicParsing -TimeoutSec 5
+    Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed ($diagResp.StatusCode -eq 200) -Detail ("HTTP " + $diagResp.StatusCode) -Critical $false
+}
+catch {
+    $diagStatus = $null
+    try {
+        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+            $diagStatus = [int]$_.Exception.Response.StatusCode
+        }
+    }
+    catch {}
+    if ($diagStatus -eq 404) {
+        Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed $true -Detail "Not exposed on this version (HTTP 404; advisory)" -Critical $false
+    }
+    else {
+        Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed $false -Detail $_.Exception.Message -Critical $false
     }
 }
 if ($ExpectedVersion -and $LiveVersion) {
@@ -367,13 +394,19 @@ if ($Role -eq "Cart") {
             $adbDetail = "$adbPath found, but AdbWinApi.dll is missing beside it"
         }
         else {
+            $prevEap = $ErrorActionPreference
             try {
+                $ErrorActionPreference = "Continue"
+                $global:LASTEXITCODE = 0
                 $adbVer = (& $adbPath version 2>$null | Select-Object -First 1)
                 $adbOk = ($LASTEXITCODE -eq 0)
                 $adbDetail = if ($adbOk) { "$adbPath ($adbVer)" } else { "$adbPath failed to run (exit $LASTEXITCODE)" }
             }
             catch {
                 $adbDetail = "$adbPath failed to execute: $($_.Exception.Message)"
+            }
+            finally {
+                $ErrorActionPreference = $prevEap
             }
         }
     }
@@ -383,13 +416,19 @@ if ($Role -eq "Cart") {
     $ffmpegOk = $false
     $ffmpegDetail = "not found (configured as '$ffmpegSetting') - REQUIRED for Limelight .avi -> .mp4 conversion"
     if ($ffmpegPath) {
+        $prevEap = $ErrorActionPreference
         try {
+            $ErrorActionPreference = "Continue"
+            $global:LASTEXITCODE = 0
             $ffVer = (& $ffmpegPath -version 2>$null | Select-Object -First 1)
             $ffmpegOk = ($LASTEXITCODE -eq 0)
             $ffmpegDetail = if ($ffmpegOk) { "$ffmpegPath ($ffVer)" } else { "$ffmpegPath failed to run (exit $LASTEXITCODE)" }
         }
         catch {
             $ffmpegDetail = "$ffmpegPath failed to execute: $($_.Exception.Message)"
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
         }
     }
     Add-Check -Name "ffmpeg Binary" -Passed $ffmpegOk -Detail $ffmpegDetail -Critical $false
@@ -415,12 +454,17 @@ elseif ($Role -eq "Debrief") {
     Add-Check -Name "Debrief Unit Identity" -Passed $true -Critical $false `
         -Detail "Unit $debriefUnit (IP $debriefIpSetting; verify each ThinkPad uses a unique unit_number / .245-.247)"
 
-    $edgeCandidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),
-        (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"),
-        (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe"),
-        (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe")
-    )
+    $edgeCandidates = @()
+    if (${env:ProgramFiles(x86)}) {
+        $edgeCandidates += (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe")
+    }
+    if ($env:ProgramFiles) {
+        $edgeCandidates += (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe")
+        $edgeCandidates += (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $edgeCandidates += (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe")
+    }
     $foundBrowser = $edgeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     Add-Check -Name "Debrief Video Browser (Edge/Chrome)" -Passed ([bool]$foundBrowser) -Critical $false `
         -Detail $(if ($foundBrowser) { $foundBrowser } else { "No Edge/Chrome executable found for disconnect auto-open" })

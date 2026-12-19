@@ -17,7 +17,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($SshTarget) {
-    $remoteCmd = "powershell -ExecutionPolicy Bypass -File `"$InstallRoot\current\deploy\collect-diag.ps1`" -Role $Role -Port $Port -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`""
+    $safeInstall = $InstallRoot.TrimEnd('\').Replace('"', '\"')
+    $safeData = $DataRoot.TrimEnd('\').Replace('"', '\"')
+    $remoteCmd = "powershell -ExecutionPolicy Bypass -File `"$safeInstall\current\deploy\collect-diag.ps1`" -Role $Role -Port $Port -InstallRoot `"$safeInstall`" -DataRoot `"$safeData`""
     $output = & ssh $SshTarget $remoteCmd
     if ($OutputPath) {
         $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
