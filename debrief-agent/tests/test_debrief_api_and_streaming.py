@@ -370,7 +370,12 @@ async def test_diagnostics_bundle_video_cache_headers_and_missing_file_filtering
         assert diag.status_code == 200
         djson = diag.json()
         assert djson["service"] == "debrief-agent"
-        assert djson["recent_logs"] == ["line1", "line2"]
+        assert "line1" in djson["log_tail"]
+        assert "line2" in djson["log_tail"]
+
+        events_resp = await api.get("/api/events")
+        assert events_resp.status_code == 200
+        assert events_resp.json()["events"][0]["video_count"] == 1
 
         matches = await api.get("/api/events/2026_Manor/matches")
         assert matches.status_code == 200
@@ -381,4 +386,20 @@ async def test_diagnostics_bundle_video_cache_headers_and_missing_file_filtering
         assert vresp.status_code == 206
         assert "etag" in vresp.headers
         assert "last-modified" in vresp.headers
-        assert vresp.headers["cache-control"] == "private, max-age=60"
+        assert vresp.headers["cache-control"] == "private, no-cache"
+
+        full_resp = await api.get("/api/video/2026_Manor_Q12/video/field.mp4")
+        assert full_resp.status_code == 200
+        etag = full_resp.headers["etag"]
+        last_mod = full_resp.headers["last-modified"]
+        assert (
+            await api.get(
+                "/api/video/2026_Manor_Q12/video/field.mp4", headers={"If-None-Match": etag}
+            )
+        ).status_code == 304
+        assert (
+            await api.get(
+                "/api/video/2026_Manor_Q12/video/field.mp4",
+                headers={"If-Modified-Since": last_mod},
+            )
+        ).status_code == 304

@@ -1513,15 +1513,23 @@ def create_app(
                     or bid.startswith("_UNSORTED")
                 )
 
+            allowed_debrief_ops = (
+                "delete_bundle",
+                "reassign_bundle",
+                "delete_file",
+                "move_file",
+            )
             ops = [
                 op
                 for op in ops
-                if not _is_internal_bundle(op.src_bundle_id)
+                if op.op_type in allowed_debrief_ops
+                and not _is_internal_bundle(op.src_bundle_id)
                 and not _is_internal_bundle(op.target_bundle_id)
                 and op.target_bundle_kind not in ("staged", "unsorted")
+                and op.target_event_code not in ("_STAGING", "_UNSORTED")
             ]
-        if limit is not None and limit > 0:
-            ops = ops[-limit:]
+        if limit is not None:
+            ops = [] if limit <= 0 else ops[-limit:]
         return [op.model_dump(mode="json") for op in ops]
 
     @app.post("/api/edits", dependencies=paired_pit_only)

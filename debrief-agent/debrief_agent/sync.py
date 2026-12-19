@@ -433,19 +433,38 @@ class DebriefSyncEngine:
         for op in ops:
             if op.op_id in self._applied_edit_ids:
                 continue
-            self._record_applied_edit_id(op.op_id)
-            new_ids_recorded = True
 
             local = self.store.get_bundle(op.src_bundle_id)
             if local is None:
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
                 continue
             bdir, _manifest = local
             if op.op_type in ("delete_bundle", "reassign_bundle"):
-                if self._remove_bundle_strict(bdir, op.src_bundle_id):
-                    changed = True
+                if not self._remove_bundle_strict(bdir, op.src_bundle_id):
+                    continue
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
+                changed = True
             elif op.op_type in ("delete_file", "move_file") and op.src_relative_path:
-                if self.store.delete_file(op.src_bundle_id, op.src_relative_path):
+                try:
+                    removed = self.store.delete_file(op.src_bundle_id, op.src_relative_path)
+                except OSError as exc:
+                    logger.warning(
+                        "Deferring edit op %s because %s/%s is locked: %s",
+                        op.op_id,
+                        op.src_bundle_id,
+                        op.src_relative_path,
+                        exc,
+                    )
+                    continue
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
+                if removed:
                     changed = True
+            else:
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
 
         if new_ids_recorded:
             await asyncio.to_thread(self._save_applied_edit_ids)
@@ -664,19 +683,28 @@ class DebriefSyncEngine:
                     continue
                 msg = f"Cart HTTP {exc.response.status_code} on {entry.original_filename}"
                 logger.warning(msg)
-                await self._set_link_state("error", error=msg)
-                await self._send_heartbeat(client, status="error", bundle=rmanifest, detail=msg)
+                if is_latest_phase:
+                    await self._set_link_state("error", error=msg)
+                    await self._send_heartbeat(client, status="error", bundle=rmanifest, detail=msg)
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
                 return pulled, True, True
             except ValueError as exc:
                 msg = f"Integrity check failed for {entry.original_filename}: {exc}"
                 logger.warning(msg)
-                await self._set_link_state("error", error=msg)
-                await self._send_heartbeat(client, status="error", bundle=rmanifest, detail=msg)
+                if is_latest_phase:
+                    await self._set_link_state("error", error=msg)
+                    await self._send_heartbeat(client, status="error", bundle=rmanifest, detail=msg)
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
                 return pulled, True, True
             except OSError as exc:
                 msg = f"Disk write error on {rmanifest.display_name}: {exc}"
                 logger.warning(msg)
-                await self._set_link_state("error", error=msg)
+                if is_latest_phase:
+                    await self._set_link_state("error", error=msg)
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
                 return pulled, had_missing, True
 
             try:
@@ -863,8 +891,6 @@ class DebriefSyncEngine:
                     f"{latest.bundle_id}:{len(latest_entries)}:"
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"
                 )
-                self.last_synced_bundle_id = latest.bundle_id
-                await self._set_link_state("docked_ready", error=None)
                 if p1 > 0 or sig != self._last_acked_signature:
                     ack_resp = await client.post(
                         f"{self.cart_url}/api/debrief/ack",
@@ -881,6 +907,8 @@ class DebriefSyncEngine:
                     )
                     ack_resp.raise_for_status()
                     self._last_acked_signature = sig
+                    self.last_synced_bundle_id = latest.bundle_id
+                    await self._set_link_state("docked_ready", error=None)
                 else:
                     await self._send_heartbeat(
                         client,
@@ -892,6 +920,8 @@ class DebriefSyncEngine:
                         free_bytes=free_bytes,
                         total_bytes=total_bytes,
                     )
+                    self.last_synced_bundle_id = latest.bundle_id
+                    await self._set_link_state("docked_ready", error=None)
 
             # Phase 2: Backfill earlier matches while still docked (never delaying latest ACK).
             for older in targets[1:]:

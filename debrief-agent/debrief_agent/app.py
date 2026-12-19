@@ -9,7 +9,7 @@ import logging
 import mimetypes
 import re
 from contextlib import asynccontextmanager
-from email.utils import formatdate
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote
@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from frc_match_core import BundleFileEntry, BundleStore, MatchManifest, configure_logging
 from frc_match_core.http_security import RequestGuardMiddleware, is_loopback_client
+from frc_match_core.logging_utils import tail_log_file
 from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, safe_join
 
@@ -306,15 +307,12 @@ def create_app(
     @app.get("/api/diagnostics/bundle", dependencies=local_only)
     async def diagnostics_bundle() -> dict[str, Any]:
         free_bytes, total_bytes = await asyncio.to_thread(ctrl.sync_engine.disk_metrics)
-        recent_logs: list[str] = []
+        log_tail = ""
         if ctrl.config.log_dir:
             log_file = Path(ctrl.config.log_dir) / "debrief-agent.log"
             if log_file.is_file():
                 try:
-                    lines = await asyncio.to_thread(
-                        lambda: log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                    )
-                    recent_logs = lines[-200:]
+                    log_tail = await asyncio.to_thread(tail_log_file, log_file, 200)
                 except OSError:
                     pass
         return {
@@ -332,7 +330,7 @@ def create_app(
             "disk_total_bytes": total_bytes,
             "evicted_count": ctrl.sync_engine.evicted_count,
             "config": ctrl.config.to_public_dict(),
-            "recent_logs": recent_logs,
+            "log_tail": log_tail,
         }
 
     def _filtered_local_bundles() -> list[MatchManifest]:
@@ -481,9 +479,28 @@ def create_app(
         cache_headers = {
             "ETag": etag,
             "Last-Modified": last_modified,
-            "Cache-Control": "private, max-age=60",
+            "Cache-Control": "private, no-cache",
         }
         range_hdr = request.headers.get("range")
+        if not range_hdr:
+            inm = request.headers.get("if-none-match")
+            if inm is not None:
+                tokens = [t.strip() for t in inm.split(",") if t.strip()]
+                matched = any(
+                    t == "*" or t == etag or (t.startswith("W/") and t[2:].strip() == etag)
+                    for t in tokens
+                )
+                if matched:
+                    return Response(status_code=304, headers=cache_headers)
+            else:
+                ims = request.headers.get("if-modified-since")
+                if ims:
+                    try:
+                        ims_dt = parsedate_to_datetime(ims)
+                        if int(mtime_sec) <= int(ims_dt.timestamp()):
+                            return Response(status_code=304, headers=cache_headers)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
         if range_hdr:
             try:
                 start, end = _parse_byte_range(range_hdr, file_size)
