@@ -99,7 +99,16 @@ function Stop-NodeService {
         if ($svc.Status -ne "Stopped") {
             Write-Host "Stopping Windows service $Name..."
             Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+            $stopDeadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $stopDeadline) {
+                $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+                if ($null -eq $svc -or $svc.Status -eq "Stopped") { break }
+                Start-Sleep -Milliseconds 500
+            }
+            $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+            if ($null -ne $svc -and $svc.Status -ne "Stopped") {
+                Write-Warning "Service '$Name' is still in state '$($svc.Status)' after 15s."
+            }
         }
         $stopped = $true
     }
@@ -107,7 +116,16 @@ function Stop-NodeService {
     if ($null -ne $task) {
         Write-Host "Stopping Scheduled Task $Name..."
         Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 2
+        $taskDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $taskDeadline) {
+            $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+            if ($null -eq $task -or $task.State -ne "Running") { break }
+            Start-Sleep -Milliseconds 500
+        }
+        $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+        if ($null -ne $task -and $task.State -eq "Running") {
+            Write-Warning "Scheduled Task '$Name' is still Running after 10s."
+        }
         $stopped = $true
     }
     if (-not $stopped) {

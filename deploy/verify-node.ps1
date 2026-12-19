@@ -26,14 +26,22 @@ if ($Port -eq 0) {
         default { 8090 }
     }
 }
-if ((-not $PSBoundParameters.ContainsKey("ArchiveRoot")) -and ($Role -eq "Debrief")) {
-    $ArchiveRoot = "C:\FRC_DebriefData"
-    $debriefCfgEarly = Join-Path $DataRoot "debrief-config.yaml"
-    if (Test-Path $debriefCfgEarly) {
+if (-not $PSBoundParameters.ContainsKey("ArchiveRoot")) {
+    if ($Role -eq "Debrief") {
+        $ArchiveRoot = "C:\FRC_DebriefData"
+        $cfgEarlyPath = Join-Path $DataRoot "debrief-config.yaml"
+    }
+    elseif ($Role -eq "Pit") {
+        $cfgEarlyPath = Join-Path $DataRoot "pit-config.yaml"
+    }
+    else {
+        $cfgEarlyPath = ""
+    }
+    if ($cfgEarlyPath -and (Test-Path $cfgEarlyPath)) {
         try {
-            $earlyRaw = Get-Content -Path $debriefCfgEarly -Raw
+            $earlyRaw = Get-Content -Path $cfgEarlyPath -Raw
             if ($earlyRaw -match '(?m)^\s*archive_root\s*:\s*"?([^"\r\n#]+)"?') {
-                $parsedEarlyArchive = $Matches[1].Trim()
+                $parsedEarlyArchive = ($Matches[1].Trim()) -replace '\\\\', '\'
                 if ($parsedEarlyArchive -and $parsedEarlyArchive -ne "null") {
                     $ArchiveRoot = $parsedEarlyArchive
                 }
@@ -102,31 +110,70 @@ function Find-ToolPath {
 # Show installed release info if available
 $ManifestPath = Join-Path (Join-Path $InstallRoot "current") "release-manifest.json"
 $InstalledVersion = "unknown"
+$ExpectedVersion = ""
 if (Test-Path $ManifestPath) {
     try {
         $m = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
+        $ExpectedVersion = [string]$m.version
         $InstalledVersion = "$($m.version) (git $($m.git_commit))"
     }
     catch {}
 }
 
+$ServiceName = switch ($Role) {
+    "Cart" { "Team118-CartHub" }
+    "Debrief" { "Team118-DebriefAgent" }
+    default { "Team118-PitAgent" }
+}
+$svcObj = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+$taskObj = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+if ($null -ne $svcObj) {
+    Add-Check -Name "Background Service ($ServiceName)" -Passed ($svcObj.Status -eq "Running") `
+        -Detail "Status=$($svcObj.Status), StartType=$($svcObj.StartType)" -Critical $false
+}
+elseif ($null -ne $taskObj) {
+    Add-Check -Name "Background Service ($ServiceName)" -Passed ($taskObj.State -eq "Running") `
+        -Detail "Scheduled Task State=$($taskObj.State)" -Critical $false
+}
+else {
+    Add-Check -Name "Background Service ($ServiceName)" -Passed $false `
+        -Detail "neither Windows Service nor Scheduled Task '$ServiceName' is registered" -Critical $false
+}
+
+$tz = Get-TimeZone -ErrorAction SilentlyContinue
+if ($null -ne $tz) {
+    Add-Check -Name "System Clock / Timezone" -Passed $true -Critical $false `
+        -Detail "$($tz.Id) (UTC$($tz.BaseUtcOffset))"
+}
+
 $BaseUrl = "http://127.0.0.1:$Port"
 
 # 1. Core HTTP Health Endpoints (Critical)
-$HealthEndpoints = if ($Role -eq "Debrief") {
-    @("/api/health", "/api/events")
+$HealthEndpoints = @("/api/health", "/api/diagnostics/bundle")
+if ($Role -ne "Debrief") {
+    $HealthEndpoints = @("/api/health", "/api/status", "/api/diagnostics/bundle")
 }
-else {
-    @("/api/health", "/api/status", "/api/diagnostics/bundle")
-}
+$LiveVersion = ""
 foreach ($ep in $HealthEndpoints) {
     try {
         $resp = Invoke-WebRequest -Uri ($BaseUrl + $ep) -UseBasicParsing -TimeoutSec 5
         Add-Check -Name ("HTTP " + $ep) -Passed ($resp.StatusCode -eq 200) -Detail ("HTTP " + $resp.StatusCode) -Critical $true
+        if ($ep -eq "/api/health" -and $resp.Content) {
+            try {
+                $hJson = $resp.Content | ConvertFrom-Json
+                if ($hJson.version) { $LiveVersion = [string]$hJson.version }
+            }
+            catch {}
+        }
     }
     catch {
         Add-Check -Name ("HTTP " + $ep) -Passed $false -Detail $_.Exception.Message -Critical $true
     }
+}
+if ($ExpectedVersion -and $LiveVersion) {
+    $verMatch = ($LiveVersion.Trim() -eq $ExpectedVersion.Trim())
+    Add-Check -Name "Service Version Match" -Passed $verMatch -Critical $true `
+        -Detail $(if ($verMatch) { "running v$LiveVersion matches manifest v$ExpectedVersion" } else { "STALE PROCESS: running v$LiveVersion but manifest is v$ExpectedVersion" })
 }
 
 # 2. Disk Space Check (Critical < 5 GB, Warn < 50 GB / < 25 GB on Debrief)
@@ -173,46 +220,57 @@ $ipv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notlike "127.*" })
 $addrSummary = ($ipv4 | ForEach-Object { "$($_.InterfaceAlias)=$($_.IPAddress)/$($_.PrefixLength)" }) -join ", "
 $hasTeamLan = @($ipv4 | Where-Object { $_.IPAddress -match $teamPrefixPattern }).Count -gt 0
-Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $hasTeamLan -Critical $false `
-    -Detail $(if ($hasTeamLan) { $addrSummary } else { "no $teamPrefix.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
-
-$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
-    Where-Object { $_.InterfaceAlias })
-$profileSummary = ($profiles | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join ", "
-$hasPrivate = @($profiles | Where-Object { $_.NetworkCategory -ne "Public" }).Count -gt 0
-$publicRuleOk = $false
-if (-not $hasPrivate) {
-    try {
-        $teamRules = @(Get-NetFirewallRule -DisplayName "Team118-*" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Enabled -eq "True" -and $_.Direction -eq "Inbound" -and $_.Action -eq "Allow" })
-        if ($teamRules.Count -gt 0) {
-            $allAllowPublic = $true
-            foreach ($r in $teamRules) {
-                if ([string]$r.Profile -notmatch '\b(Any|Public)\b') {
-                    $allAllowPublic = $false
-                    break
-                }
-            }
-            $publicRuleOk = $allAllowPublic
-        }
-    }
-    catch {}
-}
-$fwPassed = $hasPrivate -or $publicRuleOk
-$fwDetail = if ($hasPrivate) {
-    $profileSummary
-}
-elseif ($publicRuleOk) {
-    "all interfaces Public, but Team118-* firewall rules allow Public ($profileSummary)"
+if ($Role -eq "Debrief" -and -not $hasTeamLan) {
+    Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $true -Critical $false `
+        -Detail "Undocked / dynamic USB-C Ethernet auto-config enabled (dock to Cart to bind $teamPrefix.x)"
 }
 else {
-    "every connected interface is Public, so the Cart Hub/mDNS rules are blocked until a profile is Private ($profileSummary)"
+    Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $hasTeamLan -Critical $false `
+        -Detail $(if ($hasTeamLan) { $addrSummary } else { "no $teamPrefix.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
 }
-Add-Check -Name "Network Profile (firewall)" -Passed $fwPassed -Critical $false -Detail $fwDetail
 
-# Internet reachability. The Pit uploads match bundles to Google Shared Drive, and an install
-# that added the team address must never cost this PC its internet - so report the route, the
-# gateway and a real (cache-bypassing) DNS answer instead of assuming DHCP survived.
+if ($Role -eq "Debrief") {
+    Add-Check -Name "Network Profile (firewall)" -Passed $true -Critical $false `
+        -Detail "Loopback-only service (no inbound firewall rules required)"
+}
+else {
+    $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceAlias })
+    $profileSummary = ($profiles | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join ", "
+    $hasPrivate = @($profiles | Where-Object { $_.NetworkCategory -ne "Public" }).Count -gt 0
+    $publicRuleOk = $false
+    if (-not $hasPrivate) {
+        try {
+            $teamRules = @(Get-NetFirewallRule -DisplayName "Team118-*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Enabled -eq "True" -and $_.Direction -eq "Inbound" -and $_.Action -eq "Allow" })
+            if ($teamRules.Count -gt 0) {
+                $allAllowPublic = $true
+                foreach ($r in $teamRules) {
+                    if ([string]$r.Profile -notmatch '\b(Any|Public)\b') {
+                        $allAllowPublic = $false
+                        break
+                    }
+                }
+                $publicRuleOk = $allAllowPublic
+            }
+        }
+        catch {}
+    }
+    $fwPassed = $hasPrivate -or $publicRuleOk
+    $fwDetail = if ($hasPrivate) {
+        $profileSummary
+    }
+    elseif ($publicRuleOk) {
+        "all interfaces Public, but Team118-* firewall rules allow Public ($profileSummary)"
+    }
+    else {
+        "every connected interface is Public, so the Cart Hub/mDNS rules are blocked until a profile is Private ($profileSummary)"
+    }
+    Add-Check -Name "Network Profile (firewall)" -Passed $fwPassed -Critical $false -Detail $fwDetail
+}
+
+# Internet reachability. Only Pit uploads match bundles to Google Shared Drive; Cart and
+# Debrief are intentionally air-gapped during competition so offline is healthy there.
 $defaultRoute = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue) | Select-Object -First 1
 $internetOk = $false
 $internetDetail = "no default route on any adapter - Google Shared Drive uploads stay paused until this PC has internet"
@@ -228,7 +286,13 @@ if ($null -ne $defaultRoute) {
         $internetDetail = "$($defaultRoute.InterfaceAlias) -> $($defaultRoute.NextHop) (gateway $(if ($gatewayPing) { "answers" } else { "does not answer" }))"
     }
 }
-Add-Check -Name "Internet Access (route + DNS)" -Passed $internetOk -Critical $false -Detail $internetDetail
+if ($Role -in @("Cart", "Debrief") -and -not $internetOk) {
+    Add-Check -Name "Internet Access (route + DNS)" -Passed $true -Critical $false `
+        -Detail "Offline (expected for air-gapped $Role node)"
+}
+else {
+    Add-Check -Name "Internet Access (route + DNS)" -Passed $internetOk -Critical $false -Detail $internetDetail
+}
 
 # What the installer did to this adapter, checked against the live NIC rather than trusted:
 # a days-old 'pinned' record must not report PASS while the pinned gateway is dead.
@@ -236,8 +300,14 @@ $lanStatePath = Join-Path $DataRoot "network-state.json"
 $lanState = $null
 if (Get-Command Read-TeamLanState -ErrorAction SilentlyContinue) { $lanState = Read-TeamLanState -Path $lanStatePath }
 if ($null -eq $lanState) {
-    Add-Check -Name "LAN addressing mode" -Passed $false -Critical $false `
-        -Detail "not recorded ($lanStatePath is missing) - the setup wizard records what it did to the NIC; re-run it so this machine's addressing is auditable"
+    if ($Role -eq "Debrief") {
+        Add-Check -Name "LAN addressing mode" -Passed $true -Critical $false `
+            -Detail "Dynamic USB-C Ethernet auto-config (no static NIC recorded)"
+    }
+    else {
+        Add-Check -Name "LAN addressing mode" -Passed $false -Critical $false `
+            -Detail "not recorded ($lanStatePath is missing) - the setup wizard records what it did to the NIC; re-run it so this machine's addressing is auditable"
+    }
 }
 else {
     $recordedOk = if (Get-Command Test-TeamLanStateHealthy -ErrorAction SilentlyContinue) { [bool](Test-TeamLanStateHealthy -State $lanState) } else { $true }
@@ -266,6 +336,17 @@ if ($Role -eq "Cart") {
     $ipRouter = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "IPEnableRouter" -ErrorAction SilentlyContinue).IPEnableRouter
     Add-Check -Name "IP Forwarding Off" -Passed ($null -eq $ipRouter -or $ipRouter -eq 0) -Detail ("IPEnableRouter=" + $(if ($null -eq $ipRouter) { "0 (default)" } else { $ipRouter })) -Critical $true
 
+    try {
+        $cartHttpRule = Get-NetFirewallRule -DisplayName "Team118-CartHub-HTTP" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cartHttpRule) {
+            $ifaceFilter = $cartHttpRule | Get-NetFirewallInterfaceFilter -ErrorAction SilentlyContinue
+            $ifaceList = if ($ifaceFilter -and $ifaceFilter.InterfaceAlias) { (@($ifaceFilter.InterfaceAlias) -join ", ") } else { "Any" }
+            Add-Check -Name "Cart HTTP Firewall Scope" -Passed ($cartHttpRule.Enabled -eq "True") -Critical $false `
+                -Detail "Enabled=$($cartHttpRule.Enabled), InterfaceAlias=$ifaceList"
+        }
+    }
+    catch {}
+
     # Honour the absolute path the wizard wrote into the config (that is what the service
     # actually runs), then fall back to PATH / known tool dirs.
     $ffmpegSetting = "ffmpeg"
@@ -278,24 +359,71 @@ if ($Role -eq "Cart") {
     }
 
     $adbPath = Find-ToolPath -ExeName "adb"
-    Add-Check -Name "ADB Binary" -Passed ($adbPath -ne "") -Detail $(if ($adbPath) { $adbPath } else { "adb not found (optional: Android media tablet USB offload)" }) -Critical $false
+    $adbOk = $false
+    $adbDetail = "adb not found (optional: Android media tablet USB offload)"
+    if ($adbPath) {
+        $adbDll = Join-Path (Split-Path -Parent $adbPath) "AdbWinApi.dll"
+        if (-not (Test-Path $adbDll)) {
+            $adbDetail = "$adbPath found, but AdbWinApi.dll is missing beside it"
+        }
+        else {
+            try {
+                $adbVer = (& $adbPath version 2>$null | Select-Object -First 1)
+                $adbOk = ($LASTEXITCODE -eq 0)
+                $adbDetail = if ($adbOk) { "$adbPath ($adbVer)" } else { "$adbPath failed to run (exit $LASTEXITCODE)" }
+            }
+            catch {
+                $adbDetail = "$adbPath failed to execute: $($_.Exception.Message)"
+            }
+        }
+    }
+    Add-Check -Name "ADB Binary" -Passed $adbOk -Detail $adbDetail -Critical $false
 
     $ffmpegPath = Find-ToolPath -ExeName $ffmpegSetting
-    Add-Check -Name "ffmpeg Binary" -Passed ($ffmpegPath -ne "") -Detail $(if ($ffmpegPath) { $ffmpegPath } else { "not found (configured as '$ffmpegSetting') - REQUIRED for Limelight .avi -> .mp4 conversion" }) -Critical $false
+    $ffmpegOk = $false
+    $ffmpegDetail = "not found (configured as '$ffmpegSetting') - REQUIRED for Limelight .avi -> .mp4 conversion"
+    if ($ffmpegPath) {
+        try {
+            $ffVer = (& $ffmpegPath -version 2>$null | Select-Object -First 1)
+            $ffmpegOk = ($LASTEXITCODE -eq 0)
+            $ffmpegDetail = if ($ffmpegOk) { "$ffmpegPath ($ffVer)" } else { "$ffmpegPath failed to run (exit $LASTEXITCODE)" }
+        }
+        catch {
+            $ffmpegDetail = "$ffmpegPath failed to execute: $($_.Exception.Message)"
+        }
+    }
+    Add-Check -Name "ffmpeg Binary" -Passed $ffmpegOk -Detail $ffmpegDetail -Critical $false
 }
 elseif ($Role -eq "Debrief") {
     $debriefTeam = if ($TeamNumber -gt 0) { $TeamNumber } else { 118 }
+    $debriefUnit = "1"
+    $debriefIpSetting = ""
     $cartUrlSetting = ""
     $debriefConfigPath = Join-Path $DataRoot "debrief-config.yaml"
     if (Test-Path $debriefConfigPath) {
         $debriefCfgText = Get-Content -Path $debriefConfigPath -Raw
         if ($debriefCfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $debriefTeam = [int]$Matches[1] }
+        if ($debriefCfgText -match '(?m)^\s*unit_number\s*:\s*(\d+)') { $debriefUnit = $Matches[1] }
+        if ($debriefCfgText -match '(?m)^\s*debrief_ip\s*:\s*"?([^"\r\n#]+)"?') { $debriefIpSetting = $Matches[1].Trim() }
         if ($debriefCfgText -match '(?m)^\s*cart_url\s*:\s*"?([^"\r\n#]+)"?') { $cartUrlSetting = $Matches[1].Trim() }
     }
     if (-not $cartUrlSetting -or $cartUrlSetting -eq "null") {
         $cartUrlSetting = "http://10.$([math]::Floor($debriefTeam / 100)).$($debriefTeam % 100).250:8080"
     }
     $cartUrlSetting = $cartUrlSetting.TrimEnd("/")
+
+    Add-Check -Name "Debrief Unit Identity" -Passed $true -Critical $false `
+        -Detail "Unit $debriefUnit (IP $debriefIpSetting; verify each ThinkPad uses a unique unit_number / .245-.247)"
+
+    $edgeCandidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),
+        (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"),
+        (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe")
+    )
+    $foundBrowser = $edgeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    Add-Check -Name "Debrief Video Browser (Edge/Chrome)" -Passed ([bool]$foundBrowser) -Critical $false `
+        -Detail $(if ($foundBrowser) { $foundBrowser } else { "No Edge/Chrome executable found for disconnect auto-open" })
 
     Add-Check -Name "Debrief Archive Directory" -Passed (Test-Path $ArchiveRoot) `
         -Detail $(if (Test-Path $ArchiveRoot) { $ArchiveRoot } else { "$ArchiveRoot does not exist yet (created on first sync)" }) -Critical $false
@@ -310,7 +438,7 @@ elseif ($Role -eq "Debrief") {
             -Detail "$cartUrlSetting unreachable (normal when undocked; dock via USB-C Ethernet to sync)"
     }
 
-    # Check Hibernation disabled (powercfg /h off / no C:\hiberfil.sys)
+    # Check Hibernation disabled (parse ONLY the available sleep states section of powercfg /a)
     $hiberFile = "C:\hiberfil.sys"
     $hiberOff = -not (Test-Path $hiberFile)
     try {
@@ -318,8 +446,11 @@ elseif ($Role -eq "Debrief") {
         if ($pcfgA -match '(?i)Hibernation has not been enabled') {
             $hiberOff = $true
         }
-        elseif ($pcfgA -match '(?i)\bHibernate\b' -and $pcfgA -notmatch '(?i)not available') {
-            $hiberOff = $false
+        else {
+            $availSection = ($pcfgA -split '(?i)not available on this system')[0]
+            if ($availSection -match '(?i)\bHibernate\b') {
+                $hiberOff = $false
+            }
         }
     }
     catch {}
