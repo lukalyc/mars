@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\diagnose-link.ps1
 powershell -ExecutionPolicy Bypass -File .\diagnose-link.ps1 -Scan
 #>
 param(
-    [ValidateSet("", "Cart", "Pit")]
+    [ValidateSet("", "Cart", "Pit", "Debrief")]
     [string]$Role = "",
     [string]$DataRoot = "C:\ProgramData\Team118",
     [string]$InstallRoot = "C:\Team118",
@@ -208,7 +208,7 @@ else {
 }
 
 Write-Section "Services"
-foreach ($svcName in @("Team118-CartHub", "Team118-PitAgent")) {
+foreach ($svcName in @("Team118-CartHub", "Team118-PitAgent", "Team118-DebriefAgent")) {
     $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($null -ne $svc) {
         Write-Host ("  {0}: {1} (StartType {2})" -f $svcName, $svc.Status, $svc.StartType)
@@ -225,8 +225,10 @@ foreach ($svcName in @("Team118-CartHub", "Team118-PitAgent")) {
 Write-Section "Config keys"
 $cartCfgPath = Join-Path $DataRoot "cart-config.yaml"
 $pitCfgPath = Join-Path $DataRoot "pit-config.yaml"
+$debriefCfgPath = Join-Path $DataRoot "debrief-config.yaml"
 $cartCfg = if (Test-Path $cartCfgPath) { Get-Content -Path $cartCfgPath -Raw } else { "" }
 $pitCfg = if (Test-Path $pitCfgPath) { Get-Content -Path $pitCfgPath -Raw } else { "" }
+$debriefCfg = if (Test-Path $debriefCfgPath) { Get-Content -Path $debriefCfgPath -Raw } else { "" }
 if ($cartCfg) {
     Write-Host "  cart-config.yaml:"
     foreach ($k in @("team_number", "http_host", "http_port", "enable_mdns", "ffmpeg_executable")) {
@@ -243,15 +245,27 @@ if ($pitCfg) {
     }
 }
 else { Write-Host "  pit-config.yaml: not present" }
+if ($debriefCfg) {
+    Write-Host "  debrief-config.yaml:"
+    foreach ($k in @("team_number", "unit_number", "debrief_ip", "cart_url", "player_port")) {
+        $v = Get-ConfigValue -Text $debriefCfg -Key $k
+        if ($v) { Write-Host ("    {0}: {1}" -f $k, $v) }
+    }
+}
+else { Write-Host "  debrief-config.yaml: not present" }
 
 $teamNumber = 118
 $fromCfg = Get-ConfigValue -Text $cartCfg -Key "team_number"
 if (-not $fromCfg) { $fromCfg = Get-ConfigValue -Text $pitCfg -Key "team_number" }
+if (-not $fromCfg) { $fromCfg = Get-ConfigValue -Text $debriefCfg -Key "team_number" }
 if ($fromCfg -match '^\d+$') { $teamNumber = [int]$fromCfg }
 $robotPrefix = "10.$([math]::Floor($teamNumber / 100)).$($teamNumber % 100)"
 
 if (-not $Role) {
-    if ($cartCfg) { $Role = "Cart" } elseif ($pitCfg) { $Role = "Pit" } else { $Role = "unknown" }
+    if ($cartCfg) { $Role = "Cart" }
+    elseif ($pitCfg) { $Role = "Pit" }
+    elseif ($debriefCfg) { $Role = "Debrief" }
+    else { $Role = "unknown" }
 }
 Write-Host "  detected role: $Role (team $teamNumber, robot LAN $robotPrefix.0/24)"
 
@@ -273,7 +287,16 @@ if (Test-Path $statePath) {
 else { Write-Host "  network-state.json: not present" }
 
 Write-Section "Local API"
-$localPort = if ($Role -eq "Cart") { 8080 } else { 8090 }
+$debriefPortCfg = Get-ConfigValue -Text $debriefCfg -Key "player_port"
+$localPort = if ($Role -eq "Cart") {
+    8080
+}
+elseif ($Role -eq "Debrief") {
+    if ($debriefPortCfg -match '^\d+$') { [int]$debriefPortCfg } else { 8095 }
+}
+else {
+    8090
+}
 foreach ($port in @($localPort)) {
     try {
         $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 4
@@ -309,6 +332,9 @@ else { $mdns.Replies | ForEach-Object { Write-Host $_ } }
 Write-Section "Cart Hub reachability"
 $cartTargets = @()
 $configured = Get-ConfigValue -Text $pitCfg -Key "cart_hub_url"
+if (-not $configured -or $configured -eq "null") {
+    $configured = Get-ConfigValue -Text $debriefCfg -Key "cart_url"
+}
 if ($configured -and $configured -ne "null") { $cartTargets += $configured.TrimEnd("/") }
 $cartTargets += "http://$robotPrefix.250:8080"
 $seen = @()
@@ -328,7 +354,7 @@ Write-Section "Team LAN neighbours ($robotPrefix.0/24)"
 # Who answers on the shared wire. ICMP may be firewalled on a healthy peer, so treat a reply
 # as proof of presence and silence as "unknown", never as proof of absence. Keep the list short:
 # each probe costs up to a second and this script is meant to be quick to paste.
-$neighbourTargets = @(1, 2, 4, 250)
+$neighbourTargets = @(1, 2, 4, 240, 245, 246, 247, 250)
 foreach ($last in $neighbourTargets) {
     $ip = "$robotPrefix.$last"
     $alive = Test-Connection -ComputerName $ip -Count 1 -Quiet -ErrorAction SilentlyContinue
@@ -346,7 +372,7 @@ if ($arp.Count -gt 0) {
 else { Write-Host "  no ARP entries for $robotPrefix.0/24" }
 
 if ($Scan) {
-    Write-Section "LAN scan for :8080 / :8090"
+    Write-Section "LAN scan for :8080 / :8090 / :8095"
     $candidates = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixLength -le 24 })
     $lan = $candidates | Where-Object { $_.IPAddress -match ('^' + [regex]::Escape("$robotPrefix.")) } | Select-Object -First 1
@@ -357,8 +383,8 @@ if ($Scan) {
     else {
         $prefix = ($lan.IPAddress -split '\.')[0..2] -join '.'
         Write-Host "  scanning $prefix.0/24 (this takes a few seconds)..."
-        $found = Test-TcpPorts -Prefix $prefix -Ports @(8080, 8090)
-        if ($found.Count -eq 0) { Write-Host "  nothing listening on 8080/8090" }
+        $found = Test-TcpPorts -Prefix $prefix -Ports @(8080, 8090, 8095)
+        if ($found.Count -eq 0) { Write-Host "  nothing listening on 8080/8090/8095" }
         else { $found | ForEach-Object { Write-Host "  $_ OPEN" -ForegroundColor Green } }
     }
 }
@@ -367,6 +393,9 @@ Write-Section "Recent service log"
 $logDir = Join-Path $DataRoot "logs"
 $logCandidates = if ($Role -eq "Cart") {
     @("Team118-CartHub.err.log", "Team118-CartHub.out.log", "cart-hub.log")
+}
+elseif ($Role -eq "Debrief") {
+    @("Team118-DebriefAgent.err.log", "Team118-DebriefAgent.out.log", "debrief-agent.log")
 }
 else {
     @("Team118-PitAgent.err.log", "Team118-PitAgent.out.log", "pit-agent.log")

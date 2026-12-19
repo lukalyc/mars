@@ -1,21 +1,25 @@
 <#
 .SYNOPSIS
-Collects a single structured diagnostics snapshot from Cart Hub or Pit Station (locally or over SSH)
-for rapid troubleshooting.
+Collects a single structured diagnostics snapshot from Cart Hub, Pit Station, or Debrief Laptop
+(locally or over SSH) for rapid troubleshooting.
 Windows PowerShell 5.1 compatible.
 #>
 param(
-    [ValidateSet("Auto", "Cart", "Pit")]
+    [ValidateSet("Auto", "Cart", "Pit", "Debrief")]
     [string]$Role = "Auto",
     [string]$SshTarget = "",
     [string]$OutputPath = "",
-    [int]$Port = 0
+    [int]$Port = 0,
+    [string]$InstallRoot = "C:\Team118",
+    [string]$DataRoot = "C:\ProgramData\Team118"
 )
 
 $ErrorActionPreference = "Stop"
 
 if ($SshTarget) {
-    $remoteCmd = "powershell -ExecutionPolicy Bypass -File `"C:\Team118\current\deploy\collect-diag.ps1`" -Role $Role -Port $Port"
+    $safeInstall = $InstallRoot.TrimEnd('\').Replace('"', '\"')
+    $safeData = $DataRoot.TrimEnd('\').Replace('"', '\"')
+    $remoteCmd = "powershell -ExecutionPolicy Bypass -File `"$safeInstall\current\deploy\collect-diag.ps1`" -Role $Role -Port $Port -InstallRoot `"$safeInstall`" -DataRoot `"$safeData`""
     $output = & ssh $SshTarget $remoteCmd
     if ($OutputPath) {
         $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
@@ -37,8 +41,11 @@ elseif ($Role -eq "Cart") {
 elseif ($Role -eq "Pit") {
     @(8090)
 }
+elseif ($Role -eq "Debrief") {
+    @(8095)
+}
 else {
-    @(8080, 8090)
+    @(8080, 8090, 8095)
 }
 
 $apiBundles = @{}
@@ -48,7 +55,18 @@ foreach ($p in $portCandidates) {
         $apiBundles[("port_" + $p)] = $resp
     }
     catch {
-        $apiBundles[("port_" + $p)] = @{ error = $_.Exception.Message }
+        $diagErr = $_.Exception.Message
+        # Fall back to /api/health if talking to an older node without /api/diagnostics/bundle.
+        try {
+            $health = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $p + "/api/health") -TimeoutSec 4
+            $apiBundles[("port_" + $p)] = [ordered]@{
+                diagnostics_error = $diagErr
+                health            = $health
+            }
+        }
+        catch {
+            $apiBundles[("port_" + $p)] = @{ error = $diagErr }
+        }
     }
 }
 
@@ -61,10 +79,26 @@ $fwRules = Get-NetFirewallRule -DisplayName "Team118-*" -ErrorAction SilentlyCon
 $drives = Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue | Select-Object DeviceID, VolumeName, FileSystem, @{Name="FreeGB";Expression={[math]::Round($_.FreeSpace/1GB,1)}}
 
 $adbDevices = @()
+$adbExe = ""
 $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
-if ($null -ne $adbCmd) {
+if ($null -ne $adbCmd -and $adbCmd.Source) {
+    $adbExe = $adbCmd.Source
+}
+else {
+    foreach ($candidate in @(
+        (Join-Path $InstallRoot "current\bin\adb.exe"),
+        (Join-Path $DataRoot "platform-tools\adb.exe"),
+        (Join-Path $DataRoot "bin\adb.exe")
+    )) {
+        if ($candidate -and (Test-Path $candidate)) {
+            $adbExe = $candidate
+            break
+        }
+    }
+}
+if ($adbExe) {
     try {
-        $adbDevices = @(& $adbCmd.Source devices -l 2>$null)
+        $adbDevices = @(& $adbExe devices -l 2>$null)
     }
     catch {}
 }
