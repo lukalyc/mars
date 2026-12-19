@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import re
 from contextlib import asynccontextmanager
+from email.utils import formatdate
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote
@@ -20,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from frc_match_core import BundleFileEntry, BundleStore, MatchManifest, configure_logging
 from frc_match_core.http_security import RequestGuardMiddleware, is_loopback_client
 from frc_match_core.models import utc_now
-from frc_match_core.storage import UnsafePathError
+from frc_match_core.storage import UnsafePathError, safe_join
 
 from . import __version__
 from .config import DebriefConfig, load_debrief_config
@@ -89,29 +90,46 @@ def _human_camera_label(raw_folder: str) -> str:
 
 
 def classify_video_sources(
-    manifest: MatchManifest, *, field_count: int | None = None
+    manifest: MatchManifest,
+    *,
+    field_count: int | None = None,
+    bundle_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Build clean touchscreen-friendly video entries for a single match bundle."""
     video_entries: list[tuple[BundleFileEntry, str, str]] = []
-    norm_rels = {f.relative_path.replace("\\", "/") for f in manifest.files}
+    present_rels: set[str] = set()
+    for f in manifest.files:
+        norm_rel = f.relative_path.replace("\\", "/")
+        if bundle_dir is not None:
+            try:
+                if not safe_join(bundle_dir, norm_rel).is_file():
+                    continue
+            except UnsafePathError:
+                continue
+        present_rels.add(norm_rel)
+
     field_total = (
         field_count
         if field_count is not None
         else sum(
             1
             for f in manifest.files
-            if f.category == "field_video" and Path(f.original_filename).suffix.lower() in VIDEO_EXTENSIONS
+            if f.category == "field_video"
+            and f.relative_path.replace("\\", "/") in present_rels
+            and Path(f.original_filename).suffix.lower() in VIDEO_EXTENSIONS
         )
     )
     field_idx = 0
     for f in manifest.files:
         norm_rel = f.relative_path.replace("\\", "/")
+        if norm_rel not in present_rels:
+            continue
         ext = Path(f.original_filename or norm_rel).suffix.lower()
         if ext not in VIDEO_EXTENSIONS:
             continue
         if f.category == "limelight_video" and ext == ".avi":
             sibling_mp4 = PurePosixPath(norm_rel).with_suffix(".mp4").as_posix()
-            if sibling_mp4 in norm_rels:
+            if sibling_mp4 in present_rels:
                 continue
 
         if f.category == "field_video":
@@ -164,10 +182,11 @@ class DebriefAgentController:
         self.config = config
         Path(config.archive_root).mkdir(parents=True, exist_ok=True)
         Path(config.data_dir).mkdir(parents=True, exist_ok=True)
-        self._sse_subscribers: set[asyncio.Queue[str | None]] = set()
+        self._sse_subscribers: set[asyncio.Queue[tuple[str, str] | None]] = set()
         self.sync_engine = DebriefSyncEngine(
             config,
             on_catalog_changed=self.notify_catalog_changed,
+            on_state_changed=self.notify_status_changed,
         )
         self._sync_task: asyncio.Task[None] | None = None
 
@@ -175,8 +194,8 @@ class DebriefAgentController:
     def store(self) -> BundleStore:
         return self.sync_engine.store
 
-    def notify_catalog_changed(self) -> None:
-        payload = json.dumps({"ts": utc_now().isoformat()})
+    def _publish_sse(self, event_name: str, data: dict[str, Any]) -> None:
+        payload = json.dumps(data)
         for q in list(self._sse_subscribers):
             if q.full():
                 try:
@@ -184,9 +203,22 @@ class DebriefAgentController:
                 except asyncio.QueueEmpty:
                     pass
             try:
-                q.put_nowait(payload)
+                q.put_nowait((event_name, payload))
             except asyncio.QueueFull:
                 pass
+
+    def notify_catalog_changed(self) -> None:
+        self._publish_sse("catalog_updated", {"ts": utc_now().isoformat()})
+
+    def notify_status_changed(self) -> None:
+        self._publish_sse(
+            "status_updated",
+            {
+                "ts": utc_now().isoformat(),
+                "link_state": self.sync_engine.link_state,
+                "last_error": self.sync_engine.last_error,
+            },
+        )
 
     def close_sse_subscribers(self) -> None:
         for q in list(self._sse_subscribers):
@@ -271,6 +303,38 @@ def create_app(
             "last_error": ctrl.sync_engine.last_error,
         }
 
+    @app.get("/api/diagnostics/bundle", dependencies=local_only)
+    async def diagnostics_bundle() -> dict[str, Any]:
+        free_bytes, total_bytes = await asyncio.to_thread(ctrl.sync_engine.disk_metrics)
+        recent_logs: list[str] = []
+        if ctrl.config.log_dir:
+            log_file = Path(ctrl.config.log_dir) / "debrief-agent.log"
+            if log_file.is_file():
+                try:
+                    lines = await asyncio.to_thread(
+                        lambda: log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                    )
+                    recent_logs = lines[-200:]
+                except OSError:
+                    pass
+        return {
+            "service": "debrief-agent",
+            "version": __version__,
+            "device_id": ctrl.config.device_id,
+            "label": ctrl.config.label,
+            "unit_number": ctrl.config.unit_number,
+            "link_state": ctrl.sync_engine.link_state,
+            "cart_active_event": ctrl.sync_engine.cart_active_event,
+            "last_synced_bundle_id": ctrl.sync_engine.last_synced_bundle_id,
+            "last_error": ctrl.sync_engine.last_error,
+            "archive_root": str(ctrl.store.root),
+            "disk_free_bytes": free_bytes,
+            "disk_total_bytes": total_bytes,
+            "evicted_count": ctrl.sync_engine.evicted_count,
+            "config": ctrl.config.to_public_dict(),
+            "recent_logs": recent_logs,
+        }
+
     def _filtered_local_bundles() -> list[MatchManifest]:
         bundles = ctrl.store.list_bundles()
         out: list[MatchManifest] = []
@@ -288,7 +352,8 @@ def create_app(
     async def list_events() -> dict[str, Any]:
         grouped: dict[str, dict[str, Any]] = {}
         for m in _filtered_local_bundles():
-            videos = classify_video_sources(m)
+            bdir = ctrl.store.bundle_path(m.event_dir, m.match_dir)
+            videos = classify_video_sources(m, bundle_dir=bdir)
             total_bytes = sum(f.size_bytes for f in m.files)
             latest_ts = m.created_at
             entry = grouped.get(m.event_dir)
@@ -350,7 +415,8 @@ def create_app(
 
         items: list[dict[str, Any]] = []
         for m in matches:
-            videos = classify_video_sources(m)
+            bdir = ctrl.store.bundle_path(m.event_dir, m.match_dir)
+            videos = classify_video_sources(m, bundle_dir=bdir)
             has_logs = any(f.category in ("robot_log", "hoot_log", "ds_log") for f in m.files)
             items.append(
                 {
@@ -375,7 +441,7 @@ def create_app(
             "matches": items,
         }
 
-    def _resolve_video_file(bundle_id: str, file_path: str) -> tuple[Path, str, int]:
+    def _resolve_video_file(bundle_id: str, file_path: str) -> tuple[Path, str, int, int, float]:
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
             raise HTTPException(status_code=404, detail="Match not found")
@@ -401,10 +467,22 @@ def create_app(
 
         ext = target.suffix.lower()
         mime = _MEDIA_TYPE_MAP.get(ext) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        return target, mime, target.stat().st_size
+        st = target.stat()
+        return target, mime, st.st_size, st.st_mtime_ns, st.st_mtime
 
-    def _build_video_response(request: Request, bundle_id: str, file_path: str, *, is_head: bool) -> Response:
-        target, mime, file_size = _resolve_video_file(bundle_id, file_path)
+    async def _build_video_response(
+        request: Request, bundle_id: str, file_path: str, *, is_head: bool
+    ) -> Response:
+        target, mime, file_size, mtime_ns, mtime_sec = await asyncio.to_thread(
+            _resolve_video_file, bundle_id, file_path
+        )
+        etag = f'"{file_size}-{mtime_ns}"'
+        last_modified = formatdate(mtime_sec, usegmt=True)
+        cache_headers = {
+            "ETag": etag,
+            "Last-Modified": last_modified,
+            "Cache-Control": "private, max-age=60",
+        }
         range_hdr = request.headers.get("range")
         if range_hdr:
             try:
@@ -420,7 +498,7 @@ def create_app(
                 "Accept-Ranges": "bytes",
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
                 "Content-Length": str(length),
-                "Cache-Control": "no-store",
+                **cache_headers,
             }
             if is_head:
                 return Response(status_code=206, media_type=mime, headers=headers)
@@ -441,7 +519,7 @@ def create_app(
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
-            "Cache-Control": "no-store",
+            **cache_headers,
         }
         if is_head:
             return Response(status_code=200, media_type=mime, headers=headers)
@@ -458,11 +536,11 @@ def create_app(
 
     @app.get("/api/video/{bundle_id}/{file_path:path}", dependencies=local_only)
     async def stream_video_get(bundle_id: str, file_path: str, request: Request) -> Response:
-        return _build_video_response(request, bundle_id, file_path, is_head=False)
+        return await _build_video_response(request, bundle_id, file_path, is_head=False)
 
     @app.head("/api/video/{bundle_id}/{file_path:path}", dependencies=local_only)
     async def stream_video_head(bundle_id: str, file_path: str, request: Request) -> Response:
-        return _build_video_response(request, bundle_id, file_path, is_head=True)
+        return await _build_video_response(request, bundle_id, file_path, is_head=True)
 
     @app.post("/api/sync", dependencies=local_only)
     async def trigger_sync() -> dict[str, Any]:
@@ -475,7 +553,7 @@ def create_app(
 
     @app.get("/api/stream", dependencies=local_only)
     async def catalog_events_stream(request: Request) -> StreamingResponse:
-        q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=16)
+        q: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(maxsize=16)
         ctrl._sse_subscribers.add(q)
 
         async def _event_gen():
@@ -485,10 +563,11 @@ def create_app(
                     if await request.is_disconnected():
                         break
                     try:
-                        payload = await asyncio.wait_for(q.get(), timeout=15.0)
-                        if payload is None:
+                        item = await asyncio.wait_for(q.get(), timeout=15.0)
+                        if item is None:
                             break
-                        yield f"event: catalog_updated\ndata: {payload}\n\n"
+                        event_name, payload = item
+                        yield f"event: {event_name}\ndata: {payload}\n\n"
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
             except asyncio.CancelledError:

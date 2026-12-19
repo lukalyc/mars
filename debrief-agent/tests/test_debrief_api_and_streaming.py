@@ -290,7 +290,13 @@ async def test_sse_stream_emits_ready_and_catalog_updated_events(tmp_path: Path)
                 ctrl.notify_catalog_changed()
                 ev_line = await asyncio.wait_for(anext(lines_iter), timeout=2.0)
                 data_line = await asyncio.wait_for(anext(lines_iter), timeout=2.0)
+                await asyncio.wait_for(anext(lines_iter), timeout=2.0)  # blank separator
                 received.extend([ev_line, data_line])
+
+                ctrl.notify_status_changed()
+                st_ev_line = await asyncio.wait_for(anext(lines_iter), timeout=2.0)
+                st_data_line = await asyncio.wait_for(anext(lines_iter), timeout=2.0)
+                received.extend([st_ev_line, st_data_line])
     finally:
         ctrl.close_sse_subscribers()
         srv.should_exit = True
@@ -298,5 +304,81 @@ async def test_sse_stream_emits_ready_and_catalog_updated_events(tmp_path: Path)
 
     assert "event: ready" in received[0]
     assert "event: catalog_updated" in received[2]
+    assert "event: status_updated" in received[4]
 
 
+@pytest.mark.asyncio
+async def test_diagnostics_bundle_video_cache_headers_and_missing_file_filtering(tmp_path: Path) -> None:
+    import hashlib
+
+    from frc_match_core import BundleFileEntry
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True)
+    (log_dir / "debrief-agent.log").write_text("line1\nline2\n", encoding="utf-8")
+
+    cfg = DebriefConfig(
+        archive_root=str(tmp_path / "archive"),
+        data_dir=str(tmp_path / "state"),
+        log_dir=str(log_dir),
+        player_host="127.0.0.1",
+    )
+    ctrl = DebriefAgentController(cfg)
+    bdir, _m = ctrl.store.ensure_bundle(
+        event_code="Manor",
+        season_year=2026,
+        match_type="Q",
+        match_number=12,
+        display_name="Q12",
+        event_dir="2026_Manor",
+        match_dir="Q12",
+        bundle_id="2026_Manor_Q12",
+        bundle_kind="match",
+    )
+    vid_bytes = b"0123456789ABCDEF" * 64
+    vid_path = bdir / "video" / "field.mp4"
+    vid_path.parent.mkdir(parents=True, exist_ok=True)
+    vid_path.write_bytes(vid_bytes)
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="video/field.mp4",
+            category="field_video",
+            source_device="camera",
+            original_filename="field.mp4",
+            size_bytes=len(vid_bytes),
+            sha256=hashlib.sha256(vid_bytes).hexdigest(),
+        ),
+    )
+    # Record a ghost entry that does not exist on disk
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="video/missing.mp4",
+            category="field_video",
+            source_device="camera",
+            original_filename="missing.mp4",
+            size_bytes=123,
+            sha256=hashlib.sha256(b"missing").hexdigest(),
+        ),
+    )
+
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 51234))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as api:
+        diag = await api.get("/api/diagnostics/bundle")
+        assert diag.status_code == 200
+        djson = diag.json()
+        assert djson["service"] == "debrief-agent"
+        assert djson["recent_logs"] == ["line1", "line2"]
+
+        matches = await api.get("/api/events/2026_Manor/matches")
+        assert matches.status_code == 200
+        videos = matches.json()["matches"][0]["videos"]
+        assert [v["filename"] for v in videos] == ["field.mp4"]
+
+        vresp = await api.get("/api/video/2026_Manor_Q12/video/field.mp4", headers={"Range": "bytes=0-15"})
+        assert vresp.status_code == 206
+        assert "etag" in vresp.headers
+        assert "last-modified" in vresp.headers
+        assert vresp.headers["cache-control"] == "private, max-age=60"
