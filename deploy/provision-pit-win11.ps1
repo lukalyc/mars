@@ -384,6 +384,124 @@ if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
     }
 }
 
+function Test-RcloneConfigHasSection {
+    param(
+        [string]$Path,
+        [string]$Section = ""
+    )
+    if (-not $Path -or -not (Test-Path $Path -PathType Leaf)) { return $false }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        if ($Section) {
+            $pat = "(?m)^\[" + [regex]::Escape($Section) + "\]\s*$"
+        }
+        else {
+            $pat = "(?m)^\[[^\]\r\n]+\]\s*$"
+        }
+        return [bool]($text -match $pat)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Find-LegacyRcloneConfig {
+    param(
+        [string]$TargetSection,
+        [string]$ExcludePath
+    )
+    $candidates = @()
+    if ($env:APPDATA) {
+        $candidates += (Join-Path $env:APPDATA "rclone\rclone.conf")
+    }
+    if ($env:USERPROFILE) {
+        $candidates += (Join-Path $env:USERPROFILE ".config\rclone\rclone.conf")
+    }
+    $candidates += "C:\Windows\System32\config\systemprofile\AppData\Roaming\rclone\rclone.conf"
+    $candidates += "C:\Windows\System32\config\systemprofile\.config\rclone\rclone.conf"
+    if (Test-Path "C:\Users") {
+        $skipUsers = @("Public", "Default", "Default User", "All Users")
+        $userDirs = Get-ChildItem -Path "C:\Users" -Directory -ErrorAction SilentlyContinue | Where-Object { $skipUsers -notcontains $_.Name }
+        foreach ($ud in $userDirs) {
+            $candidates += (Join-Path $ud.FullName "AppData\Roaming\rclone\rclone.conf")
+            $candidates += (Join-Path $ud.FullName ".config\rclone\rclone.conf")
+        }
+    }
+
+    $seen = @{}
+    $uniqueCandidates = @()
+    foreach ($cand in $candidates) {
+        if (-not $cand) { continue }
+        $norm = $cand.Trim()
+        if ($ExcludePath -and ($norm -ieq $ExcludePath.Trim())) { continue }
+        $key = $norm.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (Test-Path $norm -PathType Leaf) {
+            $uniqueCandidates += $norm
+        }
+    }
+
+    if ($TargetSection) {
+        foreach ($cand in $uniqueCandidates) {
+            if (Test-RcloneConfigHasSection -Path $cand -Section $TargetSection) {
+                return $cand
+            }
+        }
+    }
+    foreach ($cand in $uniqueCandidates) {
+        if (Test-RcloneConfigHasSection -Path $cand -Section "") {
+            return $cand
+        }
+    }
+    return ""
+}
+
+# Standardize legacy v1.2.0 per-user or systemprofile rclone.conf into DataRoot\rclone.conf
+# so the LocalSystem Pit Agent service can always find its Google Shared Drive token.
+$effectiveRcloneEnabled = [bool]$EnableRclone
+$effectiveRcloneRemote = $RcloneRemote
+$explicitRcloneCfg = ""
+if (Test-Path $ConfigPath -PathType Leaf) {
+    try {
+        $effectiveCfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+        if ($effectiveCfgText -match '(?m)^rclone_enabled\s*:\s*(true|false)\b') {
+            $effectiveRcloneEnabled = ($Matches[1].ToLowerInvariant() -eq "true")
+        }
+        if ($effectiveCfgText -match '(?m)^rclone_remote\s*:\s*"?([^"\r\n#]+)"?') {
+            $parsedRemote = $Matches[1].Trim()
+            if ($parsedRemote -and $parsedRemote -ne "null") {
+                $effectiveRcloneRemote = $parsedRemote
+            }
+        }
+        if ($effectiveCfgText -match '(?m)^rclone_config_file\s*:\s*"?([^"\r\n#]+)"?') {
+            $parsedCfgFile = $Matches[1].Trim()
+            if ($parsedCfgFile -and $parsedCfgFile -ne "null") {
+                $explicitRcloneCfg = $parsedCfgFile
+            }
+        }
+    }
+    catch {}
+}
+
+if ($effectiveRcloneEnabled -and (-not $explicitRcloneCfg) -and ($effectiveRcloneRemote -notmatch '(?i)^local:')) {
+    $effectiveRemoteSection = (($effectiveRcloneRemote -split ':')[0]).Trim()
+    if (-not $effectiveRemoteSection) { $effectiveRemoteSection = "team118-gdrive" }
+    $rcloneCfgDst = Join-Path $DataRoot "rclone.conf"
+    if (-not (Test-RcloneConfigHasSection -Path $rcloneCfgDst -Section "")) {
+        $legacyRcloneCfg = Find-LegacyRcloneConfig -TargetSection $effectiveRemoteSection -ExcludePath $rcloneCfgDst
+        if ($legacyRcloneCfg) {
+            Invoke-Step "Migrate legacy rclone.conf to $rcloneCfgDst" {
+                Copy-Item -Path $legacyRcloneCfg -Destination $rcloneCfgDst -Force
+            }
+        }
+    }
+    if (-not (Test-RcloneConfigHasSection -Path $rcloneCfgDst -Section $effectiveRemoteSection)) {
+        $rcloneHintBin = if ($RcloneExe) { "`"$RcloneExe`"" } else { "rclone" }
+        Write-Warning "Google Shared Drive remote '$effectiveRemoteSection' is not configured in $rcloneCfgDst. Run: $rcloneHintBin config --config `"$rcloneCfgDst`""
+    }
+}
+
 if (-not $SkipPower) {
     if ($IsAdmin) {
         Invoke-Step -Optional "Disable sleep and USB selective suspend on Pit PC" {
