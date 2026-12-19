@@ -36,6 +36,14 @@ export function getEventMatches(
   );
 }
 
+export function triggerSync(): Promise<{
+  pulled: number;
+  link_state: string;
+  last_error: string | null;
+}> {
+  return fetchJson("/api/sync", { method: "POST" });
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
   const gb = bytes / (1024 * 1024 * 1024);

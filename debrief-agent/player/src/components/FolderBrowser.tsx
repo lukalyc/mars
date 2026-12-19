@@ -27,11 +27,13 @@ interface FolderBrowserProps {
   selectedMatch: DebriefMatchItem | null;
   matchSort: "newest" | "match";
   loading: boolean;
+  syncing: boolean;
   error: string | null;
   onSelectEvent: (eventDir: string | null) => void;
   onSelectMatch: (match: DebriefMatchItem | null) => void;
   onToggleSort: () => void;
   onRefresh: () => void;
+  onSyncNow: () => void;
   onPlayVideo: (match: DebriefMatchItem, source: VideoSourceEntry) => void;
 }
 
@@ -51,11 +53,13 @@ export function FolderBrowser({
   selectedMatch,
   matchSort,
   loading,
+  syncing,
   error,
   onSelectEvent,
   onSelectMatch,
   onToggleSort,
   onRefresh,
+  onSyncNow,
   onPlayVideo,
 }: FolderBrowserProps) {
   const freeGb =
@@ -63,12 +67,26 @@ export function FolderBrowser({
       ? `${(health.disk_free_bytes / (1024 * 1024 * 1024)).toFixed(0)} GB free`
       : null;
 
+  const isDocked =
+    health?.link_state === "docked_syncing" || health?.link_state === "docked_ready";
+
   const syncLabel =
     health?.link_state === "docked_syncing"
       ? "Syncing from Cart"
       : health?.link_state === "docked_ready"
         ? "Cart Connected · Synced"
-        : "Offline · Local Video";
+        : health?.link_state === "error"
+          ? "Sync Error"
+          : "Offline · Local Video";
+
+  const dotColor =
+    health?.link_state === "docked_syncing"
+      ? "bg-[#d4a017]"
+      : health?.link_state === "docked_ready"
+        ? "bg-[#1fa34a]"
+        : health?.link_state === "error"
+          ? "bg-[#ff5a6e]"
+          : "bg-[#6b6b6b]";
 
   const groupedSources = selectedMatch ? groupVideos(selectedMatch.videos) : null;
 
@@ -145,7 +163,7 @@ export function FolderBrowser({
           </nav>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           {selectedEvent && !selectedMatch && (
             <button
               type="button"
@@ -160,6 +178,18 @@ export function FolderBrowser({
 
           <button
             type="button"
+            data-testid="sync-now-btn"
+            disabled={syncing}
+            onClick={onSyncNow}
+            aria-label="Sync from Cart now"
+            className="touch-btn flex min-h-[48px] items-center gap-2 rounded-xl border border-[#333333] bg-[#1e1e1e] px-3.5 text-[14px] font-semibold text-white hover:bg-[#292929] disabled:opacity-60"
+          >
+            <RefreshCw className={`h-4 w-4 text-[#d4a017] ${syncing ? "animate-spin" : ""}`} />
+            <span>{syncing ? "Syncing..." : "Sync"}</span>
+          </button>
+
+          <button
+            type="button"
             data-testid="refresh-btn"
             onClick={onRefresh}
             aria-label="Refresh folder list"
@@ -168,16 +198,11 @@ export function FolderBrowser({
             <RefreshCw className={`h-5 w-5 ${loading ? "animate-spin" : ""}`} />
           </button>
 
-          <div className="hidden items-center gap-2 rounded-full border border-[#333333] bg-[#1e1e1e] px-3.5 py-2 text-[13px] font-medium text-[#d4d4d4] sm:flex">
-            <span
-              className={`h-2.5 w-2.5 rounded-full ${
-                health?.link_state === "docked_syncing"
-                  ? "bg-[#d4a017]"
-                  : health?.link_state === "docked_ready"
-                    ? "bg-[#1fa34a]"
-                    : "bg-[#6b6b6b]"
-              }`}
-            />
+          <div
+            data-testid="link-status-pill"
+            className="flex items-center gap-2 rounded-full border border-[#333333] bg-[#1e1e1e] px-3 py-2 text-[13px] font-medium text-[#d4d4d4]"
+          >
+            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotColor}`} />
             <span>{syncLabel}</span>
             {freeGb && (
               <span className="tabular-time border-l border-[#333333] pl-2 text-[#9e9e9e]">
@@ -193,6 +218,14 @@ export function FolderBrowser({
         {error && (
           <div className="mb-4 rounded-xl border border-[#ff5a6e]/40 bg-[#ff5a6e]/10 px-4 py-3 text-[15px] font-medium text-[#ff5a6e]">
             {error}
+          </div>
+        )}
+        {!error && health?.last_error && (
+          <div
+            data-testid="sync-error-banner"
+            className="mb-4 rounded-xl border border-[#ff5a6e]/40 bg-[#ff5a6e]/10 px-4 py-3 text-[15px] font-medium text-[#ff5a6e]"
+          >
+            {health.last_error}
           </div>
         )}
 
@@ -348,7 +381,11 @@ export function FolderBrowser({
                           </span>
                         ) : (
                           <span className="rounded-full bg-[#262626] px-3 py-1.5 text-[12px] font-medium text-[#d4d4d4]">
-                            {src.is_avi_only ? "Converting on Cart..." : "Unsupported"}
+                            {src.is_avi_only
+                              ? isDocked
+                                ? "Converting on Cart..."
+                                : "RAW AVI · Needs Cart MP4"
+                              : "Unsupported"}
                           </span>
                         )}
                       </button>

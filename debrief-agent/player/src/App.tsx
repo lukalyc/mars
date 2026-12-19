@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getEventMatches, getEvents, getHealth } from "./api";
+import { getEventMatches, getEvents, getHealth, triggerSync } from "./api";
 import { FolderBrowser } from "./components/FolderBrowser";
 import { VideoPlayer } from "./components/VideoPlayer";
 import type {
@@ -27,6 +27,7 @@ export function App() {
   } | null>(null);
 
   const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const selectedEventRef = useRef<string | null>(selectedEvent);
@@ -54,6 +55,19 @@ export function App() {
       if (!quiet) setLoading(false);
     }
   }, []);
+
+  const handleSyncNow = useCallback(async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      await triggerSync();
+      await refreshAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sync request failed");
+    } finally {
+      setSyncing(false);
+    }
+  }, [refreshAll, syncing]);
 
   useEffect(() => {
     void refreshAll();
@@ -88,15 +102,22 @@ export function App() {
     };
   }, [selectedEvent, matchSort]);
 
-  // Background SSE listener updates event/match lists live without stealing user focus or auto-playing.
+  // Background SSE listener updates event/match lists and link state live without stealing focus.
   useEffect(() => {
     const es = new EventSource("/api/stream");
     const onUpdate = () => {
       void refreshAll(true);
     };
+    const onStatus = () => {
+      void getHealth()
+        .then((h) => setHealth(h))
+        .catch(() => {});
+    };
     es.addEventListener("catalog_updated", onUpdate);
+    es.addEventListener("status_updated", onStatus);
     return () => {
       es.removeEventListener("catalog_updated", onUpdate);
+      es.removeEventListener("status_updated", onStatus);
       es.close();
     };
   }, [refreshAll]);
@@ -134,6 +155,7 @@ export function App() {
       selectedMatch={selectedMatch}
       matchSort={matchSort}
       loading={loading}
+      syncing={syncing}
       error={error}
       onSelectEvent={(evDir) => {
         setSelectedMatchId(null);
@@ -144,6 +166,7 @@ export function App() {
       }}
       onToggleSort={() => setMatchSort((s) => (s === "newest" ? "match" : "newest"))}
       onRefresh={() => void refreshAll()}
+      onSyncNow={() => void handleSyncNow()}
       onPlayVideo={(match, source) => {
         if (selectedEvent) {
           setActivePlayback({ eventDir: selectedEvent, match, source });

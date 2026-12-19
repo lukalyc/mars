@@ -32,6 +32,7 @@ export function VideoPlayer({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const wasPlayingBeforeScrubRef = useRef(false);
+  const pendingSeekRef = useRef<number | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -68,6 +69,7 @@ export function VideoPlayer({
 
   // Reset timeline state cleanly whenever the selected camera source changes.
   useEffect(() => {
+    pendingSeekRef.current = null;
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -107,8 +109,14 @@ export function VideoPlayer({
     if (!v) return;
     const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration;
     const clamped = Math.max(0, dur > 0 ? Math.min(dur, targetTime) : Math.max(0, targetTime));
-    v.currentTime = clamped;
     setCurrentTime(clamped);
+    // Avoid canceling in-flight hardware decodes while scrubbing rapidly on ULV CPUs.
+    if (v.seeking) {
+      pendingSeekRef.current = clamped;
+    } else {
+      pendingSeekRef.current = null;
+      v.currentTime = clamped;
+    }
   }, [duration]);
 
   const handleSkip = useCallback(
@@ -120,6 +128,7 @@ export function VideoPlayer({
         0,
         dur > 0 ? Math.min(dur, baseTime + deltaSeconds) : Math.max(0, baseTime + deltaSeconds)
       );
+      pendingSeekRef.current = null;
       if (v) {
         v.currentTime = clamped;
       }
@@ -143,16 +152,28 @@ export function VideoPlayer({
 
   const handleSeekEnd = useCallback(
     (finalTime: number) => {
-      handleSeek(finalTime);
       const v = videoRef.current;
+      if (v) {
+        const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration;
+        const clamped = Math.max(0, dur > 0 ? Math.min(dur, finalTime) : Math.max(0, finalTime));
+        pendingSeekRef.current = null;
+        v.currentTime = clamped;
+        setCurrentTime(clamped);
+      }
       if (wasPlayingBeforeScrubRef.current && v) {
-        void v.play().then(() => {
-          setIsPlaying(true);
-          scheduleAutoHide(true);
-        });
+        void v
+          .play()
+          .then(() => {
+            setIsPlaying(true);
+            scheduleAutoHide(true);
+          })
+          .catch((err) => {
+            setIsPlaying(false);
+            setVideoError(err instanceof Error ? err.message : "Could not resume playback");
+          });
       }
     },
-    [handleSeek, scheduleAutoHide]
+    [duration, scheduleAutoHide]
   );
 
   const handleCycleSpeed = useCallback(() => {
@@ -169,6 +190,32 @@ export function VideoPlayer({
     setHudVisible(true);
     scheduleAutoHide(isPlaying);
   }, [isPlaying, muted, scheduleAutoHide]);
+
+  // Keyboard shortcuts for ThinkPad X12 detachable keyboard.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        void handleTogglePlay();
+      } else if (e.code === "ArrowLeft") {
+        e.preventDefault();
+        handleSkip(-5);
+      } else if (e.code === "ArrowRight") {
+        e.preventDefault();
+        handleSkip(5);
+      } else if (e.code === "KeyM") {
+        e.preventDefault();
+        handleToggleMute();
+      } else if (e.code === "Escape") {
+        e.preventDefault();
+        onBack();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSkip, handleToggleMute, handleTogglePlay, onBack]);
 
   return (
     <div
@@ -202,6 +249,15 @@ export function VideoPlayer({
             setDuration(v.duration);
           }
         }}
+        onSeeked={(e) => {
+          const pending = pendingSeekRef.current;
+          if (pending !== null) {
+            pendingSeekRef.current = null;
+            if (Math.abs(e.currentTarget.currentTime - pending) > 0.05) {
+              e.currentTarget.currentTime = pending;
+            }
+          }
+        }}
         onTimeUpdate={(e) => {
           setCurrentTime(e.currentTarget.currentTime);
         }}
@@ -218,26 +274,51 @@ export function VideoPlayer({
           setHudVisible(true);
           clearHideTimer();
         }}
-        onError={() => {
-          setVideoError(`Unable to decode ${source.filename}`);
+        onError={(e) => {
+          const code = e.currentTarget.error?.code;
+          const isMov = source.filename.toLowerCase().endsWith(".mov");
+          if (isMov && (code === 3 || code === 4)) {
+            setVideoError(
+              `Unable to decode ${source.filename}. iPhone HEVC (.mov) requires the Windows HEVC Video Extension or recording in H.264/MP4 mode.`
+            );
+          } else {
+            setVideoError(`Unable to decode ${source.filename}`);
+          }
           setHudVisible(true);
         }}
       />
 
       {videoError && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 p-6 text-center">
+        <div
+          data-testid="video-error-overlay"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 p-6 text-center"
+        >
           <Film className="h-10 w-10 text-[#ff5a6e]" />
-          <p className="text-[18px] font-semibold text-white">{videoError}</p>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onBack();
-            }}
-            className="touch-btn min-h-[48px] rounded-xl bg-[#292929] px-5 text-[15px] font-semibold text-white"
-          >
-            Back to {match.display_name} files
-          </button>
+          <p className="max-w-lg text-[18px] font-semibold text-white">{videoError}</p>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              data-testid="video-retry-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                setVideoError(null);
+                videoRef.current?.load();
+              }}
+              className="touch-btn min-h-[48px] rounded-xl bg-[#d4a017] px-5 text-[15px] font-bold text-[#0a0a0a]"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onBack();
+              }}
+              className="touch-btn min-h-[48px] rounded-xl bg-[#292929] px-5 text-[15px] font-semibold text-white"
+            >
+              Back to {match.display_name} files
+            </button>
+          </div>
         </div>
       )}
 
@@ -300,6 +381,7 @@ export function VideoPlayer({
         onClick={(e) => e.stopPropagation()}
       >
         <ZoomableTimeline
+          key={source.url}
           currentTime={currentTime}
           duration={duration}
           onSeekStart={handleSeekStart}

@@ -24,8 +24,9 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
-function computeZoomWindow(
-  centerTime: number,
+function computeAnchoredZoomWindow(
+  anchorTime: number,
+  anchorFraction: number,
   duration: number,
   zoom: ZoomLevel
 ): { start: number; end: number } {
@@ -33,7 +34,8 @@ function computeZoomWindow(
     return { start: 0, end: Math.max(duration, 0) };
   }
   const targetSpan = Math.min(duration, Math.max(4, duration / zoom));
-  let start = centerTime - targetSpan / 2;
+  const frac = clamp(anchorFraction, 0, 1);
+  let start = anchorTime - frac * targetSpan;
   let end = start + targetSpan;
   if (start < 0) {
     start = 0;
@@ -44,6 +46,14 @@ function computeZoomWindow(
     start = Math.max(0, duration - targetSpan);
   }
   return { start, end };
+}
+
+function computeZoomWindow(
+  centerTime: number,
+  duration: number,
+  zoom: ZoomLevel
+): { start: number; end: number } {
+  return computeAnchoredZoomWindow(centerTime, 0.5, duration, zoom);
 }
 
 function distanceBetweenTouches(t1: { clientX: number; clientY: number }, t2: { clientX: number; clientY: number }): number {
@@ -66,6 +76,8 @@ export function ZoomableTimeline({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const dragWindowRef = useRef<{ start: number; end: number } | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+  const isPinchingRef = useRef(false);
   const holdTimerRef = useRef<number | null>(null);
   const activeZoomRef = useRef<ZoomLevel>(1);
   const pinchStartDistRef = useRef<number | null>(null);
@@ -95,16 +107,21 @@ export function ZoomableTimeline({
     return () => clearHoldTimer();
   }, [clearHoldTimer]);
 
+  const clientXToFraction = useCallback((clientX: number): number => {
+    const el = trackRef.current;
+    if (!el) return 0.5;
+    const rect = el.getBoundingClientRect();
+    return clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+  }, []);
+
   const positionToTime = useCallback(
     (clientX: number, win: { start: number; end: number }): number => {
-      const el = trackRef.current;
-      if (!el || duration <= 0) return 0;
-      const rect = el.getBoundingClientRect();
+      if (duration <= 0) return 0;
       const span = Math.max(0.05, win.end - win.start);
-      const frac = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      const frac = clientXToFraction(clientX);
       return clamp(win.start + frac * span, 0, duration);
     },
-    [duration]
+    [clientXToFraction, duration]
   );
 
   const emitThrottledSeek = useCallback(
@@ -120,10 +137,10 @@ export function ZoomableTimeline({
   );
 
   const promoteZoom = useCallback(
-    (nextZoom: ZoomLevel, anchorTime: number) => {
+    (nextZoom: ZoomLevel, anchorTime: number, anchorFraction = 0.5) => {
       setZoom(nextZoom);
       activeZoomRef.current = nextZoom;
-      dragWindowRef.current = computeZoomWindow(anchorTime, duration, nextZoom);
+      dragWindowRef.current = computeAnchoredZoomWindow(anchorTime, anchorFraction, duration, nextZoom);
     },
     [duration]
   );
@@ -139,8 +156,10 @@ export function ZoomableTimeline({
     (e: ReactPointerEvent<HTMLDivElement>) => {
       if (duration <= 0) return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (isPinchingRef.current || activePointerIdRef.current !== null) return;
 
       e.stopPropagation();
+      activePointerIdRef.current = e.pointerId;
       e.currentTarget.setPointerCapture(e.pointerId);
 
       const initialWin = computeZoomWindow(currentTime, duration, activeZoomRef.current);
@@ -154,19 +173,30 @@ export function ZoomableTimeline({
 
       clearHoldTimer();
       if (activeZoomRef.current === 1) {
+        const fingerFrac = clientXToFraction(e.clientX);
         // iPhone Photos press-and-hold gesture (~350ms) expands into zoomed precision scrubber.
         holdTimerRef.current = window.setTimeout(() => {
           const anchor = positionToTime(e.clientX, initialWin);
-          promoteZoom(4, anchor);
+          promoteZoom(4, anchor, fingerFrac);
         }, 350);
       }
     },
-    [clearHoldTimer, currentTime, duration, emitThrottledSeek, onSeekStart, positionToTime, promoteZoom]
+    [
+      clearHoldTimer,
+      clientXToFraction,
+      currentTime,
+      duration,
+      emitThrottledSeek,
+      onSeekStart,
+      positionToTime,
+      promoteZoom,
+    ]
   );
 
   const handlePointerMove = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (!isDragging || duration <= 0) return;
+      if (!isDragging || isPinchingRef.current || duration <= 0) return;
+      if (e.pointerId !== activePointerIdRef.current) return;
       e.stopPropagation();
 
       const startPos = dragStartPosRef.current;
@@ -176,14 +206,16 @@ export function ZoomableTimeline({
         if (dx > 12) {
           clearHoldTimer();
         }
-        // iPhone Photos drag-up gesture (>28px above bar) expands scrubber zoom smoothly.
+        // iPhone Photos drag-up gesture (>28px above bar) expands scrubber zoom smoothly
+        // anchored at the user's current finger fraction so playhead never jumps.
+        const fingerFrac = clientXToFraction(e.clientX);
         if (dy <= -28 && activeZoomRef.current === 1) {
           clearHoldTimer();
-          const anchor = previewTime ?? currentTime;
-          promoteZoom(4, anchor);
+          const anchor = positionToTime(e.clientX, dragWindowRef.current ?? activeWindow);
+          promoteZoom(4, anchor, fingerFrac);
         } else if (dy <= -64 && activeZoomRef.current === 4) {
-          const anchor = previewTime ?? currentTime;
-          promoteZoom(10, anchor);
+          const anchor = positionToTime(e.clientX, dragWindowRef.current ?? activeWindow);
+          promoteZoom(10, anchor, fingerFrac);
         }
       }
 
@@ -194,18 +226,19 @@ export function ZoomableTimeline({
     [
       activeWindow,
       clearHoldTimer,
-      currentTime,
+      clientXToFraction,
       duration,
       emitThrottledSeek,
       isDragging,
       positionToTime,
-      previewTime,
       promoteZoom,
     ]
   );
 
   const finishDrag = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.pointerId !== activePointerIdRef.current) return;
+      activePointerIdRef.current = null;
       if (!isDragging) return;
       e.stopPropagation();
       clearHoldTimer();
@@ -224,8 +257,13 @@ export function ZoomableTimeline({
 
   const handleTouchStart = useCallback(
     (e: ReactTouchEvent<HTMLDivElement>) => {
-      if (e.touches.length === 2) {
+      if (e.touches.length >= 2) {
         clearHoldTimer();
+        isPinchingRef.current = true;
+        activePointerIdRef.current = null;
+        dragStartPosRef.current = null;
+        setIsDragging(false);
+        setPreviewTime(null);
         pinchStartDistRef.current = distanceBetweenTouches(e.touches[0], e.touches[1]);
         pinchStartZoomRef.current = activeZoomRef.current;
       }
@@ -239,11 +277,11 @@ export function ZoomableTimeline({
       const dist = distanceBetweenTouches(e.touches[0], e.touches[1]);
       const ratio = dist / Math.max(1, pinchStartDistRef.current);
       if (ratio >= 1.3 && pinchStartZoomRef.current === 1) {
-        promoteZoom(4, displayedTime);
+        promoteZoom(4, displayedTime, 0.5);
       } else if (ratio >= 1.75) {
-        promoteZoom(10, displayedTime);
+        promoteZoom(10, displayedTime, 0.5);
       } else if (ratio <= 0.78 && pinchStartZoomRef.current !== 1) {
-        promoteZoom(1, displayedTime);
+        promoteZoom(1, displayedTime, 0.5);
       }
     },
     [displayedTime, promoteZoom]
@@ -252,6 +290,9 @@ export function ZoomableTimeline({
   const handleTouchEnd = useCallback((e: ReactTouchEvent<HTMLDivElement>) => {
     if (e.touches.length < 2) {
       pinchStartDistRef.current = null;
+    }
+    if (e.touches.length === 0) {
+      isPinchingRef.current = false;
     }
   }, []);
 

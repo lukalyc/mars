@@ -155,23 +155,29 @@ def active_interactive_session_id() -> int | None:
         return None
     kernel32, wtsapi32, _advapi32, _userenv = load_win32_libs()
     console_sid = int(kernel32.WTSGetActiveConsoleSessionId())
-    if console_sid not in (0, 0xFFFFFFFF):
-        return console_sid
+    console_valid = console_sid not in (0, 0xFFFFFFFF)
 
+    active_sids: list[int] = []
     p_info = ctypes.POINTER(_WTS_SESSION_INFOW)()
     count = wintypes.DWORD(0)
-    if not wtsapi32.WTSEnumerateSessionsW(
+    if wtsapi32.WTSEnumerateSessionsW(
         wintypes.HANDLE(0), 0, 1, ctypes.byref(p_info), ctypes.byref(count)
     ):
-        return None
-    try:
-        for i in range(int(count.value)):
-            sess = p_info[i]
-            # 0 == WTSActive
-            if sess.State == 0 and sess.SessionId != 0:
-                return int(sess.SessionId)
-    finally:
-        wtsapi32.WTSFreeMemory(ctypes.cast(p_info, ctypes.c_void_p))
+        try:
+            for i in range(int(count.value)):
+                sess = p_info[i]
+                # 0 == WTSActive
+                if sess.State == 0 and sess.SessionId != 0:
+                    active_sids.append(int(sess.SessionId))
+        finally:
+            wtsapi32.WTSFreeMemory(ctypes.cast(p_info, ctypes.c_void_p))
+
+    if active_sids:
+        if console_valid and console_sid in active_sids:
+            return console_sid
+        return active_sids[0]
+    if console_valid:
+        return console_sid
     return None
 
 
