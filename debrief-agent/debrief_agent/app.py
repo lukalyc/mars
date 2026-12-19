@@ -307,14 +307,8 @@ def create_app(
     @app.get("/api/diagnostics/bundle", dependencies=local_only)
     async def diagnostics_bundle() -> dict[str, Any]:
         free_bytes, total_bytes = await asyncio.to_thread(ctrl.sync_engine.disk_metrics)
-        log_tail = ""
-        if ctrl.config.log_dir:
-            log_file = Path(ctrl.config.log_dir) / "debrief-agent.log"
-            if log_file.is_file():
-                try:
-                    log_tail = await asyncio.to_thread(tail_log_file, log_file, 200)
-                except OSError:
-                    pass
+        log_file = (Path(ctrl.config.log_dir) / "debrief-agent.log") if ctrl.config.log_dir else None
+        log_tail = await asyncio.to_thread(tail_log_file, log_file, 200)
         return {
             "service": "debrief-agent",
             "version": __version__,

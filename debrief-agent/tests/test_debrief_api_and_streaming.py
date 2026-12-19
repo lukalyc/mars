@@ -370,8 +370,7 @@ async def test_diagnostics_bundle_video_cache_headers_and_missing_file_filtering
         assert diag.status_code == 200
         djson = diag.json()
         assert djson["service"] == "debrief-agent"
-        assert "line1" in djson["log_tail"]
-        assert "line2" in djson["log_tail"]
+        assert djson["log_tail"] == ["line1", "line2"]
 
         events_resp = await api.get("/api/events")
         assert events_resp.status_code == 200
