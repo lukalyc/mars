@@ -866,7 +866,10 @@ def create_app(
 
     @app.get("/api/bundles")
     async def list_bundles(
-        request: Request, role: str | None = None, include_unsorted: bool = False
+        request: Request,
+        role: str | None = None,
+        include_unsorted: bool = False,
+        include_test_runs: bool = False,
     ) -> Response:
         client_role = role or request.headers.get("x-client-role")
         client_host = request.client.host if request.client else None
@@ -906,8 +909,10 @@ def create_app(
                 continue
             if m.bundle_kind == "unsorted" and not can_see_unsorted:
                 continue
-            if client_role == "debrief" and m.bundle_kind != "match":
-                continue
+            if client_role == "debrief":
+                allowed_kinds = ("match", "test") if include_test_runs else ("match",)
+                if m.bundle_kind not in allowed_kinds:
+                    continue
             filtered.append(m)
         payload = [m.model_dump(mode="json") for m in filtered]
         pending = ctrl.transcode_worker.pending_bundle_ids()
@@ -949,6 +954,9 @@ def create_app(
     @app.get("/api/bundles/{bundle_id}/files/{file_path:path}")
     async def download_bundle_file(bundle_id: str, file_path: str, request: Request) -> Response:
         client_role = request.headers.get("x-client-role") or request.query_params.get("role")
+        debrief_device_id = (
+            request.headers.get("x-debrief-device-id") or request.query_params.get("device_id") or ""
+        ).strip()
         pit_verified = False
         pairing_configured = bool(ctrl.config.pairing_token.strip())
         if client_role == "pit":
@@ -960,6 +968,8 @@ def create_app(
         elif client_role == "ds":
             host = request.client.host if request.client else "10.1.18.5"
             ctrl.state.mark_ds_seen(host)
+        elif client_role == "debrief" and debrief_device_id:
+            ctrl.state.touch_debrief_seen(debrief_device_id)
 
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
@@ -998,6 +1008,8 @@ def create_app(
                         elif client_role == "ds":
                             host = request.client.host if request.client else "10.1.18.5"
                             ctrl.state.mark_ds_seen(host)
+                        elif client_role == "debrief" and debrief_device_id:
+                            ctrl.state.touch_debrief_seen(debrief_device_id)
                         last_seen_tick = now_tick
                     yield chunk
 
@@ -1020,7 +1032,7 @@ def create_app(
                 },
             )
 
-        if client_role in ("pit", "ds"):
+        if client_role in ("pit", "ds", "debrief"):
             return StreamingResponse(
                 _iter_file(0, file_size),
                 status_code=200,
@@ -1481,13 +1493,43 @@ def create_app(
         request: Request,
         role: str | None = None,
         since: str | None = None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             await require_kiosk_or_paired_pit(request)
+        elif client_role == "debrief":
+            pass
         else:
             require_kiosk(request)
         ops = await ctrl.ledger.list_edits(since=since)
+        if client_role == "debrief":
+            def _is_internal_bundle(bid: str | None) -> bool:
+                if not bid:
+                    return False
+                return (
+                    bid == STAGING_BUNDLE_ID
+                    or bid.startswith("_STAGING")
+                    or bid.startswith("_UNSORTED")
+                )
+
+            allowed_debrief_ops = (
+                "delete_bundle",
+                "reassign_bundle",
+                "delete_file",
+                "move_file",
+            )
+            ops = [
+                op
+                for op in ops
+                if op.op_type in allowed_debrief_ops
+                and not _is_internal_bundle(op.src_bundle_id)
+                and not _is_internal_bundle(op.target_bundle_id)
+                and op.target_bundle_kind not in ("staged", "unsorted")
+                and op.target_event_code not in ("_STAGING", "_UNSORTED")
+            ]
+        if limit is not None:
+            ops = [] if limit <= 0 else ops[-limit:]
         return [op.model_dump(mode="json") for op in ops]
 
     @app.post("/api/edits", dependencies=paired_pit_only)

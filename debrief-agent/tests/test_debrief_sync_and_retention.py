@@ -565,3 +565,601 @@ async def test_disconnect_auto_open_state_machine_and_root_url_only(
     assert "--app=http://127.0.0.1:8095/" in args
     assert any(a.startswith("--user-data-dir=") for a in args)
     assert os.fspath(tmp_path / "profile") in " ".join(args)
+
+
+@pytest.mark.asyncio
+async def test_cart_edits_debrief_role_and_include_test_runs_from_non_loopback_ip(
+    tmp_path: Path,
+) -> None:
+    from cart_hub.app import CartHubController
+    from cart_hub.app import create_app as create_cart_app
+    from cart_hub.config import CartConfig
+    from frc_match_core import BundleEditOp
+
+    cart_cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        log_dir=str(tmp_path / "cart_logs"),
+        enable_mdns=False,
+    )
+    cart_ctrl = CartHubController(cart_cfg)
+    await cart_ctrl.initialize()
+    try:
+        cart_app = create_cart_app(cart_cfg, controller=cart_ctrl, start_workers=False)
+
+        # Seed a real match, a test run, a staging op, an unsorted op, and a match edit op
+        _seed_bundle_file(
+            tmp_path,
+            cart_ctrl.store,
+            event_code="Manor",
+            match_type="Q",
+            match_number=10,
+            display_name="Q10",
+            bundle_kind="match",
+            rel_path="video/q10.mp4",
+            category="field_video",
+            payload=b"Q10_VIDEO" * 32,
+            created_at=datetime(2026, 4, 2, 12, 0, tzinfo=timezone.utc),
+        )
+        _seed_bundle_file(
+            tmp_path,
+            cart_ctrl.store,
+            event_code="Manor",
+            match_type=None,
+            match_number=None,
+            display_name="Test_120000",
+            bundle_kind="test",
+            rel_path="robot/test.wpilog",
+            category="robot_log",
+            payload=b"TEST_LOG" * 32,
+            created_at=datetime(2026, 4, 2, 12, 5, tzinfo=timezone.utc),
+        )
+        await cart_ctrl.ledger.record_edit(
+            BundleEditOp(
+                op_id="op-match-del",
+                origin="cart",
+                op_type="delete_bundle",
+                src_bundle_id="2026_Manor_Q9",
+            )
+        )
+        await cart_ctrl.ledger.record_edit(
+            BundleEditOp(
+                op_id="op-staging",
+                origin="cart",
+                op_type="move_file",
+                src_bundle_id="_STAGING_INBOX",
+                src_relative_path="robot/a.wpilog",
+                target_bundle_id="2026_Manor_Q10",
+            )
+        )
+        await cart_ctrl.ledger.record_edit(
+            BundleEditOp(
+                op_id="op-unsorted",
+                origin="cart",
+                op_type="delete_bundle",
+                src_bundle_id="_UNSORTED_2026_Manor",
+            )
+        )
+        await cart_ctrl.ledger.record_edit(
+            BundleEditOp(
+                op_id="op-drive-approval",
+                origin="cart",
+                op_type="set_drive_approval",
+                src_bundle_id="2026_Manor_Q10",
+            )
+        )
+        await cart_ctrl.ledger.record_edit(
+            BundleEditOp(
+                op_id="op-staging-target-ev",
+                origin="cart",
+                op_type="reassign_bundle",
+                src_bundle_id="2026_Manor_Q9",
+                target_event_code="_STAGING",
+            )
+        )
+
+        # Simulate real ThinkPad X12 client IP (10.1.18.245) — NOT loopback!
+        remote_transport = httpx.ASGITransport(app=cart_app, client=("10.1.18.245", 52000))
+        async with httpx.AsyncClient(transport=remote_transport, base_url="http://cart") as api:
+            # No-role GET /api/edits MUST remain 403 for non-loopback clients
+            assert (await api.get("/api/edits")).status_code == 403
+
+            # role=debrief GET /api/edits returns 200 and excludes staging/unsorted/approval ops
+            debrief_edits = await api.get("/api/edits", params={"role": "debrief", "limit": 500})
+            assert debrief_edits.status_code == 200
+            op_ids = [item["op_id"] for item in debrief_edits.json()]
+            assert op_ids == ["op-match-del"]
+
+            # limit=0 must return [] matching BundleLedger.list_edits()
+            zero_edits = await api.get("/api/edits", params={"role": "debrief", "limit": 0})
+            assert zero_edits.status_code == 200
+            assert zero_edits.json() == []
+
+            # Default role=debrief excludes test runs
+            b_default = await api.get("/api/bundles", params={"role": "debrief"})
+            assert b_default.status_code == 200
+            assert {b["bundle_id"] for b in b_default.json()} == {"2026_Manor_Q10"}
+
+            # Opt-in include_test_runs=1 exposes test runs (still excludes staged/unsorted)
+            b_with_test = await api.get(
+                "/api/bundles", params={"role": "debrief", "include_test_runs": "1"}
+            )
+            assert b_with_test.status_code == 200
+            kinds = {b["bundle_kind"] for b in b_with_test.json()}
+            assert kinds == {"match", "test"}
+
+            # touch_debrief_seen refreshes keepalive both before and mid-stream (every 5s)
+            _seed_bundle_file(
+                tmp_path,
+                cart_ctrl.store,
+                event_code="Manor",
+                match_type="Q",
+                match_number=11,
+                display_name="Q11",
+                bundle_kind="match",
+                rel_path="video/q11.mp4",
+                category="field_video",
+                payload=b"L" * (1200 * 1024),
+                created_at=datetime(2026, 4, 2, 12, 10, tzinfo=timezone.utc),
+            )
+            cart_ctrl.state.update_debrief_device(
+                device_id="debrief-1",
+                label="Debrief 1",
+                ip="10.1.18.245",
+                status="syncing",
+                detail="Pulling Q11",
+            )
+            touch_calls = 0
+            orig_touch = cart_ctrl.state.touch_debrief_seen
+
+            def _counting_touch(dev_id: str) -> None:
+                nonlocal touch_calls
+                touch_calls += 1
+                orig_touch(dev_id)
+
+            cart_ctrl.state.touch_debrief_seen = _counting_touch  # type: ignore[method-assign]
+            import cart_hub.app as cart_app_mod
+
+            orig_mono = cart_app_mod.time.monotonic
+            mono_tick = {"val": 1000.0}
+
+            def _fake_mono() -> float:
+                mono_tick["val"] += 6.0
+                return mono_tick["val"]
+
+            cart_app_mod.time.monotonic = _fake_mono
+            try:
+                dl = await api.get(
+                    "/api/bundles/2026_Manor_Q11/files/video/q11.mp4",
+                    params={"role": "debrief", "device_id": "debrief-1"},
+                )
+            finally:
+                cart_app_mod.time.monotonic = orig_mono
+                cart_ctrl.state.touch_debrief_seen = orig_touch  # type: ignore[method-assign]
+            assert dl.status_code == 200
+            assert touch_calls >= 2
+            assert cart_ctrl.state.debrief_devices["debrief-1"].status == "syncing"
+    finally:
+        await cart_ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_applied_edits_persisted_empty_cart_prune_guard_and_streaming_heartbeats(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    archive_root = tmp_path / "archive"
+    data_dir = tmp_path / "state"
+    cfg = DebriefConfig(
+        archive_root=str(archive_root),
+        data_dir=str(data_dir),
+        cart_url="http://cart",
+        auto_configure_usb_nic=False,
+    )
+
+    payload = b"VIDEO_CHUNK_DATA_" * 1024
+    digest = hashlib.sha256(payload).hexdigest()
+    now = datetime(2026, 4, 2, 16, 0, tzinfo=timezone.utc)
+    m_q1 = MatchManifest(
+        bundle_id="2026_Manor_Q1",
+        event_code="Manor",
+        season_year=2026,
+        match_type="Q",
+        match_number=1,
+        display_name="Q1",
+        event_dir="2026_Manor",
+        match_dir="Q1",
+        created_at=now,
+        updated_at=now,
+        files=[
+            BundleFileEntry(
+                relative_path="video/q1.mp4",
+                category="field_video",
+                source_device="camera",
+                original_filename="q1.mp4",
+                size_bytes=len(payload),
+                sha256=digest,
+            )
+        ],
+    )
+
+    clock = {"now": 100.0}
+    heartbeats: list[dict[str, Any]] = []
+    state: dict[str, Any] = {
+        "manifests": [m_q1],
+        "edits": [
+            {
+                "op_id": "old-del-q1",
+                "origin": "cart",
+                "op_type": "delete_bundle",
+                "src_bundle_id": "2026_Manor_Q1",
+            }
+        ],
+        "ack_status": 500,
+    }
+
+    class _SlowChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            mid = len(payload) // 2
+            yield payload[:mid]
+            clock["now"] += 5.0  # Exceeds 4s heartbeat cadence
+            yield payload[mid:]
+
+    api_app = FastAPI()
+
+    @api_app.get("/api/bundles")
+    def _bundles() -> Response:
+        return Response(
+            content=json.dumps([m.model_dump(mode="json") for m in state["manifests"]]),
+            media_type="application/json",
+            headers={"X-Cart-Active-Event": "2026_Manor"},
+        )
+
+    @api_app.get("/api/edits")
+    def _edits(role: str | None = None) -> list[dict[str, Any]]:
+        assert role == "debrief"
+        return state["edits"]
+
+    @api_app.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+    def _file(bundle_id: str, rel_path: str, device_id: str | None = None) -> Response:
+        from fastapi.responses import StreamingResponse
+
+        assert device_id == "debrief-1"
+        return StreamingResponse(_SlowChunkStream(), media_type="video/mp4")
+
+    @api_app.post("/api/debrief/heartbeat")
+    async def _hb(req: Request) -> dict[str, str]:
+        heartbeats.append(await req.json())
+        return {"status": "ok"}
+
+    @api_app.post("/api/debrief/ack")
+    async def _ack() -> Response:
+        return Response(status_code=state["ack_status"], content=b"{}", media_type="application/json")
+
+    engine1 = DebriefSyncEngine(cfg, monotonic_fn=lambda: clock["now"])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_app), base_url="http://cart"
+    ) as api:
+        # First sync records old-del-q1 to applied_edits.json, pulls Q1, sends mid-stream heartbeat,
+        # and fails cleanly when /api/debrief/ack returns 500 (does NOT advance _last_acked_signature).
+        pulled = await engine1.sync_once(http_client=api)
+        assert pulled == 1
+        assert cfg.edits_state_path.is_file()
+        assert engine1._last_acked_signature is None
+        assert engine1.link_state == "error"
+        assert len([h for h in heartbeats if h["status"] == "syncing"]) >= 2
+
+        # Re-seed Q1 locally and instantiate a brand new engine (simulating service restart).
+        # Because old-del-q1 was persisted in applied_edits.json, restart MUST NOT delete Q1!
+        engine2 = DebriefSyncEngine(cfg, monotonic_fn=lambda: clock["now"])
+        assert "old-del-q1" in engine2._applied_edit_ids
+        state["ack_status"] = 200
+        await engine2.sync_once(http_client=api)
+        assert engine2.store.get_bundle("2026_Manor_Q1") is not None
+        assert engine2._last_acked_signature is not None
+
+        # Empty Cart response for the same active event MUST NOT wipe local matches
+        state["manifests"] = []
+        await engine2.sync_once(http_client=api)
+        assert engine2.store.get_bundle("2026_Manor_Q1") is not None
+
+
+@pytest.mark.asyncio
+async def test_remove_bundle_strict_reconciles_manifest_on_partial_lock_and_handles_readerror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = DebriefConfig(
+        archive_root=str(tmp_path / "archive"),
+        data_dir=str(tmp_path / "state"),
+        cart_url="http://cart",
+        auto_configure_usb_nic=False,
+    )
+    engine = DebriefSyncEngine(cfg)
+    _, bdir = _seed_bundle_file(
+        tmp_path,
+        engine.store,
+        event_code="Manor",
+        match_type="Q",
+        match_number=5,
+        display_name="Q5",
+        bundle_kind="match",
+        rel_path="robot/q5.wpilog",
+        category="robot_log",
+        payload=b"LOG_BYTES",
+        created_at=datetime(2026, 4, 2, 16, 0, tzinfo=timezone.utc),
+    )
+    bdir = engine.store.bundle_path("2026_Manor", "Q5")
+    vid_entry = BundleFileEntry(
+        relative_path="video/q5.mp4",
+        category="field_video",
+        source_device="camera",
+        original_filename="q5.mp4",
+        size_bytes=9,
+        sha256=hashlib.sha256(b"VID_BYTES").hexdigest(),
+    )
+    vid_path = bdir / "video" / "q5.mp4"
+    vid_path.parent.mkdir(parents=True, exist_ok=True)
+    vid_path.write_bytes(b"VID_BYTES")
+    engine.store.record_file(bdir, vid_entry)
+
+    orig_unlink = Path.unlink
+
+    def _fail_on_video(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "q5.mp4":
+            raise PermissionError("locked by player")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_on_video)
+    assert engine._remove_bundle_strict(bdir, "2026_Manor_Q5") is False
+    loaded = engine.store.load_manifest(bdir)
+    assert loaded is not None
+    # Deleted log must be removed from manifest.json while locked video remains listed
+    assert [f.relative_path for f in loaded.files] == ["video/q5.mp4"]
+
+    # ReadError during sync_once must route through _handle_disconnect
+    disconnects = 0
+    orig_disc = engine._handle_disconnect
+
+    async def _count_disc() -> None:
+        nonlocal disconnects
+        disconnects += 1
+        await orig_disc()
+
+    engine._handle_disconnect = _count_disc  # type: ignore[method-assign]
+
+    class _ReadErrorTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadError("ethernet yanked")
+
+    async with httpx.AsyncClient(transport=_ReadErrorTransport(), base_url="http://cart") as api:
+        await engine.sync_once(http_client=api)
+    assert disconnects == 1
+    assert engine.link_state == "undocked"
+
+
+@pytest.mark.asyncio
+async def test_phase2_error_ack_ordering_locked_edit_retry_and_sync_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import json
+
+    archive_root = tmp_path / "archive"
+    data_dir = tmp_path / "state"
+    cfg = DebriefConfig(
+        archive_root=str(archive_root),
+        data_dir=str(data_dir),
+        cart_url="http://cart",
+        auto_configure_usb_nic=False,
+    )
+    now = datetime(2026, 4, 2, 16, 0, tzinfo=timezone.utc)
+    p_new = b"NEW_MATCH_VIDEO" * 32
+    p_old = b"OLD_MATCH_VIDEO" * 32
+    m_new = MatchManifest(
+        bundle_id="2026_Manor_Q20",
+        event_code="Manor",
+        season_year=2026,
+        match_type="Q",
+        match_number=20,
+        display_name="Q20",
+        event_dir="2026_Manor",
+        match_dir="Q20",
+        created_at=now + timedelta(minutes=10),
+        updated_at=now + timedelta(minutes=10),
+        files=[
+            BundleFileEntry(
+                relative_path="video/q20.mp4",
+                category="field_video",
+                source_device="camera",
+                original_filename="q20.mp4",
+                size_bytes=len(p_new),
+                sha256=hashlib.sha256(p_new).hexdigest(),
+            )
+        ],
+    )
+    m_old_http500 = MatchManifest(
+        bundle_id="2026_Manor_Q19",
+        event_code="Manor",
+        season_year=2026,
+        match_type="Q",
+        match_number=19,
+        display_name="Q19",
+        event_dir="2026_Manor",
+        match_dir="Q19",
+        created_at=now,
+        updated_at=now,
+        files=[
+            BundleFileEntry(
+                relative_path="video/q19.mp4",
+                category="field_video",
+                source_device="camera",
+                original_filename="q19.mp4",
+                size_bytes=len(p_old),
+                sha256=hashlib.sha256(p_old).hexdigest(),
+            )
+        ],
+    )
+
+    state: dict[str, Any] = {
+        "ack_status": 500,
+        "old_mode": "http500",
+        "edits": [],
+        "manifests": [m_new, m_old_http500],
+    }
+    heartbeats: list[dict[str, Any]] = []
+    status_transitions: list[str] = []
+
+    api_app = FastAPI()
+
+    @api_app.get("/api/bundles")
+    def _bundles() -> Response:
+        return Response(
+            content=json.dumps([m.model_dump(mode="json") for m in state["manifests"]]),
+            media_type="application/json",
+            headers={"X-Cart-Active-Event": "2026_Manor"},
+        )
+
+    @api_app.get("/api/edits")
+    def _edits() -> list[dict[str, Any]]:
+        return state["edits"]
+
+    @api_app.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+    def _file(bundle_id: str, rel_path: str) -> Response:
+        if bundle_id == "2026_Manor_Q20":
+            return Response(content=p_new, media_type="video/mp4")
+        if state["old_mode"] == "http500":
+            return Response(status_code=500, content=b"boom")
+        return Response(content=b"CORRUPT_DATA", media_type="video/mp4")
+
+    @api_app.post("/api/debrief/heartbeat")
+    async def _hb(req: Request) -> dict[str, str]:
+        heartbeats.append(await req.json())
+        return {"status": "ok"}
+
+    @api_app.post("/api/debrief/ack")
+    async def _ack() -> Response:
+        return Response(status_code=state["ack_status"], content=b"{}", media_type="application/json")
+
+    engine = DebriefSyncEngine(cfg)
+    engine._on_state_changed = lambda: status_transitions.append(engine.link_state)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_app), base_url="http://cart"
+    ) as api:
+        # 1) ACK HTTP 500 must NOT emit docked_ready or set last_synced_bundle_id
+        await engine.sync_once(http_client=api)
+        assert "docked_ready" not in status_transitions
+        assert engine.last_synced_bundle_id is None
+        assert engine.link_state == "error"
+
+        # 2) ACK 200 with Phase 2 HTTP 500 must keep docked_ready and send NO error heartbeat
+        state["ack_status"] = 200
+        heartbeats.clear()
+        status_transitions.clear()
+        await engine.sync_once(http_client=api)
+        assert engine.link_state == "docked_ready"
+        assert engine.last_synced_bundle_id == "2026_Manor_Q20"
+        assert "docked_ready" in status_transitions
+        assert not [h for h in heartbeats if h["status"] == "error"]
+
+        # 3) Phase 2 integrity failure (ValueError) must also preserve docked_ready
+        state["old_mode"] = "corrupt"
+        heartbeats.clear()
+        await engine.sync_once(http_client=api)
+        assert engine.link_state == "docked_ready"
+        assert not [h for h in heartbeats if h["status"] == "error"]
+
+        # 4) Locked delete_bundle edit op must NOT be recorded until removal succeeds
+        _seed_bundle_file(
+            tmp_path,
+            engine.store,
+            event_code="Manor",
+            match_type="Q",
+            match_number=15,
+            display_name="Q15",
+            bundle_kind="match",
+            rel_path="video/q15.mp4",
+            category="field_video",
+            payload=b"Q15_LOCKED",
+            created_at=now - timedelta(minutes=5),
+        )
+        state["edits"] = [
+            {
+                "op_id": "op-del-q15",
+                "origin": "cart",
+                "op_type": "delete_bundle",
+                "src_bundle_id": "2026_Manor_Q15",
+            }
+        ]
+        orig_unlink = Path.unlink
+        locked = {"q15": True}
+
+        def _maybe_lock(self: Path, missing_ok: bool = False) -> None:
+            if locked["q15"] and self.name == "q15.mp4":
+                raise PermissionError("locked by player")
+            orig_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _maybe_lock)
+        await engine._reconcile_cart_edits(api)
+        assert "op-del-q15" not in engine._applied_edit_ids
+        assert engine.store.get_bundle("2026_Manor_Q15") is not None
+
+        locked["q15"] = False
+        await engine._reconcile_cart_edits(api)
+        assert "op-del-q15" in engine._applied_edit_ids
+        assert engine.store.get_bundle("2026_Manor_Q15") is None
+
+        # 5) Locked delete_file edit op must defer cleanly without raising
+        _seed_bundle_file(
+            tmp_path,
+            engine.store,
+            event_code="Manor",
+            match_type="Q",
+            match_number=16,
+            display_name="Q16",
+            bundle_kind="match",
+            rel_path="video/q16.mp4",
+            category="field_video",
+            payload=b"Q16_LOCKED",
+            created_at=now - timedelta(minutes=4),
+        )
+        state["edits"] = [
+            {
+                "op_id": "op-delfile-q16",
+                "origin": "cart",
+                "op_type": "delete_file",
+                "src_bundle_id": "2026_Manor_Q16",
+                "src_relative_path": "video/q16.mp4",
+            }
+        ]
+        orig_del_file = engine.store.delete_file
+
+        def _fail_del_file(bid: str, rel: str) -> bool:
+            if bid == "2026_Manor_Q16":
+                raise PermissionError("locked")
+            return orig_del_file(bid, rel)
+
+        monkeypatch.setattr(engine.store, "delete_file", _fail_del_file)
+        await engine._reconcile_cart_edits(api)
+        assert "op-delfile-q16" not in engine._applied_edit_ids
+
+        # 6) Concurrent sync_once calls must serialize on _sync_lock
+        active = 0
+        max_active = 0
+        orig_locked = engine._sync_once_locked
+
+        async def _tracking_locked(*, http_client: httpx.AsyncClient | None = None) -> int:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.05)
+            try:
+                return await orig_locked(http_client=http_client)
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(engine, "_sync_once_locked", _tracking_locked)
+        await asyncio.gather(engine.sync_once(http_client=api), engine.sync_once(http_client=api))
+        assert max_active == 1
+
+

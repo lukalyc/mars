@@ -439,6 +439,12 @@ class CartRuntimeState:
         self._prune_debrief_devices(now_mono, keep_device_id=device_id)
         return dev
 
+    def touch_debrief_seen(self, device_id: str) -> None:
+        """Refresh keepalive timestamp for an active debrief device during file streaming."""
+        if not device_id or device_id not in self.debrief_devices:
+            return
+        self.debrief_last_seen_mono[device_id] = time.monotonic()
+
     async def _flush_deferred_notify(self, delay: float) -> None:
         try:
             await asyncio.sleep(delay)

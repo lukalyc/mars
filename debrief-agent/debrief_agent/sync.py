@@ -60,6 +60,7 @@ class DebriefSyncEngine:
         nic_heal_fn: NicHealFn | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         on_catalog_changed: CatalogChangedCb | None = None,
+        on_state_changed: CatalogChangedCb | None = None,
     ) -> None:
         self.config = config
         self.store = BundleStore(Path(config.archive_root))
@@ -72,8 +73,10 @@ class DebriefSyncEngine:
         self._nic_heal_fn = nic_heal_fn or ensure_usb_ethernet_static_ip
         self._monotonic_fn = monotonic_fn or time.monotonic
         self._on_catalog_changed = on_catalog_changed
+        self._on_state_changed = on_state_changed
 
         self._stop_event = asyncio.Event()
+        self._sync_lock = asyncio.Lock()
         self._startup_cleaned = False
         self._sha256_cache: dict[tuple[str, int, int], str] = {}
         self._last_acked_signature: str | None = None
@@ -87,9 +90,46 @@ class DebriefSyncEngine:
         self._consecutive_disconnects: int = 0
         self._last_auto_open_mono: float = -1e9
         self._last_nic_heal_mono: float = -1e9
-        self._applied_edit_ids: set[str] = set()
+        self._applied_edit_order: list[str] = self._load_applied_edit_ids()
+        self._applied_edit_ids: set[str] = set(self._applied_edit_order)
         self._evicted_bundle_ids: set[str] = self._load_evicted_ids()
         self.evicted_count: int = len(self._evicted_bundle_ids)
+
+    def _load_applied_edit_ids(self) -> list[str]:
+        path = self.config.edits_state_path
+        if not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                seen: set[str] = set()
+                ordered: list[str] = []
+                for item in raw:
+                    if isinstance(item, str) and item.strip() and item not in seen:
+                        seen.add(item)
+                        ordered.append(item)
+                return ordered[-2000:]
+        except Exception:
+            pass
+        return []
+
+    def _save_applied_edit_ids(self) -> None:
+        try:
+            self.config.edits_state_path.parent.mkdir(parents=True, exist_ok=True)
+            trimmed = self._applied_edit_order[-2000:]
+            self._applied_edit_order = trimmed
+            atomic_write_json(self.config.edits_state_path, trimmed)
+        except Exception as exc:
+            logger.debug("Could not persist applied edit IDs: %s", exc)
+
+    def _record_applied_edit_id(self, op_id: str) -> None:
+        if op_id in self._applied_edit_ids:
+            return
+        self._applied_edit_ids.add(op_id)
+        self._applied_edit_order.append(op_id)
+        if len(self._applied_edit_order) > 2000:
+            dropped = self._applied_edit_order.pop(0)
+            self._applied_edit_ids.discard(dropped)
 
     def _load_evicted_ids(self) -> set[str]:
         path = self.config.evicted_state_path
@@ -126,6 +166,25 @@ class DebriefSyncEngine:
                 await res
         except Exception as exc:
             logger.debug("on_catalog_changed hook failed: %s", exc)
+
+    async def _emit_state_changed(self) -> None:
+        if self._on_state_changed is None:
+            return
+        try:
+            res = self._on_state_changed()
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("on_state_changed hook failed: %s", exc)
+
+    async def _set_link_state(self, state: str, *, error: str | None | object = ...) -> None:
+        prev_state = self.link_state
+        prev_error = self.last_error
+        self.link_state = state
+        if error is not ...:
+            self.last_error = error  # type: ignore[assignment]
+        if self.link_state != prev_state or self.last_error != prev_error:
+            await self._emit_state_changed()
 
     def cleanup_startup_parts(self) -> int:
         return cleanup_part_files(self.store.root)
@@ -193,9 +252,14 @@ class DebriefSyncEngine:
             return (1, str(p))
 
         files.sort(key=_priority)
+        deleted_rels: list[str] = []
         for fp in files:
             try:
                 fp.unlink()
+                try:
+                    deleted_rels.append(fp.relative_to(bdir).as_posix())
+                except ValueError:
+                    pass
             except OSError as exc:
                 logger.warning(
                     "Skipping eviction of %s because file is locked (%s): %s",
@@ -203,6 +267,13 @@ class DebriefSyncEngine:
                     fp.name,
                     exc,
                 )
+                if deleted_rels:
+                    self._evict_cached_bundle(bdir)
+                    for rel in deleted_rels:
+                        try:
+                            self.store.delete_file(bundle_id, rel)
+                        except Exception:
+                            pass
                 return False
 
         self._evict_cached_bundle(bdir)
@@ -347,7 +418,10 @@ class DebriefSyncEngine:
     async def _reconcile_cart_edits(self, client: httpx.AsyncClient) -> None:
         """Apply Cart-originated deletes/moves out of matches without wiping past events."""
         try:
-            resp = await client.get(f"{self.cart_url}/api/edits", params={"limit": 500})
+            resp = await client.get(
+                f"{self.cart_url}/api/edits",
+                params={"role": "debrief", "limit": 500},
+            )
             if resp.status_code != 200:
                 return
             ops = [BundleEditOp.model_validate(item) for item in resp.json()]
@@ -355,23 +429,45 @@ class DebriefSyncEngine:
             return
 
         changed = False
+        new_ids_recorded = False
         for op in ops:
             if op.op_id in self._applied_edit_ids:
                 continue
-            self._applied_edit_ids.add(op.op_id)
-            if len(self._applied_edit_ids) > 2000:
-                self._applied_edit_ids.clear()
 
             local = self.store.get_bundle(op.src_bundle_id)
             if local is None:
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
                 continue
+            bdir, _manifest = local
             if op.op_type in ("delete_bundle", "reassign_bundle"):
-                if self.store.delete_bundle(op.src_bundle_id):
-                    changed = True
+                if not self._remove_bundle_strict(bdir, op.src_bundle_id):
+                    continue
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
+                changed = True
             elif op.op_type in ("delete_file", "move_file") and op.src_relative_path:
-                if self.store.delete_file(op.src_bundle_id, op.src_relative_path):
+                try:
+                    removed = self.store.delete_file(op.src_bundle_id, op.src_relative_path)
+                except OSError as exc:
+                    logger.warning(
+                        "Deferring edit op %s because %s/%s is locked: %s",
+                        op.op_id,
+                        op.src_bundle_id,
+                        op.src_relative_path,
+                        exc,
+                    )
+                    continue
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
+                if removed:
                     changed = True
+            else:
+                self._record_applied_edit_id(op.op_id)
+                new_ids_recorded = True
 
+        if new_ids_recorded:
+            await asyncio.to_thread(self._save_applied_edit_ids)
         if changed:
             await self._emit_catalog_changed()
 
@@ -481,9 +577,8 @@ class DebriefSyncEngine:
                     f"for {rmanifest.display_name}"
                 )
                 logger.warning(msg)
-                self.last_error = msg
                 if is_latest_phase:
-                    self.link_state = "error"
+                    await self._set_link_state("error", error=msg)
                     await self._send_heartbeat(
                         client,
                         status="error",
@@ -492,6 +587,8 @@ class DebriefSyncEngine:
                         free_bytes=free_bytes,
                         total_bytes=total_bytes,
                     )
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
                 return pulled, had_missing, True
 
         try:
@@ -514,8 +611,9 @@ class DebriefSyncEngine:
         except UnsafePathError:
             return 0, False, False
 
-        total_files = max(1, len(entries))
+        total_bundle_bytes = max(1, sum(max(0, int(e.size_bytes)) for e in entries))
         done_files = 0
+        done_bytes = 0
         for entry in entries:
             try:
                 dest = safe_join(bdir, entry.relative_path)
@@ -528,9 +626,10 @@ class DebriefSyncEngine:
             if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == entry.size_bytes:
                 if await self._cached_file_sha256(dest, st.st_size, st.st_mtime_ns) == entry.sha256:
                     done_files += 1
+                    done_bytes += max(0, int(entry.size_bytes))
                     continue
 
-            pct = (done_files / total_files) * 100.0
+            pct = min(99.0, (done_bytes / total_bundle_bytes) * 100.0)
             await self._send_heartbeat(
                 client,
                 status="syncing",
@@ -539,10 +638,15 @@ class DebriefSyncEngine:
                 files_synced=done_files,
                 detail=f"Pulling {rmanifest.display_name}: {entry.original_filename}",
             )
+            last_hb_mono = self._monotonic_fn()
             encoded_rel = quote_rel_path(entry.relative_path)
             file_url = f"{self.cart_url}/api/bundles/{quote_seg(rmanifest.bundle_id)}/files/{encoded_rel}"
             try:
-                async with client.stream("GET", file_url, params={"role": "debrief"}) as sresp:
+                async with client.stream(
+                    "GET",
+                    file_url,
+                    params={"role": "debrief", "device_id": self.config.device_id},
+                ) as sresp:
                     sresp.raise_for_status()
                     writer = StreamingAtomicWriter(
                         dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
@@ -551,6 +655,19 @@ class DebriefSyncEngine:
                         await asyncio.to_thread(writer.open)
                         async for chunk in sresp.aiter_bytes(chunk_size=1024 * 1024):
                             await asyncio.to_thread(writer.write, chunk)
+                            now_hb = self._monotonic_fn()
+                            if (now_hb - last_hb_mono) >= 4.0:
+                                last_hb_mono = now_hb
+                                cur_bytes = done_bytes + writer.bytes_written
+                                cur_pct = min(99.0, (cur_bytes / total_bundle_bytes) * 100.0)
+                                await self._send_heartbeat(
+                                    client,
+                                    status="syncing",
+                                    bundle=rmanifest,
+                                    progress_pct=cur_pct,
+                                    files_synced=done_files,
+                                    detail=f"Pulling {rmanifest.display_name}: {entry.original_filename}",
+                                )
                         await asyncio.to_thread(writer.commit)
                     except BaseException:
                         await asyncio.to_thread(writer.abort)
@@ -564,11 +681,30 @@ class DebriefSyncEngine:
                     )
                     had_missing = True
                     continue
-                raise
+                msg = f"Cart HTTP {exc.response.status_code} on {entry.original_filename}"
+                logger.warning(msg)
+                if is_latest_phase:
+                    await self._set_link_state("error", error=msg)
+                    await self._send_heartbeat(client, status="error", bundle=rmanifest, detail=msg)
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
+                return pulled, True, True
+            except ValueError as exc:
+                msg = f"Integrity check failed for {entry.original_filename}: {exc}"
+                logger.warning(msg)
+                if is_latest_phase:
+                    await self._set_link_state("error", error=msg)
+                    await self._send_heartbeat(client, status="error", bundle=rmanifest, detail=msg)
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
+                return pulled, True, True
             except OSError as exc:
                 msg = f"Disk write error on {rmanifest.display_name}: {exc}"
                 logger.warning(msg)
-                self.last_error = msg
+                if is_latest_phase:
+                    await self._set_link_state("error", error=msg)
+                else:
+                    await self._set_link_state(self.link_state, error=msg)
                 return pulled, had_missing, True
 
             try:
@@ -581,6 +717,7 @@ class DebriefSyncEngine:
             )
             pulled += 1
             done_files += 1
+            done_bytes += max(0, int(entry.size_bytes))
 
         if self._reconcile_bundle_stale_files(rmanifest, entries) or pulled > 0:
             await self._emit_catalog_changed()
@@ -590,7 +727,7 @@ class DebriefSyncEngine:
     async def _handle_disconnect(self) -> None:
         now = self._monotonic_fn()
         self._consecutive_disconnects += 1
-        self.link_state = "undocked"
+        await self._set_link_state("undocked")
 
         if self.config.auto_configure_usb_nic and (now - self._last_nic_heal_mono) >= 5.0:
             self._last_nic_heal_mono = now
@@ -620,6 +757,10 @@ class DebriefSyncEngine:
                     logger.warning("Failed to launch Video Browser on disconnect: %s", exc)
 
     async def sync_once(self, *, http_client: httpx.AsyncClient | None = None) -> int:
+        async with self._sync_lock:
+            return await self._sync_once_locked(http_client=http_client)
+
+    async def _sync_once_locked(self, *, http_client: httpx.AsyncClient | None = None) -> int:
         if not self._startup_cleaned:
             self._startup_cleaned = True
             await asyncio.to_thread(self.cleanup_startup_parts)
@@ -628,7 +769,10 @@ class DebriefSyncEngine:
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(3.0, read=120.0))
         pulled = 0
         try:
-            resp = await client.get(f"{self.cart_url}/api/bundles", params={"role": "debrief"})
+            bundle_params: dict[str, str] = {"role": "debrief"}
+            if self.config.include_test_runs:
+                bundle_params["include_test_runs"] = "1"
+            resp = await client.get(f"{self.cart_url}/api/bundles", params=bundle_params)
             resp.raise_for_status()
 
             now = self._monotonic_fn()
@@ -660,27 +804,30 @@ class DebriefSyncEngine:
 
             await self._reconcile_cart_edits(client)
 
-            # Prune ONLY deleted/reassigned bundles inside Cart's current Active Event.
-            # Never wipe prior competition events just because Cart cleared or switched events.
+            # Prune deleted/reassigned bundles inside Cart's current Active Event ONLY when
+            # Cart actually advertises at least one bundle in that active event — never wipe
+            # every local match just because a Cart was cleared, swapped, or returned empty.
+            has_active_event_bundles = bool(
+                self.cart_active_event
+                and any(m.event_dir == self.cart_active_event for m in manifests)
+            )
             valid_active_ids = {m.bundle_id for m in manifests}
             pruned_any = False
-            if self.cart_active_event:
+            if has_active_event_bundles and self.cart_active_event:
                 for local_b in self.store.list_bundles():
                     if (
                         local_b.event_dir == self.cart_active_event
                         and local_b.bundle_id not in valid_active_ids
                     ):
                         bdir = self.store.bundle_path(local_b.event_dir, local_b.match_dir)
-                        self._evict_cached_bundle(bdir)
-                        if self.store.delete_bundle(local_b.bundle_id):
+                        if self._remove_bundle_strict(bdir, local_b.bundle_id):
                             pruned_any = True
             if pruned_any:
                 await self._emit_catalog_changed()
 
             if not manifests:
                 self._last_acked_signature = None
-                self.link_state = "docked_ready"
-                self.last_error = None
+                await self._set_link_state("docked_ready", error=None)
                 await self._send_heartbeat(
                     client, status="idle", detail="Docked · Waiting for match"
                 )
@@ -689,7 +836,7 @@ class DebriefSyncEngine:
             # Prune evicted IDs that Cart no longer advertises unless disk is still full.
             targets = [m for m in manifests if m.bundle_id not in self._evicted_bundle_ids]
             if not targets:
-                self.link_state = "error"
+                await self._set_link_state("error")
                 await self._send_heartbeat(
                     client,
                     status="error",
@@ -701,7 +848,7 @@ class DebriefSyncEngine:
             latest = targets[0]
             latest_entries = self._select_bundle_entries(latest, pending_transcode=pending_transcode)
             protected = {latest.bundle_id}
-            self.link_state = "docked_syncing"
+            await self._set_link_state("docked_syncing")
 
             # Phase 1: Pull newest match first & ACK immediately so flight crew can grab tablet fast.
             p1, had_404, low_space_latest = await self._sync_single_bundle(
@@ -744,11 +891,8 @@ class DebriefSyncEngine:
                     f"{latest.bundle_id}:{len(latest_entries)}:"
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"
                 )
-                self.link_state = "docked_ready"
-                self.last_error = None
-                self.last_synced_bundle_id = latest.bundle_id
                 if p1 > 0 or sig != self._last_acked_signature:
-                    await client.post(
+                    ack_resp = await client.post(
                         f"{self.cart_url}/api/debrief/ack",
                         json={
                             "device_id": self.config.device_id,
@@ -761,7 +905,10 @@ class DebriefSyncEngine:
                             "agent_version": __version__,
                         },
                     )
+                    ack_resp.raise_for_status()
                     self._last_acked_signature = sig
+                    self.last_synced_bundle_id = latest.bundle_id
+                    await self._set_link_state("docked_ready", error=None)
                 else:
                     await self._send_heartbeat(
                         client,
@@ -773,6 +920,8 @@ class DebriefSyncEngine:
                         free_bytes=free_bytes,
                         total_bytes=total_bytes,
                     )
+                    self.last_synced_bundle_id = latest.bundle_id
+                    await self._set_link_state("docked_ready", error=None)
 
             # Phase 2: Backfill earlier matches while still docked (never delaying latest ACK).
             for older in targets[1:]:
@@ -793,8 +942,13 @@ class DebriefSyncEngine:
 
             await self._enforce_max_retained_events(self.cart_active_event)
             return pulled
-        except (httpx.ConnectError, httpx.TimeoutException, OSError):
+        except (httpx.TransportError, OSError):
             await self._handle_disconnect()
+            return pulled
+        except httpx.HTTPStatusError as exc:
+            msg = f"Cart HTTP {exc.response.status_code}: {exc.request.url.path}"
+            logger.warning("Debrief sync HTTP error: %s", msg)
+            await self._set_link_state("error", error=msg)
             return pulled
         finally:
             if own_client:
