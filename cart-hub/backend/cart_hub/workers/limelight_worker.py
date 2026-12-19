@@ -225,11 +225,13 @@ class LimelightWorker:
             resp.raise_for_status()
             total_hdr = _safe_int(resp.headers.get("content-length"), expected_size or 0)
             ll_state.bytes_total = total_hdr
-            async with StreamingAtomicWriter(
+            writer = StreamingAtomicWriter(
                 dest, expected_size=total_hdr if total_hdr > 0 else None
-            ) as writer:
+            )
+            try:
+                await asyncio.to_thread(writer.open)
                 async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
-                    writer.write(chunk)
+                    await asyncio.to_thread(writer.write, chunk)
                     elapsed = max(0.001, time.monotonic() - started)
                     speed = (writer.bytes_written / (1024 * 1024)) / elapsed
                     ll_state.bytes_done = writer.bytes_written
@@ -242,6 +244,10 @@ class LimelightWorker:
                             else 0.0
                         )
                     await self.state.notify(force=False)
+                await asyncio.to_thread(writer.commit)
+            except BaseException:
+                await asyncio.to_thread(writer.abort)
+                raise
 
         entry = BundleFileEntry(
             relative_path=rel_path,
@@ -258,15 +264,33 @@ class LimelightWorker:
             suggested_event_code=decision.suggested_event_code,
         )
         updated_manifest = self.state.store.record_file(bdir, entry)
+        captured_epoch = captured_at.timestamp() if captured_at is not None else time.time()
         await self.state.ledger.mark_ingested(
             source_id=source_id,
             original_name=filename,
             size_bytes=writer.bytes_written,
-            mtime_epoch=captured_at.timestamp() if captured_at is not None else time.time(),
+            mtime_epoch=captured_epoch,
             sha256=writer.sha256,
             bundle_id=updated_manifest.bundle_id,
             relative_path=rel_path,
         )
+        # Some LimelightOS builds report combined video+manifest size or slightly different
+        # JSON metadata than HTTP Content-Length. Record the reported size as an alias so the
+        # next poll does not re-download the same clip endlessly.
+        if (
+            expected_size is not None
+            and expected_size > 0
+            and expected_size != writer.bytes_written
+        ):
+            await self.state.ledger.mark_ingested(
+                source_id=source_id,
+                original_name=filename,
+                size_bytes=expected_size,
+                mtime_epoch=captured_epoch,
+                sha256=writer.sha256,
+                bundle_id=updated_manifest.bundle_id,
+                relative_path=rel_path,
+            )
         if category == "limelight_video":
             if decision.target_kind != "staged":
                 await self.state.record_arrival(
@@ -328,7 +352,12 @@ class LimelightWorker:
                     if not isinstance(video_name, str) or not video_name:
                         continue
                     reported_size = _safe_int(rec.get("size"), 0)
-                    if await self.state.ledger.is_ingested(source_id, video_name, reported_size):
+                    already = (
+                        await self.state.ledger.is_ingested_by_name(source_id, video_name)
+                        if reported_size <= 0
+                        else await self.state.ledger.is_ingested(source_id, video_name, reported_size)
+                    )
+                    if already:
                         continue
                     unsynced_recs.append((rec, video_name, reported_size))
 
@@ -359,7 +388,12 @@ class LimelightWorker:
                                 video_name,
                             )
                             continue
-                        if await self.state.ledger.is_ingested(source_id, video_name, stable_size):
+                        already_stable = (
+                            await self.state.ledger.is_ingested_by_name(source_id, video_name)
+                            if stable_size <= 0
+                            else await self.state.ledger.is_ingested(source_id, video_name, stable_size)
+                        )
+                        if already_stable:
                             continue
 
                         parent_bundle = await self._download_limelight_file(
