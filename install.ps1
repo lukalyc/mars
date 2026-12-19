@@ -736,8 +736,18 @@ else {
             if ($ProgressFile) { $argList += @("-ProgressFile", "`"$ProgressFile`"") }
             if ($ConfigOverridesJson) { $argList += @("-ConfigOverridesJson", "`"$ConfigOverridesJson`"") }
             if ($ReplaceAddress) { $argList += "-ReplaceAddress" }
-            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
-            exit 0
+            try {
+                $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
+            }
+            catch {
+                Write-Host "Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Yellow
+                exit 1
+            }
+            if ($null -eq $elevProc) {
+                Write-Host "Administrator elevation did not return a process handle." -ForegroundColor Yellow
+                exit 1
+            }
+            exit $elevProc.ExitCode
         }
     }
 }

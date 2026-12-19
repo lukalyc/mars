@@ -589,13 +589,18 @@ def launch_detached_deploy(
         )
         if overrides_path is not None:
             invoke_line += f" -ConfigOverridesJson {_ps_single_quote(overrides_path)}"
-        invoke_line += " *>> $logFile\n"
     else:
         invoke_line = (
             f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {_ps_single_quote(extracted_deploy)} "
             f"-Role {role} -Package $pkgPath -InstallRoot {_ps_single_quote(install_root)} "
-            f"-DataRoot {_ps_single_quote(data_root)} -ProgressFile $progressFile *>> $logFile\n"
+            f"-DataRoot {_ps_single_quote(data_root)} -ProgressFile $progressFile"
         )
+    invoke_line += (
+        " 2>&1 | ForEach-Object { "
+        "$lineText = if ($_ -is [string]) { $_ } else { ($_ | Out-String).TrimEnd(\"`r\", \"`n\") }; "
+        "[System.IO.File]::AppendAllText($logFile, ($lineText + [Environment]::NewLine), $utf8NoBom) "
+        "}\n"
+    )
 
     runner_ps1 = staging_dir / f"run-ota-{role.lower()}.ps1"
     runner_body = (
@@ -610,8 +615,17 @@ def launch_detached_deploy(
         + "$code = $LASTEXITCODE\n"
         "[System.IO.File]::AppendAllText($logFile, ('[' + (Get-Date).ToString('s') + '] OTA updater exited with code ' + $code + [Environment]::NewLine), $utf8NoBom)\n"
         "if ($code -ne 0) {\n"
-        "    $errObj = [ordered]@{ stage = 'error'; progress_pct = $null; detail = ('Updater exited with code ' + $code); completed = $false; error = ('Installer exited with code ' + $code); updated_at = (Get-Date).ToUniversalTime().ToString('o') }\n"
-        "    [System.IO.File]::WriteAllText($progressFile, ($errObj | ConvertTo-Json -Depth 3), $utf8NoBom)\n"
+        "    $hasExistingError = $false\n"
+        "    if (Test-Path $progressFile) {\n"
+        "        try {\n"
+        "            $existing = [System.IO.File]::ReadAllText($progressFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json\n"
+        "            if ($existing -and $existing.stage -eq 'error' -and $existing.error) { $hasExistingError = $true }\n"
+        "        } catch {}\n"
+        "    }\n"
+        "    if (-not $hasExistingError) {\n"
+        "        $errObj = [ordered]@{ stage = 'error'; progress_pct = $null; detail = ('Updater exited with code ' + $code); completed = $false; error = ('Installer exited with code ' + $code); updated_at = (Get-Date).ToUniversalTime().ToString('o') }\n"
+        "        [System.IO.File]::WriteAllText($progressFile, ($errObj | ConvertTo-Json -Depth 3), $utf8NoBom)\n"
+        "    }\n"
         "}\n"
     )
     runner_ps1.write_text(runner_body, encoding="utf-8")

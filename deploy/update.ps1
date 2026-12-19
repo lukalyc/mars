@@ -16,6 +16,49 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-IsAdmin)) {
+    $selfPath = $MyInvocation.MyCommand.Path
+    if ($selfPath -and (Test-Path $selfPath)) {
+        $safeSelf = $selfPath.TrimEnd('\').Replace('"', '\"')
+        $safeRepo = $Repo.Replace('"', '\"')
+        $safeVer = $Version.Replace('"', '\"')
+        $safeInstall = $InstallRoot.TrimEnd('\').Replace('"', '\"')
+        $safeData = $DataRoot.TrimEnd('\').Replace('"', '\"')
+        $argList = @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$safeSelf`"",
+            "-Repo", "`"$safeRepo`"",
+            "-Version", "`"$safeVer`"",
+            "-InstallRoot", "`"$safeInstall`"",
+            "-DataRoot", "`"$safeData`""
+        )
+        if ($Role) { $argList += @("-Role", $Role) }
+        if ($GitHubToken) {
+            $safeToken = $GitHubToken.Replace('"', '\"')
+            $argList += @("-GitHubToken", "`"$safeToken`"")
+        }
+        try {
+            $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
+        }
+        catch {
+            Write-Host "Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Yellow
+            if ([Environment]::UserInteractive) { Read-Host "Press Enter to close" | Out-Null }
+            exit 1
+        }
+        if ($null -eq $elevProc) {
+            Write-Host "Administrator elevation did not return a process handle." -ForegroundColor Yellow
+            if ([Environment]::UserInteractive) { Read-Host "Press Enter to close" | Out-Null }
+            exit 1
+        }
+        exit $elevProc.ExitCode
+    }
+}
+
 $MetaFile = Join-Path $DataRoot "install-meta.json"
 if (Test-Path $MetaFile) {
     try {
