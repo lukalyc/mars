@@ -1232,7 +1232,7 @@ try {
             $rcloneRemoteSection = (($rcloneRemoteVal -split ':')[0]).Trim()
             if ($rcloneRemoteSection -and ($rcloneRemoteSection -ine "local")) {
                 $machineRcloneCfg = Join-Path $DataRoot "rclone.conf"
-                $sectionPat = "(?m)^\s*\[" + [regex]::Escape($rcloneRemoteSection) + "\]\s*$"
+                $sectionPat = "(?m)^\[" + [regex]::Escape($rcloneRemoteSection) + "\]\s*$"
                 $hasMachineCfg = $false
                 if (Test-Path $machineRcloneCfg -PathType Leaf) {
                     try {

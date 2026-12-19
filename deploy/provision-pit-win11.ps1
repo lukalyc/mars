@@ -393,10 +393,10 @@ function Test-RcloneConfigHasSection {
     try {
         $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
         if ($Section) {
-            $pat = "(?m)^\s*\[" + [regex]::Escape($Section) + "\]\s*$"
+            $pat = "(?m)^\[" + [regex]::Escape($Section) + "\]\s*$"
         }
         else {
-            $pat = "(?m)^\s*\[[^\]\r\n]+\]\s*$"
+            $pat = "(?m)^\[[^\]\r\n]+\]\s*$"
         }
         return [bool]($text -match $pat)
     }
@@ -465,16 +465,16 @@ $explicitRcloneCfg = ""
 if (Test-Path $ConfigPath -PathType Leaf) {
     try {
         $effectiveCfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-        if ($effectiveCfgText -match '(?m)^\s*rclone_enabled\s*:\s*(true|false)\b') {
+        if ($effectiveCfgText -match '(?m)^rclone_enabled\s*:\s*(true|false)\b') {
             $effectiveRcloneEnabled = ($Matches[1].ToLowerInvariant() -eq "true")
         }
-        if ($effectiveCfgText -match '(?m)^\s*rclone_remote\s*:\s*"?([^"\r\n#]+)"?') {
+        if ($effectiveCfgText -match '(?m)^rclone_remote\s*:\s*"?([^"\r\n#]+)"?') {
             $parsedRemote = $Matches[1].Trim()
             if ($parsedRemote -and $parsedRemote -ne "null") {
                 $effectiveRcloneRemote = $parsedRemote
             }
         }
-        if ($effectiveCfgText -match '(?m)^\s*rclone_config_file\s*:\s*"?([^"\r\n#]+)"?') {
+        if ($effectiveCfgText -match '(?m)^rclone_config_file\s*:\s*"?([^"\r\n#]+)"?') {
             $parsedCfgFile = $Matches[1].Trim()
             if ($parsedCfgFile -and $parsedCfgFile -ne "null") {
                 $explicitRcloneCfg = $parsedCfgFile
