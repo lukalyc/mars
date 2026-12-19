@@ -736,8 +736,8 @@ else {
             if ($ProgressFile) { $argList += @("-ProgressFile", "`"$ProgressFile`"") }
             if ($ConfigOverridesJson) { $argList += @("-ConfigOverridesJson", "`"$ConfigOverridesJson`"") }
             if ($ReplaceAddress) { $argList += "-ReplaceAddress" }
-            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs
-            exit 0
+            $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
+            exit $elevProc.ExitCode
         }
     }
 }

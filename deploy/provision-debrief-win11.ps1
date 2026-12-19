@@ -134,8 +134,12 @@ function New-AppUrlShortcut {
         $WshShell = New-Object -ComObject WScript.Shell
         $lnkPath = Join-Path $Directory ($Name + ".lnk")
         $sc = $WshShell.CreateShortcut($lnkPath)
+        $localApp = [Environment]::GetFolderPath("LocalApplicationData")
+        $profileDir = if ($localApp) { Join-Path $localApp "Team118\DebriefBrowser" } else { "" }
+        $appArgs = "--app=$Url --start-maximized --no-first-run --no-default-browser-check"
+        if ($profileDir) { $appArgs = "$appArgs --user-data-dir=`"$profileDir`"" }
         $sc.TargetPath = $browser
-        $sc.Arguments = "--app=$Url"
+        $sc.Arguments = $appArgs
         $sc.Description = $Description
         $sc.IconLocation = "$browser,0"
         $sc.Save()
@@ -438,13 +442,21 @@ if ($DebriefNicName) {
         if (-not (Test-Path $LanHelper)) { throw "lan-address.ps1 not found next to $PSCommandPath" }
         . $LanHelper
 
-        Invoke-Step -Optional "Configure wired Cart Ethernet '$DebriefNicName' to $DebriefIp/24 (no gateway)" {
+        Invoke-Step -Optional "Configure wired Cart Ethernet '$DebriefNicName' to $DebriefIp/24 (keeping internet if present)" {
             Write-NetworkBackup -AdapterName $DebriefNicName -StaticIp $DebriefIp
+            $backup = $null
+            $backupPath = Join-Path $DataRoot "network-backup.json"
+            if (Test-Path $backupPath) { try { $backup = Get-Content -Path $backupPath -Raw | ConvertFrom-Json } catch { $backup = $null } }
             $statePath = Join-Path $DataRoot "network-state.json"
-            $lan = Set-TeamLanAddress -AdapterName $DebriefNicName -TeamIp $DebriefIp -PrefixLength 24 -StatePath $statePath -ReplaceAddress:$true
+            $lan = Set-TeamLanAddress -AdapterName $DebriefNicName -TeamIp $DebriefIp -PrefixLength 24 -Backup $backup -StatePath $statePath -ReplaceAddress:$ReplaceAddress
             Write-TeamLanState -Path $statePath -Result $lan
             Set-NetConnectionProfile -InterfaceAlias $DebriefNicName -NetworkCategory Private -ErrorAction SilentlyContinue
-            Write-Host "       $($lan.Detail)." -ForegroundColor Green
+            if ($lan.Ok) {
+                Write-Host "       $($lan.Detail)." -ForegroundColor Green
+            }
+            else {
+                throw "Debrief LAN addressing failed ($($lan.Mode)): $($lan.Detail)"
+            }
         }
     }
     else {

@@ -235,7 +235,8 @@ function Add-TeamLanIpv4 {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            & netsh interface ipv4 add address name="$AdapterName" address=$Ip mask=(Convert-PrefixLengthToNetmask -PrefixLength $PrefixLength) 2>&1 | Out-Null
+            $mask = Convert-PrefixLengthToNetmask -PrefixLength $PrefixLength
+            & netsh interface ipv4 add address name="$AdapterName" address=$Ip mask=$mask 2>&1 | Out-Null
         }
         finally {
             $ErrorActionPreference = $prevEap

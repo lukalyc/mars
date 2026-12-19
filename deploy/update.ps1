@@ -16,6 +16,29 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-IsAdmin)) {
+    $selfPath = $MyInvocation.MyCommand.Path
+    if ($selfPath -and (Test-Path $selfPath)) {
+        $argList = @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$selfPath`"",
+            "-Repo", "`"$Repo`"",
+            "-Version", "`"$Version`"",
+            "-InstallRoot", "`"$InstallRoot`"",
+            "-DataRoot", "`"$DataRoot`""
+        )
+        if ($Role) { $argList += @("-Role", $Role) }
+        if ($GitHubToken) { $argList += @("-GitHubToken", "`"$GitHubToken`"") }
+        $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
+        exit $elevProc.ExitCode
+    }
+}
+
 $MetaFile = Join-Path $DataRoot "install-meta.json"
 if (Test-Path $MetaFile) {
     try {
