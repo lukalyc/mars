@@ -36,11 +36,16 @@ def test_debrief_provisioner_respects_replace_address_and_aligns_shortcut_profil
 def test_install_and_update_wait_for_uac_elevation_and_propagate_exit_code() -> None:
     install_ps1 = _read("install.ps1")
     assert "-Verb RunAs -Wait -PassThru" in install_ps1
+    assert "if ($null -eq $elevProc)" in install_ps1
+    assert "Administrator elevation was cancelled or failed" in install_ps1
     assert "exit $elevProc.ExitCode" in install_ps1
 
     update_ps1 = _read("deploy/update.ps1")
     assert "function Test-IsAdmin" in update_ps1
     assert "-Verb RunAs -Wait -PassThru" in update_ps1
+    assert ".TrimEnd('\\')" in update_ps1
+    assert "if ($null -eq $elevProc)" in update_ps1
+    assert "Administrator elevation was cancelled or failed" in update_ps1
     assert "exit $elevProc.ExitCode" in update_ps1
 
 
@@ -55,6 +60,7 @@ def test_winsw_xml_files_are_strictly_ascii_and_provisioners_read_utf8() -> None
 
     assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read("deploy/provision-cart-win11.ps1")
     assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read("deploy/provision-pit-win11.ps1")
+    assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read("deploy/provision-debrief-win11.ps1")
 
 
 def test_ota_runner_writes_utf8_logs_and_preserves_existing_error_json(
@@ -83,7 +89,9 @@ def test_ota_runner_writes_utf8_logs_and_preserves_existing_error_json(
     )
     body = captured["runner"].read_text(encoding="utf-8")
     assert "*>>" not in body
+    assert "$_ -is [string]" in body
     assert "[System.IO.File]::AppendAllText($logFile" in body
     assert "$utf8NoBom" in body
+    assert "$existing.stage -eq 'error' -and $existing.error" in body
     assert "$hasExistingError" in body
     assert "if (-not $hasExistingError)" in body

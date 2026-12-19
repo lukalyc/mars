@@ -597,7 +597,8 @@ def launch_detached_deploy(
         )
     invoke_line += (
         " 2>&1 | ForEach-Object { "
-        "[System.IO.File]::AppendAllText($logFile, (($_ | Out-String).TrimEnd(\"`r\", \"`n\") + [Environment]::NewLine), $utf8NoBom) "
+        "$lineText = if ($_ -is [string]) { $_ } else { ($_ | Out-String).TrimEnd(\"`r\", \"`n\") }; "
+        "[System.IO.File]::AppendAllText($logFile, ($lineText + [Environment]::NewLine), $utf8NoBom) "
         "}\n"
     )
 
@@ -618,7 +619,7 @@ def launch_detached_deploy(
         "    if (Test-Path $progressFile) {\n"
         "        try {\n"
         "            $existing = [System.IO.File]::ReadAllText($progressFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json\n"
-        "            if ($existing -and $existing.error) { $hasExistingError = $true }\n"
+        "            if ($existing -and $existing.stage -eq 'error' -and $existing.error) { $hasExistingError = $true }\n"
         "        } catch {}\n"
         "    }\n"
         "    if (-not $hasExistingError) {\n"

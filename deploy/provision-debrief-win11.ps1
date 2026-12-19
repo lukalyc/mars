@@ -353,7 +353,7 @@ if (-not $SkipServiceRegistration) {
                 Start-Sleep -Seconds 2
             }
             Copy-Item -Path $WinSwExe -Destination $svcExe -Force
-            $xmlBody = Get-Content -Path $WinSwXmlSrc -Raw
+            $xmlBody = [System.IO.File]::ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)
             $xmlBody = $xmlBody.Replace("C:\Team118", $InstallRoot).Replace("C:\ProgramData\Team118", $DataRoot)
             [System.IO.File]::WriteAllText($svcXml, $xmlBody, (New-Object System.Text.UTF8Encoding($false)))
             if ($null -eq $existingSvc) {
