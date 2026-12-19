@@ -67,7 +67,7 @@ def test_run_hw_tests_cli_defaults_parse_safely(monkeypatch: pytest.MonkeyPatch)
     assert captured["skip_transcode"] is False
 
 
-def test_run_hw_tests_synthesizes_valid_20mb_wpilog_fallback(tmp_path: Path) -> None:
+def test_run_hw_tests_synthesizes_valid_2mb_wpilog_fallback(tmp_path: Path) -> None:
     data = run_hw_tests._build_valid_wpilog_bytes(
         tmp_path,
         "fallback.wpilog",
@@ -76,3 +76,18 @@ def test_run_hw_tests_synthesizes_valid_20mb_wpilog_fallback(tmp_path: Path) -> 
     )
     assert data.startswith(b"WPILOG")
     assert len(data) >= 2 * 1024 * 1024
+
+
+def test_run_hw_tests_review_safety_checks() -> None:
+    text = (REPO_ROOT / "tools" / "run_hw_tests.py").read_text(encoding="utf-8")
+    assert 'debrief_dev.status == "ready" and debrief_dev.ready_to_unplug' in text
+    assert 'range_status = "skipped"' in text
+    assert 'range_status = "no_playable_video"' in text
+    assert "asyncio.wait_for(proc_gen.wait(), timeout=60.0)" in text
+    assert "proc_gen.returncode == 0" in text
+    assert text.index("planted_rio_paths.append(remote_q48)") < text.index(
+        "await _upload_file(conn, real_log, remote_q48)"
+    )
+    assert text.index("planted_rio_paths.append(hoot_remote)") < text.index(
+        "await _upload_bytes(conn, hoot_remote, hoot_payload)"
+    )

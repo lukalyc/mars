@@ -231,8 +231,8 @@ async def run_suite(
         remote_q48 = f"{rio_log_dir}/FRC_20260309_000716_TXCLE_Q48.wpilog"
         expected_sha = _sha256_file(real_log)
         t_up = time.monotonic()
-        await _upload_file(conn, real_log, remote_q48)
         planted_rio_paths.append(remote_q48)
+        await _upload_file(conn, real_log, remote_q48)
         up_sec = time.monotonic() - t_up
 
         await cart_ctrl.state.set_active_event("TXCLE", season_year=2026, source="cart")
@@ -468,8 +468,8 @@ async def run_suite(
         )
         hoot_remote = f"{rio_log_dir}/FRC_20261203_140005_TXMAN_Q23.hoot"
         hoot_payload = b"CTRE_HOOT_MOCK_HEADER_" + os.urandom(32_000)
-        await _upload_bytes(conn, hoot_remote, hoot_payload)
         planted_rio_paths.append(hoot_remote)
+        await _upload_bytes(conn, hoot_remote, hoot_payload)
         cart_ctrl.robot_worker._last_sftp_scan_monotonic = 0.0
         pulled_hoot = await cart_ctrl.robot_worker.sync_once()
         b_q23_hoot = cart_ctrl.store.get_bundle("2026_TXMAN_Q23")
@@ -543,8 +543,12 @@ async def run_suite(
         debrief_pulled = await debrief_ctrl.sync_engine.sync_once()
         debrief_bundles = {b.bundle_id for b in debrief_ctrl.store.list_bundles()}
         test_excluded = "2026_TXMAN_Test_999999" not in debrief_bundles
-        debrief_acked = bool(cart_ctrl.state.debrief_devices.get("debrief-1"))
+        debrief_dev = cart_ctrl.state.debrief_devices.get("debrief-1")
+        debrief_acked = bool(
+            debrief_dev and debrief_dev.status == "ready" and debrief_dev.ready_to_unplug
+        )
 
+        range_status = "skipped"
         range_ok = True
         if usb_drive:
             debrief_app = create_debrief_app(
@@ -561,12 +565,20 @@ async def run_suite(
                 ]
                 if vids:
                     vr = await dapi.get(vids[0]["url"], headers={"Range": "bytes=0-1023"})
-                    range_ok = vr.status_code == 206 and len(vr.content) == 1024
+                    if vr.status_code == 206 and len(vr.content) == 1024:
+                        range_status = "ok"
+                        range_ok = True
+                    else:
+                        range_status = f"http_{vr.status_code}_len_{len(vr.content)}"
+                        range_ok = False
+                else:
+                    range_status = "no_playable_video"
+                    range_ok = False
 
         record(
             "11. Debrief Agent Sync, ACK, 206 Streaming & Test_* Exclusion",
             debrief_pulled >= 1 and test_excluded and debrief_acked and range_ok,
-            f"pulled={debrief_pulled}, test_excluded={test_excluded}, cart_acked={debrief_acked}, range_206={range_ok}",
+            f"pulled={debrief_pulled}, test_excluded={test_excluded}, cart_acked={debrief_acked}, range_206={range_status}",
         )
 
         # ── Test 12: Cart FFmpeg .avi -> .mp4 Transcode (when ffmpeg available) ─
@@ -589,10 +601,14 @@ async def run_suite(
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await proc_gen.wait()
+            try:
+                await asyncio.wait_for(proc_gen.wait(), timeout=60.0)
+            except asyncio.TimeoutError:
+                proc_gen.kill()
+                await proc_gen.wait()
             b_q23_t = cart_ctrl.store.get_bundle("2026_TXMAN_Q23")
             transcoded = None
-            if b_q23_t and avi_src.is_file():
+            if proc_gen.returncode == 0 and b_q23_t and avi_src.is_file():
                 t_bdir, _ = b_q23_t
                 dest_avi = t_bdir / "limelight" / "ll-front" / "ll_hwtest.avi"
                 dest_avi.parent.mkdir(parents=True, exist_ok=True)
@@ -610,7 +626,7 @@ async def run_suite(
             record(
                 "12. Cart FFmpeg .avi -> .mp4 Transcode",
                 transcoded is not None and transcoded.original_filename.endswith(".mp4"),
-                f"output={transcoded.relative_path if transcoded else 'none'}",
+                f"gen_rc={proc_gen.returncode}, output={transcoded.relative_path if transcoded else 'none'}",
             )
 
         # ── Optional Shuttle SSD check ────────────────────────────────────────
