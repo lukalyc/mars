@@ -177,3 +177,23 @@ def test_winsw_xml_and_rclone_docs_pin_programdata_rclone_conf() -> None:
     verify = (REPO_ROOT / "deploy/verify-node.ps1").read_text(encoding="utf-8")
     assert '"--config"' in verify
     assert "rclone_config_file" in verify
+
+
+def test_pit_provisioner_migrates_legacy_rclone_conf_and_installer_prompts() -> None:
+    prov = (REPO_ROOT / "deploy/provision-pit-win11.ps1").read_text(encoding="utf-8")
+    assert "function Test-RcloneConfigHasSection" in prov
+    assert "function Find-LegacyRcloneConfig" in prov
+    assert r"C:\Windows\System32\config\systemprofile\AppData\Roaming\rclone\rclone.conf" in prov
+    assert r"C:\Windows\System32\config\systemprofile\.config\rclone\rclone.conf" in prov
+    assert 'if (-not (Test-RcloneConfigHasSection -Path $rcloneCfgDst -Section ""))' in prov
+    assert "Copy-Item -Path $legacyRcloneCfg -Destination $rcloneCfgDst -Force" in prov
+    assert "rclone_config_file" in prov
+    assert "local:" in prov
+    assert "ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)" in prov
+
+    inst = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+    assert "will migrate to $machineRcloneCfg during setup" in inst
+    assert "Run 'rclone config' now?" in inst
+    assert "& $resolvedRclone config --config $machineRcloneCfg" in inst
+    assert r"C:\Windows\System32\config\systemprofile\AppData\Roaming\rclone\rclone.conf" in inst
+    assert r"C:\Windows\System32\config\systemprofile\.config\rclone\rclone.conf" in inst

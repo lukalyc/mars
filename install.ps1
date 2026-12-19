@@ -1227,6 +1227,67 @@ try {
         $resolvedRclone = Resolve-ToolExe -ExeName "rclone"
         if ($resolvedRclone) { $ProvisionArgs["RcloneExe"] = $resolvedRclone }
 
+        if (-not $NonInteractive -and $enableRclone) {
+            $rcloneRemoteVal = if ($ProvisionArgs.ContainsKey("RcloneRemote") -and $ProvisionArgs["RcloneRemote"]) { [string]$ProvisionArgs["RcloneRemote"] } else { "team118-gdrive:" }
+            $rcloneRemoteSection = (($rcloneRemoteVal -split ':')[0]).Trim()
+            if ($rcloneRemoteSection -and ($rcloneRemoteSection -ine "local")) {
+                $machineRcloneCfg = Join-Path $DataRoot "rclone.conf"
+                $sectionPat = "(?m)^\s*\[" + [regex]::Escape($rcloneRemoteSection) + "\]\s*$"
+                $hasMachineCfg = $false
+                if (Test-Path $machineRcloneCfg -PathType Leaf) {
+                    try {
+                        $hasMachineCfg = [bool]([System.IO.File]::ReadAllText($machineRcloneCfg, [System.Text.Encoding]::UTF8) -match $sectionPat)
+                    }
+                    catch {}
+                }
+                if (-not $hasMachineCfg) {
+                    $legacyCandidates = @()
+                    if ($env:APPDATA) { $legacyCandidates += (Join-Path $env:APPDATA "rclone\rclone.conf") }
+                    if ($env:USERPROFILE) { $legacyCandidates += (Join-Path $env:USERPROFILE ".config\rclone\rclone.conf") }
+                    $legacyCandidates += "C:\Windows\System32\config\systemprofile\AppData\Roaming\rclone\rclone.conf"
+                    $legacyCandidates += "C:\Windows\System32\config\systemprofile\.config\rclone\rclone.conf"
+                    if (Test-Path "C:\Users") {
+                        $skipUsers = @("Public", "Default", "Default User", "All Users")
+                        $userDirs = Get-ChildItem -Path "C:\Users" -Directory -ErrorAction SilentlyContinue | Where-Object { $skipUsers -notcontains $_.Name }
+                        foreach ($ud in $userDirs) {
+                            $legacyCandidates += (Join-Path $ud.FullName "AppData\Roaming\rclone\rclone.conf")
+                            $legacyCandidates += (Join-Path $ud.FullName ".config\rclone\rclone.conf")
+                        }
+                    }
+                    $foundLegacy = ""
+                    foreach ($cand in $legacyCandidates) {
+                        if (-not $cand -or ($cand -ieq $machineRcloneCfg)) { continue }
+                        if (-not (Test-Path $cand -PathType Leaf)) { continue }
+                        try {
+                            if ([System.IO.File]::ReadAllText($cand, [System.Text.Encoding]::UTF8) -match $sectionPat) {
+                                $foundLegacy = $cand
+                                break
+                            }
+                        }
+                        catch {}
+                    }
+                    if ($foundLegacy) {
+                        Write-Host "  [OK] Found legacy rclone config at $foundLegacy (will migrate to $machineRcloneCfg during setup)." -ForegroundColor Green
+                    }
+                    elseif ($resolvedRclone) {
+                        if (Read-YesNo -Prompt "  Google Drive remote '$rcloneRemoteSection' is not configured in $machineRcloneCfg yet. Run 'rclone config' now?" -Default $true) {
+                            if (-not (Test-Path $DataRoot)) {
+                                New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
+                            }
+                            $prevEap = $ErrorActionPreference
+                            try {
+                                $ErrorActionPreference = "Continue"
+                                & $resolvedRclone config --config $machineRcloneCfg
+                            }
+                            finally {
+                                $ErrorActionPreference = $prevEap
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         $autoDash = Read-YesNo -Prompt "Auto-launch Pit Dashboard window on Windows sign-in?" -Default $true
         if (-not $autoDash) { $ProvisionArgs["SkipDashboardAutoLaunch"] = $true }
 
