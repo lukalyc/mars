@@ -211,6 +211,13 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                 )
             )
 
+        skip_dir_errors = (
+            asyncssh.SFTPNoSuchFile,
+            asyncssh.SFTPNoSuchPath,
+            asyncssh.SFTPPermissionDenied,
+            asyncssh.SFTPNotADirectory,
+            asyncssh.SFTPLinkLoop,
+        )
         conn, sftp, owns = await self._get_sftp(config)
         try:
             for directory in config.roborio_log_paths:
@@ -218,7 +225,9 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                     real_dir = await asyncio.wait_for(
                         sftp.realpath(directory), timeout=SFTP_OP_TIMEOUT_SECONDS
                     )
-                except (asyncssh.SFTPError, OSError, asyncio.TimeoutError):
+                except skip_dir_errors:
+                    continue
+                except asyncssh.SFTPOpUnsupported:
                     real_dir = directory
                 if real_dir in seen_real_dirs:
                     continue
@@ -228,7 +237,7 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                     entries = await asyncio.wait_for(
                         sftp.readdir(directory), timeout=SFTP_OP_TIMEOUT_SECONDS
                     )
-                except (asyncssh.SFTPError, OSError, asyncio.TimeoutError):
+                except skip_dir_errors:
                     continue
 
                 subdirs_to_scan: list[tuple[float, str]] = []
@@ -258,7 +267,7 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                         sub_entries = await asyncio.wait_for(
                             sftp.readdir(subdir), timeout=SFTP_OP_TIMEOUT_SECONDS
                         )
-                    except (asyncssh.SFTPError, OSError, asyncio.TimeoutError):
+                    except skip_dir_errors:
                         continue
                     for sub_entry in sub_entries:
                         sname = sub_entry.filename

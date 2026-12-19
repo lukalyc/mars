@@ -140,6 +140,22 @@ class TransferLedger:
 
         return await asyncio.to_thread(_query)
 
+    async def is_ingested_by_name(self, source_id: str, original_name: str) -> bool:
+        def _query() -> bool:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT 1 FROM ingested_files
+                    WHERE source_id = ? AND original_name = ?
+                    LIMIT 1
+                    """,
+                    (source_id, original_name),
+                ).fetchone()
+                return row is not None
+
+        return await asyncio.to_thread(_query)
+
     async def mark_ingested(
         self,
         *,
