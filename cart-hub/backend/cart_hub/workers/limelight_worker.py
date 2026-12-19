@@ -48,6 +48,19 @@ class LimelightWorker:
         self._stop_event = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self._last_seen_sizes: dict[tuple[str, str], tuple[int, float]] = {}
+        self._reported_size_aliases: dict[tuple[str, str], tuple[int, int]] = {}
+
+    async def _is_clip_ingested(
+        self, source_id: str, video_name: str, reported_size: int
+    ) -> bool:
+        if reported_size <= 0:
+            return await self.state.ledger.is_ingested_by_name(source_id, video_name)
+        if await self.state.ledger.is_ingested(source_id, video_name, reported_size):
+            return True
+        alias = self._reported_size_aliases.get((source_id, video_name))
+        if alias is not None and alias[0] == reported_size:
+            return await self.state.ledger.is_ingested(source_id, video_name, alias[1])
+        return False
 
     async def _fetch_recordings(
         self, client: httpx.AsyncClient, base_url: str
@@ -223,10 +236,13 @@ class LimelightWorker:
         started = time.monotonic()
         async with client.stream("GET", f"{base_url}/recording/{safe_remote_name}") as resp:
             resp.raise_for_status()
-            total_hdr = _safe_int(resp.headers.get("content-length"), expected_size or 0)
-            ll_state.bytes_total = total_hdr
+            raw_content_length = resp.headers.get("content-length")
+            content_length = (
+                _safe_int(raw_content_length, 0) if raw_content_length is not None else 0
+            )
+            ll_state.bytes_total = content_length if content_length > 0 else (expected_size or 0)
             writer = StreamingAtomicWriter(
-                dest, expected_size=total_hdr if total_hdr > 0 else None
+                dest, expected_size=content_length if content_length > 0 else None
             )
             try:
                 await asyncio.to_thread(writer.open)
@@ -236,14 +252,23 @@ class LimelightWorker:
                     speed = (writer.bytes_written / (1024 * 1024)) / elapsed
                     ll_state.bytes_done = writer.bytes_written
                     ll_state.speed_mbps = round(speed, 2)
-                    if total_hdr > 0:
-                        ll_state.progress_pct = round((writer.bytes_written / total_hdr) * 100.0, 1)
+                    if content_length > 0:
+                        ll_state.progress_pct = round(
+                            (writer.bytes_written / content_length) * 100.0, 1
+                        )
                         ll_state.eta_seconds = (
-                            round(((total_hdr - writer.bytes_written) / (1024 * 1024)) / speed, 1)
+                            round(
+                                ((content_length - writer.bytes_written) / (1024 * 1024)) / speed,
+                                1,
+                            )
                             if speed > 0.05
                             else 0.0
                         )
                     await self.state.notify(force=False)
+                if expected_size is not None and expected_size > 0 and writer.bytes_written == 0:
+                    raise ValueError(
+                        f"Empty HTTP response body for {filename} (expected ~{expected_size} bytes)"
+                    )
                 await asyncio.to_thread(writer.commit)
             except BaseException:
                 await asyncio.to_thread(writer.abort)
@@ -275,22 +300,21 @@ class LimelightWorker:
             relative_path=rel_path,
         )
         # Some LimelightOS builds report combined video+manifest size or slightly different
-        # JSON metadata than HTTP Content-Length. Record the reported size as an alias so the
-        # next poll does not re-download the same clip endlessly.
+        # JSON metadata than HTTP Content-Length. Keep a bounded in-memory alias (never a
+        # duplicate ledger row) so truncated error bodies cannot poison dedup or inflate counts.
+        alias_key = (source_id, filename)
+        max_metadata_delta = max(64 * 1024, int(writer.bytes_written * 0.05))
         if (
             expected_size is not None
             and expected_size > 0
             and expected_size != writer.bytes_written
+            and writer.bytes_written > 0
+            and (raw_content_length is None or content_length == writer.bytes_written)
+            and abs(expected_size - writer.bytes_written) <= max_metadata_delta
         ):
-            await self.state.ledger.mark_ingested(
-                source_id=source_id,
-                original_name=filename,
-                size_bytes=expected_size,
-                mtime_epoch=captured_epoch,
-                sha256=writer.sha256,
-                bundle_id=updated_manifest.bundle_id,
-                relative_path=rel_path,
-            )
+            self._reported_size_aliases[alias_key] = (expected_size, writer.bytes_written)
+        else:
+            self._reported_size_aliases.pop(alias_key, None)
         if category == "limelight_video":
             if decision.target_kind != "staged":
                 await self.state.record_arrival(
@@ -352,12 +376,7 @@ class LimelightWorker:
                     if not isinstance(video_name, str) or not video_name:
                         continue
                     reported_size = _safe_int(rec.get("size"), 0)
-                    already = (
-                        await self.state.ledger.is_ingested_by_name(source_id, video_name)
-                        if reported_size <= 0
-                        else await self.state.ledger.is_ingested(source_id, video_name, reported_size)
-                    )
-                    if already:
+                    if await self._is_clip_ingested(source_id, video_name, reported_size):
                         continue
                     unsynced_recs.append((rec, video_name, reported_size))
 
@@ -388,12 +407,7 @@ class LimelightWorker:
                                 video_name,
                             )
                             continue
-                        already_stable = (
-                            await self.state.ledger.is_ingested_by_name(source_id, video_name)
-                            if stable_size <= 0
-                            else await self.state.ledger.is_ingested(source_id, video_name, stable_size)
-                        )
-                        if already_stable:
+                        if await self._is_clip_ingested(source_id, video_name, stable_size):
                             continue
 
                         parent_bundle = await self._download_limelight_file(
