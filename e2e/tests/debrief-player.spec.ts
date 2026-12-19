@@ -257,23 +257,31 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
       .poll(() => videoEl.evaluate((v: HTMLVideoElement) => v.currentTime))
       .toBeGreaterThanOrEqual(winStart + (winEnd - winStart) * 0.55);
 
-    // Cycle back to 1x, then verify drag-up gesture promotes 1x -> 4x automatically.
+    // Cycle back to 1x, then verify non-center drag-up gesture (at 80% width) promotes
+    // 1x -> 4x WITHOUT jumping the playhead to center.
     await zoomBtn.click();
     await expect(track).toHaveAttribute("data-zoom-level", "1");
 
     const box1x = await track.boundingBox();
     expect(box1x).not.toBeNull();
-    const cx = box1x!.x + box1x!.width * 0.5;
+    const startX = box1x!.x + box1x!.width * 0.8;
     const cy = box1x!.y + box1x!.height * 0.5;
-    await page.mouse.move(cx, cy);
+    await page.mouse.move(startX, cy);
     await page.mouse.down();
-    await page.mouse.move(cx + 12, cy - 44, { steps: 8 });
+    await expect
+      .poll(() => videoEl.evaluate((v: HTMLVideoElement) => v.currentTime))
+      .toBeGreaterThan(0);
+    const beforeZoomTime = await videoEl.evaluate((v: HTMLVideoElement) => v.currentTime);
+    await page.mouse.move(startX, cy - 44, { steps: 8 });
     await expect(track).toHaveAttribute("data-zoom-level", "4");
+    const afterZoomTime = await videoEl.evaluate((v: HTMLVideoElement) => v.currentTime);
+    expect(Math.abs(afterZoomTime - beforeZoomTime)).toBeLessThan(1.0);
     await page.mouse.up();
 
-    // 1-tap camera angle switching within Q42.
+    // 1-tap camera angle switching within Q42 MUST reset timeline zoom back to 1x.
     await page.getByTestId("angle-pill").filter({ hasText: "Limelight Intake" }).click();
     await expect(videoEl).toHaveAttribute("src", /clip_intake\.webm/);
+    await expect(page.getByTestId("timeline-track")).toHaveAttribute("data-zoom-level", "1");
     await expect
       .poll(() =>
         videoEl.evaluate((v: HTMLVideoElement) => v.readyState >= 1 && v.error === null)
@@ -296,11 +304,9 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     await expect(page.getByTestId("match-folder-Q42")).toBeVisible();
     await expect(page.getByTestId("match-folder-Q43")).toHaveCount(0);
 
-    // Trigger Cart -> Debrief sync; SSE pushes catalog_updated without any page reload.
-    const syncResp = await page.request.post(`${ctx.debriefUrl}/api/sync`);
-    expect(syncResp.status()).toBe(200);
-    const syncData = (await syncResp.json()) as { pulled: number };
-    expect(syncData.pulled).toBeGreaterThanOrEqual(1);
+    // Trigger Cart -> Debrief sync via Sync Now; UI updates in place without full page reload.
+    await expect(page.getByTestId("sync-now-btn")).toBeVisible();
+    await page.getByTestId("sync-now-btn").click();
 
     await expect(page.getByTestId("match-folder-Q43")).toBeVisible();
     // Never auto-open newly arrived match videos.
@@ -330,5 +336,21 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     expect(debriefClient).toBeDefined();
     expect(debriefClient!.disk_free_bytes ?? 0).toBeGreaterThan(0);
     expect(debriefClient!.synced_display_name).toBe("Q43");
+  });
+
+  test("surfaces sync error pill and last_error banner when debrief health reports an error", async ({
+    page,
+  }) => {
+    await page.route("**/api/health", async (route) => {
+      const resp = await route.fetch();
+      const json = (await resp.json()) as Record<string, unknown>;
+      json.link_state = "error";
+      json.last_error = "Low disk space (12.0 GB free) for Q44";
+      await route.fulfill({ response: resp, json });
+    });
+
+    await openDebriefBrowser(page, ctx.debriefUrl);
+    await expect(page.getByTestId("link-status-pill")).toContainText("Sync Error");
+    await expect(page.getByTestId("sync-error-banner")).toContainText("Low disk space");
   });
 });

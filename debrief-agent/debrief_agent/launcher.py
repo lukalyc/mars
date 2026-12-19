@@ -13,9 +13,30 @@ import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from frc_match_core.win_session import active_session_user_profile_dir, launch_detached_gui
+from frc_match_core.win_session import (
+    active_session_user_profile_dir,
+    current_windows_session_id,
+    launch_detached_gui,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _is_profile_in_use(profile_dir: Path | None) -> bool:
+    """Return True if an Edge/Chrome instance already appears to hold this profile open."""
+    if profile_dir is None or platform.system() != "Windows":
+        return False
+    lockfile = profile_dir / "lockfile"
+    if not lockfile.exists():
+        return False
+    # Chromium holds an exclusive lock on `lockfile` on Windows while running.
+    try:
+        with open(lockfile, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def normalize_root_browser_url(url: str) -> str:
@@ -87,24 +108,32 @@ def open_video_browser(
     configured_exe: str | None = None,
     user_data_dir: Path | None = None,
 ) -> bool:
-    """Launch or focus the standalone Video Browser window at root `/` without auto-loading media."""
+    """Launch the standalone Video Browser window at root `/` without duplicating open windows."""
     exe = find_browser_executable(configured_exe)
     if exe is None:
         logger.warning("No Edge/Chrome executable found to auto-open Video Browser")
         return False
 
+    profile_dir = user_data_dir or resolve_browser_user_data_dir()
+    if _is_profile_in_use(profile_dir):
+        logger.info("Debrief Video Browser window is already running; skipping duplicate launch")
+        return True
+
     root_url = normalize_root_browser_url(base_url)
     args = [
         f"--app={root_url}",
+        "--start-maximized",
         "--no-first-run",
         "--no-default-browser-check",
     ]
-    profile_dir = user_data_dir or resolve_browser_user_data_dir()
     if profile_dir is not None:
-        try:
-            profile_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+        # Never pre-create the user's profile dir from Session 0 (LocalSystem) so the
+        # folder stays owned by the interactive user when Edge initializes it.
+        if current_windows_session_id() != 0:
+            try:
+                profile_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
         args.append(f"--user-data-dir={profile_dir}")
 
     return launch_detached_gui(exe, args, cwd=exe.parent)
