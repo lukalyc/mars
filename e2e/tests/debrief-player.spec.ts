@@ -304,7 +304,7 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     await expect(page.getByTestId("match-folder-Q42")).toBeVisible();
     await expect(page.getByTestId("match-folder-Q43")).toHaveCount(0);
 
-    // Trigger Cart -> Debrief sync via the Sync Now button; SSE pushes catalog_updated without reload.
+    // Trigger Cart -> Debrief sync via Sync Now; UI updates in place without full page reload.
     await expect(page.getByTestId("sync-now-btn")).toBeVisible();
     await page.getByTestId("sync-now-btn").click();
 

@@ -33,8 +33,10 @@ def test_network_auto_config_caches_ip_snapshot_uses_activestore_and_logs_stderr
     assert len(calls) == 1
     ps_script = calls[0][-1]
     assert "-PolicyStore ActiveStore" in ps_script
-    assert "ALIASED:" in ps_script
-    assert "Set-NetIPInterface -InterfaceAlias $alias -AddressFamily IPv4 -Dhcp Disabled -PolicyStore ActiveStore" in ps_script
+    assert "if ($hasGateway)" in ps_script
+    assert "if ($usable.Count -gt 0)" in ps_script
+    assert "ALIASED:" not in ps_script
+    assert "Set-NetIPInterface -InterfaceAlias $alias -AddressFamily IPv4 -Dhcp Disabled -PolicyStore ActiveStore -ErrorAction Stop" in ps_script
 
     # Second check with identical IPv4 snapshot MUST skip spawning powershell.exe
     assert network.ensure_usb_ethernet_static_ip("10.1.18.245") is False

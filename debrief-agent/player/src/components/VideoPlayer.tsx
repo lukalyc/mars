@@ -194,9 +194,27 @@ export function VideoPlayer({
   // Keyboard shortcuts for ThinkPad X12 detachable keyboard.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.code === "Escape") {
+        e.preventDefault();
+        onBack();
+        return;
+      }
+      if (videoError) return;
       if (e.code === "Space") {
+        if (
+          target &&
+          (target.tagName === "BUTTON" || target.tagName === "A" || target.tagName === "SELECT")
+        ) {
+          return;
+        }
         e.preventDefault();
         void handleTogglePlay();
       } else if (e.code === "ArrowLeft") {
@@ -208,14 +226,11 @@ export function VideoPlayer({
       } else if (e.code === "KeyM") {
         e.preventDefault();
         handleToggleMute();
-      } else if (e.code === "Escape") {
-        e.preventDefault();
-        onBack();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSkip, handleToggleMute, handleTogglePlay, onBack]);
+  }, [handleSkip, handleToggleMute, handleTogglePlay, onBack, videoError]);
 
   return (
     <div

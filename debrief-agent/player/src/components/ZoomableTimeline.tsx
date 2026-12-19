@@ -262,13 +262,18 @@ export function ZoomableTimeline({
         isPinchingRef.current = true;
         activePointerIdRef.current = null;
         dragStartPosRef.current = null;
-        setIsDragging(false);
-        setPreviewTime(null);
+        if (isDragging) {
+          setIsDragging(false);
+          setPreviewTime(null);
+          onSeekEnd?.(displayedTime);
+        } else {
+          setPreviewTime(null);
+        }
         pinchStartDistRef.current = distanceBetweenTouches(e.touches[0], e.touches[1]);
         pinchStartZoomRef.current = activeZoomRef.current;
       }
     },
-    [clearHoldTimer]
+    [clearHoldTimer, displayedTime, isDragging, onSeekEnd]
   );
 
   const handleTouchMove = useCallback(
@@ -382,6 +387,7 @@ export function ZoomableTimeline({
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
         style={{ touchAction: "none" }}
         className={`relative flex w-full cursor-pointer items-center transition-[height] duration-150 ${
           zoom > 1 ? "h-16" : "h-12"
