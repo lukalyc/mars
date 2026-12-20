@@ -110,6 +110,41 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test("renders client-side JPEG thumbnails on match and source cards without opening the player", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await openDebriefBrowser(page, ctx.debriefUrl);
+    await page.getByTestId("event-folder-2026_Manor").click();
+
+    const matchThumb = page.getByTestId("match-video-thumbnail").first();
+    await expect(matchThumb).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(async () => (await matchThumb.getAttribute("src")) ?? "")
+      .toMatch(/^data:image\/jpeg;base64,/);
+    await expect(page.getByTestId("debrief-video-element")).toHaveCount(0);
+
+    await page.getByTestId("match-folder-Q42").click();
+    const sourceThumbs = page.getByTestId("source-video-thumbnail");
+    // Q42 seeds 3 real decodable WebM clips (field, intake, pit_cam) + 1 stub 28-byte shooter MP4.
+    await expect(sourceThumbs).toHaveCount(3, { timeout: 10_000 });
+    const thumbSrcs = await sourceThumbs.evaluateAll((imgs) =>
+      imgs.map((img) => img.getAttribute("src") ?? "")
+    );
+    for (const src of thumbSrcs) {
+      expect(src).toMatch(/^data:image\/jpeg;base64,/);
+    }
+    const shooterCard = page.locator(
+      '[data-testid="video-source-card"][data-source-label="Limelight Shooter"]'
+    );
+    await expect(shooterCard).toBeVisible();
+    await expect(shooterCard.getByTestId("source-video-thumbnail")).toHaveCount(0);
+    await expect(page.getByTestId("debrief-video-element")).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+
   test("plays real WebM video with Range headers, skip +/-5s, speed toggle, zoomable timeline scrub, and camera switching", async ({
     page,
   }) => {
