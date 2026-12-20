@@ -83,8 +83,8 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     // 3. Match sources view groups Field / Limelight / Other and hides .wpilog and superseded .avi.
     await page.getByTestId("match-folder-Q42").click();
     await expect(page.getByRole("heading", { name: "Field Video" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Limelight Cameras" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Other Video Sources" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Limelight Video" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Other Video" })).toBeVisible();
 
     const sourceCards = page.getByTestId("video-source-card");
     await expect(sourceCards).toHaveCount(4);

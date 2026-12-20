@@ -165,7 +165,6 @@ export function App() {
         setSelectedMatchId(match ? match.bundle_id : null);
       }}
       onToggleSort={() => setMatchSort((s) => (s === "newest" ? "match" : "newest"))}
-      onRefresh={() => void refreshAll()}
       onSyncNow={() => void handleSyncNow()}
       onPlayVideo={(match, source) => {
         if (selectedEvent) {
