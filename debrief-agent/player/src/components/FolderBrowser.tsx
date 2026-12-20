@@ -9,8 +9,10 @@ import {
   RefreshCw,
   SortAsc,
   Video,
+  type LucideIcon,
 } from "lucide-react";
 import { formatBytes } from "../api";
+import { useVideoThumbnail } from "../thumbnails";
 import type {
   DebriefEventItem,
   DebriefHealth,
@@ -42,6 +44,60 @@ function groupVideos(videos: VideoSourceEntry[]) {
   const limelight = videos.filter((v) => v.source_group === "limelight");
   const other = videos.filter((v) => v.source_group === "other");
   return { field, limelight, other };
+}
+
+function pickMatchPreviewSource(match: DebriefMatchItem): VideoSourceEntry | null {
+  const fieldPlayable = match.videos.find((v) => v.playable && v.source_group === "field");
+  if (fieldPlayable) return fieldPlayable;
+  return match.videos.find((v) => v.playable) ?? null;
+}
+
+function MatchPreviewTile({ match }: { match: DebriefMatchItem }) {
+  const previewSource = pickMatchPreviewSource(match);
+  const { thumbnailUrl } = useVideoThumbnail(previewSource);
+
+  return (
+    <div className="relative aspect-video w-28 shrink-0 overflow-hidden rounded-xl border border-[#2e2e2e] bg-[#0a0a0a] sm:w-36">
+      {thumbnailUrl ? (
+        <>
+          <img
+            data-testid="match-video-thumbnail"
+            src={thumbnailUrl}
+            alt=""
+            className="h-full w-full object-cover"
+          />
+          <span className="absolute bottom-1 left-1 rounded-md bg-black/80 px-1.5 py-0.5 text-[11px] font-bold leading-none text-[#d4a017]">
+            {match.display_name}
+          </span>
+        </>
+      ) : (
+        <div className="flex h-full w-full items-center justify-center bg-[#1f1f1f] px-2">
+          <span className="text-[18px] font-bold text-[#d4a017]">{match.display_name}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SourcePreviewTile({ source, icon: Icon }: { source: VideoSourceEntry; icon: LucideIcon }) {
+  const { thumbnailUrl } = useVideoThumbnail(source.playable ? source : null);
+
+  return (
+    <div className="relative aspect-video w-36 shrink-0 overflow-hidden rounded-xl border border-[#2e2e2e] bg-[#0a0a0a] sm:w-44">
+      {source.playable && thumbnailUrl ? (
+        <img
+          data-testid="source-video-thumbnail"
+          src={thumbnailUrl}
+          alt=""
+          className="h-full w-full object-cover"
+        />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center bg-[#1f1f1f]">
+          <Icon className="h-6 w-6 text-[#d4a017]" />
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function FolderBrowser({
@@ -296,11 +352,7 @@ export function FolderBrowser({
                   className="touch-btn flex min-h-[72px] w-full items-center justify-between gap-4 rounded-2xl border border-[#2e2e2e] bg-[#161616] px-5 py-3.5 text-left hover:border-[#444444] hover:bg-[#1e1e1e]"
                 >
                   <div className="flex items-center gap-4">
-                    <div className="flex h-12 min-w-[56px] shrink-0 items-center justify-center rounded-xl bg-[#262626] px-2.5">
-                      <span className="text-[18px] font-bold text-[#d4a017]">
-                        {m.display_name}
-                      </span>
-                    </div>
+                    <MatchPreviewTile match={m} />
                     <div className="flex flex-col gap-1">
                       <span className="text-[18px] font-bold text-white">
                         {m.display_name}
@@ -362,9 +414,7 @@ export function FolderBrowser({
                         }`}
                       >
                         <div className="flex items-center gap-4">
-                          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[#262626]">
-                            <Icon className="h-6 w-6 text-[#d4a017]" />
-                          </div>
+                          <SourcePreviewTile source={src} icon={Icon} />
                           <div className="flex flex-col">
                             <span className="text-[18px] font-bold text-white">
                               {src.source_label}
