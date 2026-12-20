@@ -54,6 +54,8 @@ def test_build_title_card_ffmpeg_args_escapes_paths_and_supports_fallback(tmp_pa
     assert "yuv420p" in cmd
     assert "+faststart" in cmd
     fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "[0:v]color=" not in fc
+    assert "[0:v]drawbox=" in fc
     assert "TEAM 118 ROBONAUTS" in fc
     assert "2026 - Houston District" in fc
     assert "Match Q17" in fc
@@ -70,6 +72,8 @@ def test_build_title_card_ffmpeg_args_escapes_paths_and_supports_fallback(tmp_pa
         use_drawtext=False,
     )
     fallback_fc = fallback_cmd[fallback_cmd.index("-filter_complex") + 1]
+    assert "[0:v]color=" not in fallback_fc
+    assert "[0:v]drawbox=" in fallback_fc
     assert "drawtext=" not in fallback_fc
     assert "concat=n=2:v=1:a=0" in fallback_fc
 

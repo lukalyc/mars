@@ -113,7 +113,6 @@ def build_title_card_ffmpeg_args(
     """Build FFmpeg CLI arguments for a 1s Robonauts title card + animated motion clip."""
     body_duration = max(2.0, duration_s - 1.0)
     card_base = (
-        "color=c=#050505:s=1280x720:d=1:r=30,"
         "drawbox=x=0:y=0:w=iw:h=18:color=#c71b29:t=fill,"
         "drawbox=x=120:y=462:w=1040:h=5:color=#f6b511:t=fill,"
         "drawbox=x=0:y=ih-12:w=iw:h=12:color=#f6b511:t=fill"
@@ -219,7 +218,13 @@ def build_titled_field_mp4(
             font_path=None,
             use_drawtext=False,
         )
-        subprocess.run(fallback_cmd, check=True, capture_output=True, text=True)
+        proc2 = subprocess.run(fallback_cmd, capture_output=True, text=True, check=False)
+        if proc2.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg title card render failed for {dest.name} "
+                f"(primary rc={proc.returncode}: {proc.stderr.strip()}; "
+                f"fallback rc={proc2.returncode}: {proc2.stderr.strip()})"
+            )
 
 
 def build_limelight_mp4(
