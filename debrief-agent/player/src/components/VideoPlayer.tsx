@@ -2,14 +2,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Film,
+  Flag,
   Pause,
   Play,
+  StepBack,
+  StepForward,
   RotateCcw,
   RotateCw,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
+import { formatTimeTenths } from "../api";
+import { loadStartMarks, matchingTime, saveStartMarks, type StartMarks } from "../cameraMarks";
 import { formatMatchDisplayLabel, type DebriefMatchItem, type VideoSourceEntry } from "../types";
+import { useFrameStep } from "../useFrameStep";
+import { HoldButton } from "./HoldButton";
 import { ZoomableTimeline } from "./ZoomableTimeline";
 
 interface VideoPlayerProps {
@@ -33,6 +41,10 @@ export function VideoPlayer({
   const hideTimerRef = useRef<number | null>(null);
   const wasPlayingBeforeScrubRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
+  // The moment to restore once the next camera loads. Kept until a camera does load, so passing
+  // through one that cannot be decoded does not lose the place.
+  const resumeRef = useRef<{ from: string; time: number; playing: boolean } | null>(null);
+  const frameStepTarget = useFrameStep(videoRef, source.url);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -41,6 +53,8 @@ export function VideoPlayer({
   const [muted, setMuted] = useState(true);
   const [hudVisible, setHudVisible] = useState(true);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [startMarks, setStartMarks] = useState<StartMarks>(() => loadStartMarks(match.bundle_id));
+  const startMark: number | undefined = startMarks[source.relative_path];
 
   const playableSiblings = match.videos.filter((v) => v.playable);
   const playbackRate = SPEED_OPTIONS[speedIdx];
@@ -118,6 +132,52 @@ export function VideoPlayer({
       v.currentTime = clamped;
     }
   }, [duration]);
+
+  const handleFrameStep = useCallback(
+    (direction: 1 | -1, held = false) => {
+      const v = videoRef.current;
+      // While held, wait for each frame to appear instead of racing past it.
+      if (!v || (held && v.seeking)) return;
+      if (!v.paused) v.pause();
+      clearHideTimer();
+      setHudVisible(true);
+      handleSeek(frameStepTarget(pendingSeekRef.current ?? v.currentTime, direction));
+    },
+    [clearHideTimer, frameStepTarget, handleSeek]
+  );
+
+  const handleSelectSource = (next: VideoSourceEntry) => {
+    if (next.relative_path === source.relative_path) return;
+    const v = videoRef.current;
+    if (v && resumeRef.current === null) {
+      resumeRef.current = {
+        from: source.relative_path,
+        time: pendingSeekRef.current ?? v.currentTime,
+        playing: !v.paused && !v.ended,
+      };
+    }
+    onSelectSource(next);
+  };
+
+  const restoreMoment = (v: HTMLVideoElement) => {
+    v.playbackRate = playbackRate;
+    const resume = resumeRef.current;
+    resumeRef.current = null;
+    if (!resume) return;
+    handleSeek(matchingTime(startMarks, resume.from, source.relative_path, resume.time));
+    // onPlay updates the controls; if playback is refused the player simply stays paused here.
+    if (resume.playing) v.play().catch(() => undefined);
+  };
+
+  const updateStartMark = (seconds: number | null) => {
+    const next = { ...startMarks };
+    if (seconds === null) delete next[source.relative_path];
+    else next[source.relative_path] = seconds;
+    setStartMarks(next);
+    saveStartMarks(match.bundle_id, next);
+    setHudVisible(true);
+    scheduleAutoHide(isPlaying);
+  };
 
   const handleSkip = useCallback(
     (deltaSeconds: number) => {
@@ -226,11 +286,14 @@ export function VideoPlayer({
       } else if (e.code === "KeyM") {
         e.preventDefault();
         handleToggleMute();
+      } else if (e.code === "Comma" || e.code === "Period") {
+        e.preventDefault();
+        handleFrameStep(e.code === "Comma" ? -1 : 1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSkip, handleToggleMute, handleTogglePlay, onBack, videoError]);
+  }, [handleFrameStep, handleSkip, handleToggleMute, handleTogglePlay, onBack, videoError]);
 
   return (
     <div
@@ -257,6 +320,7 @@ export function VideoPlayer({
           if (Number.isFinite(v.duration) && v.duration > 0) {
             setDuration(v.duration);
           }
+          restoreMoment(v);
         }}
         onDurationChange={(e) => {
           const v = e.currentTarget;
@@ -373,9 +437,12 @@ export function VideoPlayer({
                   key={item.relative_path}
                   type="button"
                   data-testid="angle-pill"
-                  onClick={() => onSelectSource(item)}
+                  onClick={() => handleSelectSource(item)}
                   className={`touch-btn bp-btn ${active ? "bp-solid" : "line-thin"}`}
                 >
+                  {startMarks[item.relative_path] !== undefined && (
+                    <Flag className="h-4 w-4" aria-label="Match start set" />
+                  )}
                   {item.source_label}
                 </button>
               );
@@ -395,12 +462,13 @@ export function VideoPlayer({
           key={source.url}
           currentTime={currentTime}
           duration={duration}
+          startMark={startMark}
           onSeekStart={handleSeekStart}
           onSeek={handleSeek}
           onSeekEnd={handleSeekEnd}
         />
 
-        <div className="relative flex items-center justify-between gap-4 pt-1">
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-4 pt-1">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -410,6 +478,43 @@ export function VideoPlayer({
             >
               {playbackRate}×
             </button>
+            {startMark === undefined ? (
+              <button
+                type="button"
+                data-testid="set-start-btn"
+                disabled={duration <= 0}
+                onClick={() => updateStartMark(pendingSeekRef.current ?? videoRef.current?.currentTime ?? 0)}
+                className="touch-btn bp-btn line-thin"
+              >
+                <Flag className="h-5 w-5" />
+                Set match start
+              </button>
+            ) : (
+              <div className="flex">
+                <button
+                  type="button"
+                  data-testid="jump-start-btn"
+                  aria-label={`Go to match start at ${formatTimeTenths(startMark)}`}
+                  onClick={() => {
+                    handleSeek(startMark);
+                    scheduleAutoHide(isPlaying);
+                  }}
+                  className="touch-btn bp-btn line-thin"
+                >
+                  <Flag className="h-5 w-5 text-(--cyan)" />
+                  <span className="tabular-time">Start {formatTimeTenths(startMark)}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="clear-start-btn"
+                  aria-label="Clear match start"
+                  onClick={() => updateStartMark(null)}
+                  className="touch-btn bp-btn line-thin -ml-px w-12 !px-0"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
@@ -424,6 +529,15 @@ export function VideoPlayer({
               <span className="literal">5s</span>
             </button>
 
+            <HoldButton
+              testId="frame-back"
+              label="Back one frame"
+              onStep={(held) => handleFrameStep(-1, held)}
+              className="touch-btn bp-btn line-thin h-14 w-14 !px-0"
+            >
+              <StepBack className="h-5 w-5" />
+            </HoldButton>
+
             <button
               type="button"
               data-testid="play-pause-btn"
@@ -437,6 +551,15 @@ export function VideoPlayer({
                 <Play className="ml-0.5 h-7 w-7 fill-current" />
               )}
             </button>
+
+            <HoldButton
+              testId="frame-fwd"
+              label="Forward one frame"
+              onStep={(held) => handleFrameStep(1, held)}
+              className="touch-btn bp-btn line-thin h-14 w-14 !px-0"
+            >
+              <StepForward className="h-5 w-5" />
+            </HoldButton>
 
             <button
               type="button"

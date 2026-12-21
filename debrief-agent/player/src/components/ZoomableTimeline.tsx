@@ -16,6 +16,8 @@ export type ZoomLevel = 1 | 4 | 10;
 interface ZoomableTimelineProps {
   currentTime: number;
   duration: number;
+  /** Where the match starts in this video, if marked. */
+  startMark?: number;
   onSeekStart?: () => void;
   onSeek: (seconds: number) => void;
   onSeekEnd?: (seconds: number) => void;
@@ -66,6 +68,7 @@ function distanceBetweenTouches(t1: { clientX: number; clientY: number }, t2: { 
 export function ZoomableTimeline({
   currentTime,
   duration,
+  startMark,
   onSeekStart,
   onSeek,
   onSeekEnd,
@@ -409,6 +412,18 @@ export function ZoomableTimeline({
             </div>
           ))}
         </div>
+        {startMark !== undefined &&
+          duration > 0 &&
+          startMark >= activeWindow.start &&
+          startMark <= activeWindow.end && (
+            <div
+              data-testid="timeline-start-mark"
+              className="scale-start pointer-events-none"
+              style={{
+                left: `${((startMark - activeWindow.start) / Math.max(0.05, activeWindow.end - activeWindow.start)) * 100}%`,
+              }}
+            />
+          )}
         <div className="scale-needle pointer-events-none" style={{ left: `${progressPct}%` }} />
       </div>
     </div>
