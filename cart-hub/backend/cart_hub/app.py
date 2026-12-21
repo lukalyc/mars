@@ -92,7 +92,7 @@ from .config import CartConfig, load_cart_config, save_cart_config
 from .mdns import CartMdnsAdvertiser
 from .state import STAGING_BUNDLE_ID, CartRuntimeState
 from .workers.limelight_worker import LimelightWorker
-from .workers.media_worker import MediaIngestAdapter, MediaIngestWorker
+from .workers.media_worker import PUSH_VIDEO_EXTENSIONS, MediaIngestAdapter, MediaIngestWorker
 from .workers.robot_worker import RobotLogAdapter, RobotLogWorker
 from .workers.shuttle_worker import ShuttleMirrorWorker
 from .workers.transcode_worker import CartTranscodeWorker, TranscodeExecutor
@@ -100,47 +100,48 @@ from .workers.transcode_worker import CartTranscodeWorker, TranscodeExecutor
 logger = logging.getLogger(__name__)
 MAX_OTA_PACKAGE_BYTES = 512 * 1024 * 1024
 MAX_DS_LOG_BYTES = 128 * 1024 * 1024
+MAX_MEDIA_PUSH_BYTES = 8 * 1024 * 1024 * 1024
 
 
 class DsUploadSizeLimitMiddleware:
-    """Fast-reject oversized POST /api/ds/upload via Content-Length before multipart spooling."""
+    """Fast-reject oversized POST /api/ds/upload and /api/media/push via Content-Length."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if (
-            scope.get("type") == "http"
-            and scope.get("method", "").upper() == "POST"
-            and scope.get("path") == "/api/ds/upload"
-        ):
-            for key, val in scope.get("headers", []):
-                if key == b"content-length":
-                    try:
-                        content_length = int(val.decode("latin-1"))
-                    except ValueError:
-                        content_length = None
-                    if content_length is not None and content_length > MAX_DS_LOG_BYTES + 65_536:
-                        body = json.dumps(
-                            {
-                                "detail": (
-                                    f"DS log exceeds maximum allowed size ({MAX_DS_LOG_BYTES // (1024 * 1024)} MB)."
-                                )
-                            }
-                        ).encode("utf-8")
-                        await send(
-                            {
-                                "type": "http.response.start",
-                                "status": 413,
-                                "headers": [
-                                    (b"content-type", b"application/json"),
-                                    (b"content-length", str(len(body)).encode("ascii")),
-                                ],
-                            }
-                        )
-                        await send({"type": "http.response.body", "body": body})
-                        return
-                    break
+        if scope.get("type") == "http" and scope.get("method", "").upper() == "POST":
+            path = scope.get("path")
+            limit: int | None = None
+            label = "Upload"
+            if path == "/api/ds/upload":
+                limit = MAX_DS_LOG_BYTES + 65_536
+                label = f"DS log exceeds maximum allowed size ({MAX_DS_LOG_BYTES // (1024 * 1024)} MB)."
+            elif path == "/api/media/push":
+                limit = MAX_MEDIA_PUSH_BYTES + 1_048_576
+                label = f"Field video exceeds maximum allowed size ({MAX_MEDIA_PUSH_BYTES // (1024 * 1024 * 1024)} GB)."
+            if limit is not None:
+                for key, val in scope.get("headers", []):
+                    if key == b"content-length":
+                        try:
+                            content_length = int(val.decode("latin-1"))
+                        except ValueError:
+                            content_length = None
+                        if content_length is not None and content_length > limit:
+                            body = json.dumps({"detail": label}).encode("utf-8")
+                            await send(
+                                {
+                                    "type": "http.response.start",
+                                    "status": 413,
+                                    "headers": [
+                                        (b"content-type", b"application/json"),
+                                        (b"content-length", str(len(body)).encode("ascii")),
+                                    ],
+                                }
+                            )
+                            await send({"type": "http.response.body", "body": body})
+                            return
+                        break
         await self.app(scope, receive, send)
 
 
@@ -579,6 +580,10 @@ def create_app(
             "pairing_required": bool(ctrl.config.pairing_token.strip()),
             "mdns_enabled": bool(ctrl.config.enable_mdns),
             "mdns": ctrl.mdns.status(),
+            "active_event_code": ctrl.state.active_event.event_code,
+            "active_event_year": ctrl.state.active_event.season_year,
+            "active_match_label": ctrl.state.active_match_label,
+            "media_push_supported": True,
         }
         # Answer a Pit challenge so it can tell this Cart from a rogue one without sending the token
         proof = compute_cart_challenge_proof(ctrl.config.pairing_token, challenge or "")
@@ -1605,6 +1610,60 @@ def create_app(
         filename = file.filename or "field_upload.mp4"
         entry = await ctrl.media_worker.ingest_uploaded_stream(filename, file.file)
         return entry.model_dump(mode="json")
+
+    @app.post("/api/media/push")
+    async def push_media_clip(
+        request: Request,
+        file: UploadFile = File(...),
+        metadata: str | None = Form(default=None),
+        expected_sha256: str | None = Form(default=None),
+        device_id: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        """LAN field-recorder ingest endpoint with SHA-256 verification and structured ACK."""
+        safe_name = safe_path_segment(
+            Path((file.filename or "field_upload.mp4").replace("\\", "/")).name
+        )
+        if Path(safe_name).suffix.lower() not in PUSH_VIDEO_EXTENSIONS:
+            allowed = ", ".join(sorted(PUSH_VIDEO_EXTENSIONS))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported video file type. Allowed: {allowed}.",
+            )
+
+        upload_size = (
+            file.size
+            if file.size is not None
+            else await asyncio.to_thread(_measure_upload_size, file.file)
+        )
+        if upload_size is not None and upload_size > MAX_MEDIA_PUSH_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Field video exceeds maximum allowed size ({MAX_MEDIA_PUSH_BYTES // (1024 * 1024 * 1024)} GB).",
+            )
+
+        parsed_meta: dict[str, Any] = {}
+        if metadata is not None and metadata.strip():
+            try:
+                loaded = json.loads(metadata)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise HTTPException(status_code=400, detail="metadata JSON must be an object.")
+            parsed_meta = loaded
+
+        client_ip = request.client.host if request.client else "field-recorder"
+        source_dev = (device_id or "").strip() or str(parsed_meta.get("device_id") or "").strip() or f"field-recorder:{client_ip}"
+        try:
+            return await ctrl.media_worker.ingest_pushed_clip(
+                safe_name,
+                file.file,
+                metadata=parsed_meta,
+                expected_size=upload_size,
+                expected_sha256=expected_sha256,
+                source_device=source_dev,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/ds/upload")
     async def upload_ds_log(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:

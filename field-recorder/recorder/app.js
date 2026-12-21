@@ -11,6 +11,11 @@ const stop = byId('stop')
 const connect = byId('connect')
 const detectAudio = byId('detect-audio')
 const finish = byId('finish')
+const cartStatusEl = byId('cart-status')
+const cartSyncButton = byId('cart-sync')
+const cartHintEl = byId('cart-hint')
+const cartHintTextEl = byId('cart-hint-text')
+const fillFromCartButton = byId('fill-from-cart')
 let stream
 let active
 let draft
@@ -20,6 +25,8 @@ let generated = false
 let selectedAudio = ''
 let elapsedTimer
 let wakeLock
+let cartState = null
+let cartEventCode = ''
 const pendingKey = 'robonauts-pending-recording'
 
 function sayError(message) {
@@ -240,7 +247,9 @@ function metadata() {
   byId('event').value = byId('event').value.trim()
   byId('match').value = byId('match').value.trim()
   if (!form.reportValidity()) return
-  return { event: byId('event').value, year: byId('year').value, match: byId('match').value, view: byId('view').value }
+  const payload = { event: byId('event').value, year: byId('year').value, match: byId('match').value, view: byId('view').value }
+  if (cartEventCode) payload.eventCode = cartEventCode
+  return payload
 }
 
 async function drawCard(details) {
@@ -309,6 +318,7 @@ async function save(withCard) {
     byId('match').value = ''
     status.textContent = 'Saved to ' + result.location + ' / ' + result.event + ' · ' + result.duration.toFixed(1) + ' seconds of footage.'
     await loadEventSuggestions()
+    loadCartStatus().catch(() => {})
   } catch (cause) {
     sayError(cause.message)
     status.textContent = 'Footage is pending. Try saving again.'
@@ -327,9 +337,98 @@ byId('save-plain').addEventListener('click', () => save(false))
 async function loadEventSuggestions() {
   const groups = await request('/api/library')
   if (!groups.length) return
-  const events = new Set(groups.map(group => group.event.replace(/^[1-9][0-9]{3} - /, '')))
+  const events = new Set(groups.map(group => group.event.replace(/^[1-9][0-9]{3}(?:_| - )/, '')))
   byId('events').replaceChildren(...Array.from(events, event => new Option(event)))
 }
+
+function renderCartStatus(state) {
+  cartState = state
+  if (!state?.configured) {
+    cartStatusEl.dataset.state = 'disabled'
+    cartStatusEl.textContent = 'Cart sync off'
+    cartSyncButton.hidden = true
+    cartHintEl.hidden = true
+    return
+  }
+  const pending = Number(state.pendingCount || 0)
+  if (state.syncing) {
+    cartStatusEl.dataset.state = 'syncing'
+    cartStatusEl.textContent = pending ? 'Syncing ' + pending + '…' : 'Syncing to Cart…'
+    cartSyncButton.hidden = false
+    cartSyncButton.disabled = true
+  } else if (state.lastError && state.lastError !== 'Cart Hub unreachable') {
+    cartStatusEl.dataset.state = 'error'
+    cartStatusEl.textContent = pending ? 'Cart error · ' + pending + ' pending' : 'Cart sync error'
+    cartStatusEl.title = state.lastError
+    cartSyncButton.hidden = false
+    cartSyncButton.disabled = !state.connected
+  } else if (state.connected) {
+    cartStatusEl.dataset.state = 'connected'
+    cartStatusEl.textContent = pending ? 'Cart online · ' + pending + ' pending' : 'Cart online'
+    cartStatusEl.title = state.cartUrl || ''
+    cartSyncButton.hidden = false
+    cartSyncButton.disabled = false
+  } else {
+    cartStatusEl.dataset.state = 'offline'
+    cartStatusEl.textContent = pending ? 'Cart offline · ' + pending + ' pending' : 'Cart offline'
+    cartStatusEl.title = state.cartUrl || ''
+    cartSyncButton.hidden = pending === 0
+    cartSyncButton.disabled = true
+  }
+
+  const activeParts = [
+    [state.activeEventYear, state.activeEventCode].filter(Boolean).join(' '),
+    state.activeMatchLabel || ''
+  ].filter(Boolean)
+  if (state.connected && activeParts.length) {
+    cartHintTextEl.textContent = 'Cart active: ' + activeParts.join(' · ')
+    cartHintEl.hidden = false
+  } else {
+    cartHintEl.hidden = true
+  }
+}
+
+async function loadCartStatus() {
+  const state = await request('/api/cart/status')
+  renderCartStatus(state)
+}
+
+cartSyncButton.addEventListener('click', async () => {
+  cartSyncButton.disabled = true
+  sayError('')
+  try {
+    const state = await request('/api/cart/sync', { method: 'POST' })
+    renderCartStatus(state)
+    if (state.lastError && state.lastError !== 'Cart Hub unreachable') sayError(state.lastError)
+  } catch (cause) {
+    sayError(cause.message)
+  } finally {
+    if (cartState) renderCartStatus(cartState)
+  }
+})
+
+fillFromCartButton.addEventListener('click', () => {
+  if (!cartState) return
+  if (cartState.activeEventCode) {
+    const eventInput = byId('event')
+    if (!eventInput.value.trim() || eventInput.value.trim() === cartEventCode) {
+      eventInput.value = cartState.activeEventCode
+      localStorage.setItem('recorder-event', eventInput.value)
+    }
+    cartEventCode = cartState.activeEventCode
+  }
+  if (cartState.activeEventYear) {
+    const yearInput = byId('year')
+    yearInput.value = String(cartState.activeEventYear)
+    localStorage.setItem('recorder-year', yearInput.value)
+  }
+  if (cartState.activeMatchLabel) {
+    byId('match').value = cartState.activeMatchLabel
+  }
+  generated = false
+  card.hidden = true
+  updateControls()
+})
 
 window.addEventListener('beforeunload', event => {
   if (active || draft || saving) event.preventDefault()
@@ -339,10 +438,17 @@ for (const [field, fallback] of [['event', ''], ['year', String(new Date().getFu
   const input = byId(field)
   const key = 'recorder-' + field
   input.value = localStorage.getItem(key) ?? fallback
-  input.addEventListener('input', () => localStorage.setItem(key, input.value))
+  input.addEventListener('input', () => {
+    localStorage.setItem(key, input.value)
+    if (field === 'event') cartEventCode = ''
+  })
 }
 byId('view').value = localStorage.getItem('recorder-view') || 'Field-side'
 loadEventSuggestions().catch(cause => sayError(cause.message))
+loadCartStatus().catch(() => {})
+setInterval(() => {
+  loadCartStatus().catch(() => {})
+}, 3000)
 const pendingId = localStorage.getItem(pendingKey)
 if (pendingId) {
   request('/api/pending?id=' + encodeURIComponent(pendingId)).then(({ available }) => {

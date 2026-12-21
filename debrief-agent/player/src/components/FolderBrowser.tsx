@@ -448,6 +448,9 @@ export function FolderBrowser({
                   \{selectedMatch.event_dir}\{selectedMatch.display_name}
                 </span>{" "}
                 for optional review in AdvantageScope.
+                {selectedMatch.videos.some((v) => (v.title_card_seconds ?? 0) > 0) && (
+                  <> (Field video starts with a 1s title card — first live frame is at 00:01 in AdvantageScope.)</>
+                )}
               </div>
             )}
           </section>

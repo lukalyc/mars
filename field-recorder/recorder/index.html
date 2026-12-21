@@ -17,6 +17,8 @@
         <h1>ROBONAUTS MATCH RECORDER</h1>
       </div>
       <div class="recorder-status">
+        <span id="cart-status" class="network" data-state="offline" role="status">Cart offline</span>
+        <button id="cart-sync" type="button" hidden>Sync to Cart</button>
         <span id="x3-status" class="network" role="status">X3 off</span>
         <output id="elapsed" aria-label="Recording duration">00:00</output>
         <button id="settings-tab" aria-expanded="false" aria-controls="settings-panel">Settings</button>
@@ -58,6 +60,10 @@
 
       <section class="panel" aria-labelledby="match-heading">
         <div class="panel-head"><h2 id="match-heading">Match details</h2></div>
+        <div id="cart-hint" hidden>
+          <span id="cart-hint-text"></span>
+          <button id="fill-from-cart" type="button">Fill from Cart</button>
+        </div>
         <form id="match-form">
           <label>Event<input id="event" required maxlength="64" autocomplete="off" list="events" placeholder="e.g. Houston District"></label>
           <datalist id="events"></datalist>

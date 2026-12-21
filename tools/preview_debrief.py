@@ -319,6 +319,9 @@ def _record_media(
     category: str,
     source_device: str,
     captured_at: datetime,
+    camera_view: str | None = None,
+    title_card_seconds: float | None = None,
+    duration_seconds: float | None = None,
 ) -> None:
     full_path = bdir / rel_path
     size_bytes, sha256 = _sha256_file(full_path)
@@ -332,6 +335,9 @@ def _record_media(
         captured_at=captured_at,
         ingested_at=captured_at,
         sort_confidence="verified",
+        camera_view=camera_view,
+        title_card_seconds=title_card_seconds,
+        duration_seconds=duration_seconds,
     )
     store.record_file(bdir, entry, reset_downstream_sync=False)
 
@@ -394,6 +400,9 @@ def _seed_single_match(
         category="field_video",
         source_device="preview-field-cam",
         captured_at=captured_at,
+        camera_view="Field-side",
+        title_card_seconds=1.0 if ffmpeg_bin is not None else 0.0,
+        duration_seconds=12.0 if ffmpeg_bin is not None else 15.0,
     )
 
     for folder, label, tint in limelights:

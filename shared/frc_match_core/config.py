@@ -30,6 +30,7 @@ class Team118Defaults:
     roborio_mdns: str = "roborio-118-frc.local"
     cart_robot_ip: str = "10.1.18.250"
     pit_pc_ip: str = "10.1.18.240"
+    field_recorder_ip: str = "10.1.18.248"
     driver_station_ip: str = "10.1.18.5"
     limelights: tuple[LimelightConfig, ...] = (
         LimelightConfig(name="limelight-front", host="10.1.18.11", port=5801),

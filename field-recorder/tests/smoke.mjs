@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, readFile, readdir } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,7 +17,7 @@ const exec = (file, args) => execFileSync(file, args, { windowsHide: true })
 
 async function start() {
   const child = spawn(process.execPath, [fileURLToPath(recorder)], {
-    env: { ...process.env, RECORDER_DATA: footage, RECORDER_PORT: '0' },
+    env: { ...process.env, RECORDER_DATA: footage, RECORDER_PORT: '0', RECORDER_CART_URL: '' },
     windowsHide: true, stdio: ['ignore', 'pipe', 'inherit']
   })
   const url = await new Promise((resolve, reject) => {
@@ -63,6 +63,7 @@ try {
     await response.arrayBuffer()
   }
   for (const withCard of [true, false]) {
+    const matchLabel = withCard ? 'Q17' : 'Q18'
     const opened = await post('/api/start')
     assert.equal(opened.status, 201)
     const {id} = await opened.json()
@@ -78,15 +79,29 @@ try {
       session = await start()
       assert.equal((await (await get('/api/pending?id='+id)).json()).available, true)
     }
-    const response = await post('/api/publish?id='+id,JSON.stringify({
-      event:'Test Event',year:'2027',match:withCard?'Q17':'Q18',view:'Field-side',card:withCard?card:undefined
-    }))
+    const payload = {
+      event:'Test Event',year:'2027',match:matchLabel,view:'Field-side',card:withCard?card:undefined
+    }
+    if (!withCard) payload.eventCode = 'TXHOU'
+    const response = await post('/api/publish?id='+id,JSON.stringify(payload))
     const result = await response.json()
     assert.equal(response.status, 200, JSON.stringify(result))
     assert.equal(result.card, withCard)
     assert.equal(result.location, 'Deprioritized Footage')
+    const expectedSlug = withCard ? 'Test_Event' : 'TXHOU'
+    assert.equal(result.event, `2027_${expectedSlug}`)
+    assert.match(result.name, new RegExp(`^\\d{8}_\\d{6}_${expectedSlug}_${matchLabel}_field-side_[a-f0-9]{8}\\.mp4$`))
     assert.ok(Math.abs(result.duration - 2) < 0.15)
     const path = join(footage,result.location,result.event,result.name)
+    const sidecarPath = join(footage,result.location,result.event,result.sidecar)
+    const sidecar = JSON.parse(await readFile(sidecarPath, 'utf8'))
+    assert.equal(sidecar.event_code, withCard ? null : 'TXHOU')
+    assert.equal(sidecar.event_display_name, 'Test Event')
+    assert.equal(sidecar.match_type, 'Q')
+    assert.equal(sidecar.match_number, withCard ? 17 : 18)
+    assert.equal(sidecar.title_card_seconds, withCard ? 1.0 : 0.0)
+    assert.equal(sidecar.camera_view, 'Field-side')
+    assert.match(sidecar.sha256, /^[a-f0-9]{64}$/)
     const probe = JSON.parse(exec(ffprobe,['-v','error','-show_streams','-show_format','-of','json',path]))
     const video = probe.streams.find(s => s.codec_type==='video')
     assert.equal(video.codec_name, 'h264')
@@ -97,8 +112,8 @@ try {
     assert.ok(mp4.indexOf('moov') > 0 && mp4.indexOf('moov') < mp4.indexOf('mdat'))
     assert.equal((await readdir(join(footage,'Pending'))).length, 0)
   }
-  console.log('Passed: offline assets, recovery after restart, titled and plain H.264/AAC fast-start MP4 output.')
+  console.log('Passed: offline assets, recovery after restart, canonical exports, sidecars, and H.264/AAC fast-start MP4 output.')
 } finally {
   await stop(session.child)
-  console.log('Synthetic test files: ' + fixture)
+  await rm(fixture, { recursive: true, force: true })
 }

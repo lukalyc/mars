@@ -92,6 +92,10 @@ jobs:
           npm run test:api
           npm run build
 
+      - name: Verify Field Recorder syntax & sync tests
+        working-directory: field-recorder
+        run: npm run check && npm test
+
   powershell-syntax:
     name: PowerShell 5.1 Script Syntax Validation
     runs-on: windows-latest

@@ -43,6 +43,7 @@ def test_package_and_script_versions_are_aligned() -> None:
         "cart-hub/frontend/package.json",
         "pit-agent/dashboard/package.json",
         "debrief-agent/player/package.json",
+        "field-recorder/package.json",
     ):
         data = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
         assert data["version"] == expected, rel

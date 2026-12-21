@@ -39,6 +39,9 @@ export interface VideoSourceEntry {
   playable: boolean;
   is_avi_only: boolean;
   url: string;
+  camera_view?: string | null;
+  title_card_seconds?: number | null;
+  duration_seconds?: number | null;
 }
 
 export interface DebriefMatchItem {
