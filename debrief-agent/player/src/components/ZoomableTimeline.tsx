@@ -4,17 +4,23 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type TouchEvent as ReactTouchEvent,
 } from "react";
-import { ZoomIn, ZoomOut } from "lucide-react";
+import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from "lucide-react";
 import { formatTimeTenths } from "../api";
+import { phaseIndexAt, type MatchPhase } from "../matchSchedule";
 
 export type ZoomLevel = 1 | 4 | 10;
 
 interface ZoomableTimelineProps {
   currentTime: number;
   duration: number;
+  /** Where the match starts in this video, if marked. */
+  startMark?: number;
+  phases: MatchPhase[];
+  onJump: (seconds: number) => void;
   onSeekStart?: () => void;
   onSeek: (seconds: number) => void;
   onSeekEnd?: (seconds: number) => void;
@@ -65,6 +71,9 @@ function distanceBetweenTouches(t1: { clientX: number; clientY: number }, t2: { 
 export function ZoomableTimeline({
   currentTime,
   duration,
+  startMark,
+  phases,
+  onJump,
   onSeekStart,
   onSeek,
   onSeekEnd,
@@ -307,23 +316,33 @@ export function ZoomableTimeline({
       ? clamp(((displayedTime - activeWindow.start) / windowSpan) * 100, 0, 100)
       : 0;
 
+  const toPct = (time: number) => clamp(((time - activeWindow.start) / windowSpan) * 100, 0, 100);
+
+  const phaseIndex = phaseIndexAt(phases, displayedTime);
+  const phase: MatchPhase | undefined = phases[phaseIndex];
+  const nextPhase: MatchPhase | undefined = phases[phaseIndex + 1];
+  // Like a music player: back restarts this phase first, then goes to the one before it.
+  const previousPhase: MatchPhase | undefined =
+    phase && displayedTime - phase.start > 1 ? phase : phases[phaseIndex - 1];
+
   const ticks = useMemo(() => {
-    if (zoom === 1 || duration <= 0) return [];
+    if (duration <= 0) return [];
     const span = Math.max(0.5, activeWindow.end - activeWindow.start);
-    const step = span <= 8 ? 0.5 : span <= 20 ? 1 : 2;
+    const [step, majorEvery] =
+      span <= 8 ? [0.5, 2] : span <= 20 ? [1, 2] : span <= 90 ? [2, 10] : span <= 240 ? [5, 30] : [30, 120];
     const result: { leftPct: number; label: string; major: boolean }[] = [];
     const firstTick = Math.ceil(activeWindow.start / step) * step;
-    for (let t = firstTick; t <= activeWindow.end + 1e-6 && result.length < 60; t += step) {
+    for (let t = firstTick; t <= activeWindow.end + 1e-6 && result.length < 120; t += step) {
       const leftPct = clamp(((t - activeWindow.start) / span) * 100, 0, 100);
       const isWhole = Math.abs(t - Math.round(t)) < 0.01;
       result.push({
         leftPct,
         label: isWhole ? formatTimeTenths(t).replace(".0", "") : "",
-        major: isWhole && Math.round(t) % (step <= 1 ? 2 : 5) === 0,
+        major: isWhole && Math.round(t) % majorEvery === 0,
       });
     }
     return result;
-  }, [activeWindow.end, activeWindow.start, duration, zoom]);
+  }, [activeWindow.end, activeWindow.start, duration]);
 
   return (
     <div
@@ -333,21 +352,60 @@ export function ZoomableTimeline({
       onClick={(e) => e.stopPropagation()}
     >
       {/* Time readout + precision zoom toggle */}
-      <div className="flex items-center justify-between gap-3">
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
         <div
           data-testid="timeline-time"
-          className="tabular-time flex items-baseline gap-1.5 text-[15px] font-semibold text-white"
+          className="tabular-time flex items-baseline gap-2 text-[18px]"
         >
           <span>{formatTimeTenths(displayedTime)}</span>
-          <span className="text-[#9aa0ad]">/</span>
-          <span className="text-[#d4d8e0]">{formatTimeTenths(duration)}</span>
+          <span className="text-(--ink-3)">/</span>
+          <span className="text-(--ink-3)">{formatTimeTenths(duration)}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        {phases.length > 0 && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              data-testid="phase-prev"
+              aria-label="Previous match phase"
+              disabled={!previousPhase}
+              onClick={() => previousPhase && onJump(previousPhase.start)}
+              className="touch-btn bp-btn line-thin w-12 !px-0"
+            >
+              <ChevronLeft className="h-5 w-5" />
+            </button>
+            <div data-testid="phase-readout" className="w-[260px] text-center text-[18px]">
+              {phase ? (
+                <>
+                  <div className="truncate text-(--amber)">{phase.name}</div>
+                  <div className="tabular-time mt-0.5 text-[14px] text-(--ink-2)">
+                    {formatTimeTenths(phase.end - displayedTime)} left
+                  </div>
+                </>
+              ) : (
+                <span className="text-(--ink-3)">
+                  {phaseIndex < 0 ? "Before match" : "After match"}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="phase-next"
+              aria-label="Next match phase"
+              disabled={!nextPhase || nextPhase.start >= duration}
+              onClick={() => nextPhase && onJump(nextPhase.start)}
+              className="touch-btn bp-btn line-thin w-12 !px-0"
+            >
+              <ChevronRight className="h-5 w-5" />
+            </button>
+          </div>
+        )}
+
+        <div className="col-start-3 flex items-center justify-end gap-2">
           {zoom > 1 && (
             <span
               data-testid="timeline-window-range"
-              className="tabular-time rounded bg-white/10 px-2 py-1 text-[12px] font-medium text-white"
+              className="tabular-time px-2 text-[14px] text-(--ink-2)"
             >
               {formatTimeTenths(activeWindow.start)} – {formatTimeTenths(activeWindow.end)}
             </span>
@@ -356,11 +414,7 @@ export function ZoomableTimeline({
             type="button"
             data-testid="timeline-zoom-toggle"
             onClick={handleCycleZoom}
-            className={`touch-btn flex min-h-[44px] items-center gap-1.5 rounded-md border px-3.5 text-[13px] font-semibold ${
-              zoom > 1
-                ? "border-white bg-white text-[#0b0c0f]"
-                : "border-white/20 bg-white/10 text-white hover:bg-white/20"
-            }`}
+            className={`touch-btn bp-btn ${zoom > 1 ? "bp-solid" : "line-thin"}`}
             aria-label={`Timeline zoom ${zoom}x`}
           >
             {zoom === 10 ? <ZoomOut className="h-4 w-4" /> : <ZoomIn className="h-4 w-4" />}
@@ -389,67 +443,54 @@ export function ZoomableTimeline({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
         style={{ touchAction: "none" }}
-        className={`relative flex w-full cursor-pointer items-center transition-[height] duration-150 ${
-          zoom > 1 ? "h-16" : "h-12"
-        }`}
+        data-phases={phases.length > 0}
+        className="scale-track cursor-pointer"
       >
+        <div className="scale-elapsed pointer-events-none" style={{ width: `${progressPct}%` }} />
         <div
-          className={`relative w-full overflow-hidden border transition-all duration-150 ${
-            zoom > 1
-              ? "h-11 rounded-md border-white/40 bg-[#15171c]"
-              : "h-2.5 rounded-sm border-white/15 bg-white/25"
-          }`}
+          key={zoom}
+          data-testid={zoom > 1 ? "timeline-zoom-ruler" : undefined}
+          className="scale-ruler pointer-events-none absolute inset-0"
+          style={{ "--origin": `${progressPct}%` } as CSSProperties}
         >
-          {/* Zoom precision ruler ticks (rendered in 4x/10x iPhone Photos scrubber mode) */}
-          {zoom > 1 && (
-            <div data-testid="timeline-zoom-ruler" className="pointer-events-none absolute inset-0">
-              {ticks.map((tick, idx) => (
-                <div
-                  key={`${idx}-${tick.leftPct.toFixed(2)}`}
-                  style={{ left: `${tick.leftPct}%` }}
-                  className="absolute top-0 bottom-0 flex flex-col justify-between"
-                >
-                  <div
-                    className={`w-[1.5px] ${
-                      tick.major ? "h-5 bg-white/60" : "h-3 bg-white/30"
-                    }`}
-                  />
-                  {tick.major && tick.label && (
-                    <span className="tabular-time -translate-x-1/2 pb-1 text-[10px] font-medium text-white/75">
-                      {tick.label}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Elapsed fill */}
-          <div
-            className={`pointer-events-none absolute inset-y-0 left-0 ${
-              zoom > 1 ? "bg-white/20" : "bg-white"
-            }`}
-            style={{ width: `${progressPct}%` }}
-          />
-
-          {/* Vertical needle playhead inside zoomed ruler */}
-          {zoom > 1 && (
+          {ticks.map((tick) => (
             <div
-              className="pointer-events-none absolute top-0 bottom-0 w-[3px] -translate-x-1/2 bg-white"
-              style={{ left: `${progressPct}%` }}
+              key={tick.leftPct.toFixed(3)}
+              className="scale-tick"
+              data-major={tick.major}
+              style={{ left: `${tick.leftPct}%` }}
+            >
+              {tick.major && tick.label && tick.leftPct > 1.5 && tick.leftPct < 98.5 && (
+                <span className="tabular-time">{tick.label}</span>
+              )}
+            </div>
+          ))}
+        </div>
+        {duration > 0 &&
+          phases.map((p, index) =>
+            p.end <= activeWindow.start || p.start >= activeWindow.end ? null : (
+              <div
+                key={index}
+                data-testid="timeline-phase"
+                data-current={index === phaseIndex}
+                className="scale-phase pointer-events-none"
+                style={{ left: `${toPct(p.start)}%`, width: `${toPct(p.end) - toPct(p.start)}%` }}
+              >
+                {p.name}
+              </div>
+            )
+          )}
+        {startMark !== undefined &&
+          duration > 0 &&
+          startMark >= activeWindow.start &&
+          startMark <= activeWindow.end && (
+            <div
+              data-testid="timeline-start-mark"
+              className="scale-start pointer-events-none"
+              style={{ left: `${toPct(startMark)}%` }}
             />
           )}
-        </div>
-
-        {/* Scrubber handle */}
-        {zoom === 1 && (
-          <div
-            className={`pointer-events-none absolute top-1/2 h-6 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-sm border border-[#0b0c0f] bg-white ${
-              isDragging ? "scale-125" : ""
-            }`}
-            style={{ left: `${progressPct}%` }}
-          />
-        )}
+        <div className="scale-needle pointer-events-none" style={{ left: `${progressPct}%` }} />
       </div>
     </div>
   );
