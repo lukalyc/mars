@@ -57,6 +57,9 @@ class BundleFileEntry(BaseModel):
     wpilog_had_teleop: bool | None = None
     fms_match_label: str | None = None
     fms_event_code: str | None = None
+    camera_view: str | None = None
+    title_card_seconds: float | None = None
+    duration_seconds: float | None = None
 
 
 class ActiveEventState(BaseModel):

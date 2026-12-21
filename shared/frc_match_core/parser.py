@@ -157,15 +157,65 @@ _INLINE_MATCH_ONLY_REGEX = re.compile(
 )
 
 
+_INLINE_TS_EVENT_MATCH_REGEX = re.compile(
+    r"^(?P<date>20\d{6})_(?P<time>\d{6})_(?P<event>[A-Za-z][A-Za-z0-9_-]{1,23})_(?P<match_type>[PQE])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    re.IGNORECASE,
+)
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    if val.endswith("Z"):
+        val = val[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(val)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_optional_float(raw: object, *, min_value: float, strict_gt: bool = False) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if strict_gt and num <= min_value:
+        return None
+    if not strict_gt and num < min_value:
+        return None
+    return num
+
+
+def _infer_camera_view(text: str) -> str | None:
+    norm = re.sub(r"[\s_]+", "-", text.lower())
+    if "field-side" in norm or "fieldside" in norm:
+        return "Field-side"
+    if "full-field" in norm or "fullfield" in norm:
+        return "Full field"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedMatchHint:
-    """Explicit match label read from a custom Android `.match.json` sidecar or tagged filename."""
+    """Explicit match label read from a `.match.json` sidecar or tagged filename."""
 
     match_type: MatchType
     match_number: int
     event_code: str | None = None
     season_year: int | None = None
     source: Literal["sidecar", "filename"] = "filename"
+    camera_view: str | None = None
+    title_card_seconds: float | None = None
+    duration_seconds: float | None = None
+    recorded_at_utc: datetime | None = None
 
     @property
     def match_id(self) -> str:
@@ -192,35 +242,54 @@ def parse_video_match_label(
     """Extract an explicit match label from a `<clip>.match.json` sidecar or tagged filename.
 
     Supports JSON match-metadata sidecar files alongside uploaded clips:
-        {"event_code": "TXMAN", "match_type": "Q", "match_number": 42, "season_year": 2026}
-    as well as tagged video filenames such as `TXMAN_Q42_VID_20260329_143012.mp4` or `Q42_clip.mp4`.
+        {"event_code": "TXMAN", "match_type": "Q", "match_number": 42, "season_year": 2026,
+         "camera_view": "Field-side", "title_card_seconds": 1.0, "duration_seconds": 145.2,
+         "recorded_at_utc": "2026-03-29T14:30:01Z"}
+    as well as tagged video filenames such as `TXMAN_Q42_VID_20260329_143012.mp4`,
+    `20260404_150000_TXHOU_Q17_field-side_a1b2c3d4.mp4`, or `Q42_clip.mp4`.
     """
     fallback_ev = default_event.strip().upper() if default_event else None
+    stem = Path(filename).stem
+    inferred_view = _infer_camera_view(stem)
 
     if sidecar_path is not None and sidecar_path.is_file():
         try:
-            raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            raw = json.loads(sidecar_path.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 raw_type = str(raw.get("match_type") or "").strip().upper()
                 raw_num = raw.get("match_number")
-                if not raw_type and isinstance(raw.get("match_label"), str):
+                if (not raw_type or raw_num is None) and isinstance(raw.get("match_label"), str):
                     parsed_manual = parse_manual_match_label(raw["match_label"])
                     if parsed_manual is not None:
                         raw_type, raw_num = parsed_manual
                 if raw_type in ("P", "Q", "E") and raw_num is not None and int(raw_num) > 0:
                     ev = str(raw.get("event_code") or "").strip().upper() or fallback_ev
                     yr = int(raw["season_year"]) if raw.get("season_year") else None
+                    raw_view = raw.get("camera_view") or raw.get("view")
+                    camera_view = (
+                        raw_view.strip() if isinstance(raw_view, str) and raw_view.strip() else inferred_view
+                    )
+                    title_card_s = _parse_optional_float(
+                        raw.get("title_card_seconds"), min_value=0.0, strict_gt=False
+                    )
+                    duration_s = _parse_optional_float(
+                        raw.get("duration_seconds"), min_value=0.0, strict_gt=True
+                    )
+                    recorded_at = _parse_iso_utc(raw.get("recorded_at_utc"))
                     return ParsedMatchHint(
                         match_type=raw_type,  # type: ignore[arg-type]
                         match_number=int(raw_num),
                         event_code=ev,
                         season_year=yr,
                         source="sidecar",
+                        camera_view=camera_view,
+                        title_card_seconds=title_card_s,
+                        duration_seconds=duration_s,
+                        recorded_at_utc=recorded_at,
                     )
         except Exception:
             pass
 
-    stem = Path(filename).stem
     m = _INLINE_EVENT_MATCH_REGEX.search(stem)
     if m:
         ev = m.group("event").upper()
@@ -232,6 +301,21 @@ def parse_video_match_label(
                 event_code=ev,
                 season_year=yr,
                 source="filename",
+                camera_view=inferred_view,
+            )
+
+    m_ts = _INLINE_TS_EVENT_MATCH_REGEX.search(stem)
+    if m_ts:
+        ev = m_ts.group("event").upper()
+        yr = int(m_ts.group("date")[:4])
+        if ev not in ("VID", "IMG", "MOV", "CLIP", "FIELD", "MATCH", "GOPRO"):
+            return ParsedMatchHint(
+                match_type=m_ts.group("match_type").upper(),  # type: ignore[arg-type]
+                match_number=int(m_ts.group("match_num")),
+                event_code=ev,
+                season_year=yr,
+                source="filename",
+                camera_view=inferred_view,
             )
 
     for m2 in _INLINE_MATCH_ONLY_REGEX.finditer(stem):
@@ -246,6 +330,7 @@ def parse_video_match_label(
             match_number=mnum,
             event_code=fallback_ev,
             source="filename",
+            camera_view=inferred_view,
         )
 
     return None
@@ -332,6 +417,16 @@ def extract_capture_timestamp(
         dt = _parse_ymd_hms(m_vid.group("date"), m_vid.group("time"))
         if dt is not None:
             return dt, "video_filename"
+
+    if lower.endswith((".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")):
+        m_vid_dash = _HOOT_TS_DASH_RE.search(Path(filename).stem)
+        if m_vid_dash:
+            dt = _parse_ymd_hms(
+                f"{m_vid_dash.group('y')}{m_vid_dash.group('m')}{m_vid_dash.group('d')}",
+                f"{m_vid_dash.group('H')}{m_vid_dash.group('M')}{m_vid_dash.group('S')}",
+            )
+            if dt is not None:
+                return dt, "video_filename"
 
     m_generic = _HOOT_TS_COMPACT_RE.search(Path(filename).stem)
     if m_generic:

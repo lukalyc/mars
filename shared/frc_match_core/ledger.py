@@ -156,6 +156,65 @@ class TransferLedger:
 
         return await asyncio.to_thread(_query)
 
+    async def get_ingested_record(
+        self, source_id: str, original_name: str, size_bytes: int
+    ) -> dict[str, Any] | None:
+        def _query() -> dict[str, Any] | None:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT source_id, original_name, size_bytes, sha256, bundle_id, relative_path
+                    FROM ingested_files
+                    WHERE source_id = ? AND original_name = ? AND size_bytes = ?
+                    LIMIT 1
+                    """,
+                    (source_id, original_name, size_bytes),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "source_id": row[0],
+                    "original_name": row[1],
+                    "size_bytes": row[2],
+                    "sha256": row[3],
+                    "bundle_id": row[4],
+                    "relative_path": row[5],
+                }
+
+        return await asyncio.to_thread(_query)
+
+    async def get_ingested_by_sha256(self, sha256: str) -> dict[str, Any] | None:
+        normalized = (sha256 or "").strip().lower()
+        if not normalized:
+            return None
+
+        def _query() -> dict[str, Any] | None:
+            with self._lock:
+                db = self._get_conn_sync()
+                row = db.execute(
+                    """
+                    SELECT source_id, original_name, size_bytes, sha256, bundle_id, relative_path
+                    FROM ingested_files
+                    WHERE lower(sha256) = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (normalized,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "source_id": row[0],
+                    "original_name": row[1],
+                    "size_bytes": row[2],
+                    "sha256": row[3],
+                    "bundle_id": row[4],
+                    "relative_path": row[5],
+                }
+
+        return await asyncio.to_thread(_query)
+
     async def mark_ingested(
         self,
         *,

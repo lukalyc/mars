@@ -15,20 +15,25 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from frc_match_core import (
     BundleFileEntry,
     MatchManifest,
+    ParsedMatchHint,
     SortDecision,
     StreamingAtomicWriter,
+    UnsafePathError,
     extract_capture_timestamp,
     is_plausible_capture_time,
     list_candidate_volume_roots,
     normalize_event_name,
+    parse_manual_match_label,
     parse_video_match_label,
+    validate_event_code,
 )
 from frc_match_core.models import utc_now
+from frc_match_core.parser import _parse_iso_utc, _parse_optional_float
 from frc_match_core.storage import _unique_dest_path, safe_join
 
 from ..config import CartConfig
@@ -37,6 +42,8 @@ from ..state import CartRuntimeState
 logger = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}
+PUSH_VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 ProgressCb = Callable[[int, int, float], None]
 _SKIP_STORAGE_DIRS = frozenset({"$RECYCLE.BIN", "System Volume Information", ".Spotlight-V100", ".Trashes"})
 
@@ -118,6 +125,7 @@ class MassStorageAdapter(MediaIngestAdapter):
             if (
                 (directory / "DCIM").is_dir()
                 or (directory / "FRCMatchVideo").is_dir()
+                or (directory / "Match Footage").is_dir()
                 or (directory / "PRIVATE").is_dir()
             ):
                 return True
@@ -584,6 +592,7 @@ class MediaIngestWorker:
         match_label: str,
         original_name: str,
         captured_at: datetime | None = None,
+        camera_view: str | None = None,
     ) -> str:
         raw_ext = Path(original_name).suffix.lower()
         ext = raw_ext if raw_ext in VIDEO_EXTENSIONS else ".mp4"
@@ -591,10 +600,17 @@ class MediaIngestWorker:
         assert ts is not None
         stamp = ts.strftime("%Y%m%d_%H%M%S")
         clean_match = match_label if match_label not in ("READY", "PENDING") else "UNMATCHED"
-        stem = (
-            f"field_{sanitize_filename_part(event_code)}_"
-            f"{sanitize_filename_part(clean_match)}_{stamp}"
-        )
+        parts = [
+            "field",
+            sanitize_filename_part(event_code),
+            sanitize_filename_part(clean_match),
+        ]
+        if camera_view:
+            view_slug = sanitize_filename_part(camera_view.lower().replace(" ", "-"))
+            if view_slug and view_slug != "UNKNOWN":
+                parts.append(view_slug)
+        parts.append(stamp)
+        stem = "_".join(parts)
         return f"{stem[:_MAX_FILENAME_STEM_CHARS]}{ext}"
 
     async def list_all_clips(self) -> list[MediaClip]:
@@ -778,20 +794,24 @@ class MediaIngestWorker:
         local_video_path: Path | None = None,
         mtime_epoch: float | None = None,
         force_stage_reason: str | None = None,
+        explicit_hint: ParsedMatchHint | None = None,
     ) -> tuple[Path, MatchManifest, SortDecision, datetime | None]:
-        """Resolve bundle for a field video using sidecar/tag, Active Match, or staging."""
+        """Resolve bundle for a field video using explicit hint, sidecar/tag, Active Match, or staging."""
         sidecar = (
             local_video_path.with_name(f"{local_video_path.stem}.match.json")
             if local_video_path is not None
             else None
         )
-        hint = parse_video_match_label(clip_filename, sidecar_path=sidecar)
-        captured_at, _ = extract_capture_timestamp(
-            clip_filename,
-            fallback_mtime_epoch=mtime_epoch,
-        )
-        if captured_at is None and mtime_epoch is None:
-            captured_at = utc_now()
+        hint = explicit_hint or parse_video_match_label(clip_filename, sidecar_path=sidecar)
+        if hint is not None and hint.recorded_at_utc is not None:
+            captured_at: datetime | None = hint.recorded_at_utc
+        else:
+            captured_at, _ = extract_capture_timestamp(
+                clip_filename,
+                fallback_mtime_epoch=mtime_epoch,
+            )
+            if captured_at is None and mtime_epoch is None:
+                captured_at = utc_now()
 
         async with self.state.session_lock:
             active_ev = self.state.active_event.event_code
@@ -799,11 +819,12 @@ class MediaIngestWorker:
             active_lbl = self.state.active_match_label
 
             if hint is not None:
-                ev = (
-                    normalize_event_name(hint.event_code, season_year=active_yr)
-                    if (hint.event_code and hint.source == "sidecar")
-                    else active_ev
-                )
+                ev = active_ev
+                if hint.event_code and hint.source == "sidecar":
+                    try:
+                        ev = normalize_event_name(hint.event_code, season_year=hint.season_year or active_yr)
+                    except UnsafePathError:
+                        ev = active_ev
                 yr = hint.season_year or active_yr
                 bdir, manifest = self.state.store.ensure_bundle(
                     event_code=ev,
@@ -892,15 +913,26 @@ class MediaIngestWorker:
         cfg = self.state.config
         media = self.state.media_state
         local_src = Path(clip.remote_path) if adapter.name == "mass_storage" else None
+        sidecar = (
+            local_src.with_name(f"{local_src.stem}.match.json")
+            if local_src is not None
+            else None
+        )
+        hint = parse_video_match_label(clip.filename, sidecar_path=sidecar)
         bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(
             clip.filename,
             local_video_path=local_src,
             mtime_epoch=clip.mtime_epoch,
             force_stage_reason=force_stage_reason,
+            explicit_hint=hint,
         )
 
         target_name = self._build_target_filename(
-            manifest.event_code, manifest.display_name, clip.filename, captured_at=captured_at
+            manifest.event_code,
+            manifest.display_name,
+            clip.filename,
+            captured_at=captured_at,
+            camera_view=hint.camera_view if hint is not None else None,
         )
         rel_path = f"video/{target_name}"
         dest = _unique_dest_path(safe_join(bdir, rel_path))
@@ -952,6 +984,9 @@ class MediaIngestWorker:
             sort_reason=decision.reason,
             suggested_match_label=decision.suggested_match_label,
             suggested_event_code=decision.suggested_event_code,
+            camera_view=hint.camera_view if hint is not None else None,
+            title_card_seconds=hint.title_card_seconds if hint is not None else None,
+            duration_seconds=hint.duration_seconds if hint is not None else None,
         )
         updated_manifest = self.state.store.record_file(bdir, entry)
         await self.state.ledger.mark_ingested(
@@ -977,6 +1012,251 @@ class MediaIngestWorker:
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.progress_pct = 100.0
+
+    def _build_duplicate_ack(
+        self, row: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        found = self.state.store.get_bundle(str(row["bundle_id"]))
+        if found is None:
+            return None
+        bdir, manifest = found
+        rel_path = str(row["relative_path"])
+        try:
+            target = safe_join(bdir, rel_path)
+        except UnsafePathError:
+            return None
+        if not target.is_file():
+            return None
+        file_entry = next((f for f in manifest.files if f.relative_path == rel_path), None)
+        if file_entry is None:
+            return None
+        return {
+            "status": "duplicate",
+            "deduplicated": True,
+            "bundle_id": manifest.bundle_id,
+            "event_dir": manifest.event_dir,
+            "display_name": manifest.display_name,
+            "relative_path": rel_path,
+            "sha256": file_entry.sha256,
+            "size_bytes": file_entry.size_bytes,
+            "camera_view": file_entry.camera_view,
+            "title_card_seconds": file_entry.title_card_seconds,
+            "duration_seconds": file_entry.duration_seconds,
+        }
+
+    async def ingest_pushed_clip(
+        self,
+        filename: str,
+        file_stream: BinaryIO,
+        *,
+        metadata: dict[str, Any] | None = None,
+        expected_size: int | None = None,
+        expected_sha256: str | None = None,
+        source_device: str = "field-recorder",
+    ) -> dict[str, Any]:
+        """Ingest a field-side clip pushed over LAN HTTP with SHA-256 verification and ACK."""
+        meta = metadata or {}
+        raw_sha = expected_sha256 or meta.get("sha256")
+        norm_sha256: str | None = None
+        if raw_sha is not None and str(raw_sha).strip():
+            cand = str(raw_sha).strip().lower()
+            if not _SHA256_HEX_RE.match(cand):
+                raise ValueError("Invalid SHA-256 digest format (expected 64 hex characters).")
+            norm_sha256 = cand
+
+        effective_device = str(meta.get("device_id") or source_device).strip() or "field-recorder"
+        if norm_sha256 is not None:
+            dup = await self.state.ledger.get_ingested_by_sha256(norm_sha256)
+            if dup is not None:
+                ack = self._build_duplicate_ack(dup)
+                if ack is not None:
+                    return ack
+        elif expected_size is not None:
+            dup = await self.state.ledger.get_ingested_record(effective_device, filename, expected_size)
+            if dup is not None:
+                ack = self._build_duplicate_ack(dup)
+                if ack is not None:
+                    return ack
+
+        raw_type = str(meta.get("match_type") or "").strip().upper()
+        raw_num = meta.get("match_number")
+        parsed_num: int | None = None
+        if raw_num is not None and not isinstance(raw_num, bool):
+            try:
+                num_val = int(raw_num)
+                if num_val > 0:
+                    parsed_num = num_val
+            except (TypeError, ValueError):
+                parsed_num = None
+        if (raw_type not in ("P", "Q", "E") or parsed_num is None) and isinstance(
+            meta.get("match_label"), str
+        ):
+            parsed_manual = parse_manual_match_label(meta["match_label"])
+            if parsed_manual is not None:
+                raw_type, parsed_num = parsed_manual
+
+        raw_ev = str(meta.get("event_code") or "").strip()
+        valid_ev: str | None = None
+        if raw_ev:
+            try:
+                valid_ev = validate_event_code(raw_ev.upper())
+            except UnsafePathError:
+                valid_ev = None
+
+        raw_year = meta.get("season_year")
+        season_year: int | None = None
+        if raw_year is not None and not isinstance(raw_year, bool):
+            try:
+                yr_val = int(raw_year)
+                if 2000 <= yr_val <= 2100:
+                    season_year = yr_val
+            except (TypeError, ValueError):
+                season_year = None
+
+        raw_view = meta.get("camera_view") or meta.get("view")
+        camera_view = raw_view.strip() if isinstance(raw_view, str) and raw_view.strip() else None
+        title_card_s = _parse_optional_float(
+            meta.get("title_card_seconds"), min_value=0.0, strict_gt=False
+        )
+        duration_s = _parse_optional_float(
+            meta.get("duration_seconds"), min_value=0.0, strict_gt=True
+        )
+        recorded_at = _parse_iso_utc(meta.get("recorded_at_utc"))
+
+        explicit_hint: ParsedMatchHint | None = None
+        if raw_type in ("P", "Q", "E") and parsed_num is not None:
+            explicit_hint = ParsedMatchHint(
+                match_type=raw_type,  # type: ignore[arg-type]
+                match_number=parsed_num,
+                event_code=valid_ev,
+                season_year=season_year,
+                source="sidecar",
+                camera_view=camera_view,
+                title_card_seconds=title_card_s,
+                duration_seconds=duration_s,
+                recorded_at_utc=recorded_at,
+            )
+
+        bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(
+            filename,
+            explicit_hint=explicit_hint,
+        )
+        if explicit_hint is None and recorded_at is not None:
+            captured_at = recorded_at
+        effective_view = camera_view or (
+            explicit_hint.camera_view if explicit_hint is not None else None
+        )
+        target_name = self._build_target_filename(
+            manifest.event_code,
+            manifest.display_name,
+            filename,
+            captured_at=captured_at,
+            camera_view=effective_view,
+        )
+        rel_path = f"video/{target_name}"
+        dest = _unique_dest_path(safe_join(bdir, rel_path))
+        rel_path = dest.relative_to(bdir).as_posix()
+
+        media = self.state.media_state
+        media.connected = True
+        media.name = effective_device
+        media.status = "transferring"
+        media.current_file = filename
+        media.bytes_done = 0
+        media.bytes_total = expected_size or 0
+        media.progress_pct = 0.0
+        media.error = None
+        media.detail = f"Receiving {filename} from Field Recorder"
+        await self.state.notify(force=True)
+
+        def _cleanup_empty_bundle() -> None:
+            dest.unlink(missing_ok=True)
+            current = self.state.store.get_bundle(manifest.bundle_id)
+            if current is not None and not current[1].files:
+                self.state.store.delete_bundle(manifest.bundle_id)
+
+        def _write() -> tuple[int, str]:
+            try:
+                file_stream.seek(0)
+            except Exception:
+                pass
+            with StreamingAtomicWriter(dest, expected_size=expected_size) as writer:
+                while chunk := file_stream.read(1024 * 1024):
+                    writer.write(chunk)
+            return writer.bytes_written, writer.sha256
+
+        try:
+            bytes_written, sha256 = await asyncio.to_thread(_write)
+        except Exception:
+            await asyncio.to_thread(_cleanup_empty_bundle)
+            raise
+        if norm_sha256 is not None and sha256.lower() != norm_sha256:
+            await asyncio.to_thread(_cleanup_empty_bundle)
+            media.status = "error"
+            media.error = "SHA-256 checksum mismatch"
+            media.detail = f"Rejected {filename} (checksum mismatch)"
+            await self.state.notify(force=True)
+            raise ValueError("SHA-256 checksum mismatch")
+
+        entry = BundleFileEntry(
+            relative_path=rel_path,
+            category="field_video",
+            source_device=effective_device,
+            original_filename=filename,
+            size_bytes=bytes_written,
+            sha256=sha256,
+            ingested_at=utc_now(),
+            captured_at=captured_at,
+            sort_confidence=decision.confidence,
+            sort_reason=decision.reason,
+            suggested_match_label=decision.suggested_match_label,
+            suggested_event_code=decision.suggested_event_code,
+            camera_view=effective_view,
+            title_card_seconds=title_card_s,
+            duration_seconds=duration_s,
+        )
+        updated_manifest = self.state.store.record_file(bdir, entry)
+        await self.state.ledger.mark_ingested(
+            source_id=effective_device,
+            original_name=filename,
+            size_bytes=bytes_written,
+            mtime_epoch=time.time(),
+            sha256=sha256,
+            bundle_id=updated_manifest.bundle_id,
+            relative_path=rel_path,
+        )
+        if decision.target_kind != "staged":
+            await self.state.record_arrival(
+                manifest=updated_manifest,
+                relative_path=rel_path,
+                filename=filename,
+                category="field_video",
+                sort_confidence=decision.confidence,
+                sort_reason=decision.reason,
+                suggested_match_label=decision.suggested_match_label,
+                captured_at=captured_at,
+            )
+        media.files_completed += 1
+        media.bytes_done = bytes_written
+        media.bytes_total = bytes_written
+        media.progress_pct = 100.0
+        media.status = "complete"
+        media.detail = f"{updated_manifest.display_name} received from Field Recorder"
+        self.state.shuttle_sync_event.set()
+        await self.state.notify(force=True)
+        return {
+            "status": "ingested",
+            "deduplicated": False,
+            "bundle_id": updated_manifest.bundle_id,
+            "event_dir": updated_manifest.event_dir,
+            "display_name": updated_manifest.display_name,
+            "relative_path": rel_path,
+            "sha256": sha256,
+            "size_bytes": bytes_written,
+            "camera_view": effective_view,
+            "title_card_seconds": title_card_s,
+            "duration_seconds": duration_s,
+        }
 
     async def ingest_uploaded_stream(
         self, filename: str, file_stream: BinaryIO, expected_size: int | None = None

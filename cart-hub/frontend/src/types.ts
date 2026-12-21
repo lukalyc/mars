@@ -265,6 +265,9 @@ export interface BundleFileEntry {
   sort_reason?: string | null;
   suggested_match_label?: string | null;
   suggested_event_code?: string | null;
+  camera_view?: string | null;
+  title_card_seconds?: number | null;
+  duration_seconds?: number | null;
 }
 
 export interface MatchManifest {
