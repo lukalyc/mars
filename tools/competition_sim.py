@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -102,7 +103,7 @@ DRILL_CATALOG: list[dict[str, str]] = [
         "id": "non_fms_test_run",
         "title": "7. Pit Test Run (Non-FMS)",
         "summary": "Drops enabled non-FMS .wpilog + .hoot + Limelight clip at same time.",
-        "crew_steps": "Verify Test Run auto-saves to <year>_<Event>/Test_<stamp> (Local only) -> opens in AdvantageScope on Pit -> stays OFF Google Drive.",
+        "crew_steps": "Verify Test Run auto-saves to <year>_<Event>/Test_<stamp> (Local only) -> opens in AdvantageScope on Pit -> stays OFF Google Drive & Debrief laptops.",
     },
     {
         "id": "back_to_back",
@@ -114,7 +115,25 @@ DRILL_CATALOG: list[dict[str, str]] = [
         "id": "disabled_boot_unsorted",
         "title": "9. Disabled Bench Boot (_UNSORTED)",
         "summary": "Drops a 0s-enabled non-FMS .wpilog simulating a bench power-on without enabling the robot.",
-        "crew_steps": "Verify Cart auto-parks the 0s-enabled log in _UNSORTED Vault (kept off Drive) -> inspect or delete via Unsorted Vault.",
+        "crew_steps": "Verify Cart auto-parks the 0s-enabled log in _UNSORTED Vault (kept off Drive & Debrief) -> inspect or delete via Unsorted Vault.",
+    },
+    {
+        "id": "pit_event_push",
+        "title": "10. Pit Active Event Push",
+        "summary": "Pushes the drill event code from Pit Agent (POST /api/event) and verifies Cart Active Event propagation.",
+        "crew_steps": "Verify Pit sets active event (UNSET guard cleared) -> dock Cart -> confirm Cart top bar matches the Pit event code.",
+    },
+    {
+        "id": "field_recorder_lan_push",
+        "title": "11. Field Recorder Dual-Angle LAN Push (Q42)",
+        "summary": "Pushes titled Field-side and Full field MP4 clips with .match.json metadata via POST /api/media/push and verifies SHA-256 ACK.",
+        "crew_steps": "Confirm both angles land in Q42 (or Staged Triage if mismatch/UNSET) and sync cleanly to Debrief laptops.",
+    },
+    {
+        "id": "mismatch_rescue",
+        "title": "12. Active-Match Mismatch Rescue (Q10 vs Q11)",
+        "summary": "Drops a Q11 FMS .wpilog and out-of-window clip while Active Match is Q10 to exercise 5-min mismatch rescue into Staged Triage.",
+        "crew_steps": "Verify Q11 does NOT corrupt Q10 -> open Staged Triage -> assign Q11 cleanly (or park extra clips in _UNSORTED).",
     },
 ]
 
@@ -168,6 +187,7 @@ class CompetitionSimulator:
         ll_back_port: int = 5802,
         cart_url: str | None = None,
         pit_url: str | None = None,
+        debrief_url: str | None = None,
         mock_drive_dir: Path | None = None,
     ) -> None:
         self.work_dir = work_dir.resolve()
@@ -194,6 +214,7 @@ class CompetitionSimulator:
         self.ll_back_port = ll_back_port
         self.cart_url = cart_url.rstrip("/") if cart_url else None
         self.pit_url = pit_url.rstrip("/") if pit_url else None
+        self.debrief_url = debrief_url.rstrip("/") if debrief_url else None
         self.mock_drive_dir = mock_drive_dir
 
         self.use_real_logs: bool = self.real_logs_dir is not None
@@ -547,6 +568,108 @@ class CompetitionSimulator:
                 return vol, False
         return self.media_staging_dir, False
 
+    async def push_media_clip_to_cart(
+        self,
+        vid_path: Path,
+        *,
+        match_label: str | None = None,
+        camera_view: str = "Field-side",
+        title_card_seconds: float = 1.0,
+        captured_at: datetime | None = None,
+        device_id: str = "comp-sim-field-recorder",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Push a field video clip to Cart Hub via LAN POST /api/media/push and verify SHA-256 ACK."""
+        if not self.cart_url:
+            raise ValueError("cart_url is not configured")
+        data = vid_path.read_bytes()
+        sha256 = hashlib.sha256(data).hexdigest()
+        ts_utc = (captured_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        meta: dict[str, Any] = {
+            "schema_version": 1,
+            "event_code": self.event_code,
+            "season_year": ts_utc.year,
+            "camera_view": camera_view,
+            "title_card_seconds": title_card_seconds,
+            "recorded_at_utc": ts_utc.isoformat(),
+            "sha256": sha256,
+            "size_bytes": len(data),
+            "device_id": device_id,
+            "source_app": "mars-competition-sim",
+        }
+        if match_label:
+            meta["match_label"] = match_label
+            parsed = parse_manual_match_label(match_label)
+            if parsed is not None:
+                meta["match_type"], meta["match_number"] = parsed
+
+        async def _send(client: httpx.AsyncClient) -> dict[str, Any]:
+            resp = await client.post(
+                f"{self.cart_url}/api/media/push",
+                data={
+                    "device_id": device_id,
+                    "expected_sha256": sha256,
+                    "metadata": json.dumps(meta),
+                },
+                files={"file": (vid_path.name, data, "video/mp4")},
+            )
+            resp.raise_for_status()
+            ack = resp.json()
+            ack_sha = str(ack.get("sha256") or "").strip().lower()
+            if ack_sha != sha256:
+                raise RuntimeError(
+                    f"Cart Hub SHA-256 ACK mismatch for {vid_path.name}: expected {sha256}, got {ack_sha}"
+                )
+            return ack
+
+        if http_client is not None:
+            return await _send(http_client)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await _send(client)
+
+    async def push_active_event_from_pit(
+        self,
+        event_code: str | None = None,
+        *,
+        season_year: int | None = None,
+        pit_client: httpx.AsyncClient | None = None,
+        cart_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Set active event on Pit Agent (POST /api/event) and verify Cart propagation when reachable."""
+        ev = (event_code or self.event_code).upper()
+        yr = season_year or datetime.now(timezone.utc).year
+        out: dict[str, Any] = {"event_code": ev, "season_year": yr, "pit_response": None, "cart_event": None}
+        if self.pit_url:
+            async def _post_pit(client: httpx.AsyncClient) -> dict[str, Any]:
+                resp = await client.post(
+                    f"{self.pit_url}/api/event",
+                    json={"event_code": ev, "season_year": yr},
+                )
+                resp.raise_for_status()
+                return resp.json()
+
+            if pit_client is not None:
+                out["pit_response"] = await _post_pit(pit_client)
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    out["pit_response"] = await _post_pit(client)
+
+        if self.cart_url:
+            async def _get_cart(client: httpx.AsyncClient) -> dict[str, Any]:
+                resp = await client.get(f"{self.cart_url}/api/event")
+                resp.raise_for_status()
+                return resp.json()
+
+            try:
+                if cart_client is not None:
+                    out["cart_event"] = await _get_cart(cart_client)
+                else:
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        out["cart_event"] = await _get_cart(client)
+            except Exception as exc:
+                out["cart_error"] = str(exc)
+        return out
+
     async def _deliver_field_video(
         self,
         camera_target: str,
@@ -554,6 +677,10 @@ class CompetitionSimulator:
         captured_at: datetime,
         *,
         filename: str | None = None,
+        match_label: str | None = None,
+        camera_view: str = "Field-side",
+        title_card_seconds: float = 1.0,
+        cart_client: httpx.AsyncClient | None = None,
     ) -> Path:
         target_dir, push_http = self._resolve_camera_dir(camera_target)
         vid_path = await asyncio.to_thread(
@@ -564,16 +691,24 @@ class CompetitionSimulator:
             filename=filename,
         )
         if push_http and self.cart_url:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                with open(vid_path, "rb") as fh:
-                    resp = await client.post(
-                        f"{self.cart_url}/api/media/upload",
-                        files={"file": (vid_path.name, fh, "video/mp4")},
-                    )
-                    resp.raise_for_status()
+            await self.push_media_clip_to_cart(
+                vid_path,
+                match_label=match_label,
+                camera_view=camera_view,
+                title_card_seconds=title_card_seconds,
+                captured_at=captured_at,
+                http_client=cart_client,
+            )
         return vid_path
 
-    async def run_drill(self, drill_id: str, *, camera_target: str = "staging") -> dict[str, Any]:
+    async def run_drill(
+        self,
+        drill_id: str,
+        *,
+        camera_target: str = "staging",
+        cart_client: httpx.AsyncClient | None = None,
+        pit_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         created: list[str] = []
 
@@ -586,7 +721,9 @@ class CompetitionSimulator:
             await asyncio.to_thread(
                 self.generate_limelight_clip, self.ll_back_dir, "BACK", "Q1", now + timedelta(seconds=15)
             )
-            vid = await self._deliver_field_video(camera_target, "Q1", now + timedelta(seconds=30))
+            vid = await self._deliver_field_video(
+                camera_target, "Q1", now + timedelta(seconds=30), match_label="Q1", cart_client=cart_client
+            )
             created = ["Q1 wpilog", "Q1 hoot", "Q1 LL front+back", f"Q1 video ({vid})"]
             note = "Q1 generated. Set Active Match Q1 (or assign in Staged Triage) -> plug camera USB -> sync to Pit."
 
@@ -596,12 +733,16 @@ class CompetitionSimulator:
             self.generate_wpilog("Q1", t_q1)
             self.generate_wpilog("Q4", t_q4)
             self.generate_wpilog("Q9", now)
-            vid = await self._deliver_field_video(camera_target, "Q1 LATE", t_q1 + timedelta(seconds=45))
+            vid = await self._deliver_field_video(
+                camera_target, "Q1 LATE", t_q1 + timedelta(seconds=45), match_label="Q1", cart_client=cart_client
+            )
             created = ["Q1/Q4/Q9 wpilogs", f"Late Q1 video ({vid})"]
             note = "Late Q1 video dropped while Q9 is active. Verify it stages in Staged Triage (_STAGING_INBOX) for 1-tap assign to Q1."
 
         elif drill_id == "video_before_robot":
-            vid = await self._deliver_field_video(camera_target, "Q14", now)
+            vid = await self._deliver_field_video(
+                camera_target, "Q14", now, match_label="Q14", cart_client=cart_client
+            )
             created = [f"Q14 video ({vid})"]
             note = "Q14 video arrived with Active Match UNSET -> lands in Staged Triage (_STAGING_INBOX). Run 3b next!"
 
@@ -614,7 +755,11 @@ class CompetitionSimulator:
         elif drill_id == "bogus_clock":
             bogus = datetime(2020, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
             vid = await self._deliver_field_video(
-                camera_target, "BOGUS 2020", bogus, filename="VID_20200101_120000.mp4"
+                camera_target,
+                "BOGUS 2020",
+                bogus,
+                filename="VID_20200101_120000.mp4",
+                cart_client=cart_client,
             )
             created = [f"Bogus clock video ({vid})"]
             note = "Video with 2020 clock dropped -> lands in Staged Triage (or Park Remaining to _UNSORTED); recover via Cart or Pit."
@@ -627,7 +772,9 @@ class CompetitionSimulator:
             await asyncio.to_thread(
                 self.generate_limelight_clip, self.ll_front_dir, "FRONT", "Q19 REPLAY", now + timedelta(seconds=10)
             )
-            vid = await self._deliver_field_video(camera_target, "Q19 REPLAY", now + timedelta(seconds=20))
+            vid = await self._deliver_field_video(
+                camera_target, "Q19 REPLAY", now + timedelta(seconds=20), match_label="Q19", cart_client=cart_client
+            )
             created = ["Q19 original + replay logs", f"Q19 replay video ({vid})"]
             note = "Q19 replay dropped. Keep Active Match Q19 (or assign staged replay card to Q19) -> both runs stay in Q19."
 
@@ -639,7 +786,9 @@ class CompetitionSimulator:
                 - timedelta(minutes=25)
                 + timedelta(minutes=q25_idx * 6 + self.schedule_delay_minutes)
             )
-            vid = await self._deliver_field_video(camera_target, "Q25 DEAD ROBOT", q25_time)
+            vid = await self._deliver_field_video(
+                camera_target, "Q25 DEAD ROBOT", q25_time, match_label="Q25", cart_client=cart_client
+            )
             created = ["Optional TBA delay +30m", f"Q25 video only ({vid})"]
             note = "Only Q25 video dropped (no robot log). Set Active Match Q25 or assign via Staged Triage with TBA disabled."
 
@@ -650,23 +799,85 @@ class CompetitionSimulator:
                 self.generate_limelight_clip, self.ll_front_dir, "FRONT", "TEST RUN", now + timedelta(seconds=10)
             )
             created = ["Non-FMS enabled wpilog", "Test hoot", "Test LL clip"]
-            note = "Test Run dropped -> saves under <year>_<Event>/Test_<stamp> (Local only), opens in AdvantageScope, stays OFF Drive."
+            note = "Test Run dropped -> saves under <year>_<Event>/Test_<stamp> (Local only), opens in AdvantageScope, stays OFF Drive & Debrief."
 
         elif drill_id == "back_to_back":
             t_q31 = now - timedelta(minutes=12)
             self.generate_wpilog("Q31", t_q31)
             self.generate_hoot(t_q31 + timedelta(seconds=10))
-            v1 = await self._deliver_field_video(camera_target, "Q31", t_q31 + timedelta(seconds=25))
+            v1 = await self._deliver_field_video(
+                camera_target, "Q31", t_q31 + timedelta(seconds=25), match_label="Q31", cart_client=cart_client
+            )
             self.generate_wpilog("Q38", now)
             self.generate_hoot(now + timedelta(seconds=10))
-            v2 = await self._deliver_field_video(camera_target, "Q38", now + timedelta(seconds=25))
+            v2 = await self._deliver_field_video(
+                camera_target, "Q38", now + timedelta(seconds=25), match_label="Q38", cart_client=cart_client
+            )
             created = [f"Q31 ({v1.name})", f"Q38 ({v2.name})"]
             note = "Q31 & Q38 pulled together -> verify Staged Triage separates them into two Run Cards for 1-tap assignment."
 
         elif drill_id == "disabled_boot_unsorted":
             self.generate_wpilog(None, now, enabled=False)
             created = ["Disabled 0s-enabled non-FMS wpilog"]
-            note = "Disabled bench boot dropped -> auto-parks in _UNSORTED Vault (off Google Drive)."
+            note = "Disabled bench boot dropped -> auto-parks in _UNSORTED Vault (off Google Drive & Debrief)."
+
+        elif drill_id == "pit_event_push":
+            res = await self.push_active_event_from_pit(
+                self.event_code, pit_client=pit_client, cart_client=cart_client
+            )
+            cart_ev = (res.get("cart_event") or {}).get("event_code")
+            created = [f"Pit POST /api/event -> {self.event_code}"]
+            if cart_ev:
+                created.append(f"Cart GET /api/event -> {cart_ev}")
+            note = (
+                f"Active event {self.event_code} pushed to Pit"
+                + (f"; Cart currently reports {cart_ev}." if cart_ev else "; dock Cart to verify propagation.")
+            )
+
+        elif drill_id == "field_recorder_lan_push":
+            stamp = now.strftime("%Y%m%d_%H%M%S")
+            side_name = f"{stamp}_{self.event_code}_Q42_field-side_sim00001.mp4"
+            full_name = f"{stamp}_{self.event_code}_Q42_full-field_sim00002.mp4"
+            target_mode = "cart_http" if self.cart_url else camera_target
+            v_side = await self._deliver_field_video(
+                target_mode,
+                "Q42 FIELD-SIDE",
+                now,
+                filename=side_name,
+                match_label="Q42",
+                camera_view="Field-side",
+                title_card_seconds=1.0,
+                cart_client=cart_client,
+            )
+            v_full = await self._deliver_field_video(
+                target_mode,
+                "Q42 FULL FIELD",
+                now + timedelta(seconds=1),
+                filename=full_name,
+                match_label="Q42",
+                camera_view="Full field",
+                title_card_seconds=1.0,
+                cart_client=cart_client,
+            )
+            created = [f"Field-side ({v_side.name})", f"Full field ({v_full.name})"]
+            note = (
+                "Dual-angle Q42 clips pushed via POST /api/media/push with SHA-256 ACK verified."
+                if self.cart_url
+                else "Dual-angle Q42 clips staged locally (configure --cart-url to test LAN push ACK)."
+            )
+
+        elif drill_id == "mismatch_rescue":
+            self.generate_wpilog("Q11", now)
+            stale_ts = now - timedelta(minutes=25)
+            vid = await self._deliver_field_video(
+                camera_target,
+                "Q11 MISMATCH",
+                stale_ts,
+                match_label="Q11",
+                cart_client=cart_client,
+            )
+            created = ["Q11 wpilog (mismatched vs Active Q10)", f"Out-of-window video ({vid.name})"]
+            note = "With Active Match set to Q10, confirm Q11 lands in Staged Triage without corrupting Q10; assign to Q11 or park to _UNSORTED."
 
         else:
             raise HTTPException(status_code=404, detail=f"Unknown drill: {drill_id}")
@@ -687,20 +898,40 @@ class CompetitionSimulator:
         self.last_drill = None
         self.last_drill_note = "Simulator reset"
 
-    async def verify_live_stack(self) -> dict[str, Any]:
+    async def verify_live_stack(
+        self,
+        *,
+        cart_client: httpx.AsyncClient | None = None,
+        pit_client: httpx.AsyncClient | None = None,
+        debrief_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {
             "cart_online": False,
             "pit_online": False,
+            "debrief_online": False,
             "checks": [],
             "cart_bundles": [],
             "pit_matches": [],
+            "debrief_events": [],
             "mock_drive_files": [],
         }
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0) as default_client:
+            c_cli = cart_client or default_client
+            p_cli = pit_client or default_client
+            d_cli = debrief_client or default_client
+
             if self.cart_url:
                 try:
-                    st = (await client.get(f"{self.cart_url}/api/status")).json()
-                    bundles = (await client.get(f"{self.cart_url}/api/bundles")).json()
+                    health_resp = await c_cli.get(f"{self.cart_url}/api/health")
+                    health = health_resp.json() if health_resp.status_code == 200 else {}
+                    ev_resp = await c_cli.get(f"{self.cart_url}/api/event")
+                    ev_info = ev_resp.json() if ev_resp.status_code == 200 else {}
+                    st = (await c_cli.get(f"{self.cart_url}/api/status")).json()
+                    bundles = (await c_cli.get(f"{self.cart_url}/api/bundles")).json()
+                    staged_count = st.get("staged_file_count", 0)
+                    staging_resp = await c_cli.get(f"{self.cart_url}/api/staging")
+                    if staging_resp.status_code == 200:
+                        staged_count = staging_resp.json().get("file_count", staged_count)
                     result["cart_online"] = True
                     result["cart_bundles"] = [
                         {
@@ -713,14 +944,24 @@ class CompetitionSimulator:
                     ]
                     session_info = st.get("session") or {}
                     empty_cart = sum(1 for b in bundles if not b.get("files"))
+                    active_ev_code = ev_info.get("event_code") or st.get("event_code")
                     result["checks"].append(
                         {
                             "name": "Cart Hub Online & Active Event",
-                            "ok": bool(st.get("event_code")),
+                            "ok": bool(active_ev_code),
                             "detail": (
-                                f"Event={st.get('event_code')} · Match={session_info.get('display_name', 'UNSET')} · "
-                                f"Staged={st.get('staged_file_count', 0)} · Unsorted={st.get('unsorted_file_count', 0)}"
+                                f"Event={active_ev_code} · Match={session_info.get('display_name', 'UNSET')} · "
+                                f"Staged={staged_count} · Unsorted={st.get('unsorted_file_count', 0)}"
                             ),
+                        }
+                    )
+                    result["checks"].append(
+                        {
+                            "name": "Field Recorder LAN Push Ready (Cart)",
+                            "ok": bool(health.get("media_push_supported")),
+                            "detail": "POST /api/media/push available"
+                            if health.get("media_push_supported")
+                            else "Cart Hub does not advertise media_push_supported",
                         }
                     )
                     result["checks"].append(
@@ -737,8 +978,11 @@ class CompetitionSimulator:
 
             if self.pit_url:
                 try:
-                    st = (await client.get(f"{self.pit_url}/api/status")).json()
-                    matches = (await client.get(f"{self.pit_url}/api/matches?include_unsorted=true")).json()
+                    st = (await p_cli.get(f"{self.pit_url}/api/status")).json()
+                    matches_resp = await p_cli.get(f"{self.pit_url}/api/matches?include_unsorted=true")
+                    if matches_resp.status_code == 403:
+                        matches_resp = await p_cli.get(f"{self.pit_url}/api/matches")
+                    matches = matches_resp.json()
                     result["pit_online"] = True
                     result["pit_matches"] = [
                         {
@@ -779,6 +1023,43 @@ class CompetitionSimulator:
                 except Exception as exc:
                     result["checks"].append(
                         {"name": "Pit Agent Reachable", "ok": False, "detail": str(exc)}
+                    )
+
+            if self.debrief_url:
+                try:
+                    d_health = (await d_cli.get(f"{self.debrief_url}/api/health")).json()
+                    d_events_resp = (await d_cli.get(f"{self.debrief_url}/api/events")).json()
+                    d_events = d_events_resp.get("events", [])
+                    leaked_debrief: list[str] = []
+                    for ev_item in d_events:
+                        ev_dir = str(ev_item.get("event_dir") or "")
+                        if ev_dir in ("_UNSORTED", "_STAGING", "UNMATCHED"):
+                            leaked_debrief.append(ev_dir)
+                            continue
+                        ev_matches_resp = await d_cli.get(
+                            f"{self.debrief_url}/api/events/{ev_dir}/matches"
+                        )
+                        if ev_matches_resp.status_code == 200:
+                            for dm in ev_matches_resp.json().get("matches", []):
+                                bid = str(dm.get("bundle_id") or "")
+                                if "_Test_" in bid or bid.startswith(("_UNSORTED", "_STAGING")):
+                                    leaked_debrief.append(bid)
+                    result["debrief_online"] = True
+                    result["debrief_events"] = d_events
+                    result["checks"].append(
+                        {
+                            "name": "Debrief Laptop Online (Match-Only Filter)",
+                            "ok": len(leaked_debrief) == 0,
+                            "detail": (
+                                f"v{d_health.get('version')} · {len(d_events)} event(s) · Match-only clean"
+                                if not leaked_debrief
+                                else f"Leaked non-match bundles on Debrief: {leaked_debrief}"
+                            ),
+                        }
+                    )
+                except Exception as exc:
+                    result["checks"].append(
+                        {"name": "Debrief Laptop Reachable", "ok": False, "detail": str(exc)}
                     )
 
         if self.mock_drive_dir and self.mock_drive_dir.exists():
@@ -860,7 +1141,8 @@ DIRECTOR_HTML = """<!doctype html>
       <button onclick="setDelay(30)">TBA +30m</button>
       <button onclick="setDelay(0)">Reset Delay</button>
       <button onclick="togglePlayoffs()" id="btn-playoffs">Publish Playoffs</button>
-      <button class="primary" onclick="verifyStack()">Check Cart & Pit Now</button>
+      <button onclick="pushPitEvent()">Push Event from Pit</button>
+      <button class="primary" onclick="verifyStack()">Check Cart &amp; Pit Now</button>
     </div>
   </div>
 
@@ -911,7 +1193,7 @@ async function refreshStatus() {
   oStg.value = 'staging'; oStg.textContent = 'Local Staging Folder'; sel.appendChild(oStg);
   if (simState.cart_url) {
     const oHttp = document.createElement('option');
-    oHttp.value = 'cart_http'; oHttp.textContent = 'Push Directly to Cart HTTP'; sel.appendChild(oHttp);
+    oHttp.value = 'cart_http'; oHttp.textContent = 'Push Directly to Cart (/api/media/push + SHA-256)'; sel.appendChild(oHttp);
   }
   if (prev) sel.value = prev;
 
@@ -954,6 +1236,10 @@ async function setDelay(m) {
 async function togglePlayoffs() {
   await api('/api/sim/tba/playoffs', {enabled: !simState.playoffs_published});
   await refreshStatus();
+}
+async function pushPitEvent() {
+  const res = await api('/api/sim/pit/push-event', {});
+  document.getElementById('last-note').textContent = 'Pushed Pit event: ' + JSON.stringify(res);
 }
 async function runDrill(id) {
   const target = document.getElementById('camera-target').value || 'staging';
@@ -1024,6 +1310,7 @@ def create_sim_app(sim: CompetitionSimulator, *, auto_connect_robot: bool = Fals
             "has_ffmpeg": sim.has_ffmpeg(),
             "cart_url": sim.cart_url,
             "pit_url": sim.pit_url,
+            "debrief_url": sim.debrief_url,
             "last_drill": sim.last_drill,
             "last_drill_note": sim.last_drill_note,
             "usb_targets": list_removable_usb_targets(),
@@ -1061,6 +1348,10 @@ def create_sim_app(sim: CompetitionSimulator, *, auto_connect_robot: bool = Fals
         sim.playoffs_published = body.enabled
         return {"playoffs_published": sim.playoffs_published}
 
+    @app.post("/api/sim/pit/push-event")
+    async def push_pit_event() -> dict[str, Any]:
+        return await sim.push_active_event_from_pit(sim.event_code)
+
     @app.post("/api/sim/mode")
     async def set_mode(body: dict[str, bool]) -> dict[str, bool]:
         if "use_real_logs" in body:
@@ -1095,6 +1386,7 @@ def main() -> None:
     parser.add_argument("--ll-back-port", type=int, default=5802)
     parser.add_argument("--cart-url", default=None)
     parser.add_argument("--pit-url", default=None)
+    parser.add_argument("--debrief-url", default=None)
     parser.add_argument("--mock-drive-dir", type=Path, default=None)
     parser.add_argument("--connect-robot", action="store_true")
     args = parser.parse_args()
@@ -1109,6 +1401,7 @@ def main() -> None:
         ll_back_port=args.ll_back_port,
         cart_url=args.cart_url,
         pit_url=args.pit_url,
+        debrief_url=args.debrief_url,
         mock_drive_dir=args.mock_drive_dir,
     )
     app = create_sim_app(sim, auto_connect_robot=args.connect_robot)

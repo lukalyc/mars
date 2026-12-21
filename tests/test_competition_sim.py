@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shlex
 from datetime import datetime, timezone
@@ -15,15 +16,19 @@ from cart_hub.app import CartHubController
 from cart_hub.app import create_app as create_cart_app
 from cart_hub.config import CartConfig
 from cart_hub.workers.robot_worker import RoboRioSftpAdapter
+from debrief_agent.app import DebriefAgentController
+from debrief_agent.app import create_app as create_debrief_app
+from debrief_agent.config import DebriefConfig
 from fastapi import FastAPI, HTTPException
 from frc_match_core import BundleFileEntry, compute_file_sha256, inspect_wpilog
+from frc_match_core.models import utc_now
 from pit_agent.app import PitAgentController
 from pit_agent.app import create_app as create_pit_app
 from pit_agent.config import PitConfig
 from pit_agent.tba_client import TbaScheduleWorker
 
 from tools import run_hw_tests
-from tools.competition_sim import CompetitionSimulator, create_sim_app
+from tools.competition_sim import DRILL_CATALOG, CompetitionSimulator, create_sim_app
 from tools.mock_limelight_http import MockLimelightServer, seed_sample_recordings
 from tools.mock_roborio_sftp import MockRoboRioServer
 
@@ -294,6 +299,7 @@ async def test_deliver_field_video_raises_on_cart_http_error(tmp_path: Path) -> 
     fail_app = FastAPI()
 
     @fail_app.post("/api/media/upload")
+    @fail_app.post("/api/media/push")
     async def reject_upload() -> dict[str, str]:
         raise HTTPException(status_code=403, detail="Forbidden")
 
@@ -347,6 +353,14 @@ async def test_competition_sim_verify_live_stack_v12_without_tba(tmp_path: Path)
     cart_app = FastAPI()
     pit_app = FastAPI()
     leaked_mode = {"leaked": False}
+
+    @cart_app.get("/api/health")
+    async def cart_health() -> dict[str, object]:
+        return {"status": "ok", "media_push_supported": True}
+
+    @cart_app.get("/api/event")
+    async def cart_event() -> dict[str, object]:
+        return {"event_code": "TXSIM"}
 
     @cart_app.get("/api/status")
     async def cart_status() -> dict[str, object]:
@@ -700,3 +714,189 @@ async def test_mock_roborio_sftp_blocks_cross_mount_traversal_and_maps_nested_ct
             "FRC_20260329_143001_TXMAN_Q42.wpilog",
             "rio_2026-03-29_14-30-01.hoot",
         ]
+
+
+def _make_apps(tmp_path: Path):
+    cart_app = create_cart_app(
+        CartConfig(
+            data_dir=str(tmp_path / "cart_data"),
+            default_event_code="TXSIM",
+            limelights=[],
+            enable_mdns=False,
+            scan_system_drives=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+            enable_mass_storage_adapter=False,
+        ),
+        start_workers=False,
+    )
+    pit_app = create_pit_app(
+        PitConfig(
+            archive_root=str(tmp_path / "pit_archive"),
+            data_dir=str(tmp_path / "pit_data"),
+            enable_mdns=False,
+            ffmpeg_enabled=False,
+            rclone_enabled=False,
+            scan_system_drives=False,
+        ),
+        start_workers=False,
+    )
+    debrief_ctrl = DebriefAgentController(
+        DebriefConfig(
+            archive_root=str(tmp_path / "debrief_archive"),
+            data_dir=str(tmp_path / "debrief_data"),
+            auto_open_on_disconnect=False,
+            auto_configure_usb_nic=False,
+        )
+    )
+    debrief_app = create_debrief_app(
+        debrief_ctrl.config,
+        start_workers=False,
+        controller=debrief_ctrl,
+    )
+    return cart_app, pit_app, debrief_app, debrief_ctrl
+
+
+@pytest.mark.asyncio
+async def test_competition_sim_lan_media_push_event_and_verify(tmp_path: Path) -> None:
+    cart_app, pit_app, debrief_app, debrief_ctrl = _make_apps(tmp_path)
+    await cart_app.state.controller.initialize()
+    await pit_app.state.controller.initialize()
+
+    # Seed a clean match on debrief_ctrl
+    bdir, _ = debrief_ctrl.store.ensure_bundle(
+        event_code="TXSIM",
+        season_year=2026,
+        match_type="Q",
+        match_number=1,
+        display_name="Q1",
+        event_dir="2026_TXSIM",
+        match_dir="Q1",
+        bundle_kind="match",
+    )
+    vid_dir = bdir / "video"
+    vid_dir.mkdir(parents=True, exist_ok=True)
+    vid_bytes = b"fake-mp4"
+    (vid_dir / "q1.mp4").write_bytes(vid_bytes)
+    debrief_ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="video/q1.mp4",
+            category="field_video",
+            source_device="cart",
+            original_filename="q1.mp4",
+            size_bytes=len(vid_bytes),
+            sha256=hashlib.sha256(vid_bytes).hexdigest(),
+            ingested_at=utc_now(),
+        ),
+    )
+
+    sim = CompetitionSimulator(
+        work_dir=tmp_path / "sim",
+        real_logs_dir=None,
+        event_code="TXSIM",
+        cart_url="http://10.1.18.250:8080",
+        pit_url="http://127.0.0.1:8090",
+        debrief_url="http://127.0.0.1:8095",
+        mock_drive_dir=tmp_path / "mock_drive",
+    )
+    (tmp_path / "mock_drive").mkdir(parents=True)
+
+    # Catalog includes the new operator-routing, LAN push, and mismatch rescue drills
+    ids = {d["id"] for d in DRILL_CATALOG}
+    assert {"pit_event_push", "field_recorder_lan_push", "mismatch_rescue"} <= ids
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=cart_app, client=("10.1.18.200", 50123)),
+            base_url="http://10.1.18.250:8080",
+        ) as remote_cart_client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=pit_app, client=("127.0.0.1", 50124)),
+            base_url="http://127.0.0.1:8090",
+        ) as local_pit_client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=debrief_app, client=("127.0.0.1", 50125)),
+            base_url="http://127.0.0.1:8095",
+        ) as local_debrief_client,
+    ):
+        # Drill 10: Pit active event push
+        ev_res = await sim.run_drill(
+            "pit_event_push", cart_client=remote_cart_client, pit_client=local_pit_client
+        )
+        assert ev_res["drill_id"] == "pit_event_push"
+        assert (await local_pit_client.get("/api/event")).json()["event_code"] == "TXSIM"
+
+        # Drill 11: Field Recorder dual-angle LAN push works from a remote IP (10.1.18.200)
+        # using POST /api/media/push (NOT kiosk-only /api/media/upload) with SHA-256 ACK.
+        push_res = await sim.run_drill(
+            "field_recorder_lan_push", cart_client=remote_cart_client, pit_client=local_pit_client
+        )
+        assert push_res["drill_id"] == "field_recorder_lan_push"
+        assert any("Field-side" in item for item in push_res["created"])
+        assert any("Full field" in item for item in push_res["created"])
+
+        # Confirm both pushed clips landed in Cart (either Q42 or _STAGING_INBOX) with title_card_seconds=1.0
+        cart_bundles = cart_app.state.controller.store.list_bundles()
+        pushed_files = [
+            f for b in cart_bundles for f in b.files if f.category == "field_video"
+        ]
+        assert len(pushed_files) == 2
+        views = {f.camera_view for f in pushed_files}
+        assert views == {"Field-side", "Full field"}
+        assert all(f.title_card_seconds == 1.0 for f in pushed_files)
+
+        # Drill 12: Active-match mismatch rescue creates Q11 wpilog + stale clip
+        mismatch_res = await sim.run_drill("mismatch_rescue", camera_target="staging")
+        assert mismatch_res["drill_id"] == "mismatch_rescue"
+        assert list(sim.rio_dir.glob("*_Q11.wpilog"))
+
+        # Verify live stack works even from a non-kiosk remote Cart client
+        verify = await sim.verify_live_stack(
+            cart_client=remote_cart_client,
+            pit_client=local_pit_client,
+            debrief_client=local_debrief_client,
+        )
+        assert verify["cart_online"] is True
+        assert verify["pit_online"] is True
+        assert verify["debrief_online"] is True
+        by_name = {c["name"]: c for c in verify["checks"]}
+        assert by_name["Cart Hub Online & Active Event"]["ok"] is True
+        assert by_name["Field Recorder LAN Push Ready (Cart)"]["ok"] is True
+        assert by_name["Pit Agent Online & Active Event"]["ok"] is True
+        assert by_name["Drive Gate (No Unapproved Uploads)"]["ok"] is True
+        assert by_name["Debrief Laptop Online (Match-Only Filter)"]["ok"] is True
+
+    # Ensure SHA-256 mismatch from server raises RuntimeError instead of falsely succeeding
+    bad_vid = tmp_path / "bad.mp4"
+    bad_vid.write_bytes(b"fake-video-bytes")
+
+    def _bad_ack(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "ingested", "sha256": hashlib.sha256(b"other").hexdigest()})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_ack)) as bad_cli:
+        with pytest.raises(RuntimeError, match="SHA-256 ACK mismatch"):
+            await sim.push_media_clip_to_cart(bad_vid, match_label="Q42", http_client=bad_cli)
+
+
+@pytest.mark.asyncio
+async def test_competition_sim_verify_flags_debrief_non_match_leak(tmp_path: Path) -> None:
+    sim = CompetitionSimulator(
+        work_dir=tmp_path / "sim2",
+        real_logs_dir=None,
+        debrief_url="http://127.0.0.1:8095",
+    )
+
+    def _mock_debrief(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/health":
+            return httpx.Response(200, json={"version": "1.3.2"})
+        if req.url.path == "/api/events":
+            return httpx.Response(200, json={"events": [{"event_dir": "2026_TXSIM"}]})
+        if req.url.path == "/api/events/2026_TXSIM/matches":
+            return httpx.Response(200, json={"matches": [{"bundle_id": "2026_TXSIM_Test_20260404_120000"}]})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_debrief)) as d_cli:
+        res = await sim.verify_live_stack(debrief_client=d_cli)
+    by_name = {c["name"]: c for c in res["checks"]}
+    assert by_name["Debrief Laptop Online (Match-Only Filter)"]["ok"] is False
