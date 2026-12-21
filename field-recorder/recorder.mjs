@@ -78,6 +78,7 @@ const command = { windowsHide: true, maxBuffer: 32 * 1024 * 1024 }
 const sessions = new Map()
 let toolsReady = false
 let syncInFlight = null
+let syncInFlightForce = false
 let syncedBySha = {}
 
 const cartStatus = {
@@ -681,9 +682,14 @@ async function runCartSyncPass({ force = false } = {}) {
 }
 
 function triggerCartSync({ force = false } = {}) {
-  if (syncInFlight) return syncInFlight
+  if (syncInFlight) {
+    if (!force || syncInFlightForce) return syncInFlight
+    return syncInFlight.then(() => triggerCartSync({ force: true }))
+  }
+  syncInFlightForce = force
   syncInFlight = runCartSyncPass({ force }).finally(() => {
     syncInFlight = null
+    syncInFlightForce = false
   })
   return syncInFlight
 }
