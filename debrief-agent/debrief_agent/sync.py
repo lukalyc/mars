@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import httpx
 from frc_match_core import (
@@ -559,10 +560,30 @@ class DebriefSyncEngine:
         protected_bundle_ids: set[str],
         cart_active_event: str | None,
         is_latest_phase: bool,
+        backfill_heartbeat: dict[str, Any] | None = None,
+        should_yield: Callable[[], Awaitable[bool]] | None = None,
     ) -> tuple[int, bool, bool]:
-        """Download missing files for one bundle. Returns (pulled_count, had_404, low_space)."""
+        """Download missing files for one bundle. Returns (pulled_count, had_404, stop_cycle).
+
+        During backfill, `backfill_heartbeat` is reported instead of this bundle's own progress so
+        Cart keeps showing the newest match's status, and `should_yield` is checked before each
+        download so a newly arrived match never waits for the whole backfill.
+        """
         pulled = 0
         had_missing = False
+
+        async def _report_progress(filename: str, bytes_done: int, files_done: int) -> None:
+            if backfill_heartbeat is not None:
+                await self._send_heartbeat(client, **backfill_heartbeat)
+                return
+            await self._send_heartbeat(
+                client,
+                status="syncing",
+                bundle=rmanifest,
+                progress_pct=min(99.0, (bytes_done / total_bundle_bytes) * 100.0),
+                files_synced=files_done,
+                detail=f"Pulling {rmanifest.display_name}: {filename}",
+            )
 
         missing_bytes = await self._estimate_missing_bytes(rmanifest, entries)
         if missing_bytes > 0:
@@ -629,15 +650,12 @@ class DebriefSyncEngine:
                     done_bytes += max(0, int(entry.size_bytes))
                     continue
 
-            pct = min(99.0, (done_bytes / total_bundle_bytes) * 100.0)
-            await self._send_heartbeat(
-                client,
-                status="syncing",
-                bundle=rmanifest,
-                progress_pct=pct,
-                files_synced=done_files,
-                detail=f"Pulling {rmanifest.display_name}: {entry.original_filename}",
-            )
+            if should_yield is not None and await should_yield():
+                if pulled > 0:
+                    await self._emit_catalog_changed()
+                return pulled, had_missing, True
+
+            await _report_progress(entry.original_filename, done_bytes, done_files)
             last_hb_mono = self._monotonic_fn()
             encoded_rel = quote_rel_path(entry.relative_path)
             file_url = f"{self.cart_url}/api/bundles/{quote_seg(rmanifest.bundle_id)}/files/{encoded_rel}"
@@ -658,15 +676,10 @@ class DebriefSyncEngine:
                             now_hb = self._monotonic_fn()
                             if (now_hb - last_hb_mono) >= 4.0:
                                 last_hb_mono = now_hb
-                                cur_bytes = done_bytes + writer.bytes_written
-                                cur_pct = min(99.0, (cur_bytes / total_bundle_bytes) * 100.0)
-                                await self._send_heartbeat(
-                                    client,
-                                    status="syncing",
-                                    bundle=rmanifest,
-                                    progress_pct=cur_pct,
-                                    files_synced=done_files,
-                                    detail=f"Pulling {rmanifest.display_name}: {entry.original_filename}",
+                                await _report_progress(
+                                    entry.original_filename,
+                                    done_bytes + writer.bytes_written,
+                                    done_files,
                                 )
                         await asyncio.to_thread(writer.commit)
                     except BaseException:
@@ -760,6 +773,51 @@ class DebriefSyncEngine:
         async with self._sync_lock:
             return await self._sync_once_locked(http_client=http_client)
 
+    async def _fetch_cart_bundles(
+        self, client: httpx.AsyncClient
+    ) -> tuple[list[MatchManifest], set[str]]:
+        """List Cart matches (active event first, then newest) and bundle IDs still transcoding."""
+        params: dict[str, str] = {"role": "debrief"}
+        if self.config.include_test_runs:
+            params["include_test_runs"] = "1"
+        resp = await client.get(f"{self.cart_url}/api/bundles", params=params)
+        resp.raise_for_status()
+
+        cart_active_event = resp.headers.get("x-cart-active-event") or None
+        if cart_active_event:
+            self.cart_active_event = cart_active_event
+        pending_hdr = resp.headers.get("x-cart-transcode-pending-bundles", "")
+        pending_transcode = {b.strip() for b in pending_hdr.split(",") if b.strip()}
+
+        manifests = [MatchManifest.model_validate(item) for item in resp.json()]
+        manifests = [
+            m for m in manifests if self.config.include_test_runs or m.bundle_kind == "match"
+        ]
+        manifests.sort(
+            key=lambda m: (
+                m.event_dir == (self.cart_active_event or ""),
+                m.updated_at,
+                m.created_at,
+            ),
+            reverse=True,
+        )
+        return manifests, pending_transcode
+
+    def _newest_target_signature(
+        self, manifests: list[MatchManifest], pending_transcode: set[str]
+    ) -> tuple[str, bool, tuple[tuple[str, str], ...]] | None:
+        """Identify the match Phase 1 would sync now, including its files and transcode state."""
+        for m in manifests:
+            if m.bundle_id in self._evicted_bundle_ids:
+                continue
+            entries = self._select_bundle_entries(m, pending_transcode=pending_transcode)
+            return (
+                m.bundle_id,
+                m.bundle_id in pending_transcode,
+                tuple((e.relative_path, e.sha256) for e in entries),
+            )
+        return None
+
     async def _sync_once_locked(self, *, http_client: httpx.AsyncClient | None = None) -> int:
         if not self._startup_cleaned:
             self._startup_cleaned = True
@@ -769,38 +827,13 @@ class DebriefSyncEngine:
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(3.0, read=120.0))
         pulled = 0
         try:
-            bundle_params: dict[str, str] = {"role": "debrief"}
-            if self.config.include_test_runs:
-                bundle_params["include_test_runs"] = "1"
-            resp = await client.get(f"{self.cart_url}/api/bundles", params=bundle_params)
-            resp.raise_for_status()
+            manifests, pending_transcode = await self._fetch_cart_bundles(client)
 
             now = self._monotonic_fn()
+            last_cart_check_mono = now
             self._consecutive_disconnects = 0
             if self._docked_since_mono is None:
                 self._docked_since_mono = now
-
-            cart_active_event = resp.headers.get("x-cart-active-event") or None
-            if cart_active_event:
-                self.cart_active_event = cart_active_event
-            pending_hdr = resp.headers.get("x-cart-transcode-pending-bundles", "")
-            pending_transcode = {b.strip() for b in pending_hdr.split(",") if b.strip()}
-
-            raw_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
-            manifests = [
-                m
-                for m in raw_manifests
-                if self.config.include_test_runs or m.bundle_kind == "match"
-            ]
-            # Sort active event first, then newest match first.
-            manifests.sort(
-                key=lambda m: (
-                    m.event_dir == (self.cart_active_event or ""),
-                    m.updated_at,
-                    m.created_at,
-                ),
-                reverse=True,
-            )
 
             await self._reconcile_cart_edits(client)
 
@@ -864,29 +897,26 @@ class DebriefSyncEngine:
                 return pulled
 
             free_bytes, total_bytes = await asyncio.to_thread(self.disk_metrics)
+            latest_heartbeat: dict[str, Any] = {
+                "status": "syncing",
+                "bundle": latest,
+                "files_synced": len(latest_entries),
+            }
+            already_acked = False
             if latest.bundle_id in pending_transcode:
-                await self._send_heartbeat(
-                    client,
-                    status="syncing",
-                    bundle=latest,
-                    progress_pct=92.0,
-                    files_synced=len(latest_entries),
-                    detail=f"Waiting for {latest.display_name} Limelight -> MP4 conversion...",
-                    free_bytes=free_bytes,
-                    total_bytes=total_bytes,
+                latest_heartbeat["progress_pct"] = 92.0
+                latest_heartbeat["detail"] = (
+                    f"Waiting for {latest.display_name} Limelight -> MP4 conversion..."
                 )
             elif had_404:
-                await self._send_heartbeat(
-                    client,
-                    status="syncing",
-                    bundle=latest,
-                    progress_pct=90.0,
-                    files_synced=len(latest_entries),
-                    detail=f"{latest.display_name} partial sync · waiting for missing file",
-                    free_bytes=free_bytes,
-                    total_bytes=total_bytes,
+                latest_heartbeat["progress_pct"] = 90.0
+                latest_heartbeat["detail"] = (
+                    f"{latest.display_name} partial sync · waiting for missing file"
                 )
             else:
+                latest_heartbeat["status"] = "ready"
+                latest_heartbeat["progress_pct"] = 100.0
+                latest_heartbeat["detail"] = f"{latest.display_name} synced · Ready to grab"
                 sig = (
                     f"{latest.bundle_id}:{len(latest_entries)}:"
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"
@@ -907,37 +937,46 @@ class DebriefSyncEngine:
                     )
                     ack_resp.raise_for_status()
                     self._last_acked_signature = sig
-                    self.last_synced_bundle_id = latest.bundle_id
-                    await self._set_link_state("docked_ready", error=None)
-                else:
-                    await self._send_heartbeat(
-                        client,
-                        status="ready",
-                        bundle=latest,
-                        progress_pct=100.0,
-                        files_synced=len(latest_entries),
-                        detail=f"{latest.display_name} synced · Ready to grab",
-                        free_bytes=free_bytes,
-                        total_bytes=total_bytes,
-                    )
-                    self.last_synced_bundle_id = latest.bundle_id
-                    await self._set_link_state("docked_ready", error=None)
+                    already_acked = True
+                self.last_synced_bundle_id = latest.bundle_id
+                await self._set_link_state("docked_ready", error=None)
+            if not already_acked:
+                await self._send_heartbeat(
+                    client, **latest_heartbeat, free_bytes=free_bytes, total_bytes=total_bytes
+                )
+
+            phase1_signature = self._newest_target_signature(manifests, pending_transcode)
+            recheck_seconds = max(0.5, float(self.config.poll_interval_seconds))
+
+            async def _newest_target_changed() -> bool:
+                nonlocal last_cart_check_mono
+                now_check = self._monotonic_fn()
+                if (now_check - last_cart_check_mono) < recheck_seconds:
+                    return False
+                last_cart_check_mono = now_check
+                current, current_pending = await self._fetch_cart_bundles(client)
+                if self._newest_target_signature(current, current_pending) == phase1_signature:
+                    return False
+                logger.info("Pausing backfill: Cart has a newer or updated match")
+                return True
 
             # Phase 2: Backfill earlier matches while still docked (never delaying latest ACK).
             for older in targets[1:]:
                 if older.bundle_id in self._evicted_bundle_ids:
                     continue
                 older_entries = self._select_bundle_entries(older, pending_transcode=pending_transcode)
-                p_old, _old_404, low_space_old = await self._sync_single_bundle(
+                p_old, _old_404, stop_backfill = await self._sync_single_bundle(
                     client,
                     older,
                     older_entries,
                     protected_bundle_ids=protected,
                     cart_active_event=self.cart_active_event,
                     is_latest_phase=False,
+                    backfill_heartbeat=latest_heartbeat,
+                    should_yield=_newest_target_changed,
                 )
                 pulled += p_old
-                if low_space_old:
+                if stop_backfill:
                     break
 
             await self._enforce_max_retained_events(self.cart_active_event)
