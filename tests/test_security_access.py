@@ -897,3 +897,153 @@ async def test_cloud_uploader_passes_end_of_options_marker_to_rclone(
     del_sep = del_cmd.index("--")
     assert del_cmd[del_sep + 1 :] == [remote_file]
 
+
+@pytest.mark.asyncio
+async def test_pit_unsorted_event_staging_and_open_advantagescope_security(tmp_path: Path) -> None:
+    pit_cfg = PitConfig(
+        archive_root=str(tmp_path / "pit_archive"),
+        data_dir=str(tmp_path / "pit_data"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        rclone_enabled=False,
+        scan_system_drives=False,
+    )
+    app = create_pit_app(pit_cfg, start_workers=False)
+    ctrl = app.state.controller
+    await ctrl.initialize()
+
+    bdir, _ = ctrl.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=2026,
+        match_type="Q",
+        match_number=1,
+        display_name="Q1",
+        event_dir="2026_TXHOU",
+        match_dir="Q1",
+        bundle_kind="match",
+    )
+    vid_dir = bdir / "video"
+    vid_dir.mkdir(parents=True, exist_ok=True)
+    vid_bytes = b"not-a-log"
+    (vid_dir / "clip.mp4").write_bytes(vid_bytes)
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="video/clip.mp4",
+            category="field_video",
+            source_device="cam",
+            original_filename="clip.mp4",
+            size_bytes=len(vid_bytes),
+            sha256=hashlib.sha256(vid_bytes).hexdigest(),
+            ingested_at=utc_now(),
+        ),
+    )
+    bid = "2026_TXHOU_Q1"
+
+    async with _client(app, peer="10.1.18.66", base_url="http://127.0.0.1:8090") as remote:
+        for method, path, body in [
+            ("GET", "/api/unsorted", None),
+            ("GET", "/api/matches?include_unsorted=true", None),
+            ("POST", "/api/event", {"event_code": "TXHOU", "season_year": 2026}),
+            ("POST", "/api/updates/cart-config-overrides", {"overrides": {"ffmpeg_enabled": True}}),
+            ("POST", f"/api/matches/{bid}/open-advantagescope", {"relative_path": "video/clip.mp4"}),
+            ("POST", f"/api/matches/{bid}/reassign", {"match_label": "Q2"}),
+            ("POST", f"/api/matches/{bid}/move-file", {"relative_path": "video/clip.mp4", "match_label": "Q2"}),
+            ("POST", f"/api/matches/{bid}/move-files", {"relative_paths": ["video/clip.mp4"], "match_label": "Q2"}),
+        ]:
+            resp = await remote.request(method, path, json=body)
+            assert resp.status_code == 403, (method, path, resp.status_code)
+
+    async with _client(app, peer="127.0.0.1", base_url="http://127.0.0.1:8090") as local:
+        assert (await local.get("/api/unsorted")).status_code == 200
+        assert (await local.get("/api/matches?include_unsorted=true")).status_code == 200
+        # Non-log file in bundle cannot be passed to AdvantageScope launcher
+        bad_open = await local.post(
+            f"/api/matches/{bid}/open-advantagescope", json={"relative_path": "video/clip.mp4"}
+        )
+        assert bad_open.status_code == 400
+        # Traversal path cannot be opened
+        trav_open = await local.post(
+            f"/api/matches/{bid}/open-advantagescope", json={"relative_path": "../../evil.wpilog"}
+        )
+        assert trav_open.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_cart_staging_unsorted_event_and_media_push_security(tmp_path: Path) -> None:
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart_data"),
+        limelights=[],
+        enable_mdns=False,
+        scan_system_drives=False,
+        enable_adb_adapter=False,
+        enable_ifuse_adapter=False,
+        enable_mass_storage_adapter=False,
+        pairing_token=PAIR_TOKEN,
+    )
+    app = create_cart_app(cfg, start_workers=False)
+    await app.state.controller.initialize()
+
+    async with _client(app, peer="10.1.18.66") as attacker:
+        for method, path, body in [
+            ("GET", "/api/staging", None),
+            ("POST", "/api/staging/assign", {"relative_paths": ["x.mp4"], "target_mode": "match", "match_label": "Q1"}),
+            ("POST", "/api/staging/park-remaining", None),
+            ("GET", "/api/unsorted", None),
+            ("POST", "/api/event", {"event_code": "EVIL", "season_year": 2026}),
+        ]:
+            resp = await attacker.request(method, path, json=body)
+            assert resp.status_code == 403, (method, path, resp.status_code)
+
+        # media/push rejects non-video extension, malformed metadata, bad sha256, and sha256 mismatch
+        bad_ext = await attacker.post(
+            "/api/media/push",
+            files={"file": ("payload.ps1", b"Write-Host x", "application/octet-stream")},
+        )
+        assert bad_ext.status_code == 400
+        bad_meta = await attacker.post(
+            "/api/media/push",
+            data={"metadata": "{not-json"},
+            files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+        )
+        assert bad_meta.status_code == 400
+        bad_sha_fmt = await attacker.post(
+            "/api/media/push",
+            data={"expected_sha256": "xyz"},
+            files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+        )
+        assert bad_sha_fmt.status_code == 400
+        bad_sha_val = await attacker.post(
+            "/api/media/push",
+            data={"expected_sha256": "0" * 64},
+            files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+        )
+        assert bad_sha_val.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_debrief_agent_blocks_remote_cross_site_and_rebinding(tmp_path: Path) -> None:
+    from debrief_agent.app import create_app as create_debrief_app
+    from debrief_agent.config import DebriefConfig
+
+    app = create_debrief_app(
+        DebriefConfig(
+            archive_root=str(tmp_path / "debrief_archive"),
+            data_dir=str(tmp_path / "debrief_data"),
+            auto_open_on_disconnect=False,
+            auto_configure_usb_nic=False,
+        ),
+        start_workers=False,
+    )
+    async with _client(app, peer="10.1.18.66", base_url="http://127.0.0.1:8095") as remote:
+        assert (await remote.get("/api/health")).status_code == 403
+        assert (await remote.get("/api/events")).status_code == 403
+        assert (await remote.post("/api/sync")).status_code == 403
+    async with _client(app, peer="127.0.0.1", base_url="http://127.0.0.1:8095") as local:
+        assert (
+            await local.post("/api/sync", headers={"Origin": "https://evil.example"})
+        ).status_code == 403
+    async with _client(app, peer="127.0.0.1", base_url="http://rebind.attacker.example:8095") as rebind:
+        assert (await rebind.get("/api/health")).status_code == 403
+
+

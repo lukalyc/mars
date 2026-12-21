@@ -1180,8 +1180,13 @@ class MediaIngestWorker:
                 file_stream.seek(0)
             except Exception:
                 pass
+            max_bytes = 20 * 1024 * 1024 * 1024
+            total_written = 0
             with StreamingAtomicWriter(dest, expected_size=expected_size) as writer:
                 while chunk := file_stream.read(1024 * 1024):
+                    total_written += len(chunk)
+                    if total_written > max_bytes:
+                        raise ValueError("Field video exceeds maximum allowed size (20 GB).")
                     writer.write(chunk)
             return writer.bytes_written, writer.sha256
 
