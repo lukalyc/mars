@@ -61,21 +61,6 @@ function formatDayTime(iso: string): string {
   });
 }
 
-const ZONES_X = ["8", "7", "6", "5", "4", "3", "2", "1"];
-const ZONES_Y = ["F", "E", "D", "C", "B", "A"];
-
-/** Zone references printed around the drawing border. */
-function SheetZones() {
-  return (
-    <div aria-hidden className="contents">
-      <div className="zones zones-x top-0">{ZONES_X.map((z) => <span key={z}>{z}</span>)}</div>
-      <div className="zones zones-x bottom-0">{ZONES_X.map((z) => <span key={z}>{z}</span>)}</div>
-      <div className="zones zones-y left-0">{ZONES_Y.map((z) => <span key={z}>{z}</span>)}</div>
-      <div className="zones zones-y right-0">{ZONES_Y.map((z) => <span key={z}>{z}</span>)}</div>
-    </div>
-  );
-}
-
 function MatchView({ match }: { match: DebriefMatchItem }) {
   const { thumbnailUrl } = useVideoThumbnail(pickMatchPreviewSource(match));
   return (
@@ -241,8 +226,6 @@ export function FolderBrowser({
 
   return (
     <div data-testid="folder-browser" className="sheet">
-      <SheetZones />
-
       <header className="sheet-head">
         <div className="flex flex-wrap items-center gap-4">
           {selectedEvent && (
