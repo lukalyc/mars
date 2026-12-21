@@ -1,0 +1,21 @@
+<service>
+  <id>Team118-FieldRecorder</id>
+  <name>Team 118 MARS Field Recorder</name>
+  <description>Team 118 MARS loopback field-side camera recorder and Cart Hub LAN media pusher.</description>
+  <executable>C:\Team118\current\bin\node.exe</executable>
+  <arguments>C:\Team118\current\field-recorder\recorder.mjs</arguments>
+  <workingdirectory>C:\Team118\current\field-recorder</workingdirectory>
+  <env name="RECORDER_CONFIG" value="C:\ProgramData\Team118\field-recorder-config.json" />
+  <env name="RECORDER_DATA" value="C:\FRC_FieldFootage" />
+  <env name="RECORDER_PORT" value="1185" />
+  <env name="PATH" value="C:\Team118\current\bin;%PATH%" />
+  <startmode>Automatic</startmode>
+  <onfailure action="restart" delay="3 sec" />
+  <onfailure action="restart" delay="5 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <logpath>C:\ProgramData\Team118\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

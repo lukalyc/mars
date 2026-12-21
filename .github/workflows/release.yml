@@ -92,6 +92,16 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { throw "web-portal build failed (exit $LASTEXITCODE)." }
 
+      - name: Verify Field Recorder syntax & sync tests
+        working-directory: field-recorder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm run check
+          if ($LASTEXITCODE -ne 0) { throw "field-recorder check failed (exit $LASTEXITCODE)." }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw "field-recorder tests failed (exit $LASTEXITCODE)." }
+
   build-and-publish:
     name: Package Self-Contained Windows 11 Release
     needs: verify
@@ -142,7 +152,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build-cache
-          key: win-release-tools-py3.12.16-winsw2.12.0-rclone1.69.1-ffmpeg-adb-v1
+          key: win-release-tools-py3.12.16-node22.14.0-winsw2.12.0-rclone1.69.1-ffmpeg-ffprobe-adb-v2
 
       - name: Build self-contained release zip + SHA-256
         shell: powershell
@@ -180,6 +190,7 @@ jobs:
                   "deploy/provision-cart-win11.ps1",
                   "deploy/provision-pit-win11.ps1",
                   "deploy/provision-debrief-win11.ps1",
+                  "deploy/provision-field-recorder-win11.ps1",
                   "deploy/enable-cart-kiosk.ps1",
                   "deploy/verify-node.ps1",
                   "deploy/update.ps1",
@@ -187,6 +198,8 @@ jobs:
                   "deploy/winsw/Team118-CartHub.xml",
                   "deploy/winsw/Team118-PitAgent.xml",
                   "deploy/winsw/Team118-DebriefAgent.xml",
+                  "deploy/winsw/Team118-FieldRecorder.xml",
+                  "field-recorder/recorder.mjs",
                   "frontend/cart-hub/index.html",
                   "frontend/pit-agent/index.html",
                   "frontend/debrief-agent/index.html",
@@ -194,6 +207,8 @@ jobs:
                   "release-manifest.json",
                   "bin/winsw.exe",
                   "bin/ffmpeg.exe",
+                  "bin/ffprobe.exe",
+                  "bin/node.exe",
                   "bin/adb.exe",
                   "bin/AdbWinApi.dll",
                   "bin/AdbWinUsbApi.dll",
@@ -419,10 +434,10 @@ jobs:
           $notesTemplate = @'
           ## Team 118 MARS (Match Archive & Robot Sync) __TAG__
 
-          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`), **Cart Hub** (`cart-hub`), and **Debrief Laptop** (`debrief-agent`).
-          Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, and **WinSW v2.12.0** — **zero prerequisites** and **zero GitHub tokens** required on the target PC.
+          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`), **Cart Hub** (`cart-hub`), **Debrief Laptop** (`debrief-agent`), and **Field Recorder** (`field-recorder`).
+          Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, **Node.js 22**, **FFmpeg/FFprobe**, and **WinSW v2.12.0** — **zero prerequisites** and **zero GitHub tokens** required on the target PC.
 
-          ### Quick Install / Update on Pit, Cart, or Debrief Windows 11 PC
+          ### Quick Install / Update on Pit, Cart, Debrief, or Field Recorder Windows 11 PC
 
           Run in PowerShell:
           ```powershell

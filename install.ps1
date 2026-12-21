@@ -3,7 +3,7 @@
 Team 118 MARS (Match Archive & Robot Sync) - One-Command Installer & Interactive Setup Wizard.
 Downloads the latest (or specified) official GitHub Release, verifies SHA-256,
 installs the self-contained Python 3.12 runtime + packages, configures the Pit Station,
-Cart Hub, or Debrief Laptop interactively, registers background services, and creates
+Cart Hub, Debrief Laptop, or Field Recorder interactively, registers background services, and creates
 Desktop & Start Menu shortcuts.
 
 Works with zero tokens on the public lukalyc/mars repository (also supports optional
@@ -14,7 +14,7 @@ Windows PowerShell 5.1 compatible.
 param(
     [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
-    [ValidateSet("", "Pit", "Cart", "Debrief")]
+    [ValidateSet("", "Pit", "Cart", "Debrief", "FieldRecorder")]
     [string]$Role = "",
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
@@ -92,6 +92,7 @@ function Get-InstalledRoleFallback {
     # config exists on disk; infer the role so the menu never shows "Unknown".
     if (Test-Path (Join-Path $DataRoot "cart-config.yaml")) { return "Cart" }
     if (Test-Path (Join-Path $DataRoot "debrief-config.yaml")) { return "Debrief" }
+    if (Test-Path (Join-Path $DataRoot "field-recorder-config.json")) { return "FieldRecorder" }
     if (Test-Path (Join-Path $DataRoot "pit-config.yaml")) { return "Pit" }
     return "Unknown"
 }
@@ -796,18 +797,18 @@ elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
     switch ($actionChoice) {
         "1" {
             $Mode = "Update"
-            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief")) { $Role = $curRole }
+            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder")) { $Role = $curRole }
             if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
             if (-not $PSBoundParameters.ContainsKey("ArchiveRoot") -and $ExistingMeta -and $ExistingMeta.archive_root) { $ArchiveRoot = $ExistingMeta.archive_root }
         }
         "2" {
             $Mode = "Reconfigure"
             $ForceConfig = $true
-            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief")) { $Role = $curRole }
+            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder")) { $Role = $curRole }
             if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
         }
         "3" {
-            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart", "Debrief")) { $curRole } else { "Pit" }
+            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder")) { $curRole } else { "Pit" }
             $deployScript = Join-Path (Join-Path $InstallRoot "current") "deploy\deploy.ps1"
             & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript -Role $rbRole -Rollback -InstallRoot $InstallRoot -DataRoot $DataRoot
             exit $LASTEXITCODE
@@ -831,16 +832,23 @@ if (-not $Role) {
         Write-Host "  [1] Pit Station    - Pit computer (AdvantageScope, Cart/Shuttle sync, Google Drive upload)"
         Write-Host "  [2] Cart Hub       - Robot Cart PC (roboRIO/Limelight/Video offload, Shuttle SSD, Kiosk)"
         Write-Host "  [3] Debrief Laptop - Flight crew laptop (ThinkPad X12 headless sync + touch Video Browser)"
+        Write-Host "  [4] Field Recorder - GoPro HDMI capture rig (loopback recorder + Cart Hub LAN push)"
         $roleChoice = Read-Default -Prompt "Select role" -Default "1"
         $Role = switch ($roleChoice) {
             "2" { "Cart" }
             "3" { "Debrief" }
+            "4" { "FieldRecorder" }
             default { "Pit" }
         }
     }
 }
-if ((-not $PSBoundParameters.ContainsKey("ArchiveRoot")) -and ($Role -eq "Debrief") -and ($ArchiveRoot -eq "C:\FRC_MatchData")) {
-    $ArchiveRoot = "C:\FRC_DebriefData"
+if ((-not $PSBoundParameters.ContainsKey("ArchiveRoot")) -and ($ArchiveRoot -eq "C:\FRC_MatchData")) {
+    if ($Role -eq "Debrief") {
+        $ArchiveRoot = "C:\FRC_DebriefData"
+    }
+    elseif ($Role -eq "FieldRecorder") {
+        $ArchiveRoot = "C:\FRC_FieldFootage"
+    }
 }
 Write-Host "`nSelected Role : $Role" -ForegroundColor Green
 
@@ -982,11 +990,13 @@ try {
         $ServiceName = switch ($Role) {
             "Cart" { "Team118-CartHub" }
             "Debrief" { "Team118-DebriefAgent" }
+            "FieldRecorder" { "Team118-FieldRecorder" }
             default { "Team118-PitAgent" }
         }
         $ServicePort = switch ($Role) {
             "Cart" { 8080 }
             "Debrief" { 8095 }
+            "FieldRecorder" { 1185 }
             default { 8090 }
         }
 
@@ -1003,6 +1013,7 @@ try {
         $provScript = switch ($Role) {
             "Cart" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1" }
             "Debrief" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-debrief-win11.ps1" }
+            "FieldRecorder" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-field-recorder-win11.ps1" }
             default { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1" }
         }
 
@@ -1030,6 +1041,13 @@ try {
                     if ($detectedAscope) { $provArgs["AdvantageScopeExe"] = $detectedAscope }
                 }
                 elseif ($Role -eq "Debrief") {
+                    $provArgs["ArchiveRoot"] = $ArchiveRoot
+                    if ($SkipShortcuts -or $NonInteractive) {
+                        $provArgs["CreateDesktopShortcuts"] = $false
+                        $provArgs["CreateStartMenuShortcuts"] = $false
+                    }
+                }
+                elseif ($Role -eq "FieldRecorder") {
                     $provArgs["ArchiveRoot"] = $ArchiveRoot
                     if ($SkipShortcuts -or $NonInteractive) {
                         $provArgs["CreateDesktopShortcuts"] = $false
@@ -1066,10 +1084,10 @@ try {
             Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update to $ResolvedVersion complete" -Completed $true
 
             Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
-            if ($Role -eq "Debrief") {
+            if ($Role -in @("Debrief", "FieldRecorder")) {
                 Write-Host ""
                 Write-Host "  COMPETITION REMINDER: Turn Airplane Mode ON (Wi-Fi & Bluetooth OFF)" -ForegroundColor Yellow
-                Write-Host "  before returning this debrief laptop to the field or pit." -ForegroundColor Yellow
+                Write-Host "  before returning this $Role laptop to the field or pit." -ForegroundColor Yellow
             }
             exit 0
         }
@@ -1113,6 +1131,7 @@ try {
     $ExistingConfigPath = Join-Path $DataRoot $(switch ($Role) {
         "Cart" { "cart-config.yaml" }
         "Debrief" { "debrief-config.yaml" }
+        "FieldRecorder" { "field-recorder-config.json" }
         default { "pit-config.yaml" }
     })
     if ((Test-Path $ExistingConfigPath) -and -not $ForceConfig) {
@@ -1152,11 +1171,13 @@ try {
     $ServiceName = switch ($Role) {
         "Cart" { "Team118-CartHub" }
         "Debrief" { "Team118-DebriefAgent" }
+        "FieldRecorder" { "Team118-FieldRecorder" }
         default { "Team118-PitAgent" }
     }
     $ServicePort = switch ($Role) {
         "Cart" { 8080 }
         "Debrief" { 8095 }
+        "FieldRecorder" { 1185 }
         default { 8090 }
     }
 
@@ -1321,6 +1342,32 @@ try {
             }
         }
     }
+    elseif ($Role -eq "FieldRecorder") {
+        $defaultRecorderIp = "$defaultTeamSubnet.248"
+        $defaultCartUrl = "http://${defaultCartIp}:8080"
+
+        $ArchiveRoot = Read-Default -Prompt "Local field footage folder" -Default $ArchiveRoot
+        $deviceId = Read-Default -Prompt "Field Recorder device ID" -Default "field-recorder-1"
+        $cartUrl = Read-Default -Prompt "Cart Hub URL (leave blank for standalone offline mode)" -Default $defaultCartUrl
+
+        $ProvisionArgs["StaticIp"] = $defaultRecorderIp
+        $ProvisionArgs["DeviceId"] = $deviceId
+        $ProvisionArgs["CartUrl"] = $cartUrl
+        $ProvisionArgs["ArchiveRoot"] = $ArchiveRoot
+        $ProvisionArgs["Port"] = $ServicePort
+        $ProvisionArgs["BatteryScreenTimeoutMin"] = 15
+
+        if ($IsAdmin -and -not $NonInteractive) {
+            if (Read-YesNo -Prompt "Configure optional static IP $defaultRecorderIp/24 on wired Cart Ethernet?" -Default $false) {
+                $frNic = Select-EthernetAdapter -PurposeLabel "Cart Hub Switch Ethernet" -TargetIp $defaultRecorderIp
+                if ($frNic) {
+                    $ProvisionArgs["AdapterName"] = $frNic
+                    $ProvisionArgs["ConfigureStaticIp"] = $true
+                    if ($ReplaceAddress) { $ProvisionArgs["ReplaceAddress"] = $true }
+                }
+            }
+        }
+    }
     else {
         $ProvisionArgs["EventCode"] = Read-EventCode -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
         $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default $defaultCartIp
@@ -1373,6 +1420,7 @@ try {
     $ProvScript = switch ($Role) {
         "Cart" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1" }
         "Debrief" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-debrief-win11.ps1" }
+        "FieldRecorder" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-field-recorder-win11.ps1" }
         default { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1" }
     }
     $global:LASTEXITCODE = 0
@@ -1419,6 +1467,7 @@ try {
     $CfgFile = Join-Path $DataRoot $(switch ($Role) {
         "Cart" { "cart-config.yaml" }
         "Debrief" { "debrief-config.yaml" }
+        "FieldRecorder" { "field-recorder-config.json" }
         default { "pit-config.yaml" }
     })
     Write-Host ""
@@ -1429,12 +1478,15 @@ try {
     if ($Role -eq "Debrief") {
         Write-Host "  Video Browser: $DashUrl"
     }
+    elseif ($Role -eq "FieldRecorder") {
+        Write-Host "  Recorder UI : $DashUrl"
+    }
     else {
         Write-Host "  Dashboard   : $DashUrl"
     }
     Write-Host "  Install Dir : $InstallRoot\current"
     Write-Host "  Config File : $CfgFile"
-    if ($Role -in @("Pit", "Debrief")) {
+    if ($Role -in @("Pit", "Debrief", "FieldRecorder")) {
         Write-Host "  Archive Dir : $ArchiveRoot"
     }
     Write-Host "  Service     : $ServiceName"
@@ -1446,6 +1498,7 @@ try {
     $roleSideIp = switch ($Role) {
         "Cart" { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } }
         "Debrief" { if ($ProvisionArgs["DebriefIp"]) { $ProvisionArgs["DebriefIp"] } else { "$defaultTeamSubnet.245" } }
+        "FieldRecorder" { if ($ProvisionArgs["StaticIp"]) { $ProvisionArgs["StaticIp"] } else { "$defaultTeamSubnet.248" } }
         default { $defaultPitIp }
     }
     $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
@@ -1453,6 +1506,9 @@ try {
     if (-not $hasRoleSideIp) {
         if ($Role -eq "Debrief") {
             Write-Host "  Cart USB NIC : Auto-configures $roleSideIp automatically whenever docked to Cart" -ForegroundColor DarkCyan
+        }
+        elseif ($Role -eq "FieldRecorder") {
+            Write-Host "  Cart LAN IP  : Optional static $roleSideIp/24 (not assigned; standalone capture mode)" -ForegroundColor DarkCyan
         }
         else {
             Write-Host ""
@@ -1464,10 +1520,10 @@ try {
         }
     }
 
-    if ($Role -eq "Debrief") {
+    if ($Role -in @("Debrief", "FieldRecorder")) {
         Write-Host ""
         Write-Host "  COMPETITION REMINDER: Turn Airplane Mode ON (Wi-Fi & Bluetooth OFF)" -ForegroundColor Yellow
-        Write-Host "  before returning this debrief laptop to the field or pit. Turn Wi-Fi" -ForegroundColor Yellow
+        Write-Host "  before returning this $Role laptop to the field or pit. Turn Wi-Fi" -ForegroundColor Yellow
         Write-Host "  back on and re-run install.ps1 later whenever you want to pull updates." -ForegroundColor Yellow
     }
 

@@ -5,7 +5,7 @@ Launched automatically from the Start Menu "Update to Latest Release" shortcut.
 Windows PowerShell 5.1 compatible.
 #>
 param(
-    [ValidateSet("", "Pit", "Cart", "Debrief")]
+    [ValidateSet("", "Pit", "Cart", "Debrief", "FieldRecorder")]
     [string]$Role = "",
     [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
@@ -102,7 +102,7 @@ catch {
 Write-Host ""
 if ($code -eq 0) {
     Write-Host "Update finished successfully." -ForegroundColor Green
-    if ($Role -eq "Debrief") {
+    if ($Role -in @("Debrief", "FieldRecorder")) {
         Write-Host "REMINDER: Turn Airplane Mode ON (Wi-Fi OFF) before taking this laptop to the competition field." -ForegroundColor Yellow
     }
 }

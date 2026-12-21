@@ -3,5 +3,7 @@
   "deviceId": "field-recorder-1",
   "autoPushToCart": true,
   "pushDeprioritized": false,
-  "eventCode": ""
+  "eventCode": "",
+  "dataDir": "C:\\FRC_FieldFootage",
+  "port": 1185
 }
