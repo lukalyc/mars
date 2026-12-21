@@ -85,8 +85,6 @@ jobs:
           $ErrorActionPreference = "Stop"
           npm ci
           if ($LASTEXITCODE -ne 0) { throw "web-portal npm ci failed (exit $LASTEXITCODE)." }
-          npm run test:patch
-          if ($LASTEXITCODE -ne 0) { throw "web-portal test:patch failed (exit $LASTEXITCODE)." }
           npm run test:api
           if ($LASTEXITCODE -ne 0) { throw "web-portal test:api failed (exit $LASTEXITCODE)." }
           npm run build

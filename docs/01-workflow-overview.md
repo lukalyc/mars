@@ -15,7 +15,7 @@ This document captures the full operational lifecycle of match data from the mom
 | **Debrief Laptops (`debrief-agent`, 2–3 ThinkPad X12 Gen 1 Units)** | Lenovo ThinkPad X12 Gen 1 Windows 11 laptops docked on the cart over wired USB-C Gigabit Ethernet (`10.1.18.245`–`.247`). Run the headless `Team118-DebriefAgent` background service with zero boot UI, sync **only real match bundles** (`P`/`Q`/`E`, never `Test_*` runs or `_UNSORTED`) into `C:\FRC_DebriefData\<YYYY>_<Event>\<Match>\`, retain at least 1–2 full events with automatic oldest-match eviction above a 20 GB floor, and auto-open the root loopback Video Browser (`http://127.0.0.1:8095/`) upon unplug without auto-loading any video or interfering with AdvantageScope. |
 | **Flight Crew** | Places robot on cart, sets/verifies the **Active Match** (`P`/`Q`/`E` + `#`) on the Cart touchscreen, plugs in Robot + DS Ethernet, unplugs robot when the touchscreen shows **`SAFE TO POWER OFF ROBOT`**, resolves any multi-run prompts in `StagedTriageModal` if shown, and grabs any ready Debrief Laptop once its status turns green. |
 | **Pit Computer(s) & Crew** | Stationary pit station with **1–2 linked Windows 11 computers** running **Desktop AdvantageScope** (`.wpilog`, `.hoot`, DS logs, and video) and the **Pit Agent** background service. Sets the authoritative **Active Event** (`YYYY_<EventCode>`), provides a split-pane Matches browser, **Pit Settings** modal, **Unsorted Vault**, 1-click **AdvantageScope** launch, **Pit-managed OTA updates** to Cart Hub, and priority uploads to Google Shared Drive whenever pit internet (Wi-Fi/cellular) is available. |
-| **Stands / Strategy / Mentors** | View organized match files on **Google Shared Drive** or inspect telemetry + video on phones, tablets, or laptops via the hosted **AdvantageScope Lite** web portal (with raw file download options). |
+| **Stands / Strategy / Mentors** | View organized match files on **Google Shared Drive** or inspect telemetry + synced video on phones, tablets, or laptops via the hosted **DogLog Studio** web portal (with raw file download options). |
 | **Website Deployment** | Hosted on **Cloudflare Pages + Functions** and linked from a team **Wix** site via a DNS `CNAME` subdomain (`logs.<your-team-domain>`). Acts as a bridge between Google Shared Drive and users in the stands. |
 
 ---
@@ -63,7 +63,7 @@ sequenceDiagram
 
     P->>P: Open .wpilog in Desktop AdvantageScope (Session 0 -> active desktop)
     P->>G: Pit Agent uploads approved match bundles via rclone (never Test_* / _UNSORTED)
-    G-->>G: Available in Google Drive & AdvantageScope Lite Portal
+    G-->>G: Available in Google Drive & DogLog Studio Portal
 ```
 
 ### Stage 0 — Operator-Driven Event & Match Setup (No TBA Dependency)
@@ -131,8 +131,8 @@ Used when the cart has zero time to sit in the pit (e.g., rushing directly to th
 
 ### Stage 6 — Central Archive (Google Drive) & Stands / Web Viewing
 1. **Google Shared Drive**: All robot logs (`.wpilog`, `.hoot`), DS logs, match videos, and Limelight replays live in one organized Shared Drive structure (`<Season>_<Event>/<MatchID>/`).
-2. **Hosted AdvantageScope Lite Web Portal**: Deployed on Cloudflare Pages + Functions and attached to a team subdomain (e.g., `logs.<your-team-domain>` via Wix DNS `CNAME`), bridging Google Shared Drive and students, mentors, and scouts in the stands.
-   - Displays `.wpilog` telemetry in **AdvantageScope Lite** alongside an HTML5 `<video>` player for field and Limelight `.mp4` clips on a **phone, tablet, or laptop**.
+2. **Hosted DogLog Studio Web Portal**: Deployed on Cloudflare Pages + Functions and attached to a team subdomain (e.g., `logs.<your-team-domain>` via Wix DNS `CNAME`), bridging Google Shared Drive and students, mentors, and scouts in the stands.
+   - Displays `.wpilog` / `.wpilogxz` telemetry in **DogLog Studio** (`@team581/doglog-studio-embed`) alongside an HTML5 `<video>` player with lockstep cursor sync for field and Limelight `.mp4` clips on a **phone, tablet, or laptop**.
    - Provides **raw file downloads** for offline analysis.
    - *(Note: Because the portal reads from Google Drive, stands access depends on the pit having internet access to upload; if the pit is offline, stands users wait until the pit reconnects and syncs.)*
 

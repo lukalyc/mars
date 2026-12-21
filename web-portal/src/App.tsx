@@ -8,17 +8,51 @@ import {
   Download,
   FileCode2,
   Film,
+  Link2,
   Lock,
   LogOut,
   Menu,
   RefreshCw,
+  RotateCcw,
   Search,
+  Unlink2,
   X,
 } from "lucide-react";
+import { StudioEmbedFrame } from "@team581/doglog-studio-embed/react";
+import type {
+  EmbedEvents,
+  EmbedOptions,
+  EmbedSource,
+  PlaybackState,
+  SourceStatus,
+  StudioEmbed,
+} from "@team581/doglog-studio-embed";
 import { PressableButton } from "./motion/spring";
 import type { PortalFileEntry, PortalMatchSummary } from "./types";
 
 type ActiveTab = "telemetry" | "field_video" | "limelight" | "files";
+
+type LoadedLogState = {
+  path: string;
+  filename: string;
+  buffer: ArrayBuffer;
+};
+
+const PLAYABLE_VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".m4v"];
+const SYNC_COOLDOWN_MS = 200;
+const SYNC_TIMEUPDATE_THROTTLE_MS = 300;
+const SYNC_SEEK_EPSILON_SEC = 0.12;
+const DOGLOG_EMBED_OPTIONS: EmbedOptions = {
+  cursorControl: "shared",
+  timelineBar: "visible",
+  dashboards: "editable",
+  dashboardSwitcher: true,
+  entryBrowser: true,
+  theme: "dark",
+  themePreset: "frc-colors",
+  teamNumber: 118,
+};
+const DOGLOG_EMBED_URL = (import.meta.env.VITE_DOGLOG_EMBED_URL ?? "").trim() || undefined;
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -32,9 +66,50 @@ function formatBytes(bytes: number): string {
   return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
 }
 
+function isWpilogPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return lower.endsWith(".wpilog") || lower.endsWith(".wpilogxz");
+}
+
 function getWpilogFiles(match: PortalMatchSummary | null): PortalFileEntry[] {
   if (!match) return [];
-  return match.files.filter((f) => f.relative_path.toLowerCase().endsWith(".wpilog"));
+  return match.files.filter((f) => isWpilogPath(f.relative_path));
+}
+
+function isPlayableVideoFile(file: PortalFileEntry): boolean {
+  const lower = file.original_filename.toLowerCase();
+  return PLAYABLE_VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+function extractSeasonYear(eventDir?: string | null): number | null {
+  if (eventDir) {
+    const m = /^(\d{4})_/.exec(eventDir);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
+function formatMatchDisplayLabel(match: PortalMatchSummary): string {
+  const seasonYear = extractSeasonYear(match.event_dir);
+  if (seasonYear !== null && seasonYear < 2023) {
+    return match.display_name;
+  }
+  if (match.match_type === "E" && match.match_number !== null && match.match_number !== undefined) {
+    if (match.match_number >= 14 && match.match_number <= 16) {
+      return `F${match.match_number - 13}`;
+    }
+  }
+  const m = /^E(1[4-6])$/i.exec(match.display_name.trim());
+  if (m) return `F${Number(m[1]) - 13}`;
+  return match.display_name;
+}
+
+function encodeLogPathUrl(fullPath: string): string {
+  return `/api/logs/${fullPath.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function roundOffsetSec(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -67,18 +142,34 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("telemetry");
   const [splitView, setSplitView] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [ascopeReady, setAscopeReady] = useState<boolean | null>(null);
-  const [iframeLoaded, setIframeLoaded] = useState(false);
 
-  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [loadedLog, setLoadedLog] = useState<LoadedLogState | null>(null);
+  const [logLoading, setLogLoading] = useState(false);
+  const [logError, setLogError] = useState<string | null>(null);
+  const [logFetchAttempt, setLogFetchAttempt] = useState(0);
+
+  const [sourceStatus, setSourceStatus] = useState<SourceStatus | null>(null);
+  const [studioError, setStudioError] = useState<string | null>(null);
+  const [studioUpdateAvailable, setStudioUpdateAvailable] = useState(false);
+  const [timeRange, setTimeRange] = useState<{ start: number; end: number } | null>(null);
+
+  const [syncEnabled, setSyncEnabled] = useState(true);
+  const [videoOffsetSec, setVideoOffsetSec] = useState(0);
+
+  const studioRef = useRef<StudioEmbed | undefined>(undefined);
+  const syncVideoElRef = useRef<HTMLVideoElement | null>(null);
   const eventsAbortRef = useRef<AbortController | null>(null);
   const matchesAbortRef = useRef<AbortController | null>(null);
+  const logAbortRef = useRef<AbortController | null>(null);
   const selectedEventRef = useRef<string>("");
   const selectedMatchRef = useRef<PortalMatchSummary | null>(null);
   const selectedLogPathRef = useRef<string>("");
   const pendingRefreshEventRef = useRef<string | null>(null);
-  const ascopeHandshakeRef = useRef(false);
-  const lastDeliveredLogRef = useRef<string | null>(null);
+  const syncEnabledRef = useRef(true);
+  const videoOffsetRef = useRef(0);
+  const timeRangeRef = useRef<{ start: number; end: number } | null>(null);
+  const lastSyncOriginRef = useRef<{ source: "video" | "studio"; at: number } | null>(null);
+  const lastVideoPushAtRef = useRef(0);
 
   useEffect(() => {
     selectedEventRef.current = selectedEvent;
@@ -92,28 +183,42 @@ export function App() {
     selectedLogPathRef.current = selectedLogPath;
   }, [selectedLogPath]);
 
+  useEffect(() => {
+    syncEnabledRef.current = syncEnabled;
+  }, [syncEnabled]);
+
+  useEffect(() => {
+    videoOffsetRef.current = videoOffsetSec;
+  }, [videoOffsetSec]);
+
+  useEffect(() => {
+    timeRangeRef.current = timeRange;
+  }, [timeRange]);
+
+  const clearTelemetryState = useCallback(() => {
+    logAbortRef.current?.abort();
+    setLoadedLog(null);
+    setLogLoading(false);
+    setLogError(null);
+    setSourceStatus(null);
+    setStudioError(null);
+    setStudioUpdateAvailable(false);
+    setTimeRange(null);
+    timeRangeRef.current = null;
+    lastSyncOriginRef.current = null;
+    lastVideoPushAtRef.current = 0;
+  }, []);
+
   const redirectToLogin = useCallback(() => {
     eventsAbortRef.current?.abort();
     matchesAbortRef.current?.abort();
-    ascopeHandshakeRef.current = false;
-    lastDeliveredLogRef.current = null;
+    clearTelemetryState();
     setAuthRequired(true);
     setAuthorized(false);
     setAuthChecked(true);
     setLoadingEvents(false);
     setLoadingMatches(false);
-    setIframeLoaded(false);
-  }, []);
-
-  const postOpenLogToIframe = useCallback((logPath: string, force = false) => {
-    if (!logPath || !iframeRef.current?.contentWindow) return;
-    if (!force && lastDeliveredLogRef.current === logPath) return;
-    lastDeliveredLogRef.current = logPath;
-    iframeRef.current.contentWindow.postMessage(
-      { type: "open-log", file: logPath },
-      window.location.origin
-    );
-  }, []);
+  }, [clearTelemetryState]);
 
   const loadEvents = useCallback(
     async (options?: { refresh?: boolean }): Promise<string | null> => {
@@ -265,33 +370,10 @@ export function App() {
 
   useEffect(() => {
     void checkAuthAndLoad();
-
-    const ascopeController = new AbortController();
-    fetch("/ascope/portal-manifest.json", { signal: ascopeController.signal })
-      .then(async (r) => {
-        if (!r.ok) {
-          setAscopeReady(false);
-          return;
-        }
-        const contentType = r.headers.get("content-type") ?? "";
-        if (!contentType.toLowerCase().includes("application/json")) {
-          setAscopeReady(false);
-          return;
-        }
-        const manifest = (await r.json()) as { ascope?: unknown };
-        setAscopeReady(manifest?.ascope === true);
-      })
-      .catch((err) => {
-        if (isAbortError(err)) return;
-        setAscopeReady(false);
-      });
-
     return () => {
-      ascopeController.abort();
       eventsAbortRef.current?.abort();
       matchesAbortRef.current?.abort();
-      ascopeHandshakeRef.current = false;
-      lastDeliveredLogRef.current = null;
+      logAbortRef.current?.abort();
     };
   }, [checkAuthAndLoad]);
 
@@ -307,36 +389,196 @@ export function App() {
     });
   }, [authorized, selectedEvent, loadMatches]);
 
-  // Listen for AdvantageScope Lite iframe readiness signal and keep log selection synced via postMessage.
+  // Fetch the selected log on the same origin (carrying the HttpOnly session cookie) and pass its
+  // ArrayBuffer to the embedded DogLog Studio iframe.
   useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (event.source !== iframeRef.current?.contentWindow) return;
-      if (event.data && event.data.type === "ascope-ready") {
-        const firstHandshake = !ascopeHandshakeRef.current;
-        ascopeHandshakeRef.current = true;
-        setIframeLoaded(true);
-        if (selectedLogPathRef.current) {
-          postOpenLogToIframe(selectedLogPathRef.current, firstHandshake);
+    if (!authorized || !selectedLogPath) {
+      logAbortRef.current?.abort();
+      setLoadedLog(null);
+      setLogLoading(false);
+      setLogError(null);
+      setSourceStatus(null);
+      setTimeRange(null);
+      timeRangeRef.current = null;
+      return;
+    }
+
+    logAbortRef.current?.abort();
+    const controller = new AbortController();
+    logAbortRef.current = controller;
+
+    const filename = selectedLogPath.split("/").pop() ?? selectedLogPath;
+    setLogLoading(true);
+    setLogError(null);
+    setSourceStatus(null);
+    setTimeRange(null);
+    timeRangeRef.current = null;
+
+    fetch(encodeLogPathUrl(selectedLogPath), { signal: controller.signal })
+      .then(async (resp) => {
+        if (controller.signal.aborted) return;
+        if (resp.status === 401) {
+          redirectToLogin();
+          return;
         }
-      }
+        if (!resp.ok) {
+          setLoadedLog(null);
+          setLogError(`Failed to load ${filename} (HTTP ${resp.status}).`);
+          return;
+        }
+        const buffer = await resp.arrayBuffer();
+        if (controller.signal.aborted) return;
+        setLoadedLog({ path: selectedLogPath, filename, buffer });
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        setLoadedLog(null);
+        setLogError(`Unable to download ${filename}. Check your connection and try again.`);
+      })
+      .finally(() => {
+        if (logAbortRef.current === controller) {
+          setLogLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
     };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [postOpenLogToIframe]);
+  }, [authorized, selectedLogPath, logFetchAttempt, redirectToLogin]);
+
+  const currentLogs = useMemo(() => getWpilogFiles(selectedMatch), [selectedMatch]);
+  const currentFieldVideos = useMemo(
+    () => selectedMatch?.files.filter((f) => f.category === "field_video") ?? [],
+    [selectedMatch]
+  );
+  const currentLimelights = useMemo(
+    () => selectedMatch?.files.filter((f) => f.category === "limelight_video") ?? [],
+    [selectedMatch]
+  );
+
+  const primarySyncVideo = useMemo(() => {
+    const fieldMp4 = currentFieldVideos.find(isPlayableVideoFile);
+    if (fieldMp4) return fieldMp4;
+    return currentLimelights.find(isPlayableVideoFile) ?? null;
+  }, [currentFieldVideos, currentLimelights]);
+
+  const syncVideoKey =
+    selectedMatch && primarySyncVideo
+      ? `${selectedMatch.bundle_id}:${primarySyncVideo.relative_path}`
+      : "";
+  const defaultVideoOffset = primarySyncVideo?.title_card_seconds ?? 0;
 
   useEffect(() => {
-    if (ascopeReady && iframeLoaded && selectedLogPath) {
-      postOpenLogToIframe(selectedLogPath);
-    }
-  }, [ascopeReady, iframeLoaded, selectedLogPath, postOpenLogToIframe]);
+    setVideoOffsetSec(defaultVideoOffset);
+    videoOffsetRef.current = defaultVideoOffset;
+    lastSyncOriginRef.current = null;
+    lastVideoPushAtRef.current = 0;
+  }, [syncVideoKey, defaultVideoOffset]);
 
-  const handleIframeLoad = useCallback(() => {
-    setIframeLoaded(true);
-    if (!ascopeHandshakeRef.current && selectedLogPathRef.current) {
-      postOpenLogToIframe(selectedLogPathRef.current);
+  const embedSources = useMemo<EmbedSource[]>(() => {
+    if (!loadedLog || loadedLog.path !== selectedLogPath) return [];
+    return [{ id: loadedLog.path, name: loadedLog.filename, data: loadedLog.buffer }];
+  }, [loadedLog, selectedLogPath]);
+
+  const pushVideoStateToStudio = useCallback((video: HTMLVideoElement | null, force = false) => {
+    if (!video || !syncEnabledRef.current || !timeRangeRef.current || !studioRef.current) return;
+    const now = performance.now();
+    const lastOrigin = lastSyncOriginRef.current;
+    if (!force && lastOrigin?.source === "studio" && now - lastOrigin.at < SYNC_COOLDOWN_MS) {
+      return;
     }
-  }, [postOpenLogToIframe]);
+    if (!force && now - lastVideoPushAtRef.current < SYNC_TIMEUPDATE_THROTTLE_MS) {
+      return;
+    }
+    lastSyncOriginRef.current = { source: "video", at: now };
+    lastVideoPushAtRef.current = now;
+    const studioTime = timeRangeRef.current.start + (video.currentTime - videoOffsetRef.current);
+    void studioRef.current.setPlayback({
+      time: studioTime,
+      playing: !video.paused && !video.ended,
+      rate: video.playbackRate || 1,
+    });
+  }, []);
+
+  const handleStudioPlaybackChange = useCallback((pb: PlaybackState) => {
+    if (!syncEnabledRef.current) return;
+    const video = syncVideoElRef.current;
+    const range = timeRangeRef.current;
+    if (!video || !range) return;
+
+    const now = performance.now();
+    const lastOrigin = lastSyncOriginRef.current;
+    if (lastOrigin?.source === "video" && now - lastOrigin.at < SYNC_COOLDOWN_MS) {
+      return;
+    }
+
+    const rawVideoTime = pb.time - range.start + videoOffsetRef.current;
+    const targetVideoTime =
+      Number.isFinite(video.duration) && video.duration > 0
+        ? Math.min(Math.max(0, rawVideoTime), video.duration)
+        : Math.max(0, rawVideoTime);
+
+    const needsSeek = Math.abs(video.currentTime - targetVideoTime) > SYNC_SEEK_EPSILON_SEC;
+    const needsRate = pb.rate > 0 && Math.abs(video.playbackRate - pb.rate) > 0.01;
+    const needsPlayState = pb.playing !== !video.paused;
+    if (!needsSeek && !needsRate && !needsPlayState) return;
+
+    lastSyncOriginRef.current = { source: "studio", at: now };
+    if (needsRate) {
+      video.playbackRate = pb.rate;
+    }
+    if (needsSeek) {
+      video.currentTime = targetVideoTime;
+    }
+    if (pb.playing && video.paused) {
+      void video.play().catch(() => {});
+    } else if (!pb.playing && !video.paused) {
+      video.pause();
+    }
+  }, []);
+
+  const handleStudioTimeRangeChange = useCallback((range: EmbedEvents["timerange"]) => {
+    setTimeRange(range);
+    timeRangeRef.current = range;
+  }, []);
+
+  const handleStudioSourceChange = useCallback((status: SourceStatus) => {
+    if (status.id !== selectedLogPathRef.current) return;
+    setSourceStatus(status);
+  }, []);
+
+  const handleStudioKey = useCallback((key: EmbedEvents["key"]) => {
+    if (key.code !== "Space" && key.key !== " ") return;
+    if (key.altKey || key.ctrlKey || key.metaKey) return;
+    const video = syncVideoElRef.current;
+    if (!video || !syncEnabledRef.current) return;
+    if (video.paused || video.ended) {
+      void video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }, []);
+
+  const handleStudioReconnect = useCallback(() => {
+    setStudioError(null);
+  }, []);
+
+  const handleStudioError = useCallback((err: EmbedEvents["error"]) => {
+    setStudioError(err.message);
+  }, []);
+
+  const updateVideoOffset = useCallback(
+    (nextOffset: number) => {
+      if (!Number.isFinite(nextOffset)) return;
+      const rounded = roundOffsetSec(nextOffset);
+      setVideoOffsetSec(rounded);
+      videoOffsetRef.current = rounded;
+      if (syncVideoElRef.current) {
+        pushVideoStateToStudio(syncVideoElRef.current, true);
+      }
+    },
+    [pushVideoStateToStudio]
+  );
 
   const handleRefresh = useCallback(async () => {
     const prevEvent = selectedEventRef.current;
@@ -389,8 +631,7 @@ export function App() {
   const handleLogout = async () => {
     eventsAbortRef.current?.abort();
     matchesAbortRef.current?.abort();
-    ascopeHandshakeRef.current = false;
-    lastDeliveredLogRef.current = null;
+    clearTelemetryState();
     try {
       await fetch("/api/auth", { method: "DELETE" });
     } catch {
@@ -407,29 +648,21 @@ export function App() {
     setSelectedLogPath("");
     setEventsError(null);
     setMatchesError(null);
-    setIframeLoaded(false);
   };
 
   const filteredMatches = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return matches;
-    return matches.filter(
-      (m) =>
+    return matches.filter((m) => {
+      const formattedLabel = formatMatchDisplayLabel(m).toLowerCase();
+      return (
+        formattedLabel.includes(q) ||
         m.display_name.toLowerCase().includes(q) ||
         m.bundle_id.toLowerCase().includes(q) ||
         m.files.some((f) => f.original_filename.toLowerCase().includes(q))
-    );
+      );
+    });
   }, [matches, search]);
-
-  const currentLogs = useMemo(() => getWpilogFiles(selectedMatch), [selectedMatch]);
-  const currentFieldVideos = useMemo(
-    () => selectedMatch?.files.filter((f) => f.category === "field_video") ?? [],
-    [selectedMatch]
-  );
-  const currentLimelights = useMemo(
-    () => selectedMatch?.files.filter((f) => f.category === "limelight_video") ?? [],
-    [selectedMatch]
-  );
 
   const encodedMediaUrl = (relPath: string) => {
     if (!selectedMatch) return "";
@@ -554,7 +787,7 @@ export function App() {
                 <span className="font-semibold text-hig-active-text">
                   {selectedMatch.event_dir}
                 </span>{" "}
-                · <span className="font-bold text-hig-ink-primary">{selectedMatch.display_name}</span>
+                · <span className="font-bold text-hig-ink-primary">{formatMatchDisplayLabel(selectedMatch)}</span>
               </p>
             )}
           </div>
@@ -629,7 +862,7 @@ export function App() {
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter matches (Q42, E11…)"
+                  placeholder="Filter matches (Q42, F1, E14…)"
                   className="h-11 w-full rounded-hig-control border border-hig-sep-subtle bg-hig-inset pr-3 pl-10 text-[14px] text-hig-ink-primary outline-none focus:border-hig-active"
                 />
               </div>
@@ -715,7 +948,7 @@ export function App() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[16px] font-extrabold text-hig-ink-primary hig-tabular">
-                          {m.display_name}
+                          {formatMatchDisplayLabel(m)}
                         </span>
                         <span className="font-mono text-[12px] font-semibold text-hig-ink-tertiary hig-tabular">
                           {m.event_code}
@@ -774,7 +1007,7 @@ export function App() {
             <div className="flex gap-1 overflow-x-auto rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1">
               {(
                 [
-                  ["telemetry", "Telemetry (AS Lite)", Activity],
+                  ["telemetry", "Telemetry (DogLog)", Activity],
                   ["field_video", `Field Video (${currentFieldVideos.length})`, Film],
                   ["limelight", `Limelight (${currentLimelights.length})`, Camera],
                   ["files", `Files (${selectedMatch?.files.length ?? 0})`, FileCode2],
@@ -823,62 +1056,116 @@ export function App() {
                   : "h-full"
               }
             >
-              {/* Persistent AdvantageScope Lite pane: immutable src and stable JSX position so
-                  tab and splitView switches never unmount or reload the WASM viewer. */}
+              {/* Persistent DogLog Studio pane: stable JSX position so tab and splitView switches
+                  never unmount or discard user dashboards. */}
               <div
                 className={
                   showTelemetryPane
                     ? splitView
-                      ? "h-full min-h-[420px] border-r border-hig-sep-hairline"
-                      : "h-full min-h-[480px]"
+                      ? "relative flex h-full min-h-[420px] flex-col border-r border-hig-sep-hairline"
+                      : "relative flex h-full min-h-[480px] flex-col"
                     : "hidden"
                 }
               >
-                {ascopeReady ? (
-                  <iframe
-                    ref={iframeRef}
-                    title="AdvantageScope Lite"
-                    src="/ascope/index.html"
-                    onLoad={handleIframeLoad}
-                    className="h-full w-full border-0 bg-hig-canvas"
-                  />
-                ) : (
-                  <div className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
-                    <div className="max-w-lg rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-6 shadow-hig-card">
-                      <h2 className="text-[20px] font-bold tracking-[-0.02em] text-hig-ink-primary">
-                        AdvantageScope Lite bundle not built yet
-                      </h2>
-                      <p className="mt-2 text-[14px] leading-relaxed text-hig-ink-secondary">
-                        Run{" "}
-                        <code className="rounded-hig-sm bg-hig-inset px-2 py-0.5 font-mono text-hig-active-text">
-                          npm run build:ascope
-                        </code>{" "}
-                        inside{" "}
-                        <code className="rounded-hig-sm bg-hig-inset px-2 py-0.5 font-mono text-hig-ink-primary">
-                          web-portal/
-                        </code>{" "}
-                        to compile and embed the browser AdvantageScope Lite viewer.
-                      </p>
-                      {selectedMatch && currentLogs.length > 0 && (
-                        <div className="mt-4 space-y-2">
-                          {currentLogs.map((l) => (
-                            <a
-                              key={`${selectedMatch.bundle_id}:${l.relative_path}`}
-                              href={encodedLogDownloadUrl(l.relative_path)}
-                              download={l.original_filename}
-                              className="hig-pressable flex h-12 items-center justify-between rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
-                            >
-                              <span className="truncate font-mono">{l.original_filename}</span>
-                              <span className="ml-3 shrink-0 font-mono hig-tabular">
-                                {formatBytes(l.size_bytes)}
-                              </span>
-                            </a>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                {studioUpdateAvailable && (
+                  <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hig-active-border bg-hig-active-surface px-4 py-2 text-[13px] text-hig-active-text">
+                    <span className="font-semibold">A newer version of DogLog Studio is ready.</span>
+                    <PressableButton
+                      onClick={() => {
+                        setStudioUpdateAvailable(false);
+                        void studioRef.current?.applyUpdate();
+                      }}
+                      className="inline-flex h-8 items-center rounded-hig-sm bg-hig-brand px-3 text-[12px] font-bold text-hig-ink-inverse"
+                    >
+                      Apply update
+                    </PressableButton>
                   </div>
                 )}
+
+                <div className="relative min-h-0 flex-1">
+                  <StudioEmbedFrame
+                    ref={studioRef}
+                    url={DOGLOG_EMBED_URL}
+                    options={DOGLOG_EMBED_OPTIONS}
+                    sources={embedSources}
+                    onPlaybackChange={handleStudioPlaybackChange}
+                    onTimeRangeChange={handleStudioTimeRangeChange}
+                    onSourceChange={handleStudioSourceChange}
+                    onKey={handleStudioKey}
+                    onUpdateAvailable={() => setStudioUpdateAvailable(true)}
+                    onReconnect={handleStudioReconnect}
+                    onError={handleStudioError}
+                    className="h-full w-full border-0 bg-hig-canvas"
+                  />
+
+                  {(logLoading || sourceStatus?.status === "loading") && (
+                    <div className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface/95 px-3 py-2 font-mono text-[12px] font-semibold text-hig-ink-primary shadow-hig-card">
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-hig-active-text" />
+                      <span>
+                        {logLoading
+                          ? "Downloading log…"
+                          : sourceStatus?.status === "loading" &&
+                              typeof sourceStatus.progress === "number"
+                            ? `Parsing log (${Math.round(sourceStatus.progress * 100)}%)…`
+                            : "Parsing log…"}
+                      </span>
+                    </div>
+                  )}
+
+                  {(logError || studioError || sourceStatus?.status === "error") && (
+                    <div
+                      role="alert"
+                      className="absolute inset-x-4 bottom-4 z-10 mx-auto max-w-lg rounded-hig-card border border-hig-err-border bg-hig-surface/95 p-4 shadow-hig-overlay"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-hig-err-text" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[13px] font-semibold text-hig-err-text">
+                            {logError ||
+                              studioError ||
+                              (sourceStatus?.status === "error"
+                                ? `DogLog Studio failed to open log: ${sourceStatus.error}`
+                                : "")}
+                          </p>
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            {logError && (
+                              <PressableButton
+                                onClick={() => setLogFetchAttempt((n) => n + 1)}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-hig-sm border border-hig-err-border bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                <span>Retry</span>
+                              </PressableButton>
+                            )}
+                            {selectedMatch &&
+                              currentLogs.map((l) => (
+                                <a
+                                  key={`${selectedMatch.bundle_id}:${l.relative_path}`}
+                                  href={encodedLogDownloadUrl(l.relative_path)}
+                                  download={l.original_filename}
+                                  className="hig-pressable inline-flex h-9 items-center gap-1.5 rounded-hig-sm bg-hig-brand px-3 font-mono text-[12px] font-bold text-hig-ink-inverse"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  <span className="max-w-[200px] truncate">{l.original_filename}</span>
+                                </a>
+                              ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedMatch && currentLogs.length === 0 && !logLoading && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center">
+                      <div className="pointer-events-auto max-w-md rounded-hig-card border border-hig-sep-hairline bg-hig-surface/95 p-5 shadow-hig-card">
+                        <p className="text-[14px] text-hig-ink-secondary">
+                          No `.wpilog` or `.wpilogxz` robot log uploaded for{" "}
+                          {formatMatchDisplayLabel(selectedMatch)} yet.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {!selectedMatch ? (
@@ -898,53 +1185,173 @@ export function App() {
                       </PressableButton>
                     </div>
                   ) : (
-                    "Select an event and match to inspect `.wpilog` telemetry and match video."
+                    "Select an event and match to inspect `.wpilog` / `.wpilogxz` telemetry and match video."
                   )}
                 </div>
               ) : splitView ? (
                 <div className="space-y-4 overflow-y-auto p-6">
-                  <h3 className="font-mono text-[12px] font-bold uppercase tracking-[0.08em] text-hig-ink-tertiary">
-                    Field &amp; Limelight Video
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-mono text-[12px] font-bold uppercase tracking-[0.08em] text-hig-ink-tertiary">
+                      Field &amp; Limelight Video
+                    </h3>
+                    {primarySyncVideo && selectedLogPath && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-hig-tile border border-hig-sep-hairline bg-hig-surface p-2">
+                        <PressableButton
+                          onClick={() => setSyncEnabled((v) => !v)}
+                          aria-pressed={syncEnabled}
+                          className={`inline-flex h-8 items-center gap-1.5 rounded-hig-sm border px-2.5 text-[12px] font-semibold ${
+                            syncEnabled
+                              ? "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+                              : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
+                          }`}
+                        >
+                          {syncEnabled ? (
+                            <Link2 className="h-3.5 w-3.5" />
+                          ) : (
+                            <Unlink2 className="h-3.5 w-3.5" />
+                          )}
+                          <span>Sync video ↔ telemetry</span>
+                        </PressableButton>
+                        <div className="flex items-center gap-1 font-mono text-[11px] hig-tabular">
+                          {([-0.5, -0.1, 0.1, 0.5] as const).map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              onClick={() => updateVideoOffset(videoOffsetSec + delta)}
+                              className="h-8 rounded-hig-sm border border-hig-sep-subtle bg-hig-inset px-2 font-semibold text-hig-ink-secondary hover:text-hig-ink-primary"
+                            >
+                              {delta > 0 ? `+${delta}s` : `${delta}s`}
+                            </button>
+                          ))}
+                          <input
+                            type="number"
+                            step="0.1"
+                            value={videoOffsetSec}
+                            aria-label="Video offset in seconds"
+                            onChange={(e) => {
+                              const parsed = Number(e.target.value);
+                              if (Number.isFinite(parsed)) {
+                                updateVideoOffset(parsed);
+                              }
+                            }}
+                            className="h-8 w-16 rounded-hig-sm border border-hig-sep-subtle bg-hig-inset px-1.5 text-right text-hig-ink-primary outline-none focus:border-hig-active"
+                          />
+                          <button
+                            type="button"
+                            title={`Reset offset to ${defaultVideoOffset}s`}
+                            aria-label="Reset video offset"
+                            onClick={() => updateVideoOffset(defaultVideoOffset)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-hig-sm border border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary hover:text-hig-ink-primary"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   {currentFieldVideos.map((v) => {
                     const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
+                    const isSyncTarget = primarySyncVideo?.relative_path === v.relative_path;
                     return (
                       <div
                         key={videoKey}
                         className="rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
                       >
-                        <div className="mb-2 px-2 font-mono text-[13px] font-semibold text-hig-ink-secondary">
-                          {v.original_filename}
+                        <div className="mb-2 flex items-center justify-between gap-2 px-2 font-mono text-[13px] font-semibold text-hig-ink-secondary">
+                          <span className="truncate">{v.original_filename}</span>
+                          {isSyncTarget && syncEnabled && (
+                            <span className="shrink-0 rounded-full border border-hig-active-border bg-hig-active-surface px-2 py-0.5 text-[11px] text-hig-active-text">
+                              Synced
+                            </span>
+                          )}
                         </div>
                         <video
                           key={videoKey}
+                          ref={isSyncTarget ? syncVideoElRef : undefined}
                           controls
                           playsInline
                           preload="metadata"
                           src={encodedMediaUrl(v.relative_path)}
+                          onPlay={
+                            isSyncTarget
+                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              : undefined
+                          }
+                          onPause={
+                            isSyncTarget
+                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              : undefined
+                          }
+                          onSeeked={
+                            isSyncTarget
+                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              : undefined
+                          }
+                          onRateChange={
+                            isSyncTarget
+                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              : undefined
+                          }
+                          onTimeUpdate={
+                            isSyncTarget
+                              ? (e) => pushVideoStateToStudio(e.currentTarget, false)
+                              : undefined
+                          }
                           className="w-full rounded-hig-tile bg-black"
                         />
                       </div>
                     );
                   })}
                   {currentLimelights
-                    .filter((f) => f.original_filename.toLowerCase().endsWith(".mp4"))
+                    .filter(isPlayableVideoFile)
                     .map((v) => {
                       const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
+                      const isSyncTarget = primarySyncVideo?.relative_path === v.relative_path;
                       return (
                         <div
                           key={videoKey}
                           className="rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-3 shadow-hig-card"
                         >
-                          <div className="mb-2 px-2 font-mono text-[13px] font-semibold text-hig-active-text">
-                            {v.relative_path}
+                          <div className="mb-2 flex items-center justify-between gap-2 px-2 font-mono text-[13px] font-semibold text-hig-active-text">
+                            <span className="truncate">{v.relative_path}</span>
+                            {isSyncTarget && syncEnabled && (
+                              <span className="shrink-0 rounded-full border border-hig-active-border bg-hig-active-surface px-2 py-0.5 text-[11px] text-hig-active-text">
+                                Synced
+                              </span>
+                            )}
                           </div>
                           <video
                             key={videoKey}
+                            ref={isSyncTarget ? syncVideoElRef : undefined}
                             controls
                             playsInline
                             preload="metadata"
                             src={encodedMediaUrl(v.relative_path)}
+                            onPlay={
+                              isSyncTarget
+                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                : undefined
+                            }
+                            onPause={
+                              isSyncTarget
+                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                : undefined
+                            }
+                            onSeeked={
+                              isSyncTarget
+                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                : undefined
+                            }
+                            onRateChange={
+                              isSyncTarget
+                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                : undefined
+                            }
+                            onTimeUpdate={
+                              isSyncTarget
+                                ? (e) => pushVideoStateToStudio(e.currentTarget, false)
+                                : undefined
+                            }
                             className="w-full rounded-hig-tile bg-black"
                           />
                         </div>
@@ -957,7 +1364,7 @@ export function App() {
                     <div className="space-y-5 p-6">
                       {currentFieldVideos.length === 0 ? (
                         <div className="mx-auto max-w-2xl rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-8 text-center text-[15px] text-hig-ink-tertiary">
-                          No field-side video uploaded for {selectedMatch.display_name} yet.
+                          No field-side video uploaded for {formatMatchDisplayLabel(selectedMatch)} yet.
                         </div>
                       ) : (
                         currentFieldVideos.map((v) => {
@@ -999,11 +1406,11 @@ export function App() {
                     <div className="space-y-5 p-6">
                       {currentLimelights.length === 0 ? (
                         <div className="mx-auto max-w-2xl rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-8 text-center text-[15px] text-hig-ink-tertiary">
-                          No Limelight clips uploaded for {selectedMatch.display_name} yet.
+                          No Limelight clips uploaded for {formatMatchDisplayLabel(selectedMatch)} yet.
                         </div>
                       ) : (
                         currentLimelights.map((v) => {
-                          const isMp4 = v.original_filename.toLowerCase().endsWith(".mp4");
+                          const isMp4 = isPlayableVideoFile(v);
                           const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
                           return (
                             <div

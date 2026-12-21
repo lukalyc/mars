@@ -1,6 +1,6 @@
 # Team 118 MARS
 
-**MARS (Match Archive & Robot Sync)** automates wired post-match log, video, and telemetry capture from FRC robots, Driver Stations, and field cameras to pit workstations, **Lenovo ThinkPad X12 Gen 1** debrief laptops, and a web [AdvantageScope Lite](https://github.com/Mechanical-Advantage/AdvantageScope) portal.
+**MARS (Match Archive & Robot Sync)** automates wired post-match log, video, and telemetry capture from FRC robots, Driver Stations, and field cameras to pit workstations, **Lenovo ThinkPad X12 Gen 1** debrief laptops, and a web **DogLog Studio** match portal.
 
 [![CI](https://github.com/lukalyc/mars/actions/workflows/ci.yml/badge.svg)](https://github.com/lukalyc/mars/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
@@ -89,7 +89,7 @@ flowchart LR
     end
 
     subgraph Cloud["Cloud & Stands"]
-        GD --> WEB["AdvantageScope Lite Portal<br/>(Cloudflare Pages + Functions)"]
+        GD --> WEB["DogLog Studio Match Portal<br/>(Cloudflare Pages + Functions)"]
         WEB --> STANDS["Phones, Tablets & Laptops"]
     end
 ```
@@ -103,7 +103,7 @@ flowchart LR
 | `debrief-agent/` | Headless ThinkPad X12 Gen 1 debrief sync service (`debrief_agent/`) and iPhone Photos-style touch Video Browser (`player/`). |
 | `field-recorder/` | Standalone offline-safe Node.js capture app for field-side GoPro HDMI feeds, title cards, `.match.json` sidecars, and SHA-256 Cart Hub push. |
 | `shared/` | Shared `frc_match_core` models, WPILib/sidecar parsers, atomic streaming writers, SQLite ledger, OTA Ed25519 updater, and HTTP request guards. |
-| `web-portal/` | Mobile-friendly AdvantageScope Lite wrapper and Cloudflare Pages Functions streaming authenticated `.wpilog` and `.mp4` files from Google Shared Drive. |
+| `web-portal/` | Responsive `@team581/doglog-studio-embed` Match Portal and Cloudflare Pages Functions streaming authenticated `.wpilog`, `.wpilogxz`, and `.mp4` files from Google Shared Drive. |
 | `deploy/` | Self-contained release builder (`build-release.ps1`), Windows 11 provisioning, SSH deploy/rollback (`deploy.ps1`), diagnostics collector, and WinSW XML configs. |
 | `tools/` | Zero-hardware local sandbox (`run_sandbox.ps1`, `sandbox_ctl.py`), Competition-in-a-Box simulator (`competition_sim.py`), mock roboRIO/Limelight servers, DS log pusher, debrief sync client, and release helper (`cut-release.ps1`). |
 | `mock-test/` | Hardware-in-the-loop bench testing scripts, flight-crew drills (`FLIGHT-CREW-DRILL-RUNBOOK.md`), and runbook against a real roboRIO and Pit PC. |
@@ -114,13 +114,13 @@ flowchart LR
 | :--- | :--- |
 | [01 — Workflow Overview](docs/01-workflow-overview.md) | Stage-by-stage match data lifecycle, timing targets, and failure-handling behavior. |
 | [02 — Architecture & Networking](docs/02-architecture-and-networking.md) | Single-NIC `10.1.18.0/24` topology, bulkhead ports, canonical bundle schema, and atomic sync protocol. |
-| [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Debrief Agent, Shuttle SSD, and the AdvantageScope Lite portal. |
+| [03 — Tech Stack](docs/03-tech-stack.md) | Component breakdown across Cart Hub, Pit Agent, Debrief Agent, Shuttle SSD, and the DogLog Studio Match Portal. |
 | [04 — Cart UX & Touchscreen](docs/04-cart-ux-and-touchscreen.md) | High-Contrast Starfield UI states, Active Match Session state machine, and Driver Station browser view. |
 | [06 — Testing & Windows 11 Deployment](docs/06-testing-and-deployment.md) | Automated unit/chaos/Playwright E2E tests, local sandbox, bench rehearsal, official GitHub Releases, and Pit/Cart OTA updates. |
 | [07 — Cart Hardware Requirements & Cabling](docs/07-cart-hardware-and-bom.md) | Hardware specifications, port allocation, ThinkPad X12 Gen 1 debrief laptops, and physical cable-flow diagrams. |
 | [08 — Competition Operator Quick Reference](docs/08-operator-quick-reference.md) | **Printable 1-page laminated card** for Pit, Cart, and Debrief competition operators. |
 | [TBA Deprecation & Hardware Notes](docs/tba-deprecation-and-hardware-notes.md) | Rationale for retiring The Blue Alliance UI dependency in favor of operator-driven routing. |
-| [Web Portal Setup Guide](web-portal/SETUP.md) | Building AdvantageScope Lite, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |
+| [Web Portal Setup Guide](web-portal/SETUP.md) | Building the DogLog Studio Match Portal, configuring Google Shared Drive read-only access, deploying to Cloudflare Pages, and linking a Wix DNS `CNAME`. |
 | [Mock Test Runbook](mock-test/README.md) | Running an offline hardware-in-the-loop bench test with a real roboRIO and Pit PC (plus [Flight-Crew Drill Runbook](mock-test/FLIGHT-CREW-DRILL-RUNBOOK.md)). |
 
 ## Development, Testing & Releases
@@ -138,7 +138,7 @@ Build the React frontends (`Node 20+`) and run Playwright browser E2E tests:
 cd cart-hub/frontend; npm ci; npm run build
 cd ../../pit-agent/dashboard; npm ci; npm run build
 cd ../../debrief-agent/player; npm ci; npm run build
-cd ../../web-portal; npm ci; npm run test:patch; npm run test:api; npm run build
+cd ../../web-portal; npm ci; npm run test:api; npm run build
 cd ../e2e; npm ci; npx playwright test
 ```
 

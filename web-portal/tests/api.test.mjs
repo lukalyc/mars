@@ -1788,7 +1788,7 @@ describe("Web Portal API — Iteration 2 Range parity, error body cancel, manife
     assert.equal(await head503.text(), "");
   });
 
-  it("public/_headers detaches inherited /* CSP in /ascope/* with zero duplicated non-CSP headers", () => {
+  it("public/_headers allows https://doglog.studio in frame-src with no /ascope/* block or wasm-unsafe-eval", () => {
     const raw = fs.readFileSync(path.join(PORTAL_ROOT, "public", "_headers"), "utf-8");
     const blocks = new Map();
     let currentPattern = null;
@@ -1806,16 +1806,14 @@ describe("Web Portal API — Iteration 2 Range parity, error body cancel, manife
     }
 
     assert.ok(blocks.has("/*"), "_headers must define a /* rule");
-    assert.ok(blocks.has("/ascope/*"), "_headers must define an /ascope/* rule");
+    assert.ok(!blocks.has("/ascope/*"), "_headers must NOT define a legacy /ascope/* rule");
 
-    // Simulate Cloudflare Pages additive header evaluation for / and /ascope/index.html
     function evalHeaders(matchedPatterns) {
       const headers = new Map();
       for (const pat of matchedPatterns) {
         for (const line of blocks.get(pat) ?? []) {
           if (line.startsWith("!")) {
-            const name = line.slice(1).trim().toLowerCase();
-            headers.delete(name);
+            headers.delete(line.slice(1).trim().toLowerCase());
           } else {
             const colon = line.indexOf(":");
             assert.ok(colon > 0, `Invalid header line: ${line}`);
@@ -1836,30 +1834,71 @@ describe("Web Portal API — Iteration 2 Range parity, error body cancel, manife
     assert.equal(rootHeaders.get("content-security-policy")?.length, 1);
     const rootCsp = rootHeaders.get("content-security-policy")[0];
     assert.ok(!rootCsp.includes("wasm-unsafe-eval"), "/* CSP must NOT allow wasm-unsafe-eval");
+    assert.ok(rootCsp.includes("frame-src 'self' https://doglog.studio"), "/* CSP must allow doglog.studio iframe");
     assert.ok(rootCsp.includes("object-src 'none'"));
     assert.ok(rootCsp.includes("frame-ancestors 'self'"));
+  });
 
-    const ascopeLines = blocks.get("/ascope/*");
-    const detachIdx = ascopeLines.findIndex((l) => /^!\s*Content-Security-Policy$/i.test(l));
-    const setCspIdx = ascopeLines.findIndex((l) => /^Content-Security-Policy:/i.test(l));
-    assert.ok(detachIdx >= 0, "/ascope/* MUST detach Content-Security-Policy with '! Content-Security-Policy'");
-    assert.ok(setCspIdx > detachIdx, "/ascope/* CSP must come AFTER '! Content-Security-Policy'");
-    assert.equal(
-      ascopeLines.length,
-      2,
-      `/ascope/* must not duplicate inherited non-CSP headers (found ${ascopeLines.length} lines)`
+  it("supports .wpilogxz robot logs in listing, manifest title_card_seconds, and /api/logs downloads", async () => {
+    assert.ok(gdriveLib.ALLOWED_LOG_EXTENSIONS.has(".wpilogxz"));
+
+    const drive = createMockDrive();
+    const evId = drive.addFolder(ROOT_ID, "2026_TXMAN");
+    const e14 = drive.addFolder(evId, "E14");
+    const robotDir = drive.addFolder(e14, "robot");
+    const videoDir = drive.addFolder(e14, "video");
+    drive.addFile(robotDir, "match.wpilogxz", "WPILOGXZDATA");
+    drive.addFile(videoDir, "field.mp4", "MP4DATA");
+    drive.addFile(
+      e14,
+      "manifest.json",
+      JSON.stringify({
+        bundle_kind: "match",
+        event_code: "TXMAN",
+        event_dir: "2026_TXMAN",
+        match_dir: "E14",
+        display_name: "E14",
+        match_type: "E",
+        match_number: 14,
+        updated_at: "2026-03-01T12:00:00Z",
+        files: [
+          {
+            relative_path: "robot/match.wpilogxz",
+            category: "robot_log",
+            original_filename: "match.wpilogxz",
+            size_bytes: 12,
+          },
+          {
+            relative_path: "video/field.mp4",
+            category: "field_video",
+            original_filename: "field.mp4",
+            size_bytes: 7,
+            title_card_seconds: 1.5,
+          },
+        ],
+      })
     );
 
-    const ascopeHeaders = evalHeaders(["/*", "/ascope/*"]);
-    assert.equal(ascopeHeaders.get("x-content-type-options")?.length, 1);
-    assert.equal(ascopeHeaders.get("x-frame-options")?.length, 1);
-    assert.equal(ascopeHeaders.get("referrer-policy")?.length, 1);
-    assert.equal(ascopeHeaders.get("permissions-policy")?.length, 1);
-    assert.equal(ascopeHeaders.get("content-security-policy")?.length, 1, "/ascope/* must emit exactly 1 CSP");
-    const ascopeCsp = ascopeHeaders.get("content-security-policy")[0];
-    assert.ok(ascopeCsp.includes("script-src 'self' 'wasm-unsafe-eval'"));
-    assert.ok(ascopeCsp.includes("worker-src 'self' blob:"));
-    assert.ok(ascopeCsp.includes("connect-src 'self' blob:"));
-    assert.ok(ascopeCsp.includes("font-src 'self' data:"));
+    globalThis.fetch = drive.fetch;
+    const env = makeEnv();
+
+    const matches = await gdriveLib.listMatchesForEvent(env, "2026_TXMAN", { refresh: true });
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].files[0].category, "robot_log");
+    assert.equal("title_card_seconds" in matches[0].files[0], false);
+    assert.equal(matches[0].files[1].title_card_seconds, 1.5);
+
+    const paths = await gdriveLib.listAllWpilogPaths(env, "2026_TXMAN");
+    assert.deepEqual(paths, ["2026_TXMAN/E14/robot/match.wpilogxz"]);
+
+    const dlResp = await logsFileRoute.onRequestGet(
+      makeCtx(
+        new Request("https://portal.test/api/logs/2026_TXMAN/E14/robot/match.wpilogxz"),
+        env,
+        { path: ["2026_TXMAN", "E14", "robot", "match.wpilogxz"] }
+      )
+    );
+    assert.equal(dlResp.status, 200);
+    assert.equal(await dlResp.text(), "WPILOGXZDATA");
   });
 });

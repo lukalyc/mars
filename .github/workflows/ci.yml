@@ -88,7 +88,6 @@ jobs:
         working-directory: web-portal
         run: |
           npm ci
-          npm run test:patch
           npm run test:api
           npm run build
 

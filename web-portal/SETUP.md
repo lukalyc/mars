@@ -36,33 +36,30 @@ The Cloudflare Pages backend reads `.wpilog` files, `manifest.json` metadata, an
 
 ---
 
-## 3. Build AdvantageScope Lite and the Match Portal
+## 3. Build the Match Portal (DogLog Studio Embed)
+
+The portal embeds **DogLog Studio** via `@team581/doglog-studio-embed` (`https://doglog.studio/embed/` by default). `.wpilog` and `.wpilogxz` files are fetched on the same origin through `/api/logs/...` using the `HttpOnly` session cookie and passed into the iframe as an `ArrayBuffer`, while Field and Limelight `.mp4` videos sync with the telemetry cursor in **Split view**.
 
 Run these commands from inside the `web-portal/` directory:
 
 ```bash
 cd web-portal
-npm install
+npm ci
 ```
 
-### 3.1 Validate the AdvantageScope Lite Patch Script
+### 3.1 Run the Portal API Verification Suite
 ```bash
-npm run test:patch
+npm run test:api
 ```
 
-### 3.2 Compile AdvantageScope Lite (Web Bundle)
-This clones `Mechanical-Advantage/AdvantageScope` at a pinned release (`v26.0.2`; override with `ASCOPE_REF=<tag>` after reviewing the upstream changes), patches `src/main/lite/main.ts` for mobile viewport compatibility and `/api/logs` integration, compiles the WebAssembly and JavaScript bundles with `ASCOPE_DISTRIBUTION=LITE`, and outputs static assets into `web-portal/public/ascope/`:
-
-```bash
-npm run build:ascope
-```
-
-### 3.3 Build the Match Portal Frontend
+### 3.2 Build the Match Portal Frontend
 ```bash
 npm run build
 ```
 
-Verify that `web-portal/dist/index.html` and `web-portal/public/ascope/index.html` both exist.
+Verify that `web-portal/dist/index.html` exists.
+
+> **Optional self-hosted embed:** To point the iframe at a self-hosted DogLog Studio embed build instead of `https://doglog.studio/embed/`, set `VITE_DOGLOG_EMBED_URL` before running `npm run build` (and update `frame-src` in `web-portal/public/_headers` to match that origin).
 
 ---
 
@@ -157,5 +154,5 @@ Run these checks after deployment and DNS propagation:
 
 4. **Desktop & Mobile Browser Walkthrough:**
    - Open `https://logs.<your-team-domain>` on a desktop browser and on a mobile phone.
-   - Select a match and confirm the `.wpilog` loads inside the **Telemetry (AS Lite)** tab with no small-screen blocking overlay.
+   - Select a match and confirm the `.wpilog` / `.wpilogxz` loads inside the **Telemetry (DogLog)** tab (and verify **Split view** video ↔ telemetry sync).
    - Open **Field Video** and **Limelight** tabs and verify playback and timeline scrubbing work cleanly.

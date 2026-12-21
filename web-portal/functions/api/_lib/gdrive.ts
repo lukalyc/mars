@@ -14,6 +14,7 @@ export interface PortalFileEntry {
   category: string;
   original_filename: string;
   size_bytes: number;
+  title_card_seconds?: number;
 }
 
 export interface PortalMatchSummary {
@@ -61,7 +62,7 @@ const MAX_PATH_DEPTH = 16;
 const MAX_DECODE_PASSES = 4;
 const MAX_RANGE_HEADER_LENGTH = 128;
 
-export const ALLOWED_LOG_EXTENSIONS = new Set([".wpilog", ".hoot", ".dslog", ".dsevents"]);
+export const ALLOWED_LOG_EXTENSIONS = new Set([".wpilog", ".wpilogxz", ".hoot", ".dslog", ".dsevents"]);
 export const ALLOWED_MEDIA_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".m4v", ".avi"]);
 
 const INLINE_VIDEO_TYPES: Record<string, string> = {
@@ -610,10 +611,15 @@ export async function listEvents(env: Env, options?: ListDriveOptions): Promise<
   return [...events];
 }
 
+function isWpilogPath(pathOrName: string): boolean {
+  const lower = pathOrName.toLowerCase();
+  return lower.endsWith(".wpilog") || lower.endsWith(".wpilogxz");
+}
+
 function classifyFolderFile(relPath: string, filename: string): string {
   const lower = filename.toLowerCase();
   const relLower = relPath.toLowerCase();
-  if (lower.endsWith(".wpilog")) return "robot_log";
+  if (isWpilogPath(lower)) return "robot_log";
   if (lower.endsWith(".hoot")) return "hoot_log";
   if (
     relLower.startsWith("ds/") ||
@@ -650,7 +656,7 @@ function normalizeManifestFileCategory(relPath: string, filename: string, rawCat
   ) {
     return "ds_log";
   }
-  if (lower.endsWith(".wpilog")) return "robot_log";
+  if (isWpilogPath(lower)) return "robot_log";
   return typeof rawCategory === "string" && rawCategory.trim() ? rawCategory.trim() : classifyFolderFile(relPath, filename);
 }
 
@@ -713,12 +719,20 @@ function extractManifestContent(raw: unknown): CachedManifestContent {
     if (!originalFilename || !isSafePathSegment(originalFilename)) continue;
 
     const rawSize = typeof f.size_bytes === "number" ? f.size_bytes : Number(f.size_bytes ?? 0);
-    files.push({
+    const fileEntry: PortalFileEntry = {
       relative_path: relPath,
       category: normalizeManifestFileCategory(relPath, originalFilename, f.category),
       original_filename: originalFilename,
       size_bytes: Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : 0,
-    });
+    };
+    if (
+      typeof f.title_card_seconds === "number" &&
+      Number.isFinite(f.title_card_seconds) &&
+      f.title_card_seconds >= 0
+    ) {
+      fileEntry.title_card_seconds = f.title_card_seconds;
+    }
+    files.push(fileEntry);
   }
 
   if (files.length === 0) {
@@ -787,12 +801,22 @@ function projectManifestToSummary(
     match_type: matchType,
     match_number: matchNumber,
     updated_at: cached.updated_at ?? fallbackModifiedTime ?? new Date(0).toISOString(),
-    files: (cached.files ?? []).map((f) => ({
-      relative_path: f.relative_path,
-      category: f.category,
-      original_filename: f.original_filename,
-      size_bytes: f.size_bytes,
-    })),
+    files: (cached.files ?? []).map((f) => {
+      const entry: PortalFileEntry = {
+        relative_path: f.relative_path,
+        category: f.category,
+        original_filename: f.original_filename,
+        size_bytes: f.size_bytes,
+      };
+      if (
+        typeof f.title_card_seconds === "number" &&
+        Number.isFinite(f.title_card_seconds) &&
+        f.title_card_seconds >= 0
+      ) {
+        entry.title_card_seconds = f.title_card_seconds;
+      }
+      return entry;
+    }),
   };
 }
 
@@ -992,7 +1016,7 @@ export async function listAllWpilogPaths(env: Env, folderFilter?: string): Promi
     const matches = await listMatchesForEvent(env, ev);
     for (const m of matches) {
       for (const f of m.files) {
-        if (f.relative_path.toLowerCase().endsWith(".wpilog")) {
+        if (isWpilogPath(f.relative_path)) {
           paths.push(`${m.event_dir}/${m.match_dir}/${f.relative_path}`);
         }
       }
