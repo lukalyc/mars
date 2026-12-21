@@ -1,0 +1,10 @@
+/data/
+/dist/
+/node_modules/
+*.exe
+*.zip
+*.mp4
+*.webm
+*.m4v
+*.match.json
+*.config.json
