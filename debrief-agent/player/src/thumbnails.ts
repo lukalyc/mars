@@ -52,6 +52,15 @@ function setCached(key: string, value: string | null): void {
 
 function computeCaptureTime(source: VideoSourceEntry, duration: number): number {
   if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (source.title_card_seconds != null && source.title_card_seconds >= 0.5) {
+    return Math.min(source.title_card_seconds * 0.4, Math.max(0, duration - 0.1));
+  }
+  if (source.title_card_seconds === 0) {
+    if (duration >= 2.0) {
+      return Math.min(1.5, duration * 0.15);
+    }
+    return duration >= 0.4 ? 0.2 : 0;
+  }
   if (source.source_group === "field") {
     // Land cleanly inside a 1-second Robonauts title card when present.
     return duration >= 0.6 ? 0.25 : 0;

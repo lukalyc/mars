@@ -135,8 +135,22 @@ def classify_video_sources(
 
         if f.category == "field_video":
             field_idx += 1
-            label = "Field Video" if field_total <= 1 else f"Field Video {field_idx}"
             group = "field"
+            if f.camera_view:
+                norm_view = f.camera_view.strip().lower().replace("_", "-")
+                if norm_view in ("full field", "full-field"):
+                    label = "Full Field Video"
+                elif norm_view in ("field-side", "field side", "fieldside"):
+                    label = "Field Video" if field_total <= 1 else "Field-side Video"
+                else:
+                    clean_view = f.camera_view.strip()
+                    label = (
+                        clean_view
+                        if "video" in clean_view.lower()
+                        else f"{clean_view} Video"
+                    )
+            else:
+                label = "Field Video" if field_total <= 1 else f"Field Video {field_idx}"
         elif f.category == "limelight_video":
             parts = PurePosixPath(norm_rel).parts
             cam_folder = parts[1] if len(parts) >= 3 else ""
@@ -171,6 +185,9 @@ def classify_video_sources(
                 "playable": ext in NATIVE_BROWSER_EXTENSIONS,
                 "is_avi_only": ext == ".avi",
                 "url": f"/api/video/{bundle_seg}/{encoded_rel}",
+                "camera_view": f.camera_view,
+                "title_card_seconds": f.title_card_seconds,
+                "duration_seconds": f.duration_seconds,
             }
         )
     return out
