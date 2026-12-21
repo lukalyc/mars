@@ -30,7 +30,9 @@ const DEFAULT_CONFIG = {
   deviceId: 'field-recorder-1',
   autoPushToCart: true,
   pushDeprioritized: false,
-  eventCode: ''
+  eventCode: '',
+  dataDir: '',
+  port: 1185
 }
 
 const configPath = resolve(process.env.RECORDER_CONFIG || join(root, 'recorder.config.json'))
@@ -53,7 +55,8 @@ if (Object.hasOwn(process.env, 'RECORDER_DEVICE_ID')) {
 }
 config.cartUrl = String(config.cartUrl || '').trim().replace(/\/+$/, '')
 
-const storage = resolve(process.env.RECORDER_DATA || join(root, 'data', 'recorder'))
+const configuredDataDir = typeof config.dataDir === 'string' ? config.dataDir.trim() : ''
+const storage = resolve(process.env.RECORDER_DATA || configuredDataDir || join(root, 'data', 'recorder'))
 const pending = join(storage, 'Pending')
 const priority = join(storage, 'Match Footage')
 const secondary = join(storage, 'Deprioritized Footage')
@@ -64,7 +67,7 @@ function resolveTool(envKey, binaryName) {
   const override = process.env[envKey]
   if (override) return override
   if (process.platform === 'win32') {
-    for (const dir of ['C:\\Team118\\current\\bin', 'C:\\Team118\\bin']) {
+    for (const dir of [resolve(root, '..', 'bin'), 'C:\\Team118\\current\\bin', 'C:\\Team118\\bin']) {
       const candidate = join(dir, binaryName + '.exe')
       if (existsSync(candidate)) return candidate
     }
@@ -818,7 +821,10 @@ function shutdown() {
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 
-service.listen(Number(process.env.RECORDER_PORT ?? 1185), '127.0.0.1', () => {
+const listenPort = Object.hasOwn(process.env, 'RECORDER_PORT')
+  ? Number(process.env.RECORDER_PORT)
+  : Number(config.port ?? 1185)
+service.listen(Number.isFinite(listenPort) ? listenPort : 1185, '127.0.0.1', () => {
   const url = 'http://127.0.0.1:' + service.address().port
   console.log('Robonauts Camera Recorder ' + url)
   if (config.cartUrl) {

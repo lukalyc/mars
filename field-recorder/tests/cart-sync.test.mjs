@@ -313,7 +313,55 @@ try {
   assert.equal(offlineSync.syncedCount, 0)
   assert.equal(offlineSync.lastError, 'Cart Hub unreachable')
 
-  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, and offline resilience.')
+  // Config file dataDir and port are respected when env overrides are absent
+  const cfgPort = await getUnusedPort()
+  const cfgDataDir = join(tempRoot, 'cfg-data')
+  const cfgFilePath = join(tempRoot, 'field-recorder-config.json')
+  await writeFile(cfgFilePath, JSON.stringify({
+    cartUrl: '',
+    deviceId: 'cfg-test-rig',
+    dataDir: cfgDataDir,
+    port: cfgPort
+  }), 'utf8')
+  const cfgEnv = { ...process.env, RECORDER_CONFIG: cfgFilePath }
+  delete cfgEnv.RECORDER_DATA
+  delete cfgEnv.RECORDER_PORT
+  const cfgChild = spawn(process.execPath, [recorderScript], {
+    env: cfgEnv,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  try {
+    const cfgUrl = await new Promise((resolve, reject) => {
+      let stdout = ''
+      let stderr = ''
+      const timer = setTimeout(() => {
+        cfgChild.kill()
+        reject(new Error(`Config-driven recorder timed out. stderr=${stderr}`))
+      }, 10000)
+      cfgChild.stderr.on('data', c => { stderr += c })
+      cfgChild.once('exit', code => {
+        clearTimeout(timer)
+        reject(new Error(`Config-driven recorder exited early (${code}). stderr=${stderr}`))
+      })
+      cfgChild.stdout.on('data', c => {
+        stdout += c
+        const found = stdout.match(/http:\/\/127\.0\.0\.1:\d+/)
+        if (found) {
+          clearTimeout(timer)
+          resolve(found[0])
+        }
+      })
+    })
+    assert.equal(cfgUrl, `http://127.0.0.1:${cfgPort}`)
+    const cfgHealth = await (await fetch(`${cfgUrl}/api/health`)).json()
+    assert.equal(cfgHealth.status, 'ok')
+    assert.equal(cfgHealth.data_dir, cfgDataDir)
+  } finally {
+    await stopProcess(cfgChild)
+  }
+
+  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, offline resilience, and config dataDir/port defaults.')
 } finally {
   await stopProcess(recorder?.child)
   await stopProcess(offlineRecorder?.child)

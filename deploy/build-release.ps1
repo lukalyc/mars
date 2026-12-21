@@ -43,6 +43,10 @@ $RcloneVersion = "v1.69.1"
 $RcloneArchiveName = "rclone-$RcloneVersion-windows-amd64.zip"
 $RcloneUrl = "https://downloads.rclone.org/$RcloneVersion/$RcloneArchiveName"
 $RcloneSha256SumsUrl = "https://downloads.rclone.org/$RcloneVersion/SHA256SUMS"
+$NodeVersion = "v22.14.0"
+$NodeArchiveName = "node-$NodeVersion-win-x64.zip"
+$NodeUrl = "https://nodejs.org/dist/$NodeVersion/$NodeArchiveName"
+$NodeSha256Url = "https://nodejs.org/dist/$NodeVersion/SHASUMS256.txt"
 
 # Optional external SHA-256 pins (populated via -ToolChecksumsFile or $env:MARS_TOOL_CHECKSUMS_JSON)
 $PinnedToolSha256 = [ordered]@{
@@ -51,6 +55,7 @@ $PinnedToolSha256 = [ordered]@{
     ffmpeg            = ""
     platform_tools    = ""
     rclone            = ""
+    node              = ""
 }
 
 # Resolve all paths to absolute form up front. Relative paths in this script are
@@ -411,7 +416,8 @@ $CopySources = @(
     (Join-Path $RepoRoot "debrief-agent"),
     (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend"),
     (Join-Path (Join-Path $RepoRoot "pit-agent") "dashboard"),
-    (Join-Path (Join-Path $RepoRoot "debrief-agent") "player")
+    (Join-Path (Join-Path $RepoRoot "debrief-agent") "player"),
+    (Join-Path $RepoRoot "field-recorder")
 )
 foreach ($src in $CopySources) {
     if (Test-PathInside $StageRoot $src) {
@@ -461,7 +467,7 @@ try {
             }
         }
 
-        if (-not (Test-Path (Join-Path $CachedBinDir "ffmpeg.exe"))) {
+        if (-not (Test-Path (Join-Path $CachedBinDir "ffmpeg.exe")) -or -not (Test-Path (Join-Path $CachedBinDir "ffprobe.exe"))) {
             $ffmpegSha = $PinnedToolSha256["ffmpeg"]
             if (-not $ffmpegSha) {
                 $ffmpegSha = Resolve-RemoteSha256 -SidecarUrl $FfmpegSha256Url -FileName "ffmpeg-release-essentials.zip"
@@ -470,9 +476,24 @@ try {
                 -Url $FfmpegUrl `
                 -CacheDir $ToolsCacheDir `
                 -DestBinDir $CachedBinDir `
-                -FileNames @("ffmpeg.exe") `
+                -FileNames @("ffmpeg.exe", "ffprobe.exe") `
                 -ExpectedSha256 $ffmpegSha `
                 -ToolLabel "ffmpeg-release-essentials.zip" `
+                -RequireChecksum:$RequirePinnedChecksums
+        }
+
+        if (-not (Test-Path (Join-Path $CachedBinDir "node.exe"))) {
+            $nodeSha = $PinnedToolSha256["node"]
+            if (-not $nodeSha) {
+                $nodeSha = Resolve-RemoteSha256 -SidecarUrl $NodeSha256Url -FileName $NodeArchiveName
+            }
+            Install-CachedZipTool `
+                -Url $NodeUrl `
+                -CacheDir $ToolsCacheDir `
+                -DestBinDir $CachedBinDir `
+                -FileNames @("node.exe") `
+                -ExpectedSha256 $nodeSha `
+                -ToolLabel $NodeArchiveName `
                 -RequireChecksum:$RequirePinnedChecksums
         }
 
@@ -602,6 +623,12 @@ try {
     Invoke-Robocopy $pitSrc (Join-Path $SrcStage "pit-agent") -ExcludeDirs ($srcExclude + @("dashboard", "windows"))
     Invoke-Robocopy $debriefSrc (Join-Path $SrcStage "debrief-agent") -ExcludeDirs ($srcExclude + @("player"))
 
+    Write-Host "Staging field-recorder application..."
+    $fieldRecorderSrc = Join-Path $RepoRoot "field-recorder"
+    if (Test-Path $fieldRecorderSrc) {
+        Invoke-Robocopy $fieldRecorderSrc (Join-Path $StageRoot "field-recorder") -ExcludeDirs @("data", "tests", "packaging", "node_modules", ".git")
+    }
+
     Write-Host "Staging built frontend assets..."
     $FrontendStage = Join-Path $StageRoot "frontend"
     $CartDist = Join-Path (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend") "dist"
@@ -646,7 +673,7 @@ try {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $BinFiles = @("rclone.exe", "ffmpeg.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "winsw.exe")
+    $BinFiles = @("rclone.exe", "ffmpeg.exe", "ffprobe.exe", "node.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "winsw.exe")
     $BundledBins = @()
     $BinStage = Join-Path $StageRoot "bin"
     New-Item -ItemType Directory -Path $BinStage -Force | Out-Null
@@ -700,6 +727,8 @@ try {
         git_commit          = $GitSha
         python_bundled      = $PythonBundled
         python_version      = $BuildPythonVersion
+        node_bundled        = ($BundledBins -contains "node.exe")
+        node_version        = if ($BundledBins -contains "node.exe") { $NodeVersion } else { "" }
         winsw_version       = if ($BundledBins -contains "winsw.exe") { $WinSwVersion } else { "" }
         bundled_bins        = $BundledBins
         tool_sha256         = $ToolAuditSha256

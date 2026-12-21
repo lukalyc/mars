@@ -181,7 +181,16 @@ def test_build_release_download_tools_and_bindir_preserves_winsw(tmp_path: Path)
     cache_dir = tmp_path / "cache"
     cache_bin = cache_dir / "bin"
     cache_bin.mkdir(parents=True)
-    cached_tools = ("winsw.exe", "ffmpeg.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "rclone.exe")
+    cached_tools = (
+        "winsw.exe",
+        "ffmpeg.exe",
+        "ffprobe.exe",
+        "node.exe",
+        "adb.exe",
+        "AdbWinApi.dll",
+        "AdbWinUsbApi.dll",
+        "rclone.exe",
+    )
     for name in cached_tools:
         (cache_bin / name).write_bytes(f"cached-{name}".encode("utf-8"))
 
@@ -223,6 +232,8 @@ def test_build_release_download_tools_and_bindir_preserves_winsw(tmp_path: Path)
     with zipfile.ZipFile(zip_path, "r") as zf:
         assert zf.read("bin/winsw.exe") == b"cached-winsw.exe"
         assert zf.read("bin/ffmpeg.exe") == b"override-ffmpeg.exe"
+        assert zf.read("bin/ffprobe.exe") == b"cached-ffprobe.exe"
+        assert zf.read("bin/node.exe") == b"cached-node.exe"
         assert zf.read("bin/adb.exe") == b"override-adb.exe"
         assert zf.read("bin/AdbWinApi.dll") == b"cached-AdbWinApi.dll"
         assert zf.read("bin/AdbWinUsbApi.dll") == b"cached-AdbWinUsbApi.dll"

@@ -7,7 +7,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Cart", "Pit", "Debrief")]
+    [ValidateSet("Cart", "Pit", "Debrief", "FieldRecorder")]
     [string]$Role,
     [string]$Package = "",
     [string]$InstallRoot = "C:\Team118",
@@ -54,6 +54,7 @@ if ($Port -eq 0) {
     $Port = switch ($Role) {
         "Cart" { 8080 }
         "Debrief" { 8095 }
+        "FieldRecorder" { 1185 }
         default { 8090 }
     }
 }
@@ -86,6 +87,7 @@ if ($SshTarget) {
 $ServiceName = switch ($Role) {
     "Cart" { "Team118-CartHub" }
     "Debrief" { "Team118-DebriefAgent" }
+    "FieldRecorder" { "Team118-FieldRecorder" }
     default { "Team118-PitAgent" }
 }
 $CurrentLink = Join-Path $InstallRoot "current"
@@ -300,40 +302,46 @@ New-Item -ItemType Directory -Path $TargetReleaseDir -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::ExtractToDirectory($PkgResolved, $TargetReleaseDir)
 
-$BasePython = Resolve-BasePython -ReleaseDir $TargetReleaseDir
-$VenvDir = Join-Path $TargetReleaseDir "venv"
-Write-OtaProgress -Stage "venv" -Percent 68 -Detail "Creating isolated Python runtime..."
-Write-Host "Creating isolated venv using $BasePython..."
-& $BasePython -m venv $VenvDir
-if ($LASTEXITCODE -ne 0) { throw "Failed to create venv using $BasePython" }
+if ($Role -ne "FieldRecorder") {
+    $BasePython = Resolve-BasePython -ReleaseDir $TargetReleaseDir
+    $VenvDir = Join-Path $TargetReleaseDir "venv"
+    Write-OtaProgress -Stage "venv" -Percent 68 -Detail "Creating isolated Python runtime..."
+    Write-Host "Creating isolated venv using $BasePython..."
+    & $BasePython -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create venv using $BasePython" }
 
-$VenvPython = Join-Path (Join-Path $VenvDir "Scripts") "python.exe"
-$WheelDir = Join-Path $TargetReleaseDir "wheelhouse"
-$SrcDir = Join-Path $TargetReleaseDir "src"
+    $VenvPython = Join-Path (Join-Path $VenvDir "Scripts") "python.exe"
+    $WheelDir = Join-Path $TargetReleaseDir "wheelhouse"
+    $SrcDir = Join-Path $TargetReleaseDir "src"
 
-$pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check")
-Write-OtaProgress -Stage "installing" -Percent 78 -Detail "Installing application packages..."
-$wheelPkgs = @("frc-match-core", "cart-hub", "pit-agent")
-if (Get-ChildItem -Path $WheelDir -Filter "debrief_agent-*.whl" -ErrorAction SilentlyContinue) {
-    $wheelPkgs += "debrief-agent"
-}
-$srcPkgs = @((Join-Path $SrcDir "shared"), (Join-Path $SrcDir "cart-hub-backend"), (Join-Path $SrcDir "pit-agent"))
-$debriefSrc = Join-Path $SrcDir "debrief-agent"
-if (Test-Path $debriefSrc) {
-    $srcPkgs += $debriefSrc
-}
-if (Test-Path $WheelDir) {
-    Write-Host "Installing prebuilt wheels offline from wheelhouse..."
-    & $VenvPython @pipArgs --no-index --find-links $WheelDir @wheelPkgs
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Offline wheelhouse install failed (Python ABI mismatch?); attempting source install..."
+    $pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check")
+    Write-OtaProgress -Stage "installing" -Percent 78 -Detail "Installing application packages..."
+    $wheelPkgs = @("frc-match-core", "cart-hub", "pit-agent")
+    if (Get-ChildItem -Path $WheelDir -Filter "debrief_agent-*.whl" -ErrorAction SilentlyContinue) {
+        $wheelPkgs += "debrief-agent"
+    }
+    $srcPkgs = @((Join-Path $SrcDir "shared"), (Join-Path $SrcDir "cart-hub-backend"), (Join-Path $SrcDir "pit-agent"))
+    $debriefSrc = Join-Path $SrcDir "debrief-agent"
+    if (Test-Path $debriefSrc) {
+        $srcPkgs += $debriefSrc
+    }
+    if (Test-Path $WheelDir) {
+        Write-Host "Installing prebuilt wheels offline from wheelhouse..."
+        & $VenvPython @pipArgs --no-index --find-links $WheelDir @wheelPkgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Offline wheelhouse install failed (Python ABI mismatch?); attempting source install..."
+            & $VenvPython @pipArgs @srcPkgs
+        }
+    }
+    else {
         & $VenvPython @pipArgs @srcPkgs
     }
+    if ($LASTEXITCODE -ne 0) { throw "pip install into release venv failed" }
 }
 else {
-    & $VenvPython @pipArgs @srcPkgs
+    Write-OtaProgress -Stage "installing" -Percent 78 -Detail "Staging Node.js Field Recorder files..."
+    Write-Host "Skipping Python venv creation for Node.js FieldRecorder role." -ForegroundColor DarkGray
 }
-if ($LASTEXITCODE -ne 0) { throw "pip install into release venv failed" }
 
 $OldTarget = ""
 if (Test-Path $CurrentLink) {

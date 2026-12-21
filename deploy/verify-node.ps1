@@ -6,7 +6,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Cart", "Pit", "Debrief")]
+    [ValidateSet("Cart", "Pit", "Debrief", "FieldRecorder")]
     [string]$Role,
     [int]$Port = 0,
     [string]$InstallRoot = "C:\Team118",
@@ -23,6 +23,7 @@ if ($Port -eq 0) {
     $Port = switch ($Role) {
         "Cart" { 8080 }
         "Debrief" { 8095 }
+        "FieldRecorder" { 1185 }
         default { 8090 }
     }
 }
@@ -30,6 +31,18 @@ if (-not $PSBoundParameters.ContainsKey("ArchiveRoot")) {
     if ($Role -eq "Debrief") {
         $ArchiveRoot = "C:\FRC_DebriefData"
         $cfgEarlyPath = Join-Path $DataRoot "debrief-config.yaml"
+    }
+    elseif ($Role -eq "FieldRecorder") {
+        $ArchiveRoot = "C:\FRC_FieldFootage"
+        $cfgEarlyPath = ""
+        $frCfgEarly = Join-Path $DataRoot "field-recorder-config.json"
+        if (Test-Path $frCfgEarly) {
+            try {
+                $frObj = ([System.IO.File]::ReadAllText($frCfgEarly, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                if ($frObj.dataDir) { $ArchiveRoot = [string]$frObj.dataDir }
+            }
+            catch {}
+        }
     }
     elseif ($Role -eq "Pit") {
         $cfgEarlyPath = Join-Path $DataRoot "pit-config.yaml"
@@ -130,6 +143,7 @@ if (Test-Path $ManifestPath) {
 $ServiceName = switch ($Role) {
     "Cart" { "Team118-CartHub" }
     "Debrief" { "Team118-DebriefAgent" }
+    "FieldRecorder" { "Team118-FieldRecorder" }
     default { "Team118-PitAgent" }
 }
 $svcObj = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -156,9 +170,10 @@ if ($null -ne $tz) {
 $BaseUrl = "http://127.0.0.1:$Port"
 
 # 1. Core HTTP Health Endpoints (Critical)
-$HealthEndpoints = @("/api/health", "/api/events")
-if ($Role -ne "Debrief") {
-    $HealthEndpoints = @("/api/health", "/api/status")
+$HealthEndpoints = switch ($Role) {
+    "Debrief" { @("/api/health", "/api/events") }
+    "FieldRecorder" { @("/api/health", "/api/library") }
+    default { @("/api/health", "/api/status") }
 }
 $LiveVersion = ""
 foreach ($ep in $HealthEndpoints) {
@@ -233,9 +248,10 @@ if ($TeamNumber -le 0) {
     $roleConfigPath = switch ($Role) {
         "Cart" { Join-Path $DataRoot "cart-config.yaml" }
         "Debrief" { Join-Path $DataRoot "debrief-config.yaml" }
+        "FieldRecorder" { Join-Path $DataRoot "field-recorder-config.json" }
         default { Join-Path $DataRoot "pit-config.yaml" }
     }
-    if (Test-Path $roleConfigPath) {
+    if ($Role -ne "FieldRecorder" -and (Test-Path $roleConfigPath)) {
         $roleCfgText = Get-Content -Path $roleConfigPath -Raw
         if ($roleCfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $TeamNumber = [int]$Matches[1] }
     }
@@ -247,16 +263,16 @@ $ipv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notlike "127.*" })
 $addrSummary = ($ipv4 | ForEach-Object { "$($_.InterfaceAlias)=$($_.IPAddress)/$($_.PrefixLength)" }) -join ", "
 $hasTeamLan = @($ipv4 | Where-Object { $_.IPAddress -match $teamPrefixPattern }).Count -gt 0
-if ($Role -eq "Debrief" -and -not $hasTeamLan) {
+if ($Role -in @("Debrief", "FieldRecorder") -and -not $hasTeamLan) {
     Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $true -Critical $false `
-        -Detail "Undocked / dynamic USB-C Ethernet auto-config enabled (dock to Cart to bind $teamPrefix.x)"
+        -Detail $(if ($Role -eq "Debrief") { "Undocked / dynamic USB-C Ethernet auto-config enabled (dock to Cart to bind $teamPrefix.x)" } else { "Offline / standalone capture mode (optional static $teamPrefix.248/24 for Cart Hub LAN push)" })
 }
 else {
     Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $hasTeamLan -Critical $false `
         -Detail $(if ($hasTeamLan) { $addrSummary } else { "no $teamPrefix.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
 }
 
-if ($Role -eq "Debrief") {
+if ($Role -in @("Debrief", "FieldRecorder")) {
     Add-Check -Name "Network Profile (firewall)" -Passed $true -Critical $false `
         -Detail "Loopback-only service (no inbound firewall rules required)"
 }
@@ -296,8 +312,8 @@ else {
     Add-Check -Name "Network Profile (firewall)" -Passed $fwPassed -Critical $false -Detail $fwDetail
 }
 
-# Internet reachability. Only Pit uploads match bundles to Google Shared Drive; Cart and
-# Debrief are intentionally air-gapped during competition so offline is healthy there.
+# Internet reachability. Only Pit uploads match bundles to Google Shared Drive; Cart,
+# Debrief, and FieldRecorder are intentionally air-gapped during competition so offline is healthy there.
 $defaultRoute = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue) | Select-Object -First 1
 $internetOk = $false
 $internetDetail = "no default route on any adapter - Google Shared Drive uploads stay paused until this PC has internet"
@@ -313,7 +329,7 @@ if ($null -ne $defaultRoute) {
         $internetDetail = "$($defaultRoute.InterfaceAlias) -> $($defaultRoute.NextHop) (gateway $(if ($gatewayPing) { "answers" } else { "does not answer" }))"
     }
 }
-if ($Role -in @("Cart", "Debrief") -and -not $internetOk) {
+if ($Role -in @("Cart", "Debrief", "FieldRecorder") -and -not $internetOk) {
     Add-Check -Name "Internet Access (route + DNS)" -Passed $true -Critical $false `
         -Detail "Offline (expected for air-gapped $Role node)"
 }
@@ -330,6 +346,10 @@ if ($null -eq $lanState) {
     if ($Role -eq "Debrief") {
         Add-Check -Name "LAN addressing mode" -Passed $true -Critical $false `
             -Detail "Dynamic USB-C Ethernet auto-config (no static NIC recorded)"
+    }
+    elseif ($Role -eq "FieldRecorder") {
+        Add-Check -Name "LAN addressing mode" -Passed $true -Critical $false `
+            -Detail "Optional static IP not configured (offline-safe capture mode)"
     }
     else {
         Add-Check -Name "LAN addressing mode" -Passed $false -Critical $false `
@@ -506,6 +526,55 @@ elseif ($Role -eq "Debrief") {
     }
     Add-Check -Name "Competition Airplane Mode (Wi-Fi/BT off)" -Passed ($null -eq $upWireless -or @($upWireless).Count -eq 0) `
         -Detail $(if ($upWireless) { "Wireless adapter Up - turn Wi-Fi/Airplane Mode OFF for matches (kept toggleable for updates)" } else { "All Wi-Fi/BT down or disabled" }) -Critical $false
+}
+elseif ($Role -eq "FieldRecorder") {
+    $frConfigPath = Join-Path $DataRoot "field-recorder-config.json"
+    $frCartUrl = ""
+    $frDeviceId = "field-recorder-1"
+    $frConfigOk = Test-Path $frConfigPath
+    if ($frConfigOk) {
+        try {
+            $frCfg = ([System.IO.File]::ReadAllText($frConfigPath, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            if ($frCfg.cartUrl) { $frCartUrl = ([string]$frCfg.cartUrl).Trim().TrimEnd("/") }
+            if ($frCfg.deviceId) { $frDeviceId = [string]$frCfg.deviceId }
+        }
+        catch {
+            $frConfigOk = $false
+        }
+    }
+    Add-Check -Name "Field Recorder Config" -Passed $frConfigOk -Critical $false `
+        -Detail $(if ($frConfigOk) { "$frConfigPath (device=$frDeviceId)" } else { "Missing or invalid $frConfigPath" })
+
+    $nodePath = Find-ToolPath -ExeName "node"
+    Add-Check -Name "Node.js Binary" -Passed ([bool]$nodePath) -Critical $true `
+        -Detail $(if ($nodePath) { $nodePath } else { "node.exe not found in $InstallRoot\current\bin or PATH" })
+
+    $ffmpegPath = Find-ToolPath -ExeName "ffmpeg"
+    Add-Check -Name "ffmpeg Binary" -Passed ([bool]$ffmpegPath) -Critical $false `
+        -Detail $(if ($ffmpegPath) { $ffmpegPath } else { "ffmpeg.exe not found (REQUIRED for MP4 title-card export)" })
+
+    $ffprobePath = Find-ToolPath -ExeName "ffprobe"
+    Add-Check -Name "ffprobe Binary" -Passed ([bool]$ffprobePath) -Critical $false `
+        -Detail $(if ($ffprobePath) { $ffprobePath } else { "ffprobe.exe not found (REQUIRED for MP4 duration/audio probing)" })
+
+    Add-Check -Name "Field Footage Directory" -Passed (Test-Path $ArchiveRoot) -Critical $false `
+        -Detail $(if (Test-Path $ArchiveRoot) { $ArchiveRoot } else { "$ArchiveRoot does not exist yet (created on first run)" })
+
+    if ($frCartUrl) {
+        try {
+            $cartHealth = Invoke-RestMethod -Uri "$frCartUrl/api/health" -TimeoutSec 5
+            Add-Check -Name "Cart Hub reachable" -Passed $true -Critical $false `
+                -Detail "$frCartUrl -> v$($cartHealth.version)"
+        }
+        catch {
+            Add-Check -Name "Cart Hub reachable" -Passed $false -Critical $false `
+                -Detail "$frCartUrl unreachable (normal when capturing standalone/offline)"
+        }
+    }
+    else {
+        Add-Check -Name "Cart Hub reachable" -Passed $true -Critical $false `
+            -Detail "Cart LAN push disabled (cartUrl empty; standalone capture mode)"
+    }
 }
 else {
     # Check whether rclone is enabled in pit-config.yaml

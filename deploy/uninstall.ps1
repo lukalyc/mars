@@ -53,7 +53,7 @@ if (-not $Force) {
 }
 
 # 1. Stop and uninstall Windows Services (WinSW)
-foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAgent")) {
+foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAgent", "Team118-FieldRecorder")) {
     $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($null -ne $svc) {
         Write-Host "Stopping and uninstalling service $svcName..." -ForegroundColor Cyan
@@ -70,7 +70,7 @@ foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAg
 }
 
 # 2. Stop and unregister Scheduled Tasks
-foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk", "Team118-DebriefAgent")) {
+foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk", "Team118-DebriefAgent", "Team118-FieldRecorder")) {
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Write-Host "Removing Scheduled Task $taskName..." -ForegroundColor Cyan
@@ -82,7 +82,8 @@ foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-Car
 foreach ($launcherPath in @(
     (Join-Path $DataRoot "launch-pit-dashboard.ps1"),
     (Join-Path $InstallRoot "launch-pit-dashboard.ps1"),
-    (Join-Path $InstallRoot "run-debriefagent.ps1")
+    (Join-Path $InstallRoot "run-debriefagent.ps1"),
+    (Join-Path $InstallRoot "run-field-recorder.ps1")
 )) {
     if (Test-Path $launcherPath) {
         Write-Host "Removing launcher script $launcherPath..." -ForegroundColor DarkGray
@@ -108,6 +109,9 @@ foreach ($scName in @(
     "Team 118 MARS Cart Kiosk (Fullscreen).lnk",
     "Team 118 Video Browser.lnk",
     "Team 118 Video Browser.url",
+    "Team 118 Field Recorder.lnk",
+    "Team 118 Field Recorder.url",
+    "Team 118 Field Footage.lnk",
     "Team 118 Match Data Folder.lnk",
     "Team 118 Pit Dashboard.lnk",
     "Team 118 Pit Dashboard.url",

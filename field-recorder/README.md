@@ -4,9 +4,17 @@ Standalone Windows app for recording the field-side GoPro feed. Recording and ex
 
 ## Run on Windows
 
-1. Install Node.js 22 or newer and an FFmpeg build with `libx264` and FFprobe before taking the rig offline. Put all three tools on `PATH`, place them in `C:\Team118\current\bin` or `C:\Team118\bin`, or set `RECORDER_FFMPEG` and `RECORDER_FFPROBE` to your local executables.
+### Recommended: Centralized MARS Installer (`install.ps1`)
+Run `install.ps1 -Role FieldRecorder` on the capture ThinkPad. The official release zip bundles `node.exe`, `ffmpeg.exe`, `ffprobe.exe`, and `WinSW` — zero prerequisites required:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Role FieldRecorder
+```
+This provisions `C:\FRC_FieldFootage`, writes `C:\ProgramData\Team118\field-recorder-config.json` (UTF-8 without BOM), applies recording-safe ThinkPad power policy (AC/DC never sleep/hibernate, DC 15-min display timeout, lid Do Nothing, USB selective suspend disabled), registers the `Team118-FieldRecorder` service on `http://127.0.0.1:1185/`, and creates Desktop & Start Menu shortcuts (**Team 118 Field Recorder**, **Team 118 Field Footage**, Update, Reconfigure, Health Check, Uninstall). Optional static IP `10.1.18.248/24` is available during setup while Wi-Fi remains toggleable for updates.
+
+### Standalone / Dev Fallback (`Start-Recorder.cmd`)
+1. Install Node.js 22 or newer and an FFmpeg build with `libx264` and FFprobe before taking the rig offline. Put all three tools on `PATH`, place them in `..\bin` / `C:\Team118\current\bin` / `C:\Team118\bin`, or set `RECORDER_FFMPEG` and `RECORDER_FFPROBE` to your local executables.
 2. Run the camera's clean HDMI feed into a USB capture card, then connect the card to the ThinkPad. For the MISSION 1 Series Media Mod, use its micro-HDMI output and a suitable HDMI cable. If using Volta for power, follow the GoPro instructions for the specific camera/Media Mod/Volta combination and check that the feed stays up while the camera is powered.
-3. Optional Cart Hub sync configuration: copy `config.example.json` to `recorder.config.json` (or override with `RECORDER_CONFIG`, `RECORDER_CART_URL`, and `RECORDER_DEVICE_ID`). If wiring the recorder laptop directly to the Cart Hub switch, assign optional static IP `10.1.18.248/24` (no gateway) so it stays clear of the robot stack and debrief laptops (`.245`–`.247`). Set `cartUrl` to `""` to run strictly disconnected.
+3. Optional Cart Hub sync configuration: copy `config.example.json` to `recorder.config.json` (or override with `RECORDER_CONFIG`, `RECORDER_CART_URL`, and `RECORDER_DEVICE_ID`; `dataDir` and `port` are also supported in the config file when env overrides are absent). If wiring the recorder laptop directly to the Cart Hub switch, assign optional static IP `10.1.18.248/24` (no gateway) so it stays clear of the robot stack and debrief laptops (`.245`–`.247`). Set `cartUrl` to `""` to run strictly disconnected.
 4. Double-click `Start-Recorder.cmd`, leave its window open, and use Edge or Chrome at `http://127.0.0.1:1185/`. Enable the camera, allow access, select the HDMI capture card, choose an audio input, and apply the selections. Verify the preview, actual resolution and frame rate, and captured audio. The recorder requests up to 4K60, but the camera, card, and USB link determine what it gets.
 5. Start and stop recording, enter the event, season year, match label, and view (or tap **Fill from Cart** when the Cart Hub status bar shows an active event/match), and save with or without the one-second title card. Wake Lock is best effort. Optional Insta360 X3 Bluetooth controls are under Settings; they require supported Web Bluetooth and a compatible camera/firmware. X3 pairing is not needed for HDMI capture.
 
