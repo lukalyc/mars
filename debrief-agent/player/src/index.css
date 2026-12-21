@@ -33,6 +33,7 @@
   --redline: oklch(0.7 0.19 25);
   --lettering: "Routed Gothic", "Segoe UI", sans-serif;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 
   --hatch: repeating-linear-gradient(135deg, oklch(0.36 0.004 250) 0 1px, transparent 1px 7px);
 }
@@ -151,6 +152,7 @@ button {
 }
 
 .title-block {
+  position: relative;
   display: flex;
   justify-content: flex-end;
   border-top: 1px solid var(--ink);
@@ -260,8 +262,17 @@ button {
 
 button.index-row {
   min-height: 72px;
-  border-bottom: 1px solid var(--line-thin);
+  position: relative;
   font-size: 17px;
+}
+
+button.index-row::after,
+.source-group > h2::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  background: var(--line-thin);
 }
 
 .index-num {
@@ -342,12 +353,18 @@ button.index-row {
   width: 56px;
   height: 56px;
   flex-shrink: 0;
-  border: 1px solid var(--cyan);
   border-radius: 50%;
   background-color: var(--sheet);
   font-size: 17px;
   letter-spacing: 0.02em;
   line-height: 1;
+}
+
+.balloon > svg {
+  position: absolute;
+  inset: 0;
+  fill: none;
+  stroke: var(--cyan);
 }
 
 /* Leader line from the balloon up to a dot on the view. */
@@ -398,7 +415,7 @@ button.index-row {
 
 .source-group > h2 {
   padding-bottom: 8px;
-  border-bottom: 1px solid var(--line-thin);
+  position: relative;
   color: var(--ink-3);
   font-size: 14px;
 }
@@ -496,7 +513,20 @@ button.index-row {
   background-color: var(--sheet);
   letter-spacing: 0.07em;
   text-transform: uppercase;
-  transition: opacity 150ms ease;
+  transition: opacity 180ms ease, transform 240ms var(--ease-out);
+}
+
+.hud-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hud-hidden.top-0 {
+  transform: translateY(-100%);
+}
+
+.hud-hidden.bottom-0 {
+  transform: translateY(100%);
 }
 
 .scale-track {
@@ -558,29 +588,209 @@ button.index-row {
   transform: translateX(-50%);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .bp-btn:not(.bp-solid):not(:disabled):hover,
-  button.index-row:hover {
-    background-image: var(--hatch);
-  }
+/* ---------- Press feedback (touchscreen, so there are no hover styles) ---------- */
 
-  .crumb:hover {
-    color: var(--ink);
-  }
+.bp-btn:not(.bp-solid):active:not(:disabled) {
+  border-color: var(--amber);
+  color: var(--amber);
+}
 
-  .bp-btn.line-thin:not(:disabled):hover,
-  button:not(:disabled):hover > .view-frame {
-    border-color: var(--amber);
-  }
+button:active:not(:disabled) > .view-frame {
+  border-color: var(--amber);
+}
+
+button.index-row:active {
+  background-image: var(--hatch);
+}
+
+.tap-mark {
+  position: fixed;
+  z-index: 50;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  animation: tap-fade 380ms ease-out forwards;
+}
+
+.tap-mark::before,
+.tap-mark::after {
+  content: "";
+  position: absolute;
+  background: var(--amber);
+  animation: tap-extend 380ms var(--ease-out) forwards;
+}
+
+.tap-mark::before {
+  inset: -0.5px -44px;
+  --from: scaleX(0.15);
+}
+
+.tap-mark::after {
+  inset: -44px -0.5px;
+  --from: scaleY(0.15);
+}
+
+@keyframes tap-fade {
+  40% { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes tap-extend {
+  from { transform: var(--from); }
+}
+
+/* ---------- Draw-in motion ----------
+ * Each item is drafted once when it first appears: outline, then callout, then lettering. Items are
+ * keyed by match, so background refreshes stay still and only a newly synced match draws itself in.
+ * Nothing here blocks input.
+ */
+
+.frame-trace {
+  position: absolute;
+  inset: -1px;
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+  overflow: visible;
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 1.5;
+  stroke-dasharray: 1;
+  opacity: 0;
+  pointer-events: none;
+  animation: trace 520ms var(--ease-in-out) calc(var(--i, 0) * 45ms) backwards;
+}
+
+.view-frame img {
+  animation: fade-in 260ms ease-out backwards;
+}
+
+.balloon > svg {
+  stroke-dasharray: 1;
+  transform: rotate(-72deg);
+  animation: draw 380ms var(--ease-in-out) calc(var(--i, 0) * 45ms + 160ms) backwards;
+}
+
+.balloon::before {
+  animation: leader 220ms var(--ease-out) calc(var(--i, 0) * 45ms + 120ms) backwards;
+}
+
+.balloon::after {
+  animation: fade-in 120ms ease-out calc(var(--i, 0) * 45ms + 120ms) backwards;
+}
+
+button.index-row::after,
+.index-head,
+.source-group > h2::after {
+  transform-origin: left;
+  animation: rule 420ms var(--ease-out) calc(var(--i, 0) * 45ms) backwards;
+}
+
+.index-head {
+  animation-name: sweep;
+}
+
+button.index-row > span,
+.source-info,
+.match-caption > div {
+  animation: fade-in 240ms ease-out calc(var(--i, 0) * 45ms + 100ms) backwards;
+}
+
+.dimension {
+  animation: extend 460ms var(--ease-out) 220ms backwards;
+}
+
+/* The ruler redraws outward from the playhead whenever the zoom level changes. */
+.scale-ruler {
+  animation: ruler 320ms var(--ease-out) backwards;
+}
+
+@keyframes trace {
+  from { stroke-dashoffset: 1; opacity: 1; }
+  70% { stroke-dashoffset: 0; opacity: 1; }
+  to { stroke-dashoffset: 0; opacity: 0; }
+}
+
+@keyframes draw {
+  from { stroke-dashoffset: 1; }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+}
+
+@keyframes rule {
+  from { transform: scaleX(0); }
+}
+
+@keyframes sweep {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0); }
+}
+
+@keyframes leader {
+  from { transform: rotate(18deg) scaleY(0); }
+}
+
+@keyframes extend {
+  from { clip-path: inset(0 50%); }
+  to { clip-path: inset(0); }
+}
+
+@keyframes ruler {
+  from { clip-path: inset(0 calc(100% - var(--origin)) 0 var(--origin)); }
+  to { clip-path: inset(0); }
+}
+
+/* ---------- Sync activity: the only looping motion, and it never runs in the player ---------- */
+
+.title-block[data-syncing="true"]::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: 0;
+  width: 20%;
+  height: 3px;
+  background: var(--amber);
+  animation: travel 1.3s linear infinite;
+}
+
+.title-block {
+  overflow-x: clip;
+}
+
+.cable-pulse {
+  animation: cable 1.8s var(--ease-in-out) infinite;
+}
+
+@keyframes travel {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(500%); }
+}
+
+@keyframes cable {
+  0% { transform: translateX(0); opacity: 0; }
+  15%, 75% { opacity: 1; }
+  90%, 100% { transform: translateX(206px); opacity: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .touch-btn {
-    transition: none;
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
   }
 
   .touch-btn:active:not(:disabled) {
     transform: none;
+  }
+
+  .title-block[data-syncing="true"]::before {
+    width: 100%;
+  }
+
+  .cable-pulse {
+    display: none;
   }
 }
 

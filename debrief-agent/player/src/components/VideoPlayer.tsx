@@ -340,7 +340,7 @@ export function VideoPlayer({
       {/* Top HUD bar: Back + Match context + 1-tap camera angle selector */}
       <div
         className={`hud top-0 flex flex-wrap items-center justify-between gap-4 border-b border-(--ink) ${
-          hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
+          hudVisible ? "" : "hud-hidden"
         }`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -387,7 +387,7 @@ export function VideoPlayer({
       {/* Bottom HUD: ZoomableTimeline + iPhone Photos-style transport buttons */}
       <div
         className={`hud bottom-0 flex flex-col gap-3 border-t border-(--ink) ${
-          hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
+          hudVisible ? "" : "hud-hidden"
         }`}
         onClick={(e) => e.stopPropagation()}
       >

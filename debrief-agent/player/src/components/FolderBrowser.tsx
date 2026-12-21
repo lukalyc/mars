@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { ArrowLeft, ArrowUpDown, ChevronRight, Play, RefreshCw } from "lucide-react";
 import { formatBytes, formatTimeTenths } from "../api";
 import { useVideoThumbnail } from "../thumbnails";
@@ -61,6 +62,20 @@ function formatDayTime(iso: string): string {
   });
 }
 
+/** Stagger position for draw-in animations, capped so long lists never feel slow. */
+function drawOrder(index: number): CSSProperties {
+  return { "--i": Math.min(index, 8) } as CSSProperties;
+}
+
+/** Bright stroke that traces a frame's outline once as it is drawn, then fades into the border. */
+function FrameTrace() {
+  return (
+    <svg className="frame-trace" aria-hidden>
+      <rect width="100%" height="100%" pathLength={1} />
+    </svg>
+  );
+}
+
 function MatchView({ match }: { match: DebriefMatchItem }) {
   const { thumbnailUrl } = useVideoThumbnail(pickMatchPreviewSource(match));
   return (
@@ -70,17 +85,20 @@ function MatchView({ match }: { match: DebriefMatchItem }) {
       ) : (
         <div className="view-void" />
       )}
+      <FrameTrace />
     </div>
   );
 }
 
 function SourceCard({
   source,
+  index,
   main,
   isDocked,
   onPlay,
 }: {
   source: VideoSourceEntry;
+  index: number;
   main: boolean;
   isDocked: boolean;
   onPlay: () => void;
@@ -99,6 +117,7 @@ function SourceCard({
       data-source-label={source.source_label}
       disabled={!source.playable}
       onClick={onPlay}
+      style={drawOrder(index)}
       className={`touch-btn ${main ? "source-main" : "source-aux"}`}
     >
       <div
@@ -111,6 +130,7 @@ function SourceCard({
         ) : (
           <div className="view-void" />
         )}
+        {source.playable && <FrameTrace />}
       </div>
       {main && source.duration_seconds != null && source.duration_seconds > 0 && (
         <div className="dimension tabular-time">
@@ -158,6 +178,7 @@ function DockDiagram() {
         <path d="M85.5 16.5V132.5M428.5 26.5V126.5" strokeDasharray="14 4 3 4" />
       </g>
       <circle cx="250.5" cy="74.5" r="3" fill="var(--cyan)" stroke="none" />
+      <circle className="cable-pulse" cx="150.5" cy="74.5" r="4" fill="var(--amber)" stroke="none" />
       <g fill="currentColor" stroke="none" fontSize="13" textAnchor="middle">
         <text x="85" y="152">Cart Hub</text>
         <text x="428" y="152">This laptop</text>
@@ -212,10 +233,11 @@ export function FolderBrowser({
     items.length > 0 && selectedMatch ? (
       <section key={title} className="source-group">
         <h2>{title}</h2>
-        {items.map((src) => (
+        {items.map((src, index) => (
           <SourceCard
             key={src.relative_path}
             source={src}
+            index={index}
             main={main}
             isDocked={isDocked}
             onPlay={() => onPlayVideo(selectedMatch, src)}
@@ -337,13 +359,14 @@ export function FolderBrowser({
                   <span className="index-num index-wide">Last match</span>
                   <span />
                 </div>
-                {events.map((ev) => (
+                {events.map((ev, index) => (
                   <button
                     key={ev.event_dir}
                     type="button"
                     data-testid={`event-folder-${ev.event_dir}`}
                     onClick={() => onSelectEvent(ev.event_dir)}
                     aria-label={`${ev.event_dir}, ${ev.match_count} matches, ${ev.video_count} videos`}
+                    style={drawOrder(index)}
                     className="touch-btn index-row"
                   >
                     <span className="flex min-w-0 items-center gap-4">
@@ -370,17 +393,23 @@ export function FolderBrowser({
             <p className="py-16 text-center text-[18px]">No matches synced for {selectedEvent}</p>
           ) : (
             <section className="view-grid">
-              {matches.map((m) => (
+              {matches.map((m, index) => (
                 <button
                   key={m.bundle_id}
                   type="button"
                   data-testid={`match-folder-${m.display_name}`}
                   onClick={() => onSelectMatch(m)}
+                  style={drawOrder(index)}
                   className="touch-btn text-left"
                 >
                   <MatchView match={m} />
                   <div className="match-caption">
-                    <span className="balloon">{matchLabel(m)}</span>
+                    <span className="balloon">
+                      <svg aria-hidden viewBox="0 0 56 56">
+                        <circle cx="28" cy="28" r="27.5" pathLength={1} />
+                      </svg>
+                      {matchLabel(m)}
+                    </span>
                     <div className="min-w-0 pt-1">
                       <div className="text-[15px]">{formatDayTime(m.created_at)}</div>
                       <div className="mt-1.5 text-[13px] leading-relaxed text-(--ink-3)">
@@ -431,7 +460,10 @@ export function FolderBrowser({
         )}
       </main>
 
-      <footer className="title-block">
+      <footer
+        className="title-block"
+        data-syncing={syncing || linkState === "docked_syncing"}
+      >
         <div className="title-cell">
           <small>Team 118 MARS</small>
           <span>Match Debrief</span>

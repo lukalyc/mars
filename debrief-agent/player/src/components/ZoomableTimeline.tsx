@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type TouchEvent as ReactTouchEvent,
 } from "react";
@@ -390,8 +391,10 @@ export function ZoomableTimeline({
       >
         <div className="scale-elapsed pointer-events-none" style={{ width: `${progressPct}%` }} />
         <div
+          key={zoom}
           data-testid={zoom > 1 ? "timeline-zoom-ruler" : undefined}
-          className="pointer-events-none absolute inset-0"
+          className="scale-ruler pointer-events-none absolute inset-0"
+          style={{ "--origin": `${progressPct}%` } as CSSProperties}
         >
           {ticks.map((tick) => (
             <div
