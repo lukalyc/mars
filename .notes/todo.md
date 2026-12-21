@@ -7,22 +7,22 @@ Sorted by **reasoning & effort required** (easiest/quickest first, full architec
 ## 1. Quick Wins (Low Reasoning, Small Changes)
 
 - **[hardware] Official USB shuttle drive:** Get a USB drive that will serve as the official one.
-- **[visual] Format playoff finals labels (`E14`–`E16` → `F1`–`F3`):** Display 2023+ playoff finals `E14`, `E15`, `E16` as `F1`, `F2`, `F3` in Cart Hub, Pit Dashboard, and `web-portal` UIs while keeping canonical `E14`/`E15`/`E16` folder names, filenames, and manifest IDs on disk (pattern from MIT-licensed `jonahsnider/doglog` `data-sources` spec).
+- **[visual] Format playoff finals labels (`E14`–`E16` → `F1`–`F3`):** *(Implemented on `feat/2027-systemcore-ux-and-doglog-portal`)* Display 2023+ playoff finals `E14`, `E15`, `E16` as `F1`, `F2`, `F3` in Cart Hub, Pit Dashboard, Debrief Player, and `web-portal` UIs while keeping canonical `E14`/`E15`/`E16` folder names, filenames, and manifest IDs on disk.
 - **[investigate] Trial DogLog Studio Desktop + MCP / `wpilog-parser` workflow:** Test DogLog Studio (`doglog.studio`) against local `C:\FRC_MatchData\` `.wpilog` archives (including Studio MCP + `npx skills add jonahsnider/wpilog-parser`) to evaluate whether Team 118 software wants to adopt it alongside/over AdvantageScope. Note: DogLog Studio removed `.hoot` playback (CTRE EULA) and does not open `.dslog`, so AdvantageScope remains needed for those formats.
 
 ---
 
 ## 2. Moderate Effort (Focused Debugging or Scoped Feature Work)
 
-- **[features] 2027 SystemCore SFTP & log-discovery parity (`robot_worker.py`):** Mirror `jonahsnider/doglog`'s MIT-licensed `studio/src-tauri/robot-sftp/src/lib.rs` conventions in `cart-hub/backend/cart_hub/workers/robot_worker.py`: fallback SSH login `("systemcore", "systemcore")` after `("lvuser", "")`, scan `/U/logs`, `/u/logs`, `/home/lvuser/logs`, `/home/systemcore/logs` with symlink canonicalization dedup, skip undated temp files (`FRC_TBD_*.wpilog`), and support `.wpilogxz` logs.
-- **[features] 2027 WPILib `ControlWord` & SystemCore DS entries (`wpilog_inspector.py`):** Mirror `jonahsnider/doglog`'s `studio/src/data/driver-station.ts` coverage in `shared/frc_match_core/wpilog_inspector.py` (`/AdvantageKit/DriverStation/*`, WPILib 2027 `ControlWord` struct/bitfields, and `/Systemcore/Netcomm/Control/ControlData`) so PR #18's streaming run inspection stays compatible with 2027 robot logs.
-- **[features] Add optional "Open in DogLog Studio" launcher on Pit PC:** *(Gated on DogLog Studio trial)* Add DogLog Studio executable auto-detection/path setting and a 1-click launch action alongside Desktop AdvantageScope in `pit-agent/pit_agent/launcher.py`, `MatchesView.tsx`, and `PitSettingsModal.tsx`.
+- **[features] 2027 SystemCore SFTP & log-discovery parity (`robot_worker.py`):** *(Implemented on `feat/2027-systemcore-ux-and-doglog-portal`)* Mirror `jonahsnider/doglog`'s MIT-licensed `studio/src-tauri/robot-sftp/src/lib.rs` conventions in `cart-hub/backend/cart_hub/workers/robot_worker.py`: fallback SSH login `("systemcore", "systemcore")` after `("lvuser", "")`, scan `/U/logs`, `/u/logs`, `/home/lvuser/logs`, `/home/systemcore/logs` with symlink canonicalization dedup, skip undated temp files (`FRC_TBD_*.wpilog`), and support `.wpilogxz` logs.
+- **[features] 2027 WPILib `ControlWord` & SystemCore DS entries (`wpilog_inspector.py`):** *(Implemented on `feat/2027-systemcore-ux-and-doglog-portal`)* Mirror `jonahsnider/doglog`'s `studio/src/data/driver-station.ts` coverage in `shared/frc_match_core/wpilog_inspector.py` (`/AdvantageKit/DriverStation/*`, WPILib 2027 `ControlWord` struct/bitfields, and `/Systemcore/Netcomm/Control/ControlData`) so PR #18's streaming run inspection stays compatible with 2027 robot logs.
+- **[features] Add optional "Open in DogLog Studio" launcher on Pit PC:** *(Implemented on `feat/2027-systemcore-ux-and-doglog-portal`)* Added DogLog Studio executable auto-detection/path setting and a 1-click launch action alongside Desktop AdvantageScope in `pit-agent/pit_agent/launcher.py`, `MatchesView.tsx`, and `PitSettingsModal.tsx`.
 
 ---
 
 ## 3. Heavy Lifting (Complex Debugging, Multi-System Integration, or Workflow Design)
 
-- **[features] Remove AdvantageScope Lite from `web-portal/` and experiment with `@team581/doglog-studio-embed`:** Remove the patched AdvantageScope Lite build pipeline (`web-portal/scripts/build-ascope-lite.mjs`, `patch-ascope-lite.mjs`) and prototype embedding DogLog Studio (`<StudioEmbedFrame>`) in `web-portal/src/App.tsx` with lockstep Field/Limelight `<video>` ↔ telemetry timeline sync (`setPlayback`, `cursorControl`), keeping existing Google Shared Drive + Cloudflare Pages auth (and evaluating self-hosting via `DOGLOG_EMBED=1` for zero external runtime dependency).
+- **[features] Remove AdvantageScope Lite from `web-portal/` and embed `@team581/doglog-studio-embed`:** *(Implemented on `feat/2027-systemcore-ux-and-doglog-portal`)* Removed the patched AdvantageScope Lite build pipeline (`web-portal/scripts/build-ascope-lite.mjs`, `patch-ascope-lite.mjs`, `test-patch.mjs`) and embedded DogLog Studio (`<StudioEmbedFrame>`) in `web-portal/src/App.tsx` with lockstep Field/Limelight `<video>` ↔ telemetry timeline sync (`setPlayback`, `cursorControl`), `.wpilogxz` support, and optional `VITE_DOGLOG_EMBED_URL` override for self-hosting.
 
 ---
 

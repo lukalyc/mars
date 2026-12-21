@@ -6,7 +6,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 const WPILOG_RE =
-  /^FRC_(\d{8})_(\d{6})(?:_([A-Za-z0-9]+)_([PQE])(\d+))?\.wpilog$/;
+  /^FRC_(\d{8})_(\d{6})(?:_([A-Za-z0-9]+)_([PQE])(\d+))?\.wpilog(?:xz)?$/;
 const MATCH_DIR_RE = /^(P|Q|E)(\d+)$/i;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ENCODED_SEP_RE = /%(?:2f|5c|00)/i;
@@ -17,7 +17,7 @@ const MAX_DECODE_PASSES = 4;
 const MAX_RANGE_HEADER_LENGTH = 128;
 
 const MATCH_ORDER: Record<string, number> = { P: 1, Q: 2, E: 3 };
-const ALLOWED_LOG_EXTENSIONS = new Set([".wpilog", ".hoot", ".dslog", ".dsevents"]);
+const ALLOWED_LOG_EXTENSIONS = new Set([".wpilog", ".wpilogxz", ".hoot", ".dslog", ".dsevents"]);
 const ALLOWED_MEDIA_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".m4v", ".avi"]);
 const INLINE_VIDEO_TYPES: Record<string, string> = {
   ".mp4": "video/mp4",
@@ -35,6 +35,7 @@ interface LocalFileEntry {
   category: string;
   original_filename: string;
   size_bytes: number;
+  title_card_seconds?: number;
 }
 
 interface LocalMatch {
@@ -95,10 +96,15 @@ function isAllowedExtension(filename: string, kind: "logs" | "media"): boolean {
   return kind === "logs" ? ALLOWED_LOG_EXTENSIONS.has(ext) : ALLOWED_MEDIA_EXTENSIONS.has(ext);
 }
 
+function isWpilogPath(p: string): boolean {
+  const l = p.toLowerCase();
+  return l.endsWith(".wpilog") || l.endsWith(".wpilogxz");
+}
+
 function classifyFile(relPath: string, filename: string): string {
   const lower = filename.toLowerCase();
   const relLower = relPath.toLowerCase();
-  if (lower.endsWith(".wpilog")) return "robot_log";
+  if (isWpilogPath(lower)) return "robot_log";
   if (lower.endsWith(".hoot")) return "hoot_log";
   if (
     relLower.startsWith("ds/") ||
@@ -135,7 +141,7 @@ function normalizeManifestCategory(relPath: string, filename: string, rawCategor
   ) {
     return "ds_log";
   }
-  if (lower.endsWith(".wpilog")) return "robot_log";
+  if (isWpilogPath(lower)) return "robot_log";
   return typeof rawCategory === "string" && rawCategory.trim()
     ? rawCategory.trim()
     : classifyFile(relPath, filename);
@@ -221,12 +227,20 @@ function projectManifest(
         : fallbackName;
     if (!originalFilename || !isSafePathSegment(originalFilename)) continue;
     const rawSize = typeof f.size_bytes === "number" ? f.size_bytes : Number(f.size_bytes ?? 0);
-    files.push({
+    const fileEntry: LocalFileEntry = {
       relative_path: relPath,
       category: normalizeManifestCategory(relPath, originalFilename, f.category),
       original_filename: originalFilename,
       size_bytes: Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : 0,
-    });
+    };
+    if (
+      typeof f.title_card_seconds === "number" &&
+      Number.isFinite(f.title_card_seconds) &&
+      f.title_card_seconds >= 0
+    ) {
+      fileEntry.title_card_seconds = f.title_card_seconds;
+    }
+    files.push(fileEntry);
   }
   if (files.length === 0) {
     if (obj.files.length > 0 && structuredFileObjects === 0) {
@@ -553,7 +567,7 @@ function localDevArchivePlugin(): Plugin {
           for (const [, list] of eventEntries) {
             for (const m of list) {
               for (const f of m.files) {
-                if (f.relative_path.toLowerCase().endsWith(".wpilog")) {
+                if (isWpilogPath(f.relative_path)) {
                   all.push(`${m.event_dir}/${m.match_dir}/${f.relative_path}`);
                 }
               }

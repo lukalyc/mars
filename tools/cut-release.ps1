@@ -121,8 +121,6 @@ try {
                 & $npmCmd.Source ci
                 if ($LASTEXITCODE -ne 0) { throw "npm ci failed in web-portal." }
             }
-            & $npmCmd.Source run test:patch
-            if ($LASTEXITCODE -ne 0) { throw "npm run test:patch failed in web-portal." }
             & $npmCmd.Source run test:api
             if ($LASTEXITCODE -ne 0) { throw "npm run test:api failed in web-portal." }
             & $npmCmd.Source run build

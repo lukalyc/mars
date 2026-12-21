@@ -43,6 +43,7 @@ class PitConfig(BaseModel):
     ffmpeg_enabled: bool = False
     ffmpeg_executable: str = "ffmpeg"
     advantagescope_exe: str | None = None
+    doglog_studio_exe: str | None = None
     scan_system_drives: bool = True
     extra_shuttle_watch_dirs: list[str] = Field(default_factory=list)
     log_dir: str | None = None

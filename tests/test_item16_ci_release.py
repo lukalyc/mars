@@ -44,7 +44,7 @@ def test_ci_workflow_gates_and_matrix() -> None:
     assert "npm run build" in debrief_fe_steps[0]["run"]
     web_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "web-portal"]
     assert len(web_steps) == 1
-    for cmd in ("npm ci", "npm run test:patch", "npm run test:api", "npm run build"):
+    for cmd in ("npm ci", "npm run test:api", "npm run build"):
         assert cmd in web_steps[0]["run"]
 
     ps_job = jobs["powershell-syntax"]
@@ -82,7 +82,7 @@ def test_release_workflow_verify_and_package_assertions() -> None:
     assert "test-lan-policy.ps1" in verify_runs
     web_steps = [s for s in verify["steps"] if s.get("working-directory") == "web-portal"]
     assert len(web_steps) == 1
-    for cmd in ("npm ci", "npm run test:patch", "npm run test:api", "npm run build"):
+    for cmd in ("npm ci", "npm run test:api", "npm run build"):
         assert cmd in web_steps[0]["run"]
 
     build_pub = jobs["build-and-publish"]
@@ -159,7 +159,6 @@ def test_build_release_and_cut_release_structure() -> None:
     cut_ps1 = (REPO_ROOT / "tools" / "cut-release.ps1").read_text(encoding="utf-8")
     assert "ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e" in cut_ps1
     for token in (
-        "npm run test:patch",
         "npm run test:api",
         "npm run build",
         r"web-portal\package.json",

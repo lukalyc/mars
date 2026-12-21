@@ -30,11 +30,15 @@ class CartConfig(BaseModel):
     roborio_port: int = 22
     roborio_username: str = "lvuser"
     roborio_password: str = ""
+    roborio_fallback_username: str = "systemcore"
+    roborio_fallback_password: str = "systemcore"
     roborio_log_paths: list[str] = Field(
         default_factory=lambda: [
             "/U/logs",
+            "/u/logs",
             "/media/sda1/logs",
             "/home/lvuser/logs",
+            "/home/systemcore/logs",
             "/U/ctre-logs",
             "/media/sda1/ctre-logs",
             "/home/lvuser/ctre-logs",
@@ -96,6 +100,7 @@ class CartConfig(BaseModel):
     def to_public_dict(self) -> dict[str, Any]:
         payload = self.model_dump()
         payload.pop("roborio_password", None)
+        payload.pop("roborio_fallback_password", None)
         payload.pop("pairing_token", None)
         payload.pop("control_allowed_ips", None)
         payload.pop("release_signing_public_key", None)

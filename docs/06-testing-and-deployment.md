@@ -43,11 +43,11 @@ Push-Location cart-hub/frontend; npm ci; npm run build; Pop-Location
 Push-Location pit-agent/dashboard; npm ci; npm run build; Pop-Location
 Push-Location debrief-agent/player; npm ci; npm run build; Pop-Location
 
-# Web Portal (AdvantageScope Lite patch + API Worker verification + production build)
-Push-Location web-portal; npm ci; npm run test:patch; npm run test:api; npm run build; Pop-Location
+# Web Portal (API Worker verification + production build)
+Push-Location web-portal; npm ci; npm run test:api; npm run build; Pop-Location
 ```
 
-- **`web-portal` (`npm run test:patch && npm run test:api && npm run build`):** `scripts/test-patch.mjs` verifies `patchLiteMainTs()` idempotency, endpoint rewriting (`/api/logs`), `?log=` auto-loading, and `postMessage` origin checks, while `scripts/test-api.mjs` verifies Cloudflare Functions auth, range streaming, and Google Drive API behavior before TypeScript compilation and Vite bundling.
+- **`web-portal` (`npm run test:api && npm run build`):** `scripts/test-api.mjs` verifies Cloudflare Functions auth, range streaming, `.wpilogxz` listing/download, `public/_headers` CSP, and Google Drive API behavior before TypeScript compilation and Vite bundling of the `@team581/doglog-studio-embed` portal.
 - **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite across Cart Kiosk (`cart-kiosk.spec.ts`), Pit Dashboard (`pit-dashboard.spec.ts`), and Debrief Video Browser (`debrief-player.spec.ts`):
   ```powershell
   Push-Location e2e; npm ci; npx playwright test; Pop-Location

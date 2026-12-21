@@ -144,24 +144,19 @@ Built specifically for **Lenovo ThinkPad X12 Gen 1** flight-crew laptops:
 
 ---
 
-### 7. Web / Mobile AdvantageScope Portal (Wix-Compatible Architecture)
+### 7. Web / Mobile DogLog Studio Match Portal (Wix-Compatible Architecture)
 
 Because team websites hosted on **Wix** do not run custom server containers directly, the cleanest serverless architecture deploys **Cloudflare Pages + Functions** and attaches it to a subdomain of the Wix domain via a single DNS `CNAME` record.
 
 #### How It Works Technically
-1. **Official Web Build:**
-   Mechanical Advantage's `AdvantageScope` repository builds a static browser bundle via:
-   ```bash
-   ASCOPE_DISTRIBUTION=LITE npm install
-   ASCOPE_DISTRIBUTION=LITE npm run build
-   ```
-   `.wpilog` files open natively in AdvantageScope Lite, and the portal offers **raw file downloads** for all bundle files.
+1. **Embedded DogLog Studio Viewer:**
+   The portal embeds **DogLog Studio** via `@team581/doglog-studio-embed` (`<StudioEmbedFrame>` pointing at `https://doglog.studio/embed/` by default, or an optional self-hosted URL via `VITE_DOGLOG_EMBED_URL`). `.wpilog` and `.wpilogxz` files open natively as `ArrayBuffer` payloads fetched on the same origin, with lockstep `<video>` ↔ telemetry cursor sync in **Split view** and **raw file downloads** for all bundle files.
 2. **Match Portal Wrapper (`web-portal/`):**
-   Wraps AdvantageScope Lite in a responsive shell:
-   - **Match & Limelight Video:** Dedicated HTML5 `<video>` player alongside the telemetry view.
-   - **Authenticated Google Shared Drive Streaming:** **Cloudflare Pages Functions** validate a session cookie (`PORTAL_ACCESS_CODE` via `POST /api/auth`) and stream `.wpilog` and `.mp4` files with HTTP `206 Partial Content` Range headers directly from **Google Shared Drive** using a read-only Google Cloud Service Account.
+   Wraps DogLog Studio in a responsive shell:
+   - **Match & Limelight Video:** Dedicated HTML5 `<video>` player alongside the telemetry view with offset controls seeded from `title_card_seconds`.
+   - **Authenticated Google Shared Drive Streaming:** **Cloudflare Pages Functions** validate a session cookie (`PORTAL_ACCESS_CODE` via `POST /api/auth`) and stream `.wpilog`, `.wpilogxz`, and `.mp4` files with HTTP `206 Partial Content` Range headers directly from **Google Shared Drive** using a read-only Google Cloud Service Account.
 3. **Wix Integration (Two Simple Steps):**
    - **Primary (Subdomain `CNAME`):** In Wix Domain DNS Settings, add one `CNAME` record pointing `logs` → `<your-pages-project>.pages.dev` so the app lives at `https://logs.<your-team-domain>` with automatic HTTPS and mobile viewport responsiveness, then add a navigation link in Wix.
    - **Optional:** Can also be embedded inside a Wix page via Wix's HTML iframe element (though direct subdomain navigation provides better mobile UX).
 4. **Setup Guide (`web-portal/SETUP.md`):**
-   Step-by-step instructions covering prerequisites, `ASCOPE_DISTRIBUTION=LITE` build scripts, Google Cloud Service Account setup, Cloudflare Pages deployment & WAF rate limiting, and Wix DNS `CNAME` configuration.
+   Step-by-step instructions covering prerequisites, DogLog Studio embed configuration, Google Cloud Service Account setup, Cloudflare Pages deployment & WAF rate limiting, and Wix DNS `CNAME` configuration.

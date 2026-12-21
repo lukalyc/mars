@@ -3,6 +3,7 @@ export interface PortalFileEntry {
   category: string;
   original_filename: string;
   size_bytes: number;
+  title_card_seconds?: number;
 }
 
 export interface PortalMatchSummary {

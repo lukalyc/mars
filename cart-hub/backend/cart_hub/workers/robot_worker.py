@@ -24,6 +24,8 @@ from frc_match_core import (
     inspect_wpilog,
     is_boot_stub,
     is_hoot_log,
+    is_tbd_temp_wpilog,
+    is_wpilog_filename,
     parse_wpilog_filename,
 )
 from frc_match_core.models import utc_now
@@ -107,12 +109,14 @@ class RoboRioSftpAdapter(RobotLogAdapter):
         except Exception:
             return False
 
-    async def _connect(self, config: CartConfig) -> asyncssh.SSHClientConnection:
+    async def _connect_with_creds(
+        self, config: CartConfig, username: str, password: str
+    ) -> asyncssh.SSHClientConnection:
         return await asyncssh.connect(
             config.roborio_host,
             port=config.roborio_port,
-            username=config.roborio_username,
-            password=config.roborio_password,
+            username=username,
+            password=password,
             known_hosts=None,
             client_keys=[],
             gss_auth=False,
@@ -123,6 +127,25 @@ class RoboRioSftpAdapter(RobotLogAdapter):
             keepalive_interval=5.0,
             keepalive_count_max=3,
         )
+
+    async def _connect(self, config: CartConfig) -> asyncssh.SSHClientConnection:
+        try:
+            return await self._connect_with_creds(
+                config, config.roborio_username, config.roborio_password
+            )
+        except asyncssh.PermissionDenied:
+            fb_user = config.roborio_fallback_username.strip()
+            if fb_user and fb_user != config.roborio_username:
+                logger.info(
+                    "SFTP login as %r denied on %s; retrying with fallback user %r",
+                    config.roborio_username,
+                    config.roborio_host,
+                    fb_user,
+                )
+                return await self._connect_with_creds(
+                    config, fb_user, config.roborio_fallback_password
+                )
+            raise
 
     async def _close_shared_session(self) -> None:
         sftp = self._session_sftp
@@ -186,7 +209,9 @@ class RoboRioSftpAdapter(RobotLogAdapter):
         seen_real_dirs: set[str] = set()
 
         def _record_entry(directory: str, name: str, size: int, mtime: float) -> None:
-            is_wpilog = name.endswith(".wpilog")
+            if is_tbd_temp_wpilog(name):
+                return
+            is_wpilog = is_wpilog_filename(name)
             is_hoot = is_hoot_log(name)
             if not (is_wpilog or is_hoot):
                 return

@@ -13,11 +13,12 @@ import {
 } from "lucide-react";
 import { formatBytes } from "../api";
 import { useVideoThumbnail } from "../thumbnails";
-import type {
-  DebriefEventItem,
-  DebriefHealth,
-  DebriefMatchItem,
-  VideoSourceEntry,
+import {
+  formatMatchDisplayLabel,
+  type DebriefEventItem,
+  type DebriefHealth,
+  type DebriefMatchItem,
+  type VideoSourceEntry,
 } from "../types";
 
 interface FolderBrowserProps {
@@ -66,12 +67,14 @@ function MatchPreviewTile({ match }: { match: DebriefMatchItem }) {
             className="h-full w-full object-cover"
           />
           <span className="absolute bottom-1 left-1 rounded border border-white/15 bg-black/80 px-1.5 py-0.5 text-[11px] font-bold leading-none text-white">
-            {match.display_name}
+            {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)}
           </span>
         </>
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-[#1c1f26] px-2">
-          <span className="text-[18px] font-bold text-white">{match.display_name}</span>
+          <span className="text-[18px] font-bold text-white">
+            {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)}
+          </span>
         </div>
       )}
     </div>
@@ -210,7 +213,7 @@ export function FolderBrowser({
                   data-testid="crumb-match"
                   className="flex min-h-[48px] items-center rounded-md bg-white px-3.5 text-[16px] font-bold text-[#0b0c0f]"
                 >
-                  {selectedMatch.display_name}
+                  {formatMatchDisplayLabel(selectedMatch.display_name, selectedMatch.season_year, selectedMatch.match_type, selectedMatch.match_number)}
                 </span>
               </>
             )}
@@ -343,7 +346,7 @@ export function FolderBrowser({
                     <MatchPreviewTile match={m} />
                     <div className="flex flex-col gap-1">
                       <span className="text-[18px] font-bold text-white">
-                        {m.display_name}
+                        {formatMatchDisplayLabel(m.display_name, m.season_year, m.match_type, m.match_number)}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {m.videos.map((v) => (
@@ -435,7 +438,7 @@ export function FolderBrowser({
             {selectedMatch.videos.length === 0 && (
               <div className="rounded-lg border border-[#272a33] bg-[#12141a] px-6 py-14 text-center">
                 <p className="text-[18px] font-semibold text-white">
-                  No video clips in {selectedMatch.display_name}
+                  No video clips in {formatMatchDisplayLabel(selectedMatch.display_name, selectedMatch.season_year, selectedMatch.match_type, selectedMatch.match_number)}
                 </p>
               </div>
             )}

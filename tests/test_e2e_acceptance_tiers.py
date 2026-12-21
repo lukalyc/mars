@@ -729,9 +729,6 @@ class TestTier1FeatureCoverage:
         auth_fn = (REPO_ROOT / "web-portal" / "functions" / "api" / "auth.ts").read_text(
             encoding="utf-8"
         )
-        build_ascope = (REPO_ROOT / "web-portal" / "scripts" / "build-ascope-lite.mjs").read_text(
-            encoding="utf-8"
-        )
         portal_app = (REPO_ROOT / "web-portal" / "src" / "App.tsx").read_text(encoding="utf-8")
         portal_css = (REPO_ROOT / "web-portal" / "src" / "index.css").read_text(encoding="utf-8")
         portal_vite = (REPO_ROOT / "web-portal" / "vite.config.ts").read_text(encoding="utf-8")
@@ -742,15 +739,13 @@ class TestTier1FeatureCoverage:
         assert "onRequestHead" in logs_fn
         assert "onRequestHead" in media_fn
         assert "onRequestDelete" in auth_fn
-        assert "portal-manifest.json" in build_ascope
-        assert "portal-manifest.json" in portal_app and "ascope === true" in portal_app
+        assert "@team581/doglog-studio-embed/react" in portal_app
+        assert "StudioEmbedFrame" in portal_app
         assert 'method: "HEAD"' not in portal_app
         assert "AbortController" in portal_app
         assert "authChecked" in portal_app
-        # Immutable iframe src + ascope-ready postMessage handshake (never ?log= src mutation)
-        assert 'src="/ascope/index.html"' in portal_app
         assert "encodeURIComponent(selectedLogPath)" not in portal_app
-        assert "ascope-ready" in portal_app
+        assert "arrayBuffer()" in portal_app
         assert '"DELETE"' in portal_app or "'DELETE'" in portal_app
         assert "key={v.relative_path}" not in portal_app
         video_matches = list(re.finditer(r"<video\b[^>]*>", portal_app, re.DOTALL))
@@ -779,7 +774,9 @@ class TestTier1FeatureCoverage:
                 f"<video> #{idx} key={{{key_expr}}} must compose bundle_id and relative_path"
             )
         assert 'original_filename.endsWith(".mp4")' not in portal_app
-        assert portal_app.count('.toLowerCase().endsWith(".mp4")') >= 2
+        assert "function isPlayableVideoFile(" in portal_app
+        assert "file.original_filename.toLowerCase()" in portal_app
+        assert portal_app.count("isPlayableVideoFile") >= 3
         assert "h-dvh" in portal_app
         assert "backdrop-blur" not in portal_app
         # will-change: transform was in web-portal/src/index.css, not App.tsx
@@ -1212,7 +1209,7 @@ class TestTier1FeatureCoverage:
         assert "E2E_READY:" in servers_ts
         assert 'if platform.system() == "Windows":' not in todo_py
 
-    def test_item17_web_portal_csp_headers_and_strict_patch_script(self) -> None:
+    def test_item17_web_portal_csp_headers_and_doglog_embed(self) -> None:
         headers = (REPO_ROOT / "web-portal" / "public" / "_headers").read_text(encoding="utf-8")
         for directive in (
             "default-src",
@@ -1223,61 +1220,19 @@ class TestTier1FeatureCoverage:
             "connect-src",
             "worker-src",
             "frame-src",
-            "'wasm-unsafe-eval'",
         ):
             assert directive in headers, f"CSP _headers missing {directive}"
-        assert "/ascope/*" in headers
+        assert "frame-src 'self' https://doglog.studio" in headers
+        assert "/ascope/*" not in headers
+        assert "'wasm-unsafe-eval'" not in headers
 
-        patch_script = (REPO_ROOT / "web-portal" / "scripts" / "patch-ascope-lite.mjs").read_text(
-            encoding="utf-8"
-        )
-        build_ascope = (REPO_ROOT / "web-portal" / "scripts" / "build-ascope-lite.mjs").read_text(
-            encoding="utf-8"
-        )
-        test_patch = (REPO_ROOT / "web-portal" / "scripts" / "test-patch.mjs").read_text(
-            encoding="utf-8"
-        )
-
-        assert re.search(r"MOBILE_WARNING[^\r\n]*/g", patch_script)
-        assert "assert.throws" in test_patch
-        assert "npm install" not in build_ascope
-        assert "origin tag" not in build_ascope and "--branch" not in build_ascope
-
-        if shutil.which("node"):
-            script_uri = (REPO_ROOT / "web-portal" / "scripts" / "patch-ascope-lite.mjs").as_uri()
-            node_js = (
-                f"import {{ patchLiteMainTs }} from '{script_uri}';\n"
-                "const full = [\n"
-                "  'fetch(`logs?folder=${encodeURIComponent(path)}`);',\n"
-                "  'sendMessage(hubPort, \"show-when-ready\");',\n"
-                "  'fetch(`logs/${encodeURIComponent(path)}?folder=${encodeURIComponent(prefs.remotePath)}`);',\n"
-                "  'TOO_SMALL_WARNING.hidden = false;',\n"
-                "  'MOBILE_WARNING.hidden = true || false;',\n"
-                "  'MOBILE_WARNING.hidden = false;',\n"
-                "].join('\\n');\n"
-                "const out = patchLiteMainTs(full);\n"
-                "if ((out.match(/MOBILE_WARNING\\.hidden\\s*=\\s*true;/g) || []).length !== 2) process.exit(2);\n"
-                "for (const rm of [\n"
-                "  'TOO_SMALL_WARNING.hidden = false;',\n"
-                "  'MOBILE_WARNING.hidden = true || false;\\nMOBILE_WARNING.hidden = false;',\n"
-                "  'fetch(`logs?folder=${encodeURIComponent(path)}`);',\n"
-                "  'fetch(`logs/${encodeURIComponent(path)}?folder=${encodeURIComponent(prefs.remotePath)}`);',\n"
-                "  'sendMessage(hubPort, \"show-when-ready\");',\n"
-                "]) {\n"
-                "  let threw = false;\n"
-                "  try { patchLiteMainTs(full.replace(rm, '// missing')); } catch { threw = true; }\n"
-                "  if (!threw) process.exit(3);\n"
-                "}\n"
-            )
-            proc = subprocess.run(
-                ["node", "--input-type=module", "-e", node_js],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            assert proc.returncode == 0, (
-                f"patchLiteMainTs strict contract probe failed ({proc.returncode}): {proc.stderr}"
-            )
+        pkg = json.loads((REPO_ROOT / "web-portal" / "package.json").read_text(encoding="utf-8"))
+        assert "@team581/doglog-studio-embed" in pkg.get("dependencies", {})
+        assert "build:ascope" not in pkg.get("scripts", {})
+        assert "test:patch" not in pkg.get("scripts", {})
+        assert not (REPO_ROOT / "web-portal" / "scripts" / "build-ascope-lite.mjs").exists()
+        assert not (REPO_ROOT / "web-portal" / "scripts" / "patch-ascope-lite.mjs").exists()
+        assert not (REPO_ROOT / "web-portal" / "scripts" / "test-patch.mjs").exists()
 
     @pytest.mark.asyncio
     async def test_item18_ds_upload_dedup_and_companion_tools_stop(self, tmp_path: Path) -> None:
@@ -1830,27 +1785,18 @@ class TestTier2BoundaryAndCornerCases:
         assert test_api_script.is_file()
         assert list((REPO_ROOT / "web-portal" / "tests").glob("*.test.mjs"))
 
-        # Run zero-dep web-portal/scripts/test-patch.mjs; run test-api.mjs when esbuild is installed.
-        if shutil.which("node"):
-            proc = subprocess.run(
-                ["node", str(REPO_ROOT / "web-portal" / "scripts" / "test-patch.mjs")],
+        # Run test-api.mjs when esbuild is installed.
+        if shutil.which("node") and (REPO_ROOT / "web-portal" / "node_modules" / "esbuild").exists():
+            api_proc = subprocess.run(
+                ["node", str(test_api_script)],
                 cwd=str(REPO_ROOT / "web-portal"),
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=30,
             )
-            assert proc.returncode == 0, f"test-patch.mjs failed: {proc.stdout}\n{proc.stderr}"
-            if (REPO_ROOT / "web-portal" / "node_modules" / "esbuild").exists():
-                api_proc = subprocess.run(
-                    ["node", str(test_api_script)],
-                    cwd=str(REPO_ROOT / "web-portal"),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                assert api_proc.returncode == 0, (
-                    f"test-api.mjs failed: {api_proc.stdout}\n{api_proc.stderr}"
-                )
+            assert api_proc.returncode == 0, (
+                f"test-api.mjs failed: {api_proc.stdout}\n{api_proc.stderr}"
+            )
 
     @pytest.mark.asyncio
     async def test_item18_ds_upload_128mb_cap_non_dslog_rejection_and_16_device_debrief_cap(

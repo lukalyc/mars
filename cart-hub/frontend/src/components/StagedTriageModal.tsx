@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Clock, X } from "lucide-react";
 import type { StagedRunGroup } from "../types";
-import { formatBytes, formatTime } from "../utils";
+import { formatBytes, formatMatchDisplayLabel, formatTime } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface Props {
@@ -235,8 +235,8 @@ export function StagedTriageModal({
                     <span className="text-[13px] font-medium text-hig-ink-primary">
                       Also move{" "}
                       {g.recent_active_files.map((r) => r.original_filename).join(", ")} from{" "}
-                      {g.recent_active_files[0].bundle_display_name} →{" "}
-                      {g.suggested_match_label}
+                      {formatMatchDisplayLabel(g.recent_active_files[0].bundle_display_name)} →{" "}
+                      {g.suggested_match_label ? formatMatchDisplayLabel(g.suggested_match_label) : ""}
                     </span>
                   </PressableButton>
                 )}

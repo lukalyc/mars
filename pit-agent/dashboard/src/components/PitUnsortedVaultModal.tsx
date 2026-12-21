@@ -9,9 +9,11 @@ interface Props {
   onClose: () => void;
   onMoveFiles: (bundle: MatchManifest, relativePaths: string[]) => void;
   onOpenAdvantageScope: (bundleId: string) => void;
+  onOpenDoglogStudio?: (bundleId: string) => void;
   onOpenFolder: (bundleId: string) => void;
   onDeleteBundle: (bundleId: string) => Promise<boolean | void>;
   advantagescopeAvailable?: boolean;
+  doglogStudioAvailable?: boolean;
 }
 
 export function PitUnsortedVaultModal({
@@ -19,9 +21,11 @@ export function PitUnsortedVaultModal({
   onClose,
   onMoveFiles,
   onOpenAdvantageScope,
+  onOpenDoglogStudio,
   onOpenFolder,
   onDeleteBundle,
   advantagescopeAvailable = true,
+  doglogStudioAvailable = false,
 }: Props) {
   const [bundles, setBundles] = useState<MatchManifest[]>([]);
   const [loading, setLoading] = useState(true);
@@ -123,6 +127,7 @@ export function PitUnsortedVaultModal({
               const hasLog = b.files.some(
                 (f) => f.category === "robot_log" || f.category === "hoot_log"
               );
+              const hasRobotLog = b.files.some((f) => f.category === "robot_log");
               const confirmingDelete = confirmDeleteId === b.bundle_id;
               const isDeleting = deletingId === b.bundle_id;
               return (
@@ -157,6 +162,17 @@ export function PitUnsortedVaultModal({
                         >
                           <ExternalLink className="h-4 w-4" />
                           <span>AdvantageScope</span>
+                        </PressableButton>
+                      )}
+                      {doglogStudioAvailable && onOpenDoglogStudio && hasRobotLog && (
+                        <PressableButton
+                          disabled={isDeleting}
+                          onClick={() => onOpenDoglogStudio(b.bundle_id)}
+                          title="Open .wpilog in DogLog Studio"
+                          className="flex h-12 min-h-[48px] items-center gap-1.5 rounded-hig-control border border-hig-sep-subtle bg-hig-inset px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                        >
+                          <ExternalLink className="h-4 w-4" />
+                          <span>DogLog Studio</span>
                         </PressableButton>
                       )}
                       <PressableButton

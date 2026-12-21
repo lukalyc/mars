@@ -16,7 +16,7 @@ import type {
   DeviceTransferState,
   RecentArrival,
 } from "../types";
-import { formatBytes, formatTime } from "../utils";
+import { formatBytes, formatMatchDisplayLabel, formatTime } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface LiveViewProps {
@@ -176,7 +176,7 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
           </div>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-[rgba(0,0,0,0.16)] px-2.5 py-1 font-mono text-[13px] font-bold text-hig-ok-ink hig-tabular">
             <span className="hig-lamp" data-state="safe" aria-hidden />
-            <span>{device.synced_display_name ?? "Match"} ready</span>
+            <span>{device.synced_display_name ? formatMatchDisplayLabel(device.synced_display_name) : "Match"} ready</span>
           </span>
         </div>
 
@@ -336,7 +336,11 @@ export const LiveView = memo(function LiveView({
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
 
   const activeMatchSet = status?.session.mode === "active";
-  const matchLabel = activeMatchSet ? status?.session.display_name || "UNSET" : "SET MATCH";
+  const matchLabel = activeMatchSet
+    ? status?.session.display_name
+      ? formatMatchDisplayLabel(status.session.display_name)
+      : "UNSET"
+    : "SET MATCH";
   const latestArrival = status?.recent_arrivals?.[0] ?? null;
   const stagedRuns = status?.staged_runs ?? [];
   const stagedFileCount = status?.staged_file_count ?? 0;
@@ -404,7 +408,7 @@ export const LiveView = memo(function LiveView({
               <div className="truncate text-[15px] font-semibold text-hig-ink-primary">
                 {latestArrival.filename} →{" "}
                 <span className="font-mono text-hig-brand">
-                  {latestArrival.bundle_display_name}
+                  {formatMatchDisplayLabel(latestArrival.bundle_display_name)}
                 </span>
               </div>
               <div className="truncate text-[12px] text-hig-ink-secondary">
@@ -422,7 +426,7 @@ export const LiveView = memo(function LiveView({
                   onClick={() => onQuickAssignArrival(latestArrival)}
                   className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                 >
-                  Move to Active ({latestArrival.suggested_match_label})
+                  Move to Active ({formatMatchDisplayLabel(latestArrival.suggested_match_label)})
                 </PressableButton>
               )}
             {onMoveArrival && (

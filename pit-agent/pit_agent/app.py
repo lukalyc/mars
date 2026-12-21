@@ -62,8 +62,10 @@ from .cloud_uploader import CloudUploadWorker, DeleteExecutor, UploadExecutor
 from .config import PitConfig, load_pit_config, save_pit_config
 from .launcher import (
     find_advantagescope_executable,
+    find_doglog_studio_executable,
     open_folder_in_explorer,
     open_wpilog_in_advantagescope,
+    open_wpilog_in_doglog_studio,
 )
 from .postprocess import PostProcessWorker
 from .shuttle_watcher import ShuttleDriveWatcher
@@ -122,6 +124,7 @@ class PitConfigUpdateRequest(BaseModel):
     active_event_code: str | None = None
     active_event_year: int | None = None
     advantagescope_exe: str | None = None
+    doglog_studio_exe: str | None = None
     cart_hub_url: str | None = None
     rclone_enabled: bool | None = None
     rclone_remote: str | None = None
@@ -203,6 +206,7 @@ class PitAgentController:
             team_number=config.team_number,
             archive_root=str(config.archive_path.resolve()),
             advantagescope_available=find_advantagescope_executable(config.advantagescope_exe) is not None,
+            doglog_studio_available=find_doglog_studio_executable(config.doglog_studio_exe) is not None,
         )
         self.ws_hub = WebSocketHub()
 
@@ -266,6 +270,10 @@ class PitAgentController:
         self._ascope_cache_value: bool = False
         self._ascope_cache_exe: str | None = None
         self._ascope_cache_path: Path | None = None
+        self._doglog_cache_mono: float | None = None
+        self._doglog_cache_value: bool = False
+        self._doglog_cache_exe: str | None = None
+        self._doglog_cache_path: Path | None = None
 
     def _load_active_event(self) -> ActiveEventState:
         if self._active_event_path.is_file():
@@ -349,6 +357,29 @@ class PitAgentController:
 
     def refresh_advantagescope_available(self, force: bool = False) -> bool:
         return self.resolve_advantagescope_executable(force=force) is not None
+
+    def resolve_doglog_studio_executable(self, force: bool = False) -> Path | None:
+        now = time.monotonic()
+        configured = self.config.doglog_studio_exe
+        if (
+            not force
+            and self._doglog_cache_mono is not None
+            and self._doglog_cache_exe == configured
+            and (now - self._doglog_cache_mono) < _ASCOPE_PROBE_TTL_SECONDS
+        ):
+            self.status.doglog_studio_available = self._doglog_cache_value
+            return self._doglog_cache_path
+        found = find_doglog_studio_executable(configured)
+        available = found is not None
+        self._doglog_cache_mono = now
+        self._doglog_cache_exe = configured
+        self._doglog_cache_path = found
+        self._doglog_cache_value = available
+        self.status.doglog_studio_available = available
+        return found
+
+    def refresh_doglog_studio_available(self, force: bool = False) -> bool:
+        return self.resolve_doglog_studio_executable(force=force) is not None
 
     def refresh_status_counts(self) -> None:
         all_bundles = [m for m in self.store.list_bundles() if m.files]
@@ -773,6 +804,7 @@ def create_app(
     async def get_status() -> dict[str, Any]:
         ctrl.refresh_status_counts()
         ctrl.refresh_advantagescope_available()
+        ctrl.refresh_doglog_studio_available()
         return ctrl.status.model_dump(mode="json")
 
     @app.websocket("/ws/status")
@@ -781,6 +813,7 @@ def create_app(
         try:
             ctrl.refresh_status_counts()
             ctrl.refresh_advantagescope_available()
+            ctrl.refresh_doglog_studio_available()
             await ws.send_json(ctrl.status.model_dump(mode="json"))
             while True:
                 msg = await ws.receive_text()
@@ -828,9 +861,11 @@ def create_app(
     @app.get("/api/config", dependencies=local_pit_only)
     async def get_pit_config() -> dict[str, Any]:
         ascope_exe = ctrl.resolve_advantagescope_executable()
+        doglog_exe = ctrl.resolve_doglog_studio_executable()
         return {
             **ctrl.config.to_public_dict(),
             "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
+            "resolved_doglog_studio_exe": str(doglog_exe) if doglog_exe else None,
         }
 
     @app.put("/api/config", dependencies=local_pit_only)
@@ -887,6 +922,51 @@ def create_app(
                         raise HTTPException(
                             status_code=400,
                             detail="Executable must be AdvantageScope",
+                        )
+                    value = str(cand)
+            elif key == "doglog_studio_exe" and isinstance(value, str):
+                cleaned = value.strip().strip('"').strip("'").strip()
+                if not cleaned:
+                    value = None
+                else:
+                    if any(ord(ch) < 32 for ch in cleaned) or cleaned.startswith(("\\\\", "//")):
+                        raise HTTPException(status_code=400, detail="Invalid DogLog Studio path")
+                    cand = Path(cleaned)
+                    if cand.is_dir():
+                        resolved_exe = None
+                        for candidate_name in (
+                            "DogLog Studio.exe",
+                            "doglog-studio.exe",
+                            "doglog-studio",
+                            "doglog",
+                        ):
+                            if (cand / candidate_name).is_file():
+                                resolved_exe = cand / candidate_name
+                                break
+                        if resolved_exe is None:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="DogLog Studio executable not found in directory",
+                            )
+                        cand = resolved_exe
+                    elif not cand.is_file():
+                        raise HTTPException(
+                            status_code=400,
+                            detail="DogLog Studio executable does not exist",
+                        )
+                    allowed_names = {
+                        "doglog studio.exe",
+                        "doglog-studio.exe",
+                        "doglog-studio",
+                        "doglog",
+                    }
+                    if (
+                        cand.name.lower() not in allowed_names
+                        or cand.resolve().name.lower() not in allowed_names
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Executable must be DogLog Studio",
                         )
                     value = str(cand)
             elif key == "cart_hub_url" and isinstance(value, str):
@@ -992,11 +1072,14 @@ def create_app(
         if any(k in validated for k in ("rclone_enabled", "rclone_remote", "rclone_root_folder")):
             await ctrl.cloud_uploader.recheck_rclone(force_notify=True)
         ctrl.refresh_advantagescope_available(force=True)
+        ctrl.refresh_doglog_studio_available(force=True)
         await ctrl.broadcast_status()
         ascope_exe = ctrl.resolve_advantagescope_executable()
+        doglog_exe = ctrl.resolve_doglog_studio_executable()
         return {
             **ctrl.config.to_public_dict(),
             "resolved_advantagescope_exe": str(ascope_exe) if ascope_exe else None,
+            "resolved_doglog_studio_exe": str(doglog_exe) if doglog_exe else None,
         }
 
     @app.get("/api/schedule")
@@ -1389,14 +1472,68 @@ def create_app(
             )
         return {"status": "launched", "file": str(target_log), "filename": target_log.name}
 
+    @app.post("/api/matches/{bundle_id}/open-doglog", dependencies=local_pit_only)
+    async def open_doglog(
+        bundle_id: str,
+        body: OpenAdvantageScopeRequest | None = None,
+    ) -> dict[str, str]:
+        found = ctrl.store.get_bundle(bundle_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Match bundle not found")
+        bdir, manifest = found
+        chosen_entry = None
+        if body and body.relative_path:
+            norm_rel = body.relative_path.replace("\\", "/")
+            chosen_entry = next((f for f in manifest.files if f.relative_path == norm_rel), None)
+            if chosen_entry is None:
+                raise HTTPException(status_code=404, detail="Requested log file not found in bundle")
+            if (
+                chosen_entry.category != "robot_log"
+                or not norm_rel.lower().endswith((".wpilog", ".wpilogxz"))
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Only .wpilog and .wpilogxz files can be opened in DogLog Studio",
+                )
+        else:
+            candidates = [
+                f
+                for f in manifest.files
+                if f.category == "robot_log"
+                and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
+            ]
+            if not candidates:
+                raise HTTPException(status_code=404, detail="No .wpilog or .wpilogxz file in this bundle")
+            chosen_entry = max(candidates, key=lambda f: (f.size_bytes, f.relative_path))
+        try:
+            target_log = safe_join(bdir, chosen_entry.relative_path)
+        except UnsafePathError as exc:
+            raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
+        if not target_log.name.lower().endswith((".wpilog", ".wpilogxz")):
+            raise HTTPException(
+                status_code=400,
+                detail="Only .wpilog and .wpilogxz files can be opened in DogLog Studio",
+            )
+        if not target_log.is_file():
+            raise HTTPException(status_code=404, detail=f"Log file missing on disk: {target_log.name}")
+        launched = open_wpilog_in_doglog_studio(target_log, ctrl.config.doglog_studio_exe)
+        if not launched:
+            raise HTTPException(
+                status_code=500,
+                detail="DogLog Studio executable not found. Configure the path in Pit Settings.",
+            )
+        return {"status": "launched", "file": str(target_log), "filename": target_log.name}
+
     @app.get("/api/diagnostics", dependencies=local_pit_only)
     async def diagnostics() -> dict[str, Any]:
         ascope_exe = ctrl.resolve_advantagescope_executable()
+        doglog_exe = ctrl.resolve_doglog_studio_executable()
         return {
             "hostname": socket.gethostname(),
             "rclone_path": shutil.which(ctrl.config.rclone_executable),
             "ffmpeg_path": shutil.which(ctrl.config.ffmpeg_executable),
             "advantagescope_exe": str(ascope_exe) if ascope_exe else None,
+            "doglog_studio_exe": str(doglog_exe) if doglog_exe else None,
             "archive_root": str(ctrl.config.archive_path.resolve()),
         }
 
@@ -1406,6 +1543,7 @@ def create_app(
         if hasattr(ctrl.postprocess, "is_ffmpeg_available"):
             ctrl.status.ffmpeg_available = ctrl.postprocess.is_ffmpeg_available()
         ctrl.refresh_advantagescope_available(force=True)
+        ctrl.refresh_doglog_studio_available(force=True)
         await ctrl.broadcast_status()
         diag = await diagnostics()
         return {
@@ -1419,6 +1557,7 @@ def create_app(
     async def diagnostics_bundle() -> dict[str, Any]:
         ctrl.refresh_status_counts()
         ctrl.refresh_advantagescope_available()
+        ctrl.refresh_doglog_studio_available()
         diag = await diagnostics()
         ledger_summary = await ctrl.ledger.summary()
         usage = shutil.disk_usage(ctrl.config.archive_path)

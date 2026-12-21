@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, CheckCircle2, Download, Search, Upload, X } from "lucide-react";
 import type { CartLiveStatus, MatchManifest } from "../types";
-import { formatBytes, formatTime, readErrorDetail } from "../utils";
+import { formatBytes, formatMatchDisplayLabel, formatTime, readErrorDetail } from "../utils";
 
 function formatLogLabel(category: string): string {
   switch (category) {
@@ -136,9 +136,9 @@ export function DriverStationView() {
       if (activeCount > 0) {
         const targetText =
           activeTargets.size === 1
-            ? Array.from(activeTargets)[0]
+            ? formatMatchDisplayLabel(Array.from(activeTargets)[0])
             : status?.session.mode === "active" && status.session.display_name
-              ? `active match (${status.session.display_name})`
+              ? `active match (${formatMatchDisplayLabel(status.session.display_name)})`
               : "active match";
         parts.push(
           `Uploaded ${activeCount} Driver Station file${activeCount === 1 ? "" : "s"} to ${targetText}.`
@@ -164,7 +164,7 @@ export function DriverStationView() {
 
   const activeMatchDisplay =
     status?.session.mode === "active" && status.session.display_name
-      ? status.session.display_name
+      ? formatMatchDisplayLabel(status.session.display_name)
       : null;
   const activeEventDisplay = status?.event_code || null;
 
@@ -172,6 +172,13 @@ export function DriverStationView() {
   const filteredBundles = trimmedQuery
     ? bundles.filter((b) => {
         if (b.display_name.toLowerCase().includes(trimmedQuery)) return true;
+        if (
+          formatMatchDisplayLabel(b.display_name, b.season_year, b.match_type, b.match_number)
+            .toLowerCase()
+            .includes(trimmedQuery)
+        ) {
+          return true;
+        }
         if (b.event_code.toLowerCase().includes(trimmedQuery)) return true;
         if (b.bundle_id.toLowerCase().includes(trimmedQuery)) return true;
         if (b.custom_label && b.custom_label.toLowerCase().includes(trimmedQuery)) return true;
@@ -322,7 +329,7 @@ export function DriverStationView() {
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-inset px-4 py-3">
                     <div className="flex items-center gap-3">
                       <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-base font-bold text-hig-ink-primary">
-                        {b.display_name}
+                        {formatMatchDisplayLabel(b.display_name, b.season_year, b.match_type, b.match_number)}
                       </span>
                       <span className="font-semibold text-ink-secondary">{b.event_code}</span>
                       <span className="text-sm text-ink-muted">{formatTime(b.updated_at)}</span>

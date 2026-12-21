@@ -48,8 +48,10 @@ __all__ = [
     "_load_win32_libs",
     "ctypes",
     "find_advantagescope_executable",
+    "find_doglog_studio_executable",
     "open_folder_in_explorer",
     "open_wpilog_in_advantagescope",
+    "open_wpilog_in_doglog_studio",
     "platform",
 ]
 
@@ -150,6 +152,75 @@ def open_folder_in_explorer(folder: Path) -> None:
 def open_wpilog_in_advantagescope(wpilog_path: Path, configured_exe: str | None = None) -> bool:
     """Launch Desktop AdvantageScope directly with the requested `.wpilog` or `.hoot` file."""
     exe = find_advantagescope_executable(configured_exe)
+    resolved_log = wpilog_path.resolve()
+    if exe is None:
+        return False
+
+    return launch_detached_gui(exe, [str(resolved_log)], cwd=resolved_log.parent)
+
+
+def find_doglog_studio_executable(configured_path: str | None = None) -> Path | None:
+    """Locate DogLog Studio Desktop executable on Windows 11 (or Linux/macOS)."""
+    exe_names = ("DogLog Studio.exe", "doglog-studio.exe", "doglog-studio", "doglog")
+    cfg = _clean_configured_path(configured_path)
+    if cfg is not None:
+        if cfg.is_file():
+            return cfg
+        if cfg.is_dir():
+            for name in exe_names:
+                exe_in_dir = cfg / name
+                if exe_in_dir.is_file():
+                    return exe_in_dir
+
+    if platform.system() == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        candidates: list[Path] = []
+        if local_app:
+            candidates.extend([
+                Path(local_app) / "DogLog Studio" / "DogLog Studio.exe",
+                Path(local_app) / "Programs" / "DogLog Studio" / "DogLog Studio.exe",
+            ])
+        candidates.extend([
+            Path(prog_files) / "DogLog Studio" / "DogLog Studio.exe",
+            Path(prog_files_x86) / "DogLog Studio" / "DogLog Studio.exe",
+        ])
+
+        active_profile = _active_session_user_profile_dir()
+        if active_profile is not None:
+            candidates.extend([
+                active_profile / "AppData" / "Local" / "DogLog Studio" / "DogLog Studio.exe",
+                active_profile / "AppData" / "Local" / "Programs" / "DogLog Studio" / "DogLog Studio.exe",
+            ])
+
+        users_root = Path(r"C:\Users")
+        if users_root.is_dir():
+            skip_profiles = {"public", "default", "default user", "all users"}
+            try:
+                for user_dir in sorted(users_root.iterdir(), key=lambda p: p.name.lower()):
+                    if not user_dir.is_dir() or user_dir.name.lower() in skip_profiles:
+                        continue
+                    candidates.append(
+                        user_dir / "AppData" / "Local" / "DogLog Studio" / "DogLog Studio.exe"
+                    )
+                    candidates.append(
+                        user_dir / "AppData" / "Local" / "Programs" / "DogLog Studio" / "DogLog Studio.exe"
+                    )
+            except OSError:
+                pass
+
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+
+    which_hit = shutil.which("doglog-studio") or shutil.which("doglog")
+    return Path(which_hit) if which_hit else None
+
+
+def open_wpilog_in_doglog_studio(wpilog_path: Path, configured_exe: str | None = None) -> bool:
+    """Launch Desktop DogLog Studio directly with the requested `.wpilog` or `.wpilogxz` file."""
+    exe = find_doglog_studio_executable(configured_exe)
     resolved_log = wpilog_path.resolve()
     if exe is None:
         return False

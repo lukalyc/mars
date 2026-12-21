@@ -757,4 +757,66 @@ test.describe("Pit Agent Dashboard E2E", () => {
 
     expect(consoleErrors).toEqual([]);
   });
+
+  test("Pit UX QoL: F folder shortcut guarded on inputs and 1-click diagnostics JSON export", async ({
+    page,
+  }) => {
+    const consoleErrors = trackConsoleErrors(page);
+    await openPitDashboard(page, ctx.pitUrl);
+
+    let openFolderCalls = 0;
+    await page.route("**/api/matches/*/open-folder", async (route) => {
+      openFolderCalls += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "opened", path: "/tmp/mock" }),
+      });
+    });
+
+    // Typing "f" inside search box MUST NOT fire /open-folder.
+    const searchInput = page.getByTestId("pit-search-matches");
+    await searchInput.click();
+    await page.keyboard.type("f");
+    await page.waitForTimeout(150);
+    expect(openFolderCalls).toBe(0);
+
+    // Clear search, blur input, and press "f" -> triggers /open-folder once.
+    await searchInput.fill("");
+    await searchInput.blur();
+    const [folderResp] = await Promise.all([
+      page.waitForResponse(
+        (resp) =>
+          resp.request().method() === "POST" &&
+          new URL(resp.url()).pathname.endsWith("/open-folder")
+      ),
+      page.keyboard.press("f"),
+    ]);
+    expect(folderResp.status()).toBe(200);
+    expect(openFolderCalls).toBe(1);
+
+    // Open Pit Settings and test 1-click diagnostics JSON download.
+    await page.getByTestId("pit-open-settings").click();
+    const settingsDialog = page.getByRole("dialog", { name: "Pit Settings" });
+    await expect(settingsDialog).toBeVisible();
+    const dlBtn = settingsDialog.getByTestId("pit-download-diagnostics");
+    await expect(dlBtn).toBeVisible();
+
+    const [download, diagResp] = await Promise.all([
+      page.waitForEvent("download"),
+      page.waitForResponse(
+        (resp) =>
+          resp.request().method() === "GET" &&
+          new URL(resp.url()).pathname === "/api/diagnostics/bundle"
+      ),
+      dlBtn.click(),
+    ]);
+    expect(diagResp.status()).toBe(200);
+    expect(download.suggestedFilename()).toMatch(/^mars-pit-diagnostics-.*\.json$/);
+    const diagJson = (await diagResp.json()) as { service?: string; diagnostics?: { doglog_studio_exe?: unknown } };
+    expect(diagJson.service).toBe("pit-agent");
+    expect(diagJson.diagnostics).toHaveProperty("doglog_studio_exe");
+
+    expect(consoleErrors).toEqual([]);
+  });
 });

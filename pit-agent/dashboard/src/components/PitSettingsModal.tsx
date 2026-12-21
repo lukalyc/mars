@@ -5,6 +5,7 @@ import {
   CircleAlert,
   CircleCheck,
   CloudUpload,
+  Download,
   ExternalLink,
   Network,
   Power,
@@ -30,6 +31,8 @@ export interface PitConfigPayload {
   rclone_root_folder: string;
   advantagescope_exe: string | null;
   resolved_advantagescope_exe?: string | null;
+  doglog_studio_exe?: string | null;
+  resolved_doglog_studio_exe?: string | null;
 }
 
 interface PitSettingsModalProps {
@@ -117,6 +120,9 @@ export function PitSettingsModal({
   const [archiveRoot, setArchiveRoot] = useState("C:\\FRC_MatchData");
   const [ascopeInput, setAscopeInput] = useState("");
   const [resolvedAscope, setResolvedAscope] = useState<string | null>(null);
+  const [doglogInput, setDoglogInput] = useState("");
+  const [resolvedDoglog, setResolvedDoglog] = useState<string | null>(null);
+  const [downloadingDiagnostics, setDownloadingDiagnostics] = useState(false);
   const [resolvedRclonePath, setResolvedRclonePath] = useState<string | null>(rclonePath);
   const [cartHubUrl, setCartHubUrl] = useState("");
   const [rcloneEnabled, setRcloneEnabled] = useState(true);
@@ -153,6 +159,8 @@ export function PitSettingsModal({
           setArchiveRoot(cfg.archive_root || "C:\\FRC_MatchData");
           setAscopeInput(cfg.advantagescope_exe || "");
           setResolvedAscope(cfg.resolved_advantagescope_exe ?? null);
+          setDoglogInput(cfg.doglog_studio_exe || "");
+          setResolvedDoglog(cfg.resolved_doglog_studio_exe ?? null);
           setCartHubUrl(cfg.cart_hub_url || "");
           setRcloneEnabled(Boolean(cfg.rclone_enabled));
           setRcloneRemote(cfg.rclone_remote || "team118-gdrive:");
@@ -162,6 +170,9 @@ export function PitSettingsModal({
           const diag = await diagRes.json();
           if (diag.advantagescope_exe) {
             setResolvedAscope(diag.advantagescope_exe);
+          }
+          if (diag.doglog_studio_exe !== undefined) {
+            setResolvedDoglog(diag.doglog_studio_exe ?? null);
           }
           if (diag.rclone_path !== undefined) {
             setResolvedRclonePath(diag.rclone_path ?? null);
@@ -185,6 +196,11 @@ export function PitSettingsModal({
         setAscopeInput(nextPath);
         setResolvedAscope(nextPath || "AdvantageScope (demo)");
       }
+      if ("doglog_studio_exe" in patch) {
+        const nextPath = String(patch.doglog_studio_exe ?? "");
+        setDoglogInput(nextPath);
+        setResolvedDoglog(nextPath || null);
+      }
       onConfigSaved?.(message);
       return;
     }
@@ -201,6 +217,10 @@ export function PitSettingsModal({
       if ("advantagescope_exe" in patch) {
         setAscopeInput(updated.advantagescope_exe || "");
         setResolvedAscope(updated.resolved_advantagescope_exe ?? null);
+      }
+      if ("doglog_studio_exe" in patch) {
+        setDoglogInput(updated.doglog_studio_exe || "");
+        setResolvedDoglog(updated.resolved_doglog_studio_exe ?? null);
       }
       if ("cart_hub_url" in patch) {
         setCartHubUrl(updated.cart_hub_url || "");
@@ -221,6 +241,42 @@ export function PitSettingsModal({
       );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDownloadDiagnostics = async () => {
+    setDownloadingDiagnostics(true);
+    setErrorMsg(null);
+    try {
+      let payload: Record<string, unknown>;
+      if (isDemo) {
+        payload = { service: "pit-agent", demo: true, archive_root: archiveRoot };
+      } else {
+        const resp = await fetch("/api/diagnostics/bundle");
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch diagnostics (HTTP ${resp.status})`);
+        }
+        payload = (await resp.json()) as Record<string, unknown>;
+      }
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mars-pit-diagnostics-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onConfigSaved?.("Downloaded Pit diagnostics JSON");
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not download diagnostics JSON"
+      );
+    } finally {
+      setDownloadingDiagnostics(false);
     }
   };
 
@@ -383,6 +439,74 @@ export function PitSettingsModal({
             </div>
           </section>
 
+          {/* DogLog Studio (Optional) */}
+          <section className="space-y-2.5 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>DogLog Studio Desktop (Optional)</span>
+              </div>
+              <span
+                data-testid="pit-doglog-status"
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-bold ${
+                  resolvedDoglog
+                    ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                    : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-tertiary"
+                }`}
+              >
+                {resolvedDoglog ? (
+                  <CircleCheck className="h-3 w-3 text-hig-ok" />
+                ) : (
+                  <CircleAlert className="h-3 w-3 text-hig-ink-tertiary" />
+                )}
+                <span>{resolvedDoglog ? "Ready" : "Not found"}</span>
+              </span>
+            </div>
+
+            <div className="truncate font-mono text-[12px] text-hig-ink-secondary">
+              {loading
+                ? "Checking installation…"
+                : resolvedDoglog || "Optional — enter folder or DogLog Studio.exe path for .wpilog / .wpilogxz launch"}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                data-testid="pit-doglog-path-input"
+                value={doglogInput}
+                onChange={(e) => setDoglogInput(e.target.value)}
+                placeholder="Path to DogLog Studio.exe (leave blank to auto-detect)"
+                className="h-10 min-w-[220px] flex-1 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active"
+              />
+              <PressableButton
+                disabled={saving}
+                data-testid="pit-doglog-save"
+                onClick={() =>
+                  saveConfigPatch(
+                    { doglog_studio_exe: doglogInput },
+                    "Saved DogLog Studio path"
+                  )
+                }
+                className="hig-btn-primary h-10 rounded-hig-control px-4 text-[13px]"
+              >
+                Save path
+              </PressableButton>
+              <PressableButton
+                disabled={saving}
+                data-testid="pit-doglog-autodetect"
+                onClick={() =>
+                  saveConfigPatch(
+                    { doglog_studio_exe: "" },
+                    "Auto-detecting DogLog Studio"
+                  )
+                }
+                className="h-10 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+              >
+                Auto-detect
+              </PressableButton>
+            </div>
+          </section>
+
           {/* Sync & Cloud */}
           <section className="space-y-3 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset p-4">
             <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-hig-ink-tertiary">
@@ -497,6 +621,18 @@ export function PitSettingsModal({
                 <Archive className="h-4 w-4 text-hig-ink-secondary" />
                 <span>
                   Unsorted vault ({unsortedFileCount} file{unsortedFileCount === 1 ? "" : "s"})
+                </span>
+              </PressableButton>
+
+              <PressableButton
+                disabled={downloadingDiagnostics}
+                data-testid="pit-download-diagnostics"
+                onClick={handleDownloadDiagnostics}
+                className="flex h-10 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface disabled:opacity-60"
+              >
+                <Download className="h-4 w-4 text-hig-ink-secondary" />
+                <span>
+                  {downloadingDiagnostics ? "Exporting…" : "Download diagnostics JSON"}
                 </span>
               </PressableButton>
 

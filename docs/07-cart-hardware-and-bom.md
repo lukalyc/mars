@@ -217,7 +217,7 @@ flowchart LR
     subgraph CLOUD["Internet & Stands (Pit Uplink)"]
         INET["Pit Internet Uplink<br/>(Shared Wired LAN or Wi-Fi / Cellular)"]
         GD["Team Google Shared Drive<br/>(Central Archive)"]
-        WEB["Team Website Portal<br/>AdvantageScope Lite + Downloads"]
+        WEB["Team Website Portal<br/>DogLog Studio + Downloads"]
     end
 
     %% Pit docking connections

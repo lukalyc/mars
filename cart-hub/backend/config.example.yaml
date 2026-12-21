@@ -11,10 +11,14 @@ roborio_host: 10.1.18.2
 roborio_port: 22
 roborio_username: lvuser
 roborio_password: ""
+roborio_fallback_username: systemcore
+roborio_fallback_password: systemcore
 roborio_log_paths:
   - /U/logs
+  - /u/logs
   - /media/sda1/logs
   - /home/lvuser/logs
+  - /home/systemcore/logs
   - /U/ctre-logs
   - /media/sda1/ctre-logs
   - /home/lvuser/ctre-logs

@@ -18,10 +18,11 @@ import {
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
 import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
-import type {
-  MatchManifest,
-  PitLiveStatus,
-  PitUpdateSnapshot,
+import {
+  formatMatchDisplayLabel,
+  type MatchManifest,
+  type PitLiveStatus,
+  type PitUpdateSnapshot,
 } from "./types";
 
 function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
@@ -472,6 +473,28 @@ export function App() {
         err instanceof Error
           ? err.message
           : "AdvantageScope executable not found — configure path in Settings",
+        true
+      );
+    }
+  };
+
+  const openDoglogStudio = async (bundleId: string, relativePath?: string) => {
+    if (isDemo) {
+      showToast(`Launching DogLog Studio for ${bundleId}`);
+      return;
+    }
+    try {
+      const data = await apiPost<{ filename?: string }>(
+        `/api/matches/${encodeURIComponent(bundleId)}/open-doglog`,
+        relativePath ? { relative_path: relativePath } : undefined,
+        "DogLog Studio executable not found — configure path in Settings"
+      );
+      showToast(`Opened ${data?.filename || bundleId} in DogLog Studio`);
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : "DogLog Studio executable not found — configure path in Settings",
         true
       );
     }
@@ -1001,6 +1024,7 @@ export function App() {
             onSelectBundle={(b) => setSelectedBundleId(b.bundle_id)}
             onSyncCartNow={triggerCartSync}
             onOpenAdvantageScope={openAdvantageScope}
+            onOpenDoglogStudio={openDoglogStudio}
             onOpenFolder={openFolder}
             onApproveDrive={handleApproveDrive}
             onApproveAllReview={handleApproveAllReview}
@@ -1024,6 +1048,9 @@ export function App() {
             syncingCart={syncingCart}
             advantagescopeAvailable={
               isDemo ? true : Boolean(status?.advantagescope_available)
+            }
+            doglogStudioAvailable={
+              isDemo ? false : Boolean(status?.doglog_studio_available)
             }
           />
         ) : (
@@ -1071,10 +1098,14 @@ export function App() {
             setMoveFileTarget({ bundle, relativePaths });
           }}
           onOpenAdvantageScope={openAdvantageScope}
+          onOpenDoglogStudio={openDoglogStudio}
           onOpenFolder={openFolder}
           onDeleteBundle={handleDeleteBundle}
           advantagescopeAvailable={
             isDemo ? true : Boolean(status?.advantagescope_available)
+          }
+          doglogStudioAvailable={
+            isDemo ? false : Boolean(status?.doglog_studio_available)
           }
         />
       )}
@@ -1093,7 +1124,7 @@ export function App() {
 
       {reassignBundle && (
         <PitMatchPickerModal
-          title={`Reassign bundle (${reassignBundle.display_name})`}
+          title={`Reassign bundle (${formatMatchDisplayLabel(reassignBundle.display_name, reassignBundle.season_year, reassignBundle.match_type, reassignBundle.match_number)})`}
           initialEventCode={
             ["UNMATCHED", "_UNSORTED", "_STAGING"].includes(reassignBundle.event_code)
               ? status?.active_event_code || "TEST"
