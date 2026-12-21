@@ -76,7 +76,7 @@ flowchart LR
         R["Robot (roboRIO + Limelights)<br/>.wpilog, .hoot, Limelight Rewind"] -->|Ethernet Tether| SW["Cart Gigabit Switch"]
         DS["Driver Station Laptop<br/>.dslog / .dsevents"] -->|Ethernet| SW
         SW -->|"Onboard GbE (10.1.18.250)"| HUB["Cart Computing Hub + Touchscreen<br/>Ingest + H.264 Transcode"]
-        CAM["Field Camera Media"] -->|"USB-C / SD / HTTP"| HUB
+        CAM["Field Recorder Laptop (Optional .248)<br/>GoPro HDMI Capture + .match.json"] -->|"LAN Push (/api/media/push) or USB/SD"| HUB
         HUB -->|"USB-C GbE (.245-.247)"| DEBRIEF["Debrief Laptops (ThinkPad X12 Gen 1)<br/>Match-Only Sync + Touch Video Browser (:8095)"]
         HUB <-->|"Background Mirror"| SSD["Detachable Shuttle SSD (exFAT)"]
     end
@@ -101,6 +101,7 @@ flowchart LR
 | `cart-hub/` | FastAPI Cart backend (`backend/`), React touchscreen kiosk UI (`frontend/`), and optional Linux systemd/udev provisioning (`system/`). |
 | `pit-agent/` | Windows 11 Pit sync service (`pit_agent/`), React status dashboard (`dashboard/`), and `rclone` Shared Drive setup notes (`windows/`). |
 | `debrief-agent/` | Headless ThinkPad X12 Gen 1 debrief sync service (`debrief_agent/`) and iPhone Photos-style touch Video Browser (`player/`). |
+| `field-recorder/` | Standalone offline-safe Node.js capture app for field-side GoPro HDMI feeds, title cards, `.match.json` sidecars, and SHA-256 Cart Hub push. |
 | `shared/` | Shared `frc_match_core` models, WPILib/sidecar parsers, atomic streaming writers, SQLite ledger, OTA Ed25519 updater, and HTTP request guards. |
 | `web-portal/` | Mobile-friendly AdvantageScope Lite wrapper and Cloudflare Pages Functions streaming authenticated `.wpilog` and `.mp4` files from Google Shared Drive. |
 | `deploy/` | Self-contained release builder (`build-release.ps1`), Windows 11 provisioning, SSH deploy/rollback (`deploy.ps1`), diagnostics collector, and WinSW XML configs. |

@@ -1,0 +1,322 @@
+import http from 'node:http'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createHash } from 'node:crypto'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
+
+const recorderScript = fileURLToPath(new URL('../recorder.mjs', import.meta.url))
+const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+function parseMultipart(contentType, rawBody) {
+  const match = /boundary=([^\s;]+)/i.exec(contentType || '')
+  assert.ok(match, 'Expected multipart boundary')
+  const boundary = Buffer.from(`--${match[1].replace(/^"|"$/g, '')}`)
+  const parts = {}
+  let pos = 0
+  while (pos < rawBody.length) {
+    const start = rawBody.indexOf(boundary, pos)
+    if (start === -1) break
+    let next = start + boundary.length
+    if (rawBody.subarray(next, next + 2).toString() === '--') break
+    if (rawBody.subarray(next, next + 2).toString() === '\r\n') next += 2
+    const headerEnd = rawBody.indexOf(Buffer.from('\r\n\r\n'), next)
+    assert.ok(headerEnd !== -1, 'Malformed multipart header')
+    const headerText = rawBody.subarray(next, headerEnd).toString('utf8')
+    const dataStart = headerEnd + 4
+    const partEnd = rawBody.indexOf(boundary, dataStart)
+    assert.ok(partEnd !== -1, 'Malformed multipart end')
+    // Strip trailing CRLF before next boundary.
+    const data = rawBody.subarray(dataStart, partEnd - 2)
+    const nameMatch = /name="([^"]+)"/.exec(headerText)
+    const fileMatch = /filename="([^"]+)"/.exec(headerText)
+    if (nameMatch) {
+      parts[nameMatch[1]] = fileMatch ? { filename: fileMatch[1], data } : data.toString('utf8')
+    }
+    pos = partEnd
+  }
+  return parts
+}
+
+async function startRecorder(dataDir, extraEnv = {}) {
+  const child = spawn(process.execPath, [recorderScript], {
+    env: { ...process.env, RECORDER_DATA: dataDir, RECORDER_PORT: '0', ...extraEnv },
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const url = await new Promise((resolve, reject) => {
+    let stdout = ''
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error(`Recorder launch timed out. stderr=${stderr}`))
+    }, 10000)
+    child.once('exit', code => {
+      clearTimeout(timer)
+      reject(new Error(`Recorder exited early (${code}). stderr=${stderr}`))
+    })
+    child.once('error', error => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.stdout.on('data', chunk => {
+      stdout += chunk
+      const found = stdout.match(/http:\/\/127\.0\.0\.1:\d+/)
+      if (found) {
+        clearTimeout(timer)
+        resolve(found[0])
+      }
+    })
+  })
+  return { child, url }
+}
+
+async function stopProcess(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return
+  const exited = once(child, 'exit')
+  child.kill()
+  await exited
+}
+
+function rawGetWithHost(urlStr, hostHeader) {
+  const parsed = new URL(urlStr)
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: parsed.hostname, port: parsed.port, path: parsed.pathname, method: 'GET', headers: { Host: hostHeader } },
+      res => {
+        const chunks = []
+        res.on('data', c => chunks.push(c))
+        res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }))
+      }
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+async function writeClip(dataDir, eventFolder, fileName, payload, sidecarOverrides = {}) {
+  const dir = join(dataDir, 'Match Footage', eventFolder)
+  await mkdir(dir, { recursive: true })
+  const filePath = join(dir, fileName)
+  const buf = Buffer.from(payload)
+  const sha = sha256Hex(buf)
+  await writeFile(filePath, buf)
+  const stem = fileName.replace(/\.mp4$/i, '')
+  const sidecar = {
+    schema_version: 1,
+    event_code: 'TXHOU',
+    event_display_name: 'Houston District',
+    season_year: 2026,
+    match_label: 'Q17',
+    match_type: 'Q',
+    match_number: 17,
+    camera_view: 'Field-side',
+    view_slug: 'field-side',
+    recorded_at_utc: '2026-04-04T15:00:00.000Z',
+    duration_seconds: 142.5,
+    title_card_seconds: 1.0,
+    has_audio: true,
+    sha256: sha,
+    size_bytes: buf.length,
+    source_app: 'mars-field-recorder',
+    source_version: pkg.version,
+    location: 'Match Footage',
+    ...sidecarOverrides
+  }
+  await writeFile(join(dir, `${stem}.match.json`), JSON.stringify(sidecar, null, 2), 'utf8')
+  return { filePath, sha, size: buf.length }
+}
+
+async function getUnusedPort() {
+  const srv = http.createServer()
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  const { port } = srv.address()
+  await new Promise(resolve => srv.close(resolve))
+  return port
+}
+
+const tempRoot = await mkdtemp(join(tmpdir(), 'mars-field-recorder-sync-'))
+let mockMode = 'bad_ack'
+const pushRequests = []
+
+const mockCart = http.createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      status: 'ok',
+      active_event_code: 'TXHOU',
+      active_event_year: 2026,
+      active_match_label: 'Q17',
+      media_push_supported: true
+    }))
+    return
+  }
+  if (req.method === 'POST' && req.url === '/api/media/push') {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const raw = Buffer.concat(chunks)
+    assert.ok(Number(req.headers['content-length']) > 0, 'Expected explicit Content-Length on streaming push')
+    const parts = parseMultipart(req.headers['content-type'], raw)
+    const actualSha = sha256Hex(parts.file.data)
+    const metadata = JSON.parse(parts.metadata)
+    pushRequests.push({
+      device_id: parts.device_id,
+      expected_sha256: parts.expected_sha256,
+      filename: parts.file.filename,
+      metadata,
+      actualSha,
+      bytes: parts.file.data.length
+    })
+    if (mockMode === 'bad_ack') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        status: 'ingested',
+        deduplicated: false,
+        sha256: '0'.repeat(64)
+      }))
+      return
+    }
+    const isDuplicate = mockMode === 'duplicate'
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      status: isDuplicate ? 'duplicate' : 'ingested',
+      deduplicated: isDuplicate,
+      sha256: actualSha,
+      bundle_id: '2026_TXHOU_Q17',
+      display_name: 'Q17',
+      relative_path: `video/${parts.file.filename}`
+    }))
+    return
+  }
+  res.writeHead(404).end('not found')
+})
+
+let recorder = null
+let offlineRecorder = null
+
+try {
+  await new Promise(resolve => mockCart.listen(0, '127.0.0.1', resolve))
+  const mockUrl = `http://127.0.0.1:${mockCart.address().port}`
+
+  const dataDir = join(tempRoot, 'online')
+  const clip1 = await writeClip(dataDir, '2026_TXHOU', '20260404_150000_TXHOU_Q17_field-side_11111111.mp4', 'fake-mp4-clip-1-bytes')
+
+  recorder = await startRecorder(dataDir, {
+    RECORDER_CART_URL: mockUrl,
+    RECORDER_DEVICE_ID: 'field-rig-test'
+  })
+
+  // Security checks: Host header and Origin enforcement
+  const badHost = await rawGetWithHost(`${recorder.url}/api/health`, 'evil.example:1185')
+  assert.equal(badHost.status, 403)
+  const badOrigin = await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: 'http://evil.example' }
+  })
+  assert.equal(badOrigin.status, 403)
+
+  // Health & version alignment
+  const health = await (await fetch(`${recorder.url}/api/health`)).json()
+  assert.equal(health.status, 'ok')
+  assert.equal(health.service, 'field-recorder')
+  assert.equal(health.version, pkg.version)
+  assert.equal(health.cart.configured, true)
+
+  // Trigger sync while mock Cart returns a mismatched SHA-256 ACK
+  const badSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(badSync.connected, true)
+  assert.equal(badSync.activeEventCode, 'TXHOU')
+  assert.equal(badSync.activeEventYear, 2026)
+  assert.equal(badSync.activeMatchLabel, 'Q17')
+  assert.equal(badSync.pendingCount, 1)
+  assert.equal(badSync.syncedCount, 0)
+  assert.match(String(badSync.lastError || ''), /SHA-256 ACK mismatch/)
+
+  // Now switch mock Cart to valid ACK and sync again
+  mockMode = 'ok'
+  const okSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(okSync.lastError, null)
+  assert.equal(okSync.pendingCount, 0)
+  assert.equal(okSync.syncedCount, 1)
+  assert.equal(okSync.lastSyncedClip, '20260404_150000_TXHOU_Q17_field-side_11111111.mp4')
+
+  const lastPush = pushRequests.at(-1)
+  assert.equal(lastPush.device_id, 'field-rig-test')
+  assert.equal(lastPush.expected_sha256, clip1.sha)
+  assert.equal(lastPush.actualSha, clip1.sha)
+  assert.equal(lastPush.bytes, clip1.size)
+  assert.equal(lastPush.metadata.camera_view, 'Field-side')
+  assert.equal(lastPush.metadata.title_card_seconds, 1.0)
+
+  const stateRaw = JSON.parse(await readFile(join(dataDir, '.cart-sync-state.json'), 'utf8'))
+  assert.equal(stateRaw.synced[clip1.sha].bundle_id, '2026_TXHOU_Q17')
+
+  // Repeat sync does not re-upload already synced clip
+  const countAfterClip1 = pushRequests.length
+  const noopSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(noopSync.pendingCount, 0)
+  assert.equal(pushRequests.length, countAfterClip1)
+
+  // Duplicate ACK from Cart Hub still marks clip synced locally
+  mockMode = 'duplicate'
+  const clip2 = await writeClip(
+    dataDir,
+    '2026_TXHOU',
+    '20260404_151000_TXHOU_Q18_full-field_22222222.mp4',
+    'fake-mp4-clip-2-bytes',
+    { match_label: 'Q18', match_number: 18, camera_view: 'Full field', view_slug: 'full-field' }
+  )
+  const dupSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(dupSync.lastError, null)
+  assert.equal(dupSync.pendingCount, 0)
+  assert.equal(dupSync.syncedCount, 2)
+  assert.equal(pushRequests.length, countAfterClip1 + 1)
+  assert.equal(pushRequests.at(-1).expected_sha256, clip2.sha)
+
+  // Offline resilience when Cart Hub is unreachable
+  const deadPort = await getUnusedPort()
+  const offlineDir = join(tempRoot, 'offline')
+  await writeClip(offlineDir, '2026_TXHOU', '20260404_152000_TXHOU_Q19_field-side_33333333.mp4', 'offline-clip-bytes', {
+    match_label: 'Q19',
+    match_number: 19
+  })
+  offlineRecorder = await startRecorder(offlineDir, {
+    RECORDER_CART_URL: `http://127.0.0.1:${deadPort}`
+  })
+  const offlineHealth = await (await fetch(`${offlineRecorder.url}/api/health`)).json()
+  assert.equal(offlineHealth.status, 'ok')
+  assert.equal(offlineHealth.cart.connected, false)
+
+  const offlineSync = await (await fetch(`${offlineRecorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: offlineRecorder.url }
+  })).json()
+  assert.equal(offlineSync.connected, false)
+  assert.equal(offlineSync.pendingCount, 1)
+  assert.equal(offlineSync.syncedCount, 0)
+  assert.equal(offlineSync.lastError, 'Cart Hub unreachable')
+
+  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, and offline resilience.')
+} finally {
+  await stopProcess(recorder?.child)
+  await stopProcess(offlineRecorder?.child)
+  await new Promise(resolve => mockCart.close(resolve))
+  await rm(tempRoot, { recursive: true, force: true })
+}
