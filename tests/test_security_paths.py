@@ -200,3 +200,126 @@ async def test_cart_download_blocks_manifest_and_part_files(tmp_path: Path) -> N
         assert (await api.get(f"/api/bundles/{bundle_id}/files/.hidden.part")).status_code == 404
         assert (await api.get(f"/api/bundles/{bundle_id}/files/unlisted.txt")).status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_media_push_and_debrief_video_reject_traversal_and_reserved_names(tmp_path: Path) -> None:
+    from debrief_agent.app import DebriefAgentController
+    from debrief_agent.app import create_app as create_debrief_app
+    from debrief_agent.config import DebriefConfig
+
+    cart_app = create_cart_app(
+        CartConfig(
+            data_dir=str(tmp_path / "cart_data"),
+            limelights=[],
+            enable_mdns=False,
+            scan_system_drives=False,
+            enable_adb_adapter=False,
+            enable_ifuse_adapter=False,
+            enable_mass_storage_adapter=False,
+        ),
+        start_workers=False,
+    )
+    await cart_app.state.controller.initialize()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=cart_app, client=("10.1.18.200", 50001)),
+        base_url="http://10.1.18.250:8080",
+    ) as remote_api:
+        for bad_name in ("CON.mp4", "nul.mp4", "clip.mp4:stream"):
+            resp = await remote_api.post(
+                "/api/media/push",
+                files={"file": (bad_name, b"fake-video", "video/mp4")},
+            )
+            assert resp.status_code == 400, (bad_name, resp.status_code)
+
+        # Send a raw multipart body with a literal NUL byte (httpx encodes \x00 as %00 in files=).
+        boundary = "----mars-nul-test"
+        raw_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="bad\x00name.mp4"\r\n'
+            "Content-Type: video/mp4\r\n\r\n"
+            "fake-video\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("latin1")
+        nul_resp = await remote_api.post(
+            "/api/media/push",
+            content=raw_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert nul_resp.status_code == 400, ("literal-nul", nul_resp.status_code)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=cart_app, client=("127.0.0.1", 50001)),
+        base_url="http://10.1.18.250:8080",
+    ) as kiosk_api:
+        # Traversal event codes must be rejected with 400/422 on kiosk staging assign
+        bad_stage = await kiosk_api.post(
+            "/api/staging/assign",
+            json={
+                "relative_paths": ["video/missing.mp4"],
+                "target_mode": "match",
+                "match_label": "Q1",
+                "event_code": "../EVIL",
+            },
+        )
+        assert bad_stage.status_code in (400, 422), ("../EVIL", bad_stage.status_code)
+
+        # Reserved event codes on target_mode="match" intentionally fall back to active/default/LOCAL
+        # (never creating or returning _UNSORTED, _STAGING, 2026__UNSORTED, or 2026__STAGING).
+        for reserved_ev in ("_UNSORTED", "_STAGING"):
+            res = await kiosk_api.post(
+                "/api/staging/assign",
+                json={
+                    "relative_paths": ["video/missing.mp4"],
+                    "target_mode": "match",
+                    "match_label": "Q1",
+                    "event_code": reserved_ev,
+                },
+            )
+            assert res.status_code in (200, 400, 422), (reserved_ev, res.status_code)
+            if res.status_code == 200:
+                payload = res.json()
+                assert payload.get("event_code") not in ("_UNSORTED", "_STAGING")
+                assert payload.get("event_dir") not in (
+                    "_UNSORTED",
+                    "_STAGING",
+                    "2026__UNSORTED",
+                    "2026__STAGING",
+                )
+        archive_root = tmp_path / "cart_data" / "archive"
+        assert not (archive_root / "2026__UNSORTED").exists()
+        assert not (archive_root / "2026__STAGING").exists()
+
+    debrief_ctrl = DebriefAgentController(
+        DebriefConfig(
+            archive_root=str(tmp_path / "debrief_archive"),
+            data_dir=str(tmp_path / "debrief_data"),
+            auto_open_on_disconnect=False,
+            auto_configure_usb_nic=False,
+        )
+    )
+    debrief_app = create_debrief_app(
+        debrief_ctrl.config,
+        start_workers=False,
+        controller=debrief_ctrl,
+    )
+    debrief_ctrl.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=2026,
+        match_type="Q",
+        match_number=1,
+        display_name="Q1",
+        event_dir="2026_TXHOU",
+        match_dir="Q1",
+        bundle_kind="match",
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=debrief_app, client=("127.0.0.1", 50002)),
+        base_url="http://127.0.0.1:8095",
+    ) as dapi:
+        assert (await dapi.get("/api/video/2026_TXHOU_Q1/../../manifest.json")).status_code == 404
+        assert (await dapi.get("/api/video/_UNSORTED_Run_1/video/secret.mp4")).status_code == 404
+        assert (await dapi.get("/api/video/_STAGING_INBOX/video/secret.mp4")).status_code == 404
+
+

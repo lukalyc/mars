@@ -792,7 +792,9 @@ def create_app(
             await ctrl.ws_hub.disconnect(ws)
 
     @app.get("/api/matches")
-    async def list_matches(include_unsorted: bool = False) -> list[dict[str, Any]]:
+    async def list_matches(request: Request, include_unsorted: bool = False) -> list[dict[str, Any]]:
+        if include_unsorted:
+            require_local_pit(request)
         return [
             m.model_dump(mode="json")
             for m in ctrl.store.list_bundles()
@@ -801,7 +803,7 @@ def create_app(
             and (include_unsorted or m.bundle_kind != "unsorted")
         ]
 
-    @app.get("/api/unsorted")
+    @app.get("/api/unsorted", dependencies=local_pit_only)
     async def list_unsorted() -> list[dict[str, Any]]:
         return [
             m.model_dump(mode="json")
@@ -1353,17 +1355,30 @@ def create_app(
             chosen_entry = next((f for f in manifest.files if f.relative_path == norm_rel), None)
             if chosen_entry is None:
                 raise HTTPException(status_code=404, detail="Requested log file not found in bundle")
+            if (
+                chosen_entry.category not in ("robot_log", "hoot_log")
+                or not norm_rel.lower().endswith((".wpilog", ".wpilogxz", ".hoot"))
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Only .wpilog, .wpilogxz, and .hoot files can be opened in AdvantageScope",
+                )
         else:
             candidates = [f for f in manifest.files if f.category == "robot_log"]
             if not candidates:
                 candidates = [f for f in manifest.files if f.category == "hoot_log"]
             if not candidates:
-                raise HTTPException(status_code=404, detail="No .wpilog or .hoot file in this bundle")
+                raise HTTPException(status_code=404, detail="No .wpilog, .wpilogxz, or .hoot file in this bundle")
             chosen_entry = max(candidates, key=lambda f: (f.size_bytes, f.relative_path))
         try:
             target_log = safe_join(bdir, chosen_entry.relative_path)
         except UnsafePathError as exc:
             raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
+        if target_log.suffix.lower() not in (".wpilog", ".wpilogxz", ".hoot"):
+            raise HTTPException(
+                status_code=400,
+                detail="Only .wpilog, .wpilogxz, and .hoot files can be opened in AdvantageScope",
+            )
         if not target_log.is_file():
             raise HTTPException(status_code=404, detail=f"Log file missing on disk: {target_log.name}")
         launched = open_wpilog_in_advantagescope(target_log, ctrl.config.advantagescope_exe)
