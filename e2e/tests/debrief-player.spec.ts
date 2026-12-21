@@ -388,4 +388,181 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     await expect(page.getByTestId("link-status-pill")).toContainText("Sync Error");
     await expect(page.getByTestId("sync-error-banner")).toContainText("Low disk space");
   });
+
+  async function openQ42FieldVideo(page: Page): Promise<Locator> {
+    await openDebriefBrowser(page, ctx.debriefUrl);
+    await page.getByTestId("event-folder-2026_Manor").click();
+    await page.getByTestId("match-folder-Q42").click();
+    await page.locator('[data-testid="video-source-card"][data-source-label="Field Video"]').click();
+    const videoEl = page.getByTestId("debrief-video-element");
+    await expect
+      .poll(() => videoEl.evaluate((v: HTMLVideoElement) => v.readyState))
+      .toBeGreaterThanOrEqual(2);
+    return videoEl;
+  }
+
+  const timeOf = (videoEl: Locator) => videoEl.evaluate((v: HTMLVideoElement) => v.currentTime);
+  const tap = async (page: Page, testId: string, times = 1) => {
+    for (let i = 0; i < times; i += 1) await page.getByTestId(testId).click();
+  };
+  const switchCamera = (page: Page, label: string) =>
+    page.getByTestId("angle-pill").filter({ hasText: label }).click();
+
+  test("frame buttons step while paused, pause playback, and repeat while held", async ({ page }) => {
+    const videoEl = await openQ42FieldVideo(page);
+    await expectMinHeight(page.getByTestId("frame-fwd"), 48);
+    await expectMinHeight(page.getByTestId("frame-back"), 48);
+
+    // Before anything has played, a step falls back to 1/30 s.
+    await tap(page, "skip-fwd-5");
+    await tap(page, "frame-fwd");
+    await expect.poll(() => timeOf(videoEl)).toBeGreaterThan(5.01);
+    expect(await timeOf(videoEl)).toBeLessThan(5.1);
+    await tap(page, "frame-back", 2);
+    await expect.poll(() => timeOf(videoEl)).toBeLessThan(5);
+    expect(await timeOf(videoEl)).toBeGreaterThan(4.9);
+
+    // Holding keeps stepping, and releasing stops.
+    const before = await timeOf(videoEl);
+    await page.getByTestId("frame-fwd").hover();
+    await page.mouse.down();
+    await expect.poll(() => timeOf(videoEl)).toBeGreaterThan(before + 0.12);
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    const released = await timeOf(videoEl);
+    await page.waitForTimeout(400);
+    expect(await timeOf(videoEl)).toBe(released);
+
+    // The seeded clip has one frame per second, so playback teaches the player a 1 s step.
+    await tap(page, "play-pause-btn");
+    await expect.poll(() => timeOf(videoEl), { timeout: 10_000 }).toBeGreaterThan(released + 4.5);
+    // The controls hide themselves during playback; tapping the video brings them back.
+    await expect(page.locator(".hud.bottom-0")).toHaveClass(/hud-hidden/);
+    await page.getByTestId("video-player-view").click({ position: { x: 640, y: 300 } });
+    await tap(page, "frame-fwd");
+    await expect.poll(() => videoEl.evaluate((v: HTMLVideoElement) => v.paused)).toBe(true);
+    const first = await timeOf(videoEl);
+    await tap(page, "frame-fwd");
+    await expect.poll(() => timeOf(videoEl)).toBeGreaterThan(first + 0.9);
+    expect(await timeOf(videoEl)).toBeLessThan(first + 1.1);
+  });
+
+  test("switching cameras keeps the moment, speed, and play state", async ({ page }) => {
+    const videoEl = await openQ42FieldVideo(page);
+    await tap(page, "skip-fwd-5", 4);
+    await tap(page, "speed-toggle-btn");
+
+    await switchCamera(page, "Limelight Intake");
+    await expect(videoEl).toHaveAttribute("src", /clip_intake\.webm/);
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(20, 1);
+    expect(await videoEl.evaluate((v: HTMLVideoElement) => [v.paused, v.playbackRate])).toEqual([
+      true,
+      0.5,
+    ]);
+
+    // A camera that cannot be decoded must not lose the place.
+    await switchCamera(page, "Limelight Shooter");
+    await expect(page.getByTestId("video-error-overlay")).toBeVisible();
+    await switchCamera(page, "Field Video");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(20, 1);
+
+    await tap(page, "play-pause-btn");
+    await switchCamera(page, "Other Video");
+    await expect(videoEl).toHaveAttribute("src", /pit_cam\.webm/);
+    await expect.poll(() => timeOf(videoEl)).toBeGreaterThan(20.2);
+    expect(await videoEl.evaluate((v: HTMLVideoElement) => v.paused)).toBe(false);
+  });
+
+  test("match start marks line up cameras, survive a reload, and can be cleared", async ({ page }) => {
+    let videoEl = await openQ42FieldVideo(page);
+
+    // Auto starts at 0:10 in the field video and 0:15 in the intake Limelight.
+    await expectMinHeight(page.getByTestId("set-start-btn"), 48);
+    await tap(page, "skip-fwd-5", 2);
+    await tap(page, "set-start-btn");
+    await expect(page.getByTestId("jump-start-btn")).toContainText("0:10.0");
+    await expect(page.getByTestId("timeline-start-mark")).toBeVisible();
+
+    await switchCamera(page, "Limelight Intake");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(10, 1);
+    await tap(page, "skip-fwd-5");
+    await tap(page, "set-start-btn");
+    await tap(page, "skip-fwd-5");
+    await switchCamera(page, "Field Video");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(15, 1);
+
+    await page.reload();
+    videoEl = await openQ42FieldVideo(page);
+    await tap(page, "jump-start-btn");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(10, 1);
+    await switchCamera(page, "Limelight Intake");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(15, 1);
+
+    // The undecodable shooter camera has no mark; passing through it keeps the alignment.
+    await switchCamera(page, "Limelight Shooter");
+    await expect(page.getByTestId("video-error-overlay")).toBeVisible();
+    await switchCamera(page, "Field Video");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(10, 1);
+
+    await tap(page, "clear-start-btn");
+    await expect(page.getByTestId("set-start-btn")).toBeVisible();
+    await expect(page.getByTestId("timeline-start-mark")).toHaveCount(0);
+  });
+
+  test("match phases from the season schedule appear once the match start is set", async ({ page }) => {
+    // Made-up lengths: the real ones come from each season's game manual.
+    await page.route("**/match-schedule.json", (route) =>
+      route.fulfill({
+        json: {
+          "2026": [
+            { name: "Auto", seconds: 10 },
+            { name: "Shift 1", seconds: 15 },
+            { name: "Endgame", seconds: 12 },
+          ],
+        },
+      })
+    );
+    const videoEl = await openQ42FieldVideo(page);
+    const readout = page.getByTestId("phase-readout");
+    await tap(page, "skip-fwd-5");
+    await expect(readout).toHaveCount(0);
+    await tap(page, "set-start-btn");
+
+    await expect(page.getByTestId("timeline-phase")).toHaveText(["Auto", "Shift 1", "Endgame"]);
+    await expect(readout).toContainText("Auto");
+    await expect(readout).toContainText("0:10.0 left");
+    await expectMinHeight(page.getByTestId("phase-next"), 48);
+
+    // Phases start at 5, 15 and 30 s in the video, and the match ends at 42 s.
+    await tap(page, "phase-next");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(15, 1);
+    await expect(readout).toContainText("Shift 1");
+    await tap(page, "skip-fwd-5");
+    await expect(readout).toContainText("0:10.0 left");
+    await expect(page.locator('[data-testid="timeline-phase"][data-current="true"]')).toHaveText("Shift 1");
+
+    // Back goes to the start of this phase first, then to the one before it.
+    await tap(page, "phase-prev");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(15, 1);
+    await tap(page, "phase-prev");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(5, 1);
+    await tap(page, "skip-back-5");
+    await expect(readout).toContainText("Before match");
+    await tap(page, "skip-fwd-5", 9);
+    await expect(readout).toContainText("After match");
+
+    await tap(page, "clear-start-btn");
+    await expect(page.getByTestId("timeline-phase")).toHaveCount(0);
+  });
+
+  test("a season without a schedule, or a broken schedule file, shows no phases", async ({ page }) => {
+    await page.route("**/match-schedule.json", (route) =>
+      route.fulfill({ json: { "2026": [{ name: "Auto", seconds: "soon" }], "2027": [] } })
+    );
+    await openQ42FieldVideo(page);
+    await tap(page, "set-start-btn");
+    await expect(page.getByTestId("jump-start-btn")).toBeVisible();
+    await expect(page.getByTestId("phase-readout")).toHaveCount(0);
+    await expect(page.getByTestId("timeline-phase")).toHaveCount(0);
+  });
 });
