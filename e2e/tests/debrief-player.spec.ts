@@ -508,4 +508,61 @@ test.describe("Debrief Video Browser (ThinkPad X12 Touchscreen)", () => {
     await expect(page.getByTestId("set-start-btn")).toBeVisible();
     await expect(page.getByTestId("timeline-start-mark")).toHaveCount(0);
   });
+
+  test("match phases from the season schedule appear once the match start is set", async ({ page }) => {
+    // Made-up lengths: the real ones come from each season's game manual.
+    await page.route("**/match-schedule.json", (route) =>
+      route.fulfill({
+        json: {
+          "2026": [
+            { name: "Auto", seconds: 10 },
+            { name: "Shift 1", seconds: 15 },
+            { name: "Endgame", seconds: 12 },
+          ],
+        },
+      })
+    );
+    const videoEl = await openQ42FieldVideo(page);
+    const readout = page.getByTestId("phase-readout");
+    await tap(page, "skip-fwd-5");
+    await expect(readout).toHaveCount(0);
+    await tap(page, "set-start-btn");
+
+    await expect(page.getByTestId("timeline-phase")).toHaveText(["Auto", "Shift 1", "Endgame"]);
+    await expect(readout).toContainText("Auto");
+    await expect(readout).toContainText("0:10.0 left");
+    await expectMinHeight(page.getByTestId("phase-next"), 48);
+
+    // Phases start at 5, 15 and 30 s in the video, and the match ends at 42 s.
+    await tap(page, "phase-next");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(15, 1);
+    await expect(readout).toContainText("Shift 1");
+    await tap(page, "skip-fwd-5");
+    await expect(readout).toContainText("0:10.0 left");
+    await expect(page.locator('[data-testid="timeline-phase"][data-current="true"]')).toHaveText("Shift 1");
+
+    // Back goes to the start of this phase first, then to the one before it.
+    await tap(page, "phase-prev");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(15, 1);
+    await tap(page, "phase-prev");
+    await expect.poll(() => timeOf(videoEl)).toBeCloseTo(5, 1);
+    await tap(page, "skip-back-5");
+    await expect(readout).toContainText("Before match");
+    await tap(page, "skip-fwd-5", 9);
+    await expect(readout).toContainText("After match");
+
+    await tap(page, "clear-start-btn");
+    await expect(page.getByTestId("timeline-phase")).toHaveCount(0);
+  });
+
+  test("a season without a schedule, or a broken schedule file, shows no phases", async ({ page }) => {
+    await page.route("**/match-schedule.json", (route) =>
+      route.fulfill({ json: { "2026": [{ name: "Auto", seconds: "soon" }], "2027": [] } })
+    );
+    await openQ42FieldVideo(page);
+    await tap(page, "set-start-btn");
+    await expect(page.getByTestId("jump-start-btn")).toBeVisible();
+    await expect(page.getByTestId("phase-readout")).toHaveCount(0);
+    await expect(page.getByTestId("timeline-phase")).toHaveCount(0);
+  });
 });

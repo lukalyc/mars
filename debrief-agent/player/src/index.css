@@ -569,6 +569,35 @@ button.index-row::after,
   background: repeating-linear-gradient(135deg, var(--cyan-dim) 0 1px, transparent 1px 6px);
 }
 
+/* Match phases sit in their own strip above the tick labels. */
+.scale-track[data-phases="true"] {
+  height: 78px;
+}
+
+.scale-phase {
+  position: absolute;
+  top: 0;
+  height: 24px;
+  padding-left: 15px;
+  overflow: hidden;
+  border: 1px solid var(--cyan-dim);
+  border-right-width: 0;
+  color: var(--cyan);
+  font-size: 13px;
+  line-height: 23px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scale-phase:not(:has(+ .scale-phase)) {
+  border-right-width: 1px;
+}
+
+.scale-phase[data-current="true"] {
+  background: oklch(0.83 0.155 80 / 0.18);
+  color: var(--amber);
+}
+
 /* Flag on the ruler where the crew marked the start of the match. */
 .scale-start {
   position: absolute;

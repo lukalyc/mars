@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Film,
@@ -16,6 +16,7 @@ import {
 import { formatTimeTenths } from "../api";
 import { loadStartMarks, matchingTime, saveStartMarks, type StartMarks } from "../cameraMarks";
 import { formatMatchDisplayLabel, type DebriefMatchItem, type VideoSourceEntry } from "../types";
+import { placePhases, useSeasonPhases } from "../matchSchedule";
 import { useFrameStep } from "../useFrameStep";
 import { HoldButton } from "./HoldButton";
 import { ZoomableTimeline } from "./ZoomableTimeline";
@@ -55,6 +56,8 @@ export function VideoPlayer({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [startMarks, setStartMarks] = useState<StartMarks>(() => loadStartMarks(match.bundle_id));
   const startMark: number | undefined = startMarks[source.relative_path];
+  const seasonPhases = useSeasonPhases(match.season_year);
+  const phases = useMemo(() => placePhases(seasonPhases, startMark), [seasonPhases, startMark]);
 
   const playableSiblings = match.videos.filter((v) => v.playable);
   const playbackRate = SPEED_OPTIONS[speedIdx];
@@ -145,6 +148,11 @@ export function VideoPlayer({
     },
     [clearHideTimer, frameStepTarget, handleSeek]
   );
+
+  const handleJump = (seconds: number) => {
+    handleSeek(seconds);
+    scheduleAutoHide(isPlaying);
+  };
 
   const handleSelectSource = (next: VideoSourceEntry) => {
     if (next.relative_path === source.relative_path) return;
@@ -463,6 +471,8 @@ export function VideoPlayer({
           currentTime={currentTime}
           duration={duration}
           startMark={startMark}
+          phases={phases}
+          onJump={handleJump}
           onSeekStart={handleSeekStart}
           onSeek={handleSeek}
           onSeekEnd={handleSeekEnd}
@@ -495,10 +505,7 @@ export function VideoPlayer({
                   type="button"
                   data-testid="jump-start-btn"
                   aria-label={`Go to match start at ${formatTimeTenths(startMark)}`}
-                  onClick={() => {
-                    handleSeek(startMark);
-                    scheduleAutoHide(isPlaying);
-                  }}
+                  onClick={() => handleJump(startMark)}
                   className="touch-btn bp-btn line-thin"
                 >
                   <Flag className="h-5 w-5 text-(--cyan)" />
