@@ -31,6 +31,7 @@ import type {
 } from "./types";
 import {
   formatBytes,
+  formatMatchDisplayLabel,
   formatTime,
   limelightMp4Sibling,
   playCompletionChime,
@@ -1127,7 +1128,7 @@ export function App() {
 
       {reassignBundle && (
         <MatchKeypadModal
-          title={`Reassign bundle (${reassignBundle.display_name})`}
+          title={`Reassign bundle (${formatMatchDisplayLabel(reassignBundle.display_name, reassignBundle.season_year, reassignBundle.match_type, reassignBundle.match_number)})`}
           initialEventCode={
             reassignBundle.event_code === "UNMATCHED"
               ? fallbackEventCode
@@ -1189,7 +1190,7 @@ export function App() {
             <div className="mb-4 flex items-center justify-between gap-3">
               <div>
                 <h3 className="text-[22px] font-bold tracking-[-0.02em] text-hig-ink-primary hig-tabular">
-                  {selectedBundleDetail.display_name} ·{" "}
+                  {formatMatchDisplayLabel(selectedBundleDetail.display_name, selectedBundleDetail.season_year, selectedBundleDetail.match_type, selectedBundleDetail.match_number)} ·{" "}
                   {selectedBundleDetail.event_code === "UNMATCHED"
                     ? "No FMS log"
                     : selectedBundleDetail.event_code}

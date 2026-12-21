@@ -18,10 +18,11 @@ import {
 } from "./components/PitTopBarControls";
 import { PitTopNavBar, type PitViewTab } from "./components/PitTopNavBar";
 import { DEMO_PIT_MATCHES, DEMO_PIT_STATUS, DEMO_PIT_UPDATES } from "./demoData";
-import type {
-  MatchManifest,
-  PitLiveStatus,
-  PitUpdateSnapshot,
+import {
+  formatMatchDisplayLabel,
+  type MatchManifest,
+  type PitLiveStatus,
+  type PitUpdateSnapshot,
 } from "./types";
 
 function mapCartState(status: PitLiveStatus | null): PitCartVisualState {
@@ -1093,7 +1094,7 @@ export function App() {
 
       {reassignBundle && (
         <PitMatchPickerModal
-          title={`Reassign bundle (${reassignBundle.display_name})`}
+          title={`Reassign bundle (${formatMatchDisplayLabel(reassignBundle.display_name, reassignBundle.season_year, reassignBundle.match_type, reassignBundle.match_number)})`}
           initialEventCode={
             ["UNMATCHED", "_UNSORTED", "_STAGING"].includes(reassignBundle.event_code)
               ? status?.active_event_code || "TEST"

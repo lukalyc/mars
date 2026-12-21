@@ -9,7 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import type { DebriefMatchItem, VideoSourceEntry } from "../types";
+import { formatMatchDisplayLabel, type DebriefMatchItem, type VideoSourceEntry } from "../types";
 import { ZoomableTimeline } from "./ZoomableTimeline";
 
 interface VideoPlayerProps {
@@ -331,7 +331,7 @@ export function VideoPlayer({
               }}
               className="touch-btn min-h-[48px] rounded-md border border-[#2e323d] bg-[#1c1f26] px-5 text-[15px] font-semibold text-white hover:bg-[#262a34]"
             >
-              Back to {match.display_name} files
+              Back to {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)} files
             </button>
           </div>
         </div>
@@ -357,7 +357,7 @@ export function VideoPlayer({
 
           <div className="flex flex-col">
             <span className="text-[18px] font-bold leading-tight text-white">
-              {match.display_name} · {source.source_label}
+              {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)} · {source.source_label}
             </span>
             <span className="text-[12px] text-[#d4d8e0]">{eventDir}</span>
           </div>

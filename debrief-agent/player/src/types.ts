@@ -64,3 +64,20 @@ export interface DebriefMatchesResponse {
   sort: "newest" | "match";
   matches: DebriefMatchItem[];
 }
+
+export function formatMatchDisplayLabel(
+  displayName: string,
+  seasonYear?: number | null,
+  matchType?: string | null,
+  matchNumber?: number | null
+): string {
+  if (seasonYear !== null && seasonYear !== undefined && seasonYear < 2023) {
+    return displayName;
+  }
+  if (matchType === "E" && matchNumber !== null && matchNumber !== undefined) {
+    if (matchNumber >= 14 && matchNumber <= 16) return `F${matchNumber - 13}`;
+  }
+  const m = /^E(1[4-6])$/i.exec(displayName.trim());
+  if (m) return `F${Number(m[1]) - 13}`;
+  return displayName;
+}

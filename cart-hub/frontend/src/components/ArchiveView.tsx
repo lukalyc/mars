@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { useHasOverflow, useRubberBand } from "../hooks/useSmartScroll";
 import type { BundleFileEntry, MatchManifest } from "../types";
-import { formatBytes, formatTime, needsLimelightConversion } from "../utils";
+import { formatBytes, formatMatchDisplayLabel, formatTime, needsLimelightConversion } from "../utils";
 import { PressableButton } from "./PressableButton";
 
 interface ArchiveViewProps {
@@ -278,7 +278,9 @@ export function ArchiveView({
                                 : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
                         }`}
                       >
-                        <span className="truncate px-2 leading-none">{b.display_name}</span>
+                        <span className="truncate px-2 leading-none">
+                          {formatMatchDisplayLabel(b.display_name, b.season_year, b.match_type, b.match_number)}
+                        </span>
                       </span>
 
                       <div className="ml-1 flex min-w-0 flex-col gap-1">
@@ -365,7 +367,7 @@ export function ArchiveView({
                       Selected match
                     </span>
                     <h2 className="text-[26px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
-                      {selected.display_name} · {selectedUnmatched ? "No FMS log" : selected.event_code}
+                      {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} · {selectedUnmatched ? "No FMS log" : selected.event_code}
                     </h2>
                     {selectedUnmatched && (
                       <p className="text-[13px] text-hig-ink-tertiary">
@@ -451,7 +453,7 @@ export function ArchiveView({
                 className="mt-4 flex h-[54px] w-full shrink-0 items-center justify-center gap-2.5 rounded-hig-control hig-btn-primary text-[16px]"
               >
                 <FolderOpen className="h-5 w-5" />
-                <span>Open {selected.display_name} files</span>
+                <span>Open {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} files</span>
               </PressableButton>
 
               {unconvertedAvi && (

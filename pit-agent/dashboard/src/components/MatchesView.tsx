@@ -19,6 +19,7 @@ import { useHasOverflow, useRubberBand } from "../hooks/useSmartScroll";
 import { PressableButton } from "../motion/spring";
 import {
   formatBytes,
+  formatMatchDisplayLabel,
   formatTime,
   type BundleFileEntry,
   type MatchManifest,
@@ -137,6 +138,13 @@ export function MatchesView({
       if (filterMode === "test" && !isBundleLocalOnly(m)) return false;
       if (!query) return true;
       if (m.display_name.toLowerCase().includes(query)) return true;
+      if (
+        formatMatchDisplayLabel(m.display_name, m.season_year, m.match_type, m.match_number)
+          .toLowerCase()
+          .includes(query)
+      ) {
+        return true;
+      }
       if (m.bundle_id.toLowerCase().includes(query)) return true;
       if (m.event_code.toLowerCase().includes(query)) return true;
       if (m.event_dir.toLowerCase().includes(query)) return true;
@@ -461,7 +469,9 @@ export function MatchesView({
                                 : "border-hig-sep-hairline bg-hig-inset text-hig-ink-primary"
                         }`}
                       >
-                        <span className="truncate px-2 leading-none">{m.display_name}</span>
+                        <span className="truncate px-2 leading-none">
+                          {formatMatchDisplayLabel(m.display_name, m.season_year, m.match_type, m.match_number)}
+                        </span>
                       </span>
 
                       <div className="ml-1 flex min-w-0 flex-col gap-1">
@@ -545,7 +555,7 @@ export function MatchesView({
                       Selected match
                     </span>
                     <h2 className="text-[26px] font-bold leading-tight tracking-[-0.02em] text-hig-ink-primary hig-tabular">
-                      {selected.display_name} ·{" "}
+                      {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} ·{" "}
                       {selected.event_code === "UNMATCHED"
                         ? "No FMS log"
                         : selected.event_dir}
@@ -755,7 +765,7 @@ export function MatchesView({
                   }`}
                 >
                   <ExternalLink className="h-5 w-5" />
-                  <span>Open {selected.display_name} in AdvantageScope</span>
+                  <span>Open {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} in AdvantageScope</span>
                 </PressableButton>
                 {!advantagescopeAvailable && (
                   <p className="text-center text-[12px] text-hig-ink-tertiary">
