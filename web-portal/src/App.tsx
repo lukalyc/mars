@@ -480,25 +480,35 @@ export function App() {
     return [{ id: loadedLog.path, name: loadedLog.filename, data: loadedLog.buffer }];
   }, [loadedLog, selectedLogPath]);
 
-  const pushVideoStateToStudio = useCallback((video: HTMLVideoElement | null, force = false) => {
-    if (!video || !syncEnabledRef.current || !timeRangeRef.current || !studioRef.current) return;
-    const now = performance.now();
-    const lastOrigin = lastSyncOriginRef.current;
-    if (!force && lastOrigin?.source === "studio" && now - lastOrigin.at < SYNC_COOLDOWN_MS) {
-      return;
-    }
-    if (!force && now - lastVideoPushAtRef.current < SYNC_TIMEUPDATE_THROTTLE_MS) {
-      return;
-    }
-    lastSyncOriginRef.current = { source: "video", at: now };
-    lastVideoPushAtRef.current = now;
-    const studioTime = timeRangeRef.current.start + (video.currentTime - videoOffsetRef.current);
-    void studioRef.current.setPlayback({
-      time: studioTime,
-      playing: !video.paused && !video.ended,
-      rate: video.playbackRate || 1,
-    });
-  }, []);
+  const pushVideoStateToStudio = useCallback(
+    (
+      video: HTMLVideoElement | null,
+      options?: { bypassThrottle?: boolean; bypassCooldown?: boolean }
+    ) => {
+      if (!video || !syncEnabledRef.current || !timeRangeRef.current || !studioRef.current) return;
+      const now = performance.now();
+      const lastOrigin = lastSyncOriginRef.current;
+      if (
+        !options?.bypassCooldown &&
+        lastOrigin?.source === "studio" &&
+        now - lastOrigin.at < SYNC_COOLDOWN_MS
+      ) {
+        return;
+      }
+      if (!options?.bypassThrottle && now - lastVideoPushAtRef.current < SYNC_TIMEUPDATE_THROTTLE_MS) {
+        return;
+      }
+      lastSyncOriginRef.current = { source: "video", at: now };
+      lastVideoPushAtRef.current = now;
+      const studioTime = timeRangeRef.current.start + (video.currentTime - videoOffsetRef.current);
+      void studioRef.current.setPlayback({
+        time: studioTime,
+        playing: !video.paused && !video.ended,
+        rate: video.playbackRate || 1,
+      });
+    },
+    []
+  );
 
   const handleStudioPlaybackChange = useCallback((pb: PlaybackState) => {
     if (!syncEnabledRef.current) return;
@@ -559,6 +569,10 @@ export function App() {
     }
   }, []);
 
+  const handleStudioUpdateAvailable = useCallback(() => {
+    setStudioUpdateAvailable(true);
+  }, []);
+
   const handleStudioReconnect = useCallback(() => {
     setStudioError(null);
   }, []);
@@ -574,7 +588,10 @@ export function App() {
       setVideoOffsetSec(rounded);
       videoOffsetRef.current = rounded;
       if (syncVideoElRef.current) {
-        pushVideoStateToStudio(syncVideoElRef.current, true);
+        pushVideoStateToStudio(syncVideoElRef.current, {
+          bypassThrottle: true,
+          bypassCooldown: true,
+        });
       }
     },
     [pushVideoStateToStudio]
@@ -1092,7 +1109,7 @@ export function App() {
                     onTimeRangeChange={handleStudioTimeRangeChange}
                     onSourceChange={handleStudioSourceChange}
                     onKey={handleStudioKey}
-                    onUpdateAvailable={() => setStudioUpdateAvailable(true)}
+                    onUpdateAvailable={handleStudioUpdateAvailable}
                     onReconnect={handleStudioReconnect}
                     onError={handleStudioError}
                     className="h-full w-full border-0 bg-hig-canvas"
@@ -1274,27 +1291,31 @@ export function App() {
                           src={encodedMediaUrl(v.relative_path)}
                           onPlay={
                             isSyncTarget
-                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              ? (e) =>
+                                  pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                               : undefined
                           }
                           onPause={
                             isSyncTarget
-                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              ? (e) =>
+                                  pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                               : undefined
                           }
                           onSeeked={
                             isSyncTarget
-                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              ? (e) =>
+                                  pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                               : undefined
                           }
                           onRateChange={
                             isSyncTarget
-                              ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                              ? (e) =>
+                                  pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                               : undefined
                           }
                           onTimeUpdate={
                             isSyncTarget
-                              ? (e) => pushVideoStateToStudio(e.currentTarget, false)
+                              ? (e) => pushVideoStateToStudio(e.currentTarget)
                               : undefined
                           }
                           className="w-full rounded-hig-tile bg-black"
@@ -1329,27 +1350,31 @@ export function App() {
                             src={encodedMediaUrl(v.relative_path)}
                             onPlay={
                               isSyncTarget
-                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                ? (e) =>
+                                    pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                                 : undefined
                             }
                             onPause={
                               isSyncTarget
-                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                ? (e) =>
+                                    pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                                 : undefined
                             }
                             onSeeked={
                               isSyncTarget
-                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                ? (e) =>
+                                    pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                                 : undefined
                             }
                             onRateChange={
                               isSyncTarget
-                                ? (e) => pushVideoStateToStudio(e.currentTarget, true)
+                                ? (e) =>
+                                    pushVideoStateToStudio(e.currentTarget, { bypassThrottle: true })
                                 : undefined
                             }
                             onTimeUpdate={
                               isSyncTarget
-                                ? (e) => pushVideoStateToStudio(e.currentTarget, false)
+                                ? (e) => pushVideoStateToStudio(e.currentTarget)
                                 : undefined
                             }
                             className="w-full rounded-hig-tile bg-black"
