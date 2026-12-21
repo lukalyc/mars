@@ -308,8 +308,8 @@ export function VideoPlayer({
           data-testid="video-error-overlay"
           className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 p-6 text-center"
         >
-          <Film className="h-10 w-10 text-[#ff5a6e]" />
-          <p className="max-w-lg text-[18px] font-semibold text-white">{videoError}</p>
+          <Film className="h-10 w-10 text-(--redline)" />
+          <p className="max-w-lg text-[20px]">{videoError}</p>
           <div className="flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
@@ -319,7 +319,7 @@ export function VideoPlayer({
                 setVideoError(null);
                 videoRef.current?.load();
               }}
-              className="touch-btn min-h-[48px] rounded-md bg-white px-5 text-[15px] font-bold text-[#0b0c0f] hover:bg-[#e5e7eb]"
+              className="touch-btn bp-btn bp-solid h-14 w-20"
             >
               Retry
             </button>
@@ -329,7 +329,7 @@ export function VideoPlayer({
                 e.stopPropagation();
                 onBack();
               }}
-              className="touch-btn min-h-[48px] rounded-md border border-[#2e323d] bg-[#1c1f26] px-5 text-[15px] font-semibold text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thick"
             >
               Back to {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)} files
             </button>
@@ -339,33 +339,33 @@ export function VideoPlayer({
 
       {/* Top HUD bar: Back + Match context + 1-tap camera angle selector */}
       <div
-        className={`absolute top-0 right-0 left-0 z-20 flex flex-wrap items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/55 to-transparent px-4 pt-3 pb-6 transition-opacity duration-150 ${
+        className={`hud top-0 flex flex-wrap items-center justify-between gap-4 border-b-2 border-(--ink) ${
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-6">
           <button
             type="button"
             data-testid="player-back-btn"
             onClick={onBack}
-            className="touch-btn flex min-h-[48px] items-center gap-2 rounded-md border border-white/20 bg-[#1c1f26]/95 px-4 text-[15px] font-semibold text-white hover:bg-[#262a34]"
+            className="touch-btn bp-btn sketch-thick"
           >
             <ArrowLeft className="h-5 w-5" />
             <span>Back</span>
           </button>
 
           <div className="flex flex-col">
-            <span className="text-[18px] font-bold leading-tight text-white">
+            <span className="text-[24px] leading-tight">
               {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)} · {source.source_label}
             </span>
-            <span className="text-[12px] text-[#d4d8e0]">{eventDir}</span>
+            <span className="text-[15px] text-(--ink-3)">{eventDir}</span>
           </div>
         </div>
 
         {/* 1-tap camera angle switching within the same match */}
         {playableSiblings.length > 1 && (
-          <div className="flex flex-wrap items-center gap-2" aria-label="Camera angles">
+          <div className="flex flex-wrap items-center gap-6" aria-label="Camera angles">
             {playableSiblings.map((item) => {
               const active = item.relative_path === source.relative_path;
               return (
@@ -374,11 +374,7 @@ export function VideoPlayer({
                   type="button"
                   data-testid="angle-pill"
                   onClick={() => onSelectSource(item)}
-                  className={`touch-btn min-h-[44px] rounded-md border px-4 text-[14px] font-semibold ${
-                    active
-                      ? "border-white bg-white text-[#0b0c0f]"
-                      : "border-white/20 bg-[#1c1f26]/90 text-white hover:bg-[#262a34]"
-                  }`}
+                  className={`touch-btn bp-btn ${active ? "bp-solid" : "sketch-thin"}`}
                 >
                   {item.source_label}
                 </button>
@@ -390,7 +386,7 @@ export function VideoPlayer({
 
       {/* Bottom HUD: ZoomableTimeline + iPhone Photos-style transport buttons */}
       <div
-        className={`absolute right-0 bottom-0 left-0 z-20 flex flex-col gap-3 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-5 pt-8 pb-5 transition-opacity duration-150 ${
+        className={`hud bottom-0 flex flex-col gap-3 border-t-2 border-(--ink) ${
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
         onClick={(e) => e.stopPropagation()}
@@ -410,19 +406,19 @@ export function VideoPlayer({
               type="button"
               data-testid="speed-toggle-btn"
               onClick={handleCycleSpeed}
-              className="touch-btn min-h-[48px] min-w-[64px] rounded-md border border-white/20 bg-[#1c1f26] px-3 text-[14px] font-bold text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thin min-w-[76px]"
             >
               {playbackRate}×
             </button>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-7">
             <button
               type="button"
               data-testid="skip-back-5"
               onClick={() => handleSkip(-5)}
               aria-label="Skip back 5 seconds"
-              className="touch-btn flex h-14 min-w-[72px] items-center justify-center gap-1 rounded-md border border-white/20 bg-[#1c1f26] px-3.5 text-[15px] font-bold text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thin h-14"
             >
               <RotateCcw className="h-5 w-5" />
               <span>5s</span>
@@ -433,7 +429,7 @@ export function VideoPlayer({
               data-testid="play-pause-btn"
               onClick={handleTogglePlay}
               aria-label={isPlaying ? "Pause" : "Play"}
-              className="touch-btn flex h-14 w-16 items-center justify-center rounded-lg bg-white text-[#0b0c0f] hover:bg-[#e5e7eb]"
+              className="touch-btn bp-btn bp-solid h-14 w-20"
             >
               {isPlaying ? (
                 <Pause className="h-7 w-7 fill-current" />
@@ -447,7 +443,7 @@ export function VideoPlayer({
               data-testid="skip-fwd-5"
               onClick={() => handleSkip(5)}
               aria-label="Skip forward 5 seconds"
-              className="touch-btn flex h-14 min-w-[72px] items-center justify-center gap-1 rounded-md border border-white/20 bg-[#1c1f26] px-3.5 text-[15px] font-bold text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thin h-14"
             >
               <span>5s</span>
               <RotateCw className="h-5 w-5" />
@@ -460,7 +456,7 @@ export function VideoPlayer({
               data-testid="mute-toggle-btn"
               onClick={handleToggleMute}
               aria-label={muted ? "Unmute" : "Mute"}
-              className="touch-btn flex h-12 w-12 items-center justify-center rounded-md border border-white/20 bg-[#1c1f26] text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thin w-14 !px-0"
             >
               {muted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
             </button>

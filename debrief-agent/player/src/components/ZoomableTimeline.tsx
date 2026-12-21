@@ -308,22 +308,23 @@ export function ZoomableTimeline({
       : 0;
 
   const ticks = useMemo(() => {
-    if (zoom === 1 || duration <= 0) return [];
+    if (duration <= 0) return [];
     const span = Math.max(0.5, activeWindow.end - activeWindow.start);
-    const step = span <= 8 ? 0.5 : span <= 20 ? 1 : 2;
+    const [step, majorEvery] =
+      span <= 8 ? [0.5, 2] : span <= 20 ? [1, 2] : span <= 90 ? [2, 10] : span <= 240 ? [5, 30] : [30, 120];
     const result: { leftPct: number; label: string; major: boolean }[] = [];
     const firstTick = Math.ceil(activeWindow.start / step) * step;
-    for (let t = firstTick; t <= activeWindow.end + 1e-6 && result.length < 60; t += step) {
+    for (let t = firstTick; t <= activeWindow.end + 1e-6 && result.length < 120; t += step) {
       const leftPct = clamp(((t - activeWindow.start) / span) * 100, 0, 100);
       const isWhole = Math.abs(t - Math.round(t)) < 0.01;
       result.push({
         leftPct,
         label: isWhole ? formatTimeTenths(t).replace(".0", "") : "",
-        major: isWhole && Math.round(t) % (step <= 1 ? 2 : 5) === 0,
+        major: isWhole && Math.round(t) % majorEvery === 0,
       });
     }
     return result;
-  }, [activeWindow.end, activeWindow.start, duration, zoom]);
+  }, [activeWindow.end, activeWindow.start, duration]);
 
   return (
     <div
@@ -336,18 +337,18 @@ export function ZoomableTimeline({
       <div className="flex items-center justify-between gap-3">
         <div
           data-testid="timeline-time"
-          className="tabular-time flex items-baseline gap-1.5 text-[15px] font-semibold text-white"
+          className="tabular-time flex items-baseline gap-2 text-[22px]"
         >
           <span>{formatTimeTenths(displayedTime)}</span>
-          <span className="text-[#9aa0ad]">/</span>
-          <span className="text-[#d4d8e0]">{formatTimeTenths(duration)}</span>
+          <span className="text-(--ink-3)">/</span>
+          <span className="text-(--ink-3)">{formatTimeTenths(duration)}</span>
         </div>
 
         <div className="flex items-center gap-2">
           {zoom > 1 && (
             <span
               data-testid="timeline-window-range"
-              className="tabular-time rounded bg-white/10 px-2 py-1 text-[12px] font-medium text-white"
+              className="tabular-time px-2 text-[16px] text-(--ink-2)"
             >
               {formatTimeTenths(activeWindow.start)} – {formatTimeTenths(activeWindow.end)}
             </span>
@@ -356,11 +357,7 @@ export function ZoomableTimeline({
             type="button"
             data-testid="timeline-zoom-toggle"
             onClick={handleCycleZoom}
-            className={`touch-btn flex min-h-[44px] items-center gap-1.5 rounded-md border px-3.5 text-[13px] font-semibold ${
-              zoom > 1
-                ? "border-white bg-white text-[#0b0c0f]"
-                : "border-white/20 bg-white/10 text-white hover:bg-white/20"
-            }`}
+            className={`touch-btn bp-btn ${zoom > 1 ? "bp-solid" : "sketch-thin"}`}
             aria-label={`Timeline zoom ${zoom}x`}
           >
             {zoom === 10 ? <ZoomOut className="h-4 w-4" /> : <ZoomIn className="h-4 w-4" />}
@@ -389,67 +386,27 @@ export function ZoomableTimeline({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
         style={{ touchAction: "none" }}
-        className={`relative flex w-full cursor-pointer items-center transition-[height] duration-150 ${
-          zoom > 1 ? "h-16" : "h-12"
-        }`}
+        className="scale-track cursor-pointer"
       >
+        <div className="scale-elapsed pointer-events-none" style={{ width: `${progressPct}%` }} />
         <div
-          className={`relative w-full overflow-hidden border transition-all duration-150 ${
-            zoom > 1
-              ? "h-11 rounded-md border-white/40 bg-[#15171c]"
-              : "h-2.5 rounded-sm border-white/15 bg-white/25"
-          }`}
+          data-testid={zoom > 1 ? "timeline-zoom-ruler" : undefined}
+          className="pointer-events-none absolute inset-0"
         >
-          {/* Zoom precision ruler ticks (rendered in 4x/10x iPhone Photos scrubber mode) */}
-          {zoom > 1 && (
-            <div data-testid="timeline-zoom-ruler" className="pointer-events-none absolute inset-0">
-              {ticks.map((tick, idx) => (
-                <div
-                  key={`${idx}-${tick.leftPct.toFixed(2)}`}
-                  style={{ left: `${tick.leftPct}%` }}
-                  className="absolute top-0 bottom-0 flex flex-col justify-between"
-                >
-                  <div
-                    className={`w-[1.5px] ${
-                      tick.major ? "h-5 bg-white/60" : "h-3 bg-white/30"
-                    }`}
-                  />
-                  {tick.major && tick.label && (
-                    <span className="tabular-time -translate-x-1/2 pb-1 text-[10px] font-medium text-white/75">
-                      {tick.label}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Elapsed fill */}
-          <div
-            className={`pointer-events-none absolute inset-y-0 left-0 ${
-              zoom > 1 ? "bg-white/20" : "bg-white"
-            }`}
-            style={{ width: `${progressPct}%` }}
-          />
-
-          {/* Vertical needle playhead inside zoomed ruler */}
-          {zoom > 1 && (
+          {ticks.map((tick) => (
             <div
-              className="pointer-events-none absolute top-0 bottom-0 w-[3px] -translate-x-1/2 bg-white"
-              style={{ left: `${progressPct}%` }}
-            />
-          )}
+              key={tick.leftPct.toFixed(3)}
+              className="scale-tick"
+              data-major={tick.major}
+              style={{ left: `${tick.leftPct}%` }}
+            >
+              {tick.major && tick.label && tick.leftPct > 1.5 && tick.leftPct < 98.5 && (
+                <span className="tabular-time">{tick.label}</span>
+              )}
+            </div>
+          ))}
         </div>
-
-        {/* Scrubber handle */}
-        {zoom === 1 && (
-          <div
-            className={`pointer-events-none absolute top-1/2 h-6 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-sm border border-[#0b0c0f] bg-white ${
-              isDragging ? "scale-125" : ""
-            }`}
-            style={{ left: `${progressPct}%` }}
-          />
-        )}
+        <div className="scale-needle pointer-events-none" style={{ left: `${progressPct}%` }} />
       </div>
     </div>
   );

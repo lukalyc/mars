@@ -1,17 +1,5 @@
-import {
-  ArrowLeft,
-  Camera,
-  ChevronRight,
-  Film,
-  Folder,
-  FolderOpen,
-  HardDrive,
-  RefreshCw,
-  SortAsc,
-  Video,
-  type LucideIcon,
-} from "lucide-react";
-import { formatBytes } from "../api";
+import { ArrowLeft, ArrowUpDown, ChevronRight, Play, RefreshCw } from "lucide-react";
+import { formatBytes, formatTimeTenths } from "../api";
 import { useVideoThumbnail } from "../thumbnails";
 import {
   formatMatchDisplayLabel,
@@ -52,53 +40,148 @@ function pickMatchPreviewSource(match: DebriefMatchItem): VideoSourceEntry | nul
   return match.videos.find((v) => v.playable) ?? null;
 }
 
-function MatchPreviewTile({ match }: { match: DebriefMatchItem }) {
-  const previewSource = pickMatchPreviewSource(match);
-  const { thumbnailUrl } = useVideoThumbnail(previewSource);
+function matchLabel(match: DebriefMatchItem): string {
+  return formatMatchDisplayLabel(
+    match.display_name,
+    match.season_year,
+    match.match_type,
+    match.match_number
+  );
+}
 
+function formatDay(iso: string): string {
+  return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function formatDayTime(iso: string): string {
+  return new Date(iso).toLocaleString([], {
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+const ZONES_X = ["8", "7", "6", "5", "4", "3", "2", "1"];
+const ZONES_Y = ["F", "E", "D", "C", "B", "A"];
+
+/** Zone references printed around the drawing border. */
+function SheetZones() {
   return (
-    <div className="relative aspect-video w-28 shrink-0 overflow-hidden rounded-md border border-[#2e323d] bg-[#0b0c0f] sm:w-36">
+    <div aria-hidden className="contents">
+      <div className="zones zones-x top-0">{ZONES_X.map((z) => <span key={z}>{z}</span>)}</div>
+      <div className="zones zones-x bottom-0">{ZONES_X.map((z) => <span key={z}>{z}</span>)}</div>
+      <div className="zones zones-y left-0">{ZONES_Y.map((z) => <span key={z}>{z}</span>)}</div>
+      <div className="zones zones-y right-0">{ZONES_Y.map((z) => <span key={z}>{z}</span>)}</div>
+    </div>
+  );
+}
+
+function MatchView({ match }: { match: DebriefMatchItem }) {
+  const { thumbnailUrl } = useVideoThumbnail(pickMatchPreviewSource(match));
+  return (
+    <div className="view-frame sketch-thin">
       {thumbnailUrl ? (
-        <>
-          <img
-            data-testid="match-video-thumbnail"
-            src={thumbnailUrl}
-            alt=""
-            className="h-full w-full object-cover"
-          />
-          <span className="absolute bottom-1 left-1 rounded border border-white/15 bg-black/80 px-1.5 py-0.5 text-[11px] font-bold leading-none text-white">
-            {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)}
-          </span>
-        </>
+        <img data-testid="match-video-thumbnail" src={thumbnailUrl} alt="" />
       ) : (
-        <div className="flex h-full w-full items-center justify-center bg-[#1c1f26] px-2">
-          <span className="text-[18px] font-bold text-white">
-            {formatMatchDisplayLabel(match.display_name, match.season_year, match.match_type, match.match_number)}
-          </span>
-        </div>
+        <div className="view-void" />
       )}
     </div>
   );
 }
 
-function SourcePreviewTile({ source, icon: Icon }: { source: VideoSourceEntry; icon: LucideIcon }) {
+function SourceCard({
+  source,
+  main,
+  isDocked,
+  onPlay,
+}: {
+  source: VideoSourceEntry;
+  main: boolean;
+  isDocked: boolean;
+  onPlay: () => void;
+}) {
   const { thumbnailUrl } = useVideoThumbnail(source.playable ? source : null);
+  const unavailable = source.is_avi_only
+    ? isDocked
+      ? "Converting on Cart..."
+      : "RAW AVI · Needs Cart MP4"
+    : "Unsupported";
 
   return (
-    <div className="relative aspect-video w-36 shrink-0 overflow-hidden rounded-md border border-[#2e323d] bg-[#0b0c0f] sm:w-44">
-      {source.playable && thumbnailUrl ? (
-        <img
-          data-testid="source-video-thumbnail"
-          src={thumbnailUrl}
-          alt=""
-          className="h-full w-full object-cover"
-        />
-      ) : (
-        <div className="flex h-full w-full items-center justify-center bg-[#1c1f26]">
-          <Icon className="h-6 w-6 text-[#d4d8e0]" />
+    <button
+      type="button"
+      data-testid="video-source-card"
+      data-source-label={source.source_label}
+      disabled={!source.playable}
+      onClick={onPlay}
+      className={`touch-btn ${main ? "source-main" : "source-aux"}`}
+    >
+      <div
+        className={`view-frame ${
+          !source.playable ? "sketch-hidden" : main ? "sketch-thick" : "sketch-thin"
+        }`}
+      >
+        {source.playable && thumbnailUrl ? (
+          <img data-testid="source-video-thumbnail" src={thumbnailUrl} alt="" />
+        ) : (
+          <div className="view-void" />
+        )}
+      </div>
+      {main && source.duration_seconds != null && source.duration_seconds > 0 && (
+        <div className="dimension tabular-time">
+          <i />
+          <span>{formatTimeTenths(source.duration_seconds)}</span>
+          <i />
         </div>
       )}
-    </div>
+      <div className="source-info">
+        <div className="min-w-0">
+          <div className={main ? "text-[26px]" : "text-[21px]"}>{source.source_label}</div>
+          <div className="text-[15px] break-all text-(--ink-3)">
+            {source.filename} · {formatBytes(source.size_bytes)}
+          </div>
+        </div>
+        {source.playable ? (
+          <span className="play-tag">
+            <Play className="h-4 w-4 fill-current" />
+            Play
+          </span>
+        ) : (
+          <span className="text-[16px] text-(--ink-2)">{unavailable}</span>
+        )}
+      </div>
+    </button>
+  );
+}
+
+/** Wiring sketch for the empty state: shows how to get the first match onto this laptop. */
+function DockSketch() {
+  return (
+    <svg
+      viewBox="0 0 520 170"
+      className="w-full max-w-[520px]"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      role="img"
+      aria-label="Cart Hub connected to this laptop by a USB-C Ethernet cable"
+    >
+      <g strokeWidth="2">
+        <path d="M18 31Q80 29 152 30M150 26Q151 80 150 124M154 120Q90 121 16 120M20 124Q19 70 20 27" />
+        <path d="M352 41Q430 39 504 40M500 36Q501 80 500 114M504 110Q430 111 351 110M356 114Q355 70 356 37" />
+        <path d="M340 124Q430 122 516 124" />
+        <path d="M150 76C200 76 200 98 250 98S310 76 356 76" />
+      </g>
+      <g strokeWidth="1" opacity="0.65">
+        <path d="M32 44H138V106H32ZM368 52H488V99H368Z" />
+        <path d="M250 92L268 52H292" />
+      </g>
+      <g fill="currentColor" stroke="none" fontSize="17" textAnchor="middle">
+        <text x="85" y="150">Cart Hub</text>
+        <text x="428" y="150">This laptop</text>
+        <text x="280" y="42">USB-C Ethernet</text>
+      </g>
+    </svg>
   );
 }
 
@@ -136,41 +219,51 @@ export function FolderBrowser({
           ? "Sync Error"
           : "Offline";
 
-  const dotColor =
-    health?.link_state === "docked_syncing"
-      ? "bg-white"
-      : health?.link_state === "docked_ready"
-        ? "bg-[#22c55e]"
-        : health?.link_state === "error"
-          ? "bg-[#ff5a6e]"
-          : "bg-[#6b7280]";
-
+  const linkState = health?.link_state ?? "undocked";
   const groupedSources = selectedMatch ? groupVideos(selectedMatch.videos) : null;
+  const hasFieldVideo = Boolean(groupedSources && groupedSources.field.length > 0);
+  const hasAuxVideo = Boolean(
+    groupedSources && groupedSources.limelight.length + groupedSources.other.length > 0
+  );
+
+  const renderGroup = (title: string, items: VideoSourceEntry[], main: boolean) =>
+    items.length > 0 && selectedMatch ? (
+      <section key={title} className="source-group">
+        <h2>{title}</h2>
+        {items.map((src) => (
+          <SourceCard
+            key={src.relative_path}
+            source={src}
+            main={main}
+            isDocked={isDocked}
+            onPlay={() => onPlayVideo(selectedMatch, src)}
+          />
+        ))}
+      </section>
+    ) : null;
 
   return (
-    <div
-      data-testid="folder-browser"
-      className="flex h-dvh flex-col bg-[#0b0c0f] text-[#f5f5f5]"
-    >
-      {/* Top Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b-2 border-[#c8102e] bg-[#12141a] px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {(selectedEvent || selectedMatch) && (
+    <div data-testid="folder-browser" className="sheet">
+      <SheetZones />
+
+      <header className="sheet-head">
+        <div className="flex flex-wrap items-center gap-4">
+          {selectedEvent && (
             <button
               type="button"
               data-testid="browser-back-btn"
               onClick={() => {
                 if (selectedMatch) onSelectMatch(null);
-                else if (selectedEvent) onSelectEvent(null);
+                else onSelectEvent(null);
               }}
-              className="touch-btn mr-1 flex min-h-[48px] items-center gap-2 rounded-md border border-[#2e323d] bg-[#1c1f26] px-3.5 text-[15px] font-semibold text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thick"
             >
-              <ArrowLeft className="h-5 w-5" />
-              <span>Back</span>
+              <ArrowLeft className="h-5 w-5" strokeWidth={1.6} />
+              Back
             </button>
           )}
 
-          <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1.5">
+          <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               data-testid="crumb-root"
@@ -178,287 +271,213 @@ export function FolderBrowser({
                 onSelectMatch(null);
                 onSelectEvent(null);
               }}
-              className={`touch-btn flex min-h-[48px] items-center gap-2 rounded-md px-3 text-[16px] font-bold ${
-                !selectedEvent
-                  ? "bg-[#262a34] text-white"
-                  : "text-[#d4d8e0] hover:bg-[#1c1f26]"
-              }`}
+              className={`touch-btn crumb ${selectedEvent ? "" : "crumb-current"}`}
             >
-              <Folder className="h-5 w-5 text-[#d4d8e0]" />
-              <span>Events</span>
+              Events
             </button>
-
             {selectedEvent && (
               <>
-                <ChevronRight className="h-4 w-4 text-[#9aa0ad]" />
+                <span aria-hidden className="text-[22px] text-(--ink-3)">/</span>
                 <button
                   type="button"
                   data-testid="crumb-event"
                   onClick={() => onSelectMatch(null)}
-                  className={`touch-btn flex min-h-[48px] items-center rounded-md px-3 text-[16px] font-bold ${
-                    !selectedMatch
-                      ? "bg-[#262a34] text-white"
-                      : "text-[#d4d8e0] hover:bg-[#1c1f26]"
-                  }`}
+                  className={`touch-btn crumb ${selectedMatch ? "" : "crumb-current"}`}
                 >
                   {selectedEvent}
                 </button>
               </>
             )}
-
             {selectedMatch && (
               <>
-                <ChevronRight className="h-4 w-4 text-[#9aa0ad]" />
-                <span
-                  data-testid="crumb-match"
-                  className="flex min-h-[48px] items-center rounded-md bg-white px-3.5 text-[16px] font-bold text-[#0b0c0f]"
-                >
-                  {formatMatchDisplayLabel(selectedMatch.display_name, selectedMatch.season_year, selectedMatch.match_type, selectedMatch.match_number)}
+                <span aria-hidden className="text-[22px] text-(--ink-3)">/</span>
+                <span data-testid="crumb-match" className="crumb crumb-current">
+                  {matchLabel(selectedMatch)}
                 </span>
               </>
             )}
           </nav>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-7">
           {selectedEvent && !selectedMatch && (
             <button
               type="button"
               data-testid="sort-toggle-btn"
               onClick={onToggleSort}
-              className="touch-btn flex min-h-[48px] items-center gap-2 rounded-md border border-[#2e323d] bg-[#1c1f26] px-3.5 text-[14px] font-semibold text-white hover:bg-[#262a34]"
+              className="touch-btn bp-btn sketch-thin"
             >
-              <SortAsc className="h-4 w-4 text-[#d4d8e0]" />
-              <span>{matchSort === "newest" ? "Newest First" : "Match Order"}</span>
+              <ArrowUpDown className="h-4 w-4" strokeWidth={1.6} />
+              {matchSort === "newest" ? "Newest First" : "Match Order"}
             </button>
           )}
-
           <button
             type="button"
             data-testid="sync-now-btn"
             disabled={syncing}
             onClick={onSyncNow}
             aria-label="Sync from Cart now"
-            className="touch-btn flex min-h-[48px] items-center gap-2 rounded-md border border-[#2e323d] bg-[#1c1f26] px-3.5 text-[14px] font-semibold text-white hover:bg-[#262a34] disabled:opacity-60"
+            className="touch-btn bp-btn sketch-thin"
           >
-            <RefreshCw className={`h-4 w-4 text-[#d4d8e0] ${syncing ? "animate-spin" : ""}`} />
-            <span>{syncing ? "Syncing..." : "Sync"}</span>
+            <RefreshCw
+              className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`}
+              strokeWidth={1.6}
+            />
+            {syncing ? "Syncing..." : "Sync"}
           </button>
-
-          <div
-            data-testid="link-status-pill"
-            className="flex min-h-[48px] items-center gap-2 rounded-md border border-[#2e323d] bg-[#1c1f26] px-3.5 py-2 text-[13px] font-medium text-[#d4d8e0]"
-          >
-            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotColor}`} />
-            <span>{syncLabel}</span>
-            {freeGb && (
-              <span className="tabular-time border-l border-[#2e323d] pl-2.5 text-[#9aa0ad]">
-                {freeGb}
-              </span>
-            )}
-          </div>
         </div>
       </header>
 
-      {/* Main Folder Scroll Surface */}
-      <main className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-        {error && (
-          <div className="mb-4 rounded-lg border border-[#ff5a6e]/40 bg-[#ff5a6e]/10 px-4 py-3 text-[15px] font-medium text-[#ff5a6e]">
-            {error}
-          </div>
-        )}
+      <main className="sheet-body">
+        {error && <div className="redline">{error}</div>}
         {!error && health?.last_error && (
-          <div
-            data-testid="sync-error-banner"
-            className="mb-4 rounded-lg border border-[#ff5a6e]/40 bg-[#ff5a6e]/10 px-4 py-3 text-[15px] font-medium text-[#ff5a6e]"
-          >
+          <div data-testid="sync-error-banner" className="redline">
             {health.last_error}
           </div>
         )}
 
-        {/* Level 1: Events Folder List */}
-        {!selectedEvent && (
-          <section className="mx-auto flex max-w-4xl flex-col gap-3">
-            {events.length === 0 && !loading ? (
-              <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-[#272a33] bg-[#12141a] px-6 py-16 text-center">
-                <HardDrive className="h-10 w-10 text-[#6b7280]" />
-                <p className="text-[20px] font-bold text-white">No match videos stored yet</p>
-                <p className="max-w-md text-[15px] text-[#9aa0ad]">
-                  Plug into the Cart Hub over USB-C Ethernet after a match to sync video automatically.
-                </p>
-              </div>
-            ) : (
-              events.map((ev) => {
-                const isActive = ev.event_dir === activeEventDir;
-                return (
+        {/* Level 1: events, laid out as a drawing index */}
+        {!selectedEvent &&
+          (events.length === 0 && !loading ? (
+            <div className="flex flex-col items-center gap-5 px-6 py-14 text-center">
+              <DockSketch />
+              <p className="text-[26px]">No match videos stored yet</p>
+              <p className="max-w-md text-[18px] text-(--ink-2)">
+                Plug into the Cart Hub over USB-C Ethernet after a match to sync video automatically.
+              </p>
+            </div>
+          ) : (
+            events.length > 0 && (
+              <section>
+                <div className="index-row index-head" aria-hidden>
+                  <span>Event</span>
+                  <span className="index-num">Matches</span>
+                  <span className="index-num">Videos</span>
+                  <span className="index-num index-wide">Size</span>
+                  <span className="index-num index-wide">Last match</span>
+                  <span />
+                </div>
+                {events.map((ev) => (
                   <button
                     key={ev.event_dir}
                     type="button"
                     data-testid={`event-folder-${ev.event_dir}`}
                     onClick={() => onSelectEvent(ev.event_dir)}
-                    className="touch-btn flex min-h-[76px] w-full items-center justify-between gap-4 rounded-lg border border-[#272a33] bg-[#15171c] px-5 py-4 text-left hover:border-[#4b5162] hover:bg-[#1c1f26]"
+                    aria-label={`${ev.event_dir}, ${ev.match_count} matches, ${ev.video_count} videos`}
+                    className="touch-btn index-row"
                   >
-                    <div className="flex items-center gap-4">
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md border border-[#2e323d] bg-[#1c1f26]">
-                        <FolderOpen className="h-6 w-6 text-[#d4d8e0]" />
-                      </div>
-                      <div className="flex flex-col">
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-[20px] font-bold text-white">{ev.event_dir}</span>
-                          {isActive && (
-                            <span className="rounded bg-[#c8102e] px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-white">
-                              Active
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[14px] text-[#9aa0ad]">
-                          {ev.match_count} {ev.match_count === 1 ? "match" : "matches"} ·{" "}
-                          {ev.video_count} {ev.video_count === 1 ? "video" : "videos"} ·{" "}
-                          {formatBytes(ev.total_bytes)}
-                        </span>
-                      </div>
-                    </div>
-                    <ChevronRight className="h-6 w-6 shrink-0 text-[#9aa0ad]" />
+                    <span className="flex min-w-0 items-center gap-4">
+                      <span className="truncate text-[28px]">{ev.event_dir}</span>
+                      {ev.event_dir === activeEventDir && (
+                        <span className="bp-solid px-2.5 py-1.5 text-[15px] leading-none">Active</span>
+                      )}
+                    </span>
+                    <span className="index-num">{ev.match_count}</span>
+                    <span className="index-num">{ev.video_count}</span>
+                    <span className="index-num index-wide">{formatBytes(ev.total_bytes)}</span>
+                    <span className="index-num index-wide">{formatDay(ev.latest_match_at)}</span>
+                    <ChevronRight className="h-6 w-6" strokeWidth={1.4} />
                   </button>
-                );
-              })
-            )}
-          </section>
-        )}
+                ))}
+              </section>
+            )
+          ))}
 
-        {/* Level 2: Match Folders Inside Event */}
-        {selectedEvent && !selectedMatch && (
-          <section className="mx-auto flex max-w-4xl flex-col gap-3">
-            {matches.length === 0 && !loading ? (
-              <div className="rounded-lg border border-[#272a33] bg-[#12141a] px-6 py-14 text-center">
-                <p className="text-[18px] font-semibold text-white">No matches synced for {selectedEvent}</p>
-              </div>
-            ) : (
-              matches.map((m) => (
+        {/* Level 2: matches, each a view called out by a numbered balloon */}
+        {selectedEvent &&
+          !selectedMatch &&
+          (matches.length === 0 && !loading ? (
+            <p className="py-16 text-center text-[24px]">No matches synced for {selectedEvent}</p>
+          ) : (
+            <section className="view-grid">
+              {matches.map((m) => (
                 <button
                   key={m.bundle_id}
                   type="button"
                   data-testid={`match-folder-${m.display_name}`}
                   onClick={() => onSelectMatch(m)}
-                  className="touch-btn flex min-h-[72px] w-full items-center justify-between gap-4 rounded-lg border border-[#272a33] bg-[#15171c] px-5 py-3.5 text-left hover:border-[#4b5162] hover:bg-[#1c1f26]"
+                  className="touch-btn text-left"
                 >
-                  <div className="flex items-center gap-4">
-                    <MatchPreviewTile match={m} />
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[18px] font-bold text-white">
-                        {formatMatchDisplayLabel(m.display_name, m.season_year, m.match_type, m.match_number)}
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {m.videos.map((v) => (
-                          <span
-                            key={v.relative_path}
-                            className="rounded bg-[#232730] px-2 py-0.5 text-[12px] font-medium text-[#d4d8e0]"
-                          >
-                            {v.source_label}
-                          </span>
-                        ))}
-                        {m.video_count === 0 && (
-                          <span className="text-[13px] text-[#9aa0ad]">No video clips yet</span>
-                        )}
+                  <MatchView match={m} />
+                  <div className="match-caption">
+                    <span className="balloon">{matchLabel(m)}</span>
+                    <div className="min-w-0 pt-1">
+                      <div className="text-[19px]">{formatDayTime(m.created_at)}</div>
+                      <div className="mt-1 text-[16px] leading-snug text-(--ink-2)">
+                        {m.videos.length > 0
+                          ? m.videos.map((v) => v.source_label).join(", ")
+                          : "No video clips yet"}
                       </div>
                     </div>
                   </div>
-                  <ChevronRight className="h-6 w-6 shrink-0 text-[#9aa0ad]" />
                 </button>
-              ))
-            )}
-          </section>
-        )}
+              ))}
+            </section>
+          ))}
 
-        {/* Level 3: Video Sources Inside Match (Field Video, Limelight Video, Other Video) */}
+        {/* Level 3: field video as the main view, other cameras as auxiliary views */}
         {selectedMatch && groupedSources && (
-          <section className="mx-auto flex max-w-4xl flex-col gap-5">
-            {(
-              [
-                { title: "Field Video", items: groupedSources.field, icon: Video },
-                { title: "Limelight Video", items: groupedSources.limelight, icon: Camera },
-                { title: "Other Video", items: groupedSources.other, icon: Film },
-              ] as const
-            )
-              .filter((group) => group.items.length > 0)
-              .map((group) => {
-                const Icon = group.icon;
-                return (
-                  <div key={group.title} className="flex flex-col gap-2.5">
-                    <h2 className="px-1 text-[13px] font-bold tracking-wider text-[#9aa0ad] uppercase">
-                      {group.title}
-                    </h2>
-                    {group.items.map((src) => (
-                      <button
-                        key={src.relative_path}
-                        type="button"
-                        data-testid="video-source-card"
-                        data-source-label={src.source_label}
-                        disabled={!src.playable}
-                        onClick={() => {
-                          if (src.playable) onPlayVideo(selectedMatch, src);
-                        }}
-                        className={`touch-btn flex min-h-[72px] w-full items-center justify-between gap-4 rounded-lg border px-5 py-4 text-left ${
-                          src.playable
-                            ? "border-[#272a33] bg-[#15171c] hover:border-[#4b5162] hover:bg-[#1c1f26]"
-                            : "cursor-not-allowed border-[#232730] bg-[#12141a] opacity-70"
-                        }`}
-                      >
-                        <div className="flex items-center gap-4">
-                          <SourcePreviewTile source={src} icon={Icon} />
-                          <div className="flex flex-col">
-                            <span className="text-[18px] font-bold text-white">
-                              {src.source_label}
-                            </span>
-                            <span className="tabular-time text-[13px] text-[#9aa0ad]">
-                              {src.filename} · {formatBytes(src.size_bytes)}
-                            </span>
-                          </div>
-                        </div>
-
-                        {src.playable ? (
-                          <span className="rounded-md bg-white px-4 py-1.5 text-[13px] font-bold text-[#0b0c0f]">
-                            Play
-                          </span>
-                        ) : (
-                          <span className="rounded bg-[#232730] px-3 py-1.5 text-[12px] font-medium text-[#d4d8e0]">
-                            {src.is_avi_only
-                              ? isDocked
-                                ? "Converting on Cart..."
-                                : "RAW AVI · Needs Cart MP4"
-                              : "Unsupported"}
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                );
-              })}
+          <>
+            <div className="source-sheet" data-split={hasFieldVideo && hasAuxVideo}>
+              {renderGroup("Field Video", groupedSources.field, true)}
+              {hasAuxVideo && (
+                <div className="flex flex-col gap-10">
+                  {renderGroup("Limelight Video", groupedSources.limelight, false)}
+                  {renderGroup("Other Video", groupedSources.other, false)}
+                </div>
+              )}
+            </div>
 
             {selectedMatch.videos.length === 0 && (
-              <div className="rounded-lg border border-[#272a33] bg-[#12141a] px-6 py-14 text-center">
-                <p className="text-[18px] font-semibold text-white">
-                  No video clips in {formatMatchDisplayLabel(selectedMatch.display_name, selectedMatch.season_year, selectedMatch.match_type, selectedMatch.match_number)}
-                </p>
-              </div>
+              <p className="py-16 text-center text-[24px]">
+                No video clips in {matchLabel(selectedMatch)}
+              </p>
             )}
 
             {selectedMatch.has_robot_logs && (
-              <div className="rounded-lg border border-[#272a33] bg-[#12141a] px-4 py-3 text-[13px] text-[#9aa0ad]">
-                Robot logs (`.wpilog` / `.hoot`) are saved locally in{" "}
-                <span className="font-mono text-[#d4d8e0]">
+              <p className="mt-10 max-w-[75ch] px-2 text-[16px] leading-relaxed text-(--ink-3)">
+                Note: robot logs (.wpilog / .hoot) are saved locally in{" "}
+                <span className="wrap-anywhere text-(--ink-2)">
                   {health?.archive_root ?? "C:\\FRC_DebriefData"}
                   \{selectedMatch.event_dir}\{selectedMatch.display_name}
                 </span>{" "}
                 for optional review in AdvantageScope.
                 {selectedMatch.videos.some((v) => (v.title_card_seconds ?? 0) > 0) && (
-                  <> (Field video starts with a 1s title card — first live frame is at 00:01 in AdvantageScope.)</>
+                  <> Field video starts with a 1s title card, so the first live frame is at 00:01.</>
                 )}
-              </div>
+              </p>
             )}
-          </section>
+          </>
         )}
       </main>
+
+      <footer className="title-block">
+        <div className="title-cell">
+          <small>Team 118 MARS</small>
+          <span>Match Debrief</span>
+        </div>
+        {health && (
+          <div className="title-cell">
+            <small>Laptop</small>
+            <span>{health.label}</span>
+          </div>
+        )}
+        {freeGb && (
+          <div className="title-cell tabular-time">
+            <small>Storage</small>
+            <span>{freeGb}</span>
+          </div>
+        )}
+        <div data-testid="link-status-pill" className="title-cell min-w-[150px]">
+          <small>Cart link</small>
+          <span
+            className={`flex items-center gap-2.5 ${linkState === "error" ? "text-(--redline)" : ""}`}
+          >
+            <span className="lamp" data-state={linkState} />
+            {syncLabel}
+          </span>
+        </div>
+      </footer>
     </div>
   );
 }
