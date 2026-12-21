@@ -266,6 +266,7 @@ class PitLiveStatus(BaseModel):
     rclone_available: bool = False
     rclone_path: str | None = None
     advantagescope_available: bool = False
+    doglog_studio_available: bool = False
     upload_active_file: str | None = None
     upload_active_pct: float | None = None
     upload_pending_count: int = 0

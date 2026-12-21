@@ -44,6 +44,7 @@ export const DEMO_PIT_STATUS: PitLiveStatus = {
   shuttle_detail: "All sneakernet match bundles verified on Pit NVMe. Return USB drive to robot cart.",
   rclone_available: true,
   advantagescope_available: true,
+  doglog_studio_available: false,
   upload_active_file: "P15_field.mp4",
   upload_pending_count: 1,
   upload_failed_count: 0,

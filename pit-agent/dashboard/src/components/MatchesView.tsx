@@ -34,6 +34,7 @@ interface MatchesViewProps {
   onSelectBundle: (bundle: MatchManifest) => void;
   onSyncCartNow: () => void;
   onOpenAdvantageScope: (bundleId: string, relativePath?: string) => void;
+  onOpenDoglogStudio?: (bundleId: string, relativePath?: string) => void;
   onOpenFolder: (bundleId: string) => void;
   onApproveDrive?: (bundleId: string) => void;
   onApproveAllReview?: (bundleIds: string[]) => Promise<void> | void;
@@ -46,6 +47,7 @@ interface MatchesViewProps {
   totalMatchesCount: number;
   syncingCart?: boolean;
   advantagescopeAvailable?: boolean;
+  doglogStudioAvailable?: boolean;
 }
 
 function summarizePitBundle(m: MatchManifest): string {
@@ -83,6 +85,7 @@ export function MatchesView({
   onSelectBundle,
   onSyncCartNow,
   onOpenAdvantageScope,
+  onOpenDoglogStudio,
   onOpenFolder,
   onApproveDrive,
   onApproveAllReview,
@@ -95,6 +98,7 @@ export function MatchesView({
   totalMatchesCount,
   syncingCart = false,
   advantagescopeAvailable = true,
+  doglogStudioAvailable = false,
 }: MatchesViewProps) {
   const [filterMode, setFilterMode] = useState<"all" | "matches" | "review" | "test">("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -222,10 +226,44 @@ export function MatchesView({
       (f) => f.category === "robot_log" || f.category === "hoot_log"
     )
   );
+  const canOpenDoglog = Boolean(
+    selected?.files.some(
+      (f) =>
+        f.category === "robot_log" &&
+        /\.(?:wpilog|wpilogxz)$/i.test(f.relative_path)
+    )
+  );
   const ascopeDisabled = !canOpenAScope || !advantagescopeAvailable;
   const driveUploaded = selected?.sync_state.google_drive === "complete";
   const selectedNeedsReview = selected ? isBundleReview(selected) : false;
   const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "f" && e.key !== "F") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!selected) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      if (document.querySelector('[role="dialog"], .hig-modal-sheet')) {
+        return;
+      }
+      e.preventDefault();
+      onOpenFolder(selected.bundle_id);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selected, onOpenFolder]);
 
   const listHasOverflow = useHasOverflow(listScrollRef, listContentRef, [
     filteredMatches.length,
@@ -715,6 +753,19 @@ export function MatchesView({
                               <ExternalLink className="h-3.5 w-3.5" />
                             </PressableButton>
                           )}
+                          {doglogStudioAvailable &&
+                            onOpenDoglogStudio &&
+                            f.category === "robot_log" &&
+                            /\.(?:wpilog|wpilogxz)$/i.test(f.relative_path) && (
+                              <PressableButton
+                                onClick={() => onOpenDoglogStudio(selected.bundle_id, f.relative_path)}
+                                aria-label={`Open ${f.original_filename} in DogLog Studio`}
+                                title="Open in DogLog Studio"
+                                className="flex h-8 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2 font-mono text-[11px] font-bold text-hig-ink-primary hig-hover-surface"
+                              >
+                                DL
+                              </PressableButton>
+                            )}
                           {onMoveFile && (
                             <PressableButton
                               onClick={() => onMoveFile(selected, f)}
@@ -773,6 +824,29 @@ export function MatchesView({
                   </p>
                 )}
 
+                {doglogStudioAvailable && onOpenDoglogStudio && (
+                  <PressableButton
+                    disabled={!canOpenDoglog}
+                    onClick={() => onOpenDoglogStudio(selected.bundle_id)}
+                    data-testid="pit-open-doglog"
+                    title={
+                      !canOpenDoglog
+                        ? "No .wpilog or .wpilogxz file in this bundle"
+                        : "Open in DogLog Studio"
+                    }
+                    className={`flex h-11 w-full items-center justify-center gap-2 rounded-hig-control border text-[13px] font-semibold ${
+                      !canOpenDoglog
+                        ? "cursor-not-allowed border-hig-sep-hairline bg-disabled-bg text-disabled-fg"
+                        : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                    }`}
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    <span>
+                      Open {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} in DogLog Studio
+                    </span>
+                  </PressableButton>
+                )}
+
                 <div className="flex items-center gap-2.5">
                   {onReassignBundle && (
                     <PressableButton
@@ -787,6 +861,7 @@ export function MatchesView({
                   <PressableButton
                     onClick={() => onOpenFolder(selected.bundle_id)}
                     data-testid="pit-open-folder"
+                    title="Open folder (F)"
                     className="flex h-11 flex-1 items-center justify-center gap-2 rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
                   >
                     <FolderOpen className="h-4 w-4 text-hig-ink-secondary" />

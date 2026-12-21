@@ -78,6 +78,7 @@ export interface PitLiveStatus {
   rclone_enabled?: boolean;
   rclone_path?: string | null;
   advantagescope_available?: boolean;
+  doglog_studio_available?: boolean;
   upload_active_file: string | null;
   upload_active_pct?: number | null;
   upload_pending_count: number;

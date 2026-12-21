@@ -25,6 +25,7 @@ tba_enabled: false
 ffmpeg_enabled: false
 ffmpeg_executable: ffmpeg
 advantagescope_exe: null
+doglog_studio_exe: null
 scan_system_drives: true
 extra_shuttle_watch_dirs: []
 log_dir: C:\ProgramData\Team118\logs

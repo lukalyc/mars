@@ -478,6 +478,28 @@ export function App() {
     }
   };
 
+  const openDoglogStudio = async (bundleId: string, relativePath?: string) => {
+    if (isDemo) {
+      showToast(`Launching DogLog Studio for ${bundleId}`);
+      return;
+    }
+    try {
+      const data = await apiPost<{ filename?: string }>(
+        `/api/matches/${encodeURIComponent(bundleId)}/open-doglog`,
+        relativePath ? { relative_path: relativePath } : undefined,
+        "DogLog Studio executable not found — configure path in Settings"
+      );
+      showToast(`Opened ${data?.filename || bundleId} in DogLog Studio`);
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : "DogLog Studio executable not found — configure path in Settings",
+        true
+      );
+    }
+  };
+
   const checkUpdatesNow = async () => {
     setCheckingUpdates(true);
     try {
@@ -1002,6 +1024,7 @@ export function App() {
             onSelectBundle={(b) => setSelectedBundleId(b.bundle_id)}
             onSyncCartNow={triggerCartSync}
             onOpenAdvantageScope={openAdvantageScope}
+            onOpenDoglogStudio={openDoglogStudio}
             onOpenFolder={openFolder}
             onApproveDrive={handleApproveDrive}
             onApproveAllReview={handleApproveAllReview}
@@ -1025,6 +1048,9 @@ export function App() {
             syncingCart={syncingCart}
             advantagescopeAvailable={
               isDemo ? true : Boolean(status?.advantagescope_available)
+            }
+            doglogStudioAvailable={
+              isDemo ? false : Boolean(status?.doglog_studio_available)
             }
           />
         ) : (
@@ -1072,10 +1098,14 @@ export function App() {
             setMoveFileTarget({ bundle, relativePaths });
           }}
           onOpenAdvantageScope={openAdvantageScope}
+          onOpenDoglogStudio={openDoglogStudio}
           onOpenFolder={openFolder}
           onDeleteBundle={handleDeleteBundle}
           advantagescopeAvailable={
             isDemo ? true : Boolean(status?.advantagescope_available)
+          }
+          doglogStudioAvailable={
+            isDemo ? false : Boolean(status?.doglog_studio_available)
           }
         />
       )}
