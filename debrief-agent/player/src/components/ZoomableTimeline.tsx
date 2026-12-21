@@ -339,15 +339,15 @@ export function ZoomableTimeline({
           className="tabular-time flex items-baseline gap-1.5 text-[15px] font-semibold text-white"
         >
           <span>{formatTimeTenths(displayedTime)}</span>
-          <span className="text-[#9e9e9e]">/</span>
-          <span className="text-[#d4d4d4]">{formatTimeTenths(duration)}</span>
+          <span className="text-[#9aa0ad]">/</span>
+          <span className="text-[#d4d8e0]">{formatTimeTenths(duration)}</span>
         </div>
 
         <div className="flex items-center gap-2">
           {zoom > 1 && (
             <span
               data-testid="timeline-window-range"
-              className="tabular-time rounded-full bg-white/10 px-2.5 py-1 text-[12px] font-medium text-[#d4a017]"
+              className="tabular-time rounded bg-white/10 px-2 py-1 text-[12px] font-medium text-white"
             >
               {formatTimeTenths(activeWindow.start)} – {formatTimeTenths(activeWindow.end)}
             </span>
@@ -356,9 +356,9 @@ export function ZoomableTimeline({
             type="button"
             data-testid="timeline-zoom-toggle"
             onClick={handleCycleZoom}
-            className={`touch-btn flex min-h-[44px] items-center gap-1.5 rounded-full border px-3.5 text-[13px] font-semibold ${
+            className={`touch-btn flex min-h-[44px] items-center gap-1.5 rounded-md border px-3.5 text-[13px] font-semibold ${
               zoom > 1
-                ? "border-[#d4a017] bg-[#d4a017] text-[#0a0a0a]"
+                ? "border-white bg-white text-[#0b0c0f]"
                 : "border-white/20 bg-white/10 text-white hover:bg-white/20"
             }`}
             aria-label={`Timeline zoom ${zoom}x`}
@@ -394,10 +394,10 @@ export function ZoomableTimeline({
         }`}
       >
         <div
-          className={`relative w-full overflow-hidden rounded-full border transition-all duration-150 ${
+          className={`relative w-full overflow-hidden border transition-all duration-150 ${
             zoom > 1
-              ? "h-11 rounded-xl border-[#d4a017]/60 bg-[#1a1a1a]"
-              : "h-2.5 border-white/15 bg-white/25"
+              ? "h-11 rounded-md border-white/40 bg-[#15171c]"
+              : "h-2.5 rounded-sm border-white/15 bg-white/25"
           }`}
         >
           {/* Zoom precision ruler ticks (rendered in 4x/10x iPhone Photos scrubber mode) */}
@@ -427,7 +427,7 @@ export function ZoomableTimeline({
           {/* Elapsed fill */}
           <div
             className={`pointer-events-none absolute inset-y-0 left-0 ${
-              zoom > 1 ? "bg-[#d4a017]/25" : "bg-[#d4a017]"
+              zoom > 1 ? "bg-white/20" : "bg-white"
             }`}
             style={{ width: `${progressPct}%` }}
           />
@@ -435,17 +435,17 @@ export function ZoomableTimeline({
           {/* Vertical needle playhead inside zoomed ruler */}
           {zoom > 1 && (
             <div
-              className="pointer-events-none absolute top-0 bottom-0 w-[3px] -translate-x-1/2 bg-[#d4a017]"
+              className="pointer-events-none absolute top-0 bottom-0 w-[3px] -translate-x-1/2 bg-white"
               style={{ left: `${progressPct}%` }}
             />
           )}
         </div>
 
-        {/* Scrubber thumb */}
+        {/* Scrubber handle */}
         {zoom === 1 && (
           <div
-            className={`pointer-events-none absolute top-1/2 h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#0a0a0a] bg-white shadow ${
-              isDragging ? "scale-125 bg-[#d4a017]" : ""
+            className={`pointer-events-none absolute top-1/2 h-6 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-sm border border-[#0b0c0f] bg-white ${
+              isDragging ? "scale-125" : ""
             }`}
             style={{ left: `${progressPct}%` }}
           />
