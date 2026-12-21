@@ -793,11 +793,13 @@ class DebriefSyncEngine:
         manifests = [
             m for m in manifests if self.config.include_test_runs or m.bundle_kind == "match"
         ]
+        # Rank by created_at: Cart bumps updated_at whenever Pit or the shuttle SSD copies a match,
+        # which would make an old match look like the one the crew is waiting for.
         manifests.sort(
             key=lambda m: (
                 m.event_dir == (self.cart_active_event or ""),
-                m.updated_at,
                 m.created_at,
+                m.updated_at,
             ),
             reverse=True,
         )
@@ -954,7 +956,12 @@ class DebriefSyncEngine:
                 if (now_check - last_cart_check_mono) < recheck_seconds:
                     return False
                 last_cart_check_mono = now_check
-                current, current_pending = await self._fetch_cart_bundles(client)
+                try:
+                    current, current_pending = await self._fetch_cart_bundles(client)
+                except (httpx.HTTPStatusError, ValueError) as exc:
+                    # The newest match is already safe; a failed check must not end the backfill.
+                    logger.debug("Skipping mid-backfill Cart check: %s", exc)
+                    return False
                 if self._newest_target_signature(current, current_pending) == phase1_signature:
                     return False
                 logger.info("Pausing backfill: Cart has a newer or updated match")

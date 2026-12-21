@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from debrief_agent.config import DebriefConfig
 from debrief_agent.sync import DebriefSyncEngine
 from fastapi import FastAPI, Request, Response
@@ -57,6 +58,7 @@ class FakeCart:
     def __init__(self, *manifests: MatchManifest) -> None:
         self.manifests = list(manifests)
         self.pending_transcode = ""
+        self.bundles_status = 200
         self.clock = 1000.0
         self.log: list[tuple[str, Any]] = []
         self.on_download: Callable[[str], None] = lambda _rel: None
@@ -64,6 +66,8 @@ class FakeCart:
 
         @self.app.get("/api/bundles")
         def _bundles() -> Response:
+            if self.bundles_status != 200:
+                return Response(status_code=self.bundles_status)
             return Response(
                 content=json.dumps([m.model_dump(mode="json") for m in self.manifests]),
                 media_type="application/json",
@@ -114,6 +118,7 @@ def _engine(tmp_path: Path, cart: FakeCart) -> DebriefSyncEngine:
     )
 
 
+@pytest.mark.asyncio
 async def test_backfill_keeps_reporting_newest_match_ready(tmp_path: Path) -> None:
     cart = FakeCart(_match(10), _match(42))
     async with cart.client() as api:
@@ -129,6 +134,7 @@ async def test_backfill_keeps_reporting_newest_match_ready(tmp_path: Path) -> No
     }
 
 
+@pytest.mark.asyncio
 async def test_backfill_does_not_report_ready_while_newest_is_transcoding(tmp_path: Path) -> None:
     cart = FakeCart(_match(10), _match(42))
     cart.pending_transcode = "2026_Manor_Q42"
@@ -141,6 +147,7 @@ async def test_backfill_does_not_report_ready_while_newest_is_transcoding(tmp_pa
     } == {("syncing", "2026_Manor_Q42")}
 
 
+@pytest.mark.asyncio
 async def test_backfill_yields_to_match_that_arrives_mid_backfill(tmp_path: Path) -> None:
     cart = FakeCart(_match(8), _match(9), _match(10), _match(42))
 
@@ -157,6 +164,7 @@ async def test_backfill_yields_to_match_that_arrives_mid_backfill(tmp_path: Path
     assert cart.downloads() == ["q42", "q10", "q43", "q9", "q8"]
 
 
+@pytest.mark.asyncio
 async def test_backfill_yields_between_files_of_one_older_match(tmp_path: Path) -> None:
     cart = FakeCart(_match(10, "q10a", "q10b"), _match(42))
 
@@ -173,6 +181,7 @@ async def test_backfill_yields_between_files_of_one_older_match(tmp_path: Path) 
     assert cart.downloads() == ["q42", "q10a", "q43", "q10b"]
 
 
+@pytest.mark.asyncio
 async def test_backfill_yields_when_newest_match_gains_a_file(tmp_path: Path) -> None:
     cart = FakeCart(_match(9), _match(10), _match(42))
 
@@ -189,8 +198,39 @@ async def test_backfill_yields_when_newest_match_gains_a_file(tmp_path: Path) ->
     assert cart.downloads() == ["q42", "q10", "q42late", "q9"]
 
 
+@pytest.mark.asyncio
 async def test_backfill_finishes_in_one_pass_when_cart_is_unchanged(tmp_path: Path) -> None:
     cart = FakeCart(_match(8), _match(9), _match(10), _match(42))
     async with cart.client() as api:
         assert await _engine(tmp_path, cart).sync_once(http_client=api) == 4
     assert cart.downloads() == ["q42", "q10", "q9", "q8"]
+
+
+@pytest.mark.asyncio
+async def test_cart_error_during_backfill_recheck_keeps_laptop_ready(tmp_path: Path) -> None:
+    cart = FakeCart(_match(9), _match(10), _match(42))
+
+    def _cart_list_breaks(rel_path: str) -> None:
+        if rel_path == "video/q10.mp4":
+            cart.bundles_status = 500
+
+    cart.on_download = _cart_list_breaks
+    engine = _engine(tmp_path, cart)
+    async with cart.client() as api:
+        await engine.sync_once(http_client=api)
+
+    assert engine.link_state == "docked_ready"
+    assert cart.downloads() == ["q42", "q10", "q9"]
+
+
+@pytest.mark.asyncio
+async def test_newest_match_ignores_bookkeeping_updates_to_older_matches(tmp_path: Path) -> None:
+    # Cart rewrites updated_at whenever Pit or the shuttle SSD finishes copying a match.
+    old = _match(10)
+    old.updated_at = T0 + timedelta(hours=5)
+    cart = FakeCart(old, _match(42))
+    async with cart.client() as api:
+        await _engine(tmp_path, cart).sync_once(http_client=api)
+
+    assert cart.downloads() == ["q42", "q10"]
+    assert [value for kind, value in cart.log if kind == "ack"] == ["2026_Manor_Q42"]
