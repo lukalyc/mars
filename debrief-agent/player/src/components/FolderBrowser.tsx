@@ -79,7 +79,7 @@ function SheetZones() {
 function MatchView({ match }: { match: DebriefMatchItem }) {
   const { thumbnailUrl } = useVideoThumbnail(pickMatchPreviewSource(match));
   return (
-    <div className="view-frame sketch-thin">
+    <div className="view-frame line-thin">
       {thumbnailUrl ? (
         <img data-testid="match-video-thumbnail" src={thumbnailUrl} alt="" />
       ) : (
@@ -118,7 +118,7 @@ function SourceCard({
     >
       <div
         className={`view-frame ${
-          !source.playable ? "sketch-hidden" : main ? "sketch-thick" : "sketch-thin"
+          !source.playable ? "line-hidden" : main ? "line-object" : "line-thin"
         }`}
       >
         {source.playable && thumbnailUrl ? (
@@ -136,8 +136,8 @@ function SourceCard({
       )}
       <div className="source-info">
         <div className="min-w-0">
-          <div className={main ? "text-[26px]" : "text-[21px]"}>{source.source_label}</div>
-          <div className="text-[15px] break-all text-(--ink-3)">
+          <div className={main ? "text-[20px]" : "text-[17px]"}>{source.source_label}</div>
+          <div className="literal mt-1 text-[14px] break-all text-(--ink-3)">
             {source.filename} · {formatBytes(source.size_bytes)}
           </div>
         </div>
@@ -147,39 +147,36 @@ function SourceCard({
             Play
           </span>
         ) : (
-          <span className="text-[16px] text-(--ink-2)">{unavailable}</span>
+          <span className="text-[14px] text-(--ink-2)">{unavailable}</span>
         )}
       </div>
     </button>
   );
 }
 
-/** Wiring sketch for the empty state: shows how to get the first match onto this laptop. */
-function DockSketch() {
+/** Wiring diagram for the empty state: shows how to get the first match onto this laptop. */
+function DockDiagram() {
   return (
     <svg
       viewBox="0 0 520 170"
       className="w-full max-w-[520px]"
       fill="none"
       stroke="currentColor"
-      strokeLinecap="round"
+      shapeRendering="geometricPrecision"
       role="img"
       aria-label="Cart Hub connected to this laptop by a USB-C Ethernet cable"
     >
-      <g strokeWidth="2">
-        <path d="M18 31Q80 29 152 30M150 26Q151 80 150 124M154 120Q90 121 16 120M20 124Q19 70 20 27" />
-        <path d="M352 41Q430 39 504 40M500 36Q501 80 500 114M504 110Q430 111 351 110M356 114Q355 70 356 37" />
-        <path d="M340 124Q430 122 516 124" />
-        <path d="M150 76C200 76 200 98 250 98S310 76 356 76" />
+      <path d="M20.5 28.5H150.5V120.5H20.5ZM356.5 38.5H500.5V110.5H356.5ZM340.5 110.5H516.5V116.5H340.5ZM150.5 74.5H356.5" />
+      <g opacity="0.5">
+        <path d="M30.5 38.5H140.5V110.5H30.5ZM364.5 46.5H492.5V102.5H364.5Z" />
+        <path d="M250.5 74.5L268.5 50.5H284.5" />
+        <path d="M85.5 16.5V132.5M428.5 26.5V126.5" strokeDasharray="14 4 3 4" />
       </g>
-      <g strokeWidth="1" opacity="0.65">
-        <path d="M32 44H138V106H32ZM368 52H488V99H368Z" />
-        <path d="M250 92L268 52H292" />
-      </g>
-      <g fill="currentColor" stroke="none" fontSize="17" textAnchor="middle">
-        <text x="85" y="150">Cart Hub</text>
-        <text x="428" y="150">This laptop</text>
-        <text x="280" y="42">USB-C Ethernet</text>
+      <circle cx="250.5" cy="74.5" r="3" fill="currentColor" stroke="none" />
+      <g fill="currentColor" stroke="none" fontSize="13" textAnchor="middle">
+        <text x="85" y="152">Cart Hub</text>
+        <text x="428" y="152">This laptop</text>
+        <text x="268" y="38">USB-C Ethernet</text>
       </g>
     </svg>
   );
@@ -256,7 +253,7 @@ export function FolderBrowser({
                 if (selectedMatch) onSelectMatch(null);
                 else onSelectEvent(null);
               }}
-              className="touch-btn bp-btn sketch-thick"
+              className="touch-btn bp-btn line-object"
             >
               <ArrowLeft className="h-5 w-5" strokeWidth={1.6} />
               Back
@@ -277,7 +274,7 @@ export function FolderBrowser({
             </button>
             {selectedEvent && (
               <>
-                <span aria-hidden className="text-[22px] text-(--ink-3)">/</span>
+                <span aria-hidden className="text-[17px] text-(--ink-3)">/</span>
                 <button
                   type="button"
                   data-testid="crumb-event"
@@ -290,7 +287,7 @@ export function FolderBrowser({
             )}
             {selectedMatch && (
               <>
-                <span aria-hidden className="text-[22px] text-(--ink-3)">/</span>
+                <span aria-hidden className="text-[17px] text-(--ink-3)">/</span>
                 <span data-testid="crumb-match" className="crumb crumb-current">
                   {matchLabel(selectedMatch)}
                 </span>
@@ -299,13 +296,13 @@ export function FolderBrowser({
           </nav>
         </div>
 
-        <div className="flex flex-wrap items-center gap-7">
+        <div className="flex flex-wrap items-center gap-3">
           {selectedEvent && !selectedMatch && (
             <button
               type="button"
               data-testid="sort-toggle-btn"
               onClick={onToggleSort}
-              className="touch-btn bp-btn sketch-thin"
+              className="touch-btn bp-btn line-thin"
             >
               <ArrowUpDown className="h-4 w-4" strokeWidth={1.6} />
               {matchSort === "newest" ? "Newest First" : "Match Order"}
@@ -317,7 +314,7 @@ export function FolderBrowser({
             disabled={syncing}
             onClick={onSyncNow}
             aria-label="Sync from Cart now"
-            className="touch-btn bp-btn sketch-thin"
+            className="touch-btn bp-btn line-thin"
           >
             <RefreshCw
               className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`}
@@ -340,9 +337,9 @@ export function FolderBrowser({
         {!selectedEvent &&
           (events.length === 0 && !loading ? (
             <div className="flex flex-col items-center gap-5 px-6 py-14 text-center">
-              <DockSketch />
-              <p className="text-[26px]">No match videos stored yet</p>
-              <p className="max-w-md text-[18px] text-(--ink-2)">
+              <DockDiagram />
+              <p className="text-[20px]">No match videos stored yet</p>
+              <p className="literal max-w-md text-[17px] text-(--ink-2)">
                 Plug into the Cart Hub over USB-C Ethernet after a match to sync video automatically.
               </p>
             </div>
@@ -367,9 +364,9 @@ export function FolderBrowser({
                     className="touch-btn index-row"
                   >
                     <span className="flex min-w-0 items-center gap-4">
-                      <span className="truncate text-[28px]">{ev.event_dir}</span>
+                      <span className="truncate text-[21px]">{ev.event_dir}</span>
                       {ev.event_dir === activeEventDir && (
-                        <span className="bp-solid px-2.5 py-1.5 text-[15px] leading-none">Active</span>
+                        <span className="border border-(--ink) px-2 py-1 text-[12px] leading-none">Active</span>
                       )}
                     </span>
                     <span className="index-num">{ev.match_count}</span>
@@ -387,7 +384,7 @@ export function FolderBrowser({
         {selectedEvent &&
           !selectedMatch &&
           (matches.length === 0 && !loading ? (
-            <p className="py-16 text-center text-[24px]">No matches synced for {selectedEvent}</p>
+            <p className="py-16 text-center text-[18px]">No matches synced for {selectedEvent}</p>
           ) : (
             <section className="view-grid">
               {matches.map((m) => (
@@ -402,8 +399,8 @@ export function FolderBrowser({
                   <div className="match-caption">
                     <span className="balloon">{matchLabel(m)}</span>
                     <div className="min-w-0 pt-1">
-                      <div className="text-[19px]">{formatDayTime(m.created_at)}</div>
-                      <div className="mt-1 text-[16px] leading-snug text-(--ink-2)">
+                      <div className="text-[15px]">{formatDayTime(m.created_at)}</div>
+                      <div className="mt-1.5 text-[13px] leading-relaxed text-(--ink-3)">
                         {m.videos.length > 0
                           ? m.videos.map((v) => v.source_label).join(", ")
                           : "No video clips yet"}
@@ -429,13 +426,13 @@ export function FolderBrowser({
             </div>
 
             {selectedMatch.videos.length === 0 && (
-              <p className="py-16 text-center text-[24px]">
+              <p className="py-16 text-center text-[18px]">
                 No video clips in {matchLabel(selectedMatch)}
               </p>
             )}
 
             {selectedMatch.has_robot_logs && (
-              <p className="mt-10 max-w-[75ch] px-2 text-[16px] leading-relaxed text-(--ink-3)">
+              <p className="mt-10 max-w-[75ch] px-2 text-[14px] literal leading-relaxed text-(--ink-3)">
                 Note: robot logs (.wpilog / .hoot) are saved locally in{" "}
                 <span className="wrap-anywhere text-(--ink-2)">
                   {health?.archive_root ?? "C:\\FRC_DebriefData"}

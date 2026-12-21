@@ -337,7 +337,7 @@ export function ZoomableTimeline({
       <div className="flex items-center justify-between gap-3">
         <div
           data-testid="timeline-time"
-          className="tabular-time flex items-baseline gap-2 text-[22px]"
+          className="tabular-time flex items-baseline gap-2 text-[18px]"
         >
           <span>{formatTimeTenths(displayedTime)}</span>
           <span className="text-(--ink-3)">/</span>
@@ -348,7 +348,7 @@ export function ZoomableTimeline({
           {zoom > 1 && (
             <span
               data-testid="timeline-window-range"
-              className="tabular-time px-2 text-[16px] text-(--ink-2)"
+              className="tabular-time px-2 text-[14px] text-(--ink-2)"
             >
               {formatTimeTenths(activeWindow.start)} – {formatTimeTenths(activeWindow.end)}
             </span>
@@ -357,7 +357,7 @@ export function ZoomableTimeline({
             type="button"
             data-testid="timeline-zoom-toggle"
             onClick={handleCycleZoom}
-            className={`touch-btn bp-btn ${zoom > 1 ? "bp-solid" : "sketch-thin"}`}
+            className={`touch-btn bp-btn ${zoom > 1 ? "bp-solid" : "line-thin"}`}
             aria-label={`Timeline zoom ${zoom}x`}
           >
             {zoom === 10 ? <ZoomOut className="h-4 w-4" /> : <ZoomIn className="h-4 w-4" />}

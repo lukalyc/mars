@@ -4,11 +4,10 @@
  * Drafting-sheet styling for Team 118 Debrief Laptops (ThinkPad X12 Gen 1 touchscreens).
  *
  * Line vocabulary follows engineering drawing practice, so each line style means something:
- *   thick line  = an object you can open      thin line = dimension or annotation
+ *   bright line = primary object or action    dim line = secondary object or annotation
  *   dashed line = hidden / not playable       red       = markup, used only for errors
  *
- * Hand-drawn edges are static SVG border images. There are no live filters, blurs, or canvases, which
- * keeps the CPU/GPU free for video playback.
+ * There are no filters over video, blurs, or canvases, which keeps the CPU/GPU free for playback.
  */
 @font-face {
   font-family: "Routed Gothic";
@@ -22,14 +21,12 @@
   --ink-2: oklch(0.8 0.004 250);
   --ink-3: oklch(0.68 0.005 250);
   --line-thin: oklch(0.5 0.005 250);
-  --grid: oklch(0.185 0.004 250);
+  --grid: oklch(0.165 0.004 250);
+  --grid-major: oklch(0.22 0.005 250);
   --redline: oklch(0.7 0.19 25);
   --lettering: "Routed Gothic", "Segoe UI", sans-serif;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 
-  /* Each edge wobbles slightly and overshoots its corner, as pencil construction lines do. */
-  --sketch-thick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120' fill='none' stroke='%23f4f5f6' stroke-linecap='round'%3E%3Cg stroke-width='1.9'%3E%3Cpath d='M3 10.6Q34 9.2 62 10.1T117 9.6'/%3E%3Cpath d='M110.4 2Q109.2 38 110.2 64T109.5 118'/%3E%3Cpath d='M118 109.6Q82 110.9 58 109.8T2 110.5'/%3E%3Cpath d='M9.6 117Q10.8 80 9.8 57T10.4 3'/%3E%3C/g%3E%3C/svg%3E");
-  --sketch-thin: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120' fill='none' stroke='%23a3a6aa' stroke-linecap='round'%3E%3Cg stroke-width='1.1'%3E%3Cpath d='M5 9.6Q40 10.8 66 9.8T115 10.4'/%3E%3Cpath d='M109.7 4Q110.8 44 109.8 70T110.3 116'/%3E%3Cpath d='M116 110.3Q78 109.2 54 110.2T4 109.7'/%3E%3Cpath d='M10.3 116Q9.2 76 10.2 50T9.7 5'/%3E%3C/g%3E%3C/svg%3E");
   --hatch: repeating-linear-gradient(135deg, oklch(0.36 0.004 250) 0 1px, transparent 1px 7px);
 }
 
@@ -57,6 +54,12 @@ body,
   color: var(--sheet);
 }
 
+/* Browsers reset these on buttons, which would leave the lettering mixed-case. */
+button {
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+
 .tabular-time {
   font-variant-numeric: tabular-nums;
 }
@@ -81,20 +84,18 @@ body,
   outline-offset: 5px;
 }
 
-/* ---------- Sketched outlines ---------- */
+/* ---------- Line types ---------- */
 
-.sketch-thick,
-.sketch-thin {
-  border: 1px solid transparent;
-  border-image: var(--sketch-thick) 20 / 20px / 10px stretch;
+.line-object {
+  border: 1px solid var(--ink);
 }
 
-.sketch-thin {
-  border-image-source: var(--sketch-thin);
+.line-thin {
+  border: 1px solid var(--line-thin);
 }
 
-.sketch-hidden {
-  border: 1.5px dashed var(--ink-3);
+.line-hidden {
+  border: 1px dashed var(--ink-3);
 }
 
 /* ---------- Sheet: grid, zoned border, title block ---------- */
@@ -106,17 +107,21 @@ body,
   height: 100dvh;
   padding: 24px;
   background-color: var(--sheet);
-  background-image: linear-gradient(var(--grid) 1px, transparent 1px),
+  background-image: linear-gradient(var(--grid-major) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(var(--grid) 1px, transparent 1px),
     linear-gradient(90deg, var(--grid) 1px, transparent 1px);
-  background-size: 24px 24px;
-  background-position: 23px 23px;
+  background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
+  background-position: 24px 24px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
 }
 
 .sheet::after {
   content: "";
   position: absolute;
   inset: 24px;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--ink);
   pointer-events: none;
 }
 
@@ -124,7 +129,7 @@ body,
   position: absolute;
   display: flex;
   color: var(--ink-3);
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1;
   pointer-events: none;
 }
@@ -178,19 +183,19 @@ body,
   min-height: 48px;
   padding: 0 6px;
   color: var(--ink-3);
-  font-size: 22px;
+  font-size: 17px;
 }
 
 .crumb-current {
   color: var(--ink);
-  font-size: 32px;
+  font-size: 24px;
 }
 
 .title-block {
   display: flex;
   justify-content: flex-end;
-  margin: 0 2px 2px;
-  border-top: 2px solid var(--ink);
+  margin: 0 1px 1px;
+  border-top: 1px solid var(--ink);
   background: var(--sheet);
 }
 
@@ -198,11 +203,11 @@ body,
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 5px;
-  min-height: 58px;
+  gap: 6px;
+  min-height: 52px;
   padding: 6px 18px;
   border-left: 1px solid var(--line-thin);
-  font-size: 18px;
+  font-size: 15px;
   line-height: 1;
   white-space: nowrap;
 }
@@ -214,14 +219,14 @@ body,
 
 .title-cell > small {
   color: var(--ink-3);
-  font-size: 13px;
+  font-size: 11px;
 }
 
 .lamp {
-  width: 13px;
-  height: 13px;
+  width: 10px;
+  height: 10px;
   flex-shrink: 0;
-  border: 1.5px solid currentColor;
+  border: 1px solid currentColor;
   border-radius: 50%;
 }
 
@@ -242,9 +247,9 @@ body,
 .redline {
   margin-bottom: 26px;
   padding: 14px 18px;
-  border: 2px solid var(--redline);
+  border: 1px solid var(--redline);
   color: var(--redline);
-  font-size: 18px;
+  font-size: 16px;
 }
 
 /* ---------- Controls ---------- */
@@ -258,7 +263,9 @@ body,
   padding: 0 16px;
   background-color: var(--sheet);
   color: var(--ink);
-  font-size: 18px;
+  font-size: 15px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -285,15 +292,15 @@ body,
 
 .index-head {
   padding-bottom: 10px;
-  border-bottom: 2px solid var(--ink);
+  border-bottom: 1px solid var(--ink);
   color: var(--ink-3);
-  font-size: 15px;
+  font-size: 13px;
 }
 
 button.index-row {
-  min-height: 84px;
+  min-height: 72px;
   border-bottom: 1px solid var(--line-thin);
-  font-size: 20px;
+  font-size: 17px;
 }
 
 .index-num {
@@ -316,6 +323,7 @@ button.index-row {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
   gap: 40px 36px;
+  align-items: start;
   padding: 8px;
 }
 
@@ -324,6 +332,24 @@ button.index-row {
   aspect-ratio: 16 / 9;
   width: 100%;
   background-color: var(--sheet);
+}
+
+/* Center marks at the midpoint of each edge. */
+.view-frame::before,
+.view-frame::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+
+.view-frame::before {
+  inset: -9px calc(50% - 0.5px);
+  background: linear-gradient(var(--ink-3) 7px, transparent 7px calc(100% - 7px), var(--ink-3) 0);
+}
+
+.view-frame::after {
+  inset: calc(50% - 0.5px) -9px;
+  background: linear-gradient(90deg, var(--ink-3) 7px, transparent 7px calc(100% - 7px), var(--ink-3) 0);
 }
 
 .view-frame img {
@@ -345,20 +371,21 @@ button.index-row {
 .match-caption {
   display: flex;
   gap: 14px;
-  padding: 18px 0 0 12px;
+  padding: 20px 0 0 12px;
 }
 
 .balloon {
   position: relative;
   display: grid;
   place-items: center;
-  width: 66px;
-  height: 66px;
+  width: 56px;
+  height: 56px;
   flex-shrink: 0;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--ink);
   border-radius: 50%;
   background-color: var(--sheet);
-  font-size: 23px;
+  font-size: 17px;
+  letter-spacing: 0.02em;
   line-height: 1;
 }
 
@@ -368,7 +395,7 @@ button.index-row {
   position: absolute;
   bottom: 100%;
   left: 50%;
-  width: 1.5px;
+  width: 1px;
   height: 42px;
   background: var(--ink);
   transform: rotate(18deg);
@@ -378,10 +405,10 @@ button.index-row {
 .balloon::after {
   content: "";
   position: absolute;
-  top: -44px;
-  left: calc(50% + 9px);
-  width: 9px;
-  height: 9px;
+  top: -43px;
+  left: calc(50% + 10.5px);
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--ink);
   box-shadow: 0 0 0 2px var(--sheet);
@@ -411,8 +438,8 @@ button.index-row {
 .source-group > h2 {
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line-thin);
-  color: var(--ink-2);
-  font-size: 20px;
+  color: var(--ink-3);
+  font-size: 14px;
 }
 
 .source-main,
@@ -447,11 +474,17 @@ button.index-row {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  padding: 9px 15px;
+  padding: 9px 14px;
+  border: 1px solid var(--ink-3);
+  background: var(--sheet);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.source-main .play-tag {
+  border-color: var(--ink);
   background: var(--ink);
   color: var(--sheet);
-  font-size: 17px;
-  line-height: 1;
 }
 
 /* Dimension line: |<---- 2:41 ---->| */
@@ -462,7 +495,7 @@ button.index-row {
   height: 20px;
   border-inline: 1px solid var(--ink-2);
   color: var(--ink-2);
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1;
 }
 
@@ -498,8 +531,10 @@ button.index-row {
   position: absolute;
   inset-inline: 0;
   z-index: 20;
-  padding: 16px 28px;
+  padding: 14px 28px;
   background-color: var(--sheet);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
   transition: opacity 150ms ease;
 }
 
@@ -507,7 +542,7 @@ button.index-row {
   position: relative;
   width: 100%;
   height: 60px;
-  border-bottom: 2px solid var(--ink);
+  border-bottom: 1px solid var(--ink);
 }
 
 .scale-tick {
@@ -519,7 +554,7 @@ button.index-row {
 }
 
 .scale-tick[data-major="true"] {
-  width: 1.5px;
+  width: 1px;
   height: 22px;
   background: var(--ink);
 }
@@ -529,7 +564,7 @@ button.index-row {
   bottom: 27px;
   left: 50%;
   color: var(--ink-2);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1;
   transform: translateX(-50%);
 }
@@ -546,9 +581,8 @@ button.index-row {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 3px;
+  width: 1px;
   background: var(--ink);
-  box-shadow: 0 0 0 2px var(--sheet);
   transform: translateX(-50%);
 }
 
@@ -557,8 +591,8 @@ button.index-row {
   position: absolute;
   top: 0;
   left: 50%;
-  border: 9px solid transparent;
-  border-top: 14px solid var(--ink);
+  border: 6px solid transparent;
+  border-top: 11px solid var(--ink);
   border-bottom: 0;
   transform: translateX(-50%);
 }
@@ -573,8 +607,9 @@ button.index-row {
     color: var(--ink);
   }
 
-  button:hover > .view-frame.sketch-thin {
-    border-image-source: var(--sketch-thick);
+  .bp-btn.line-thin:not(:disabled):hover,
+  button:not(:disabled):hover > .view-frame {
+    border-color: var(--ink);
   }
 }
 
@@ -586,4 +621,10 @@ button.index-row {
   .touch-btn:active:not(:disabled) {
     transform: none;
   }
+}
+
+/* File names and paths keep their real case so they match what is on disk. */
+.literal {
+  letter-spacing: 0.02em;
+  text-transform: none;
 }
