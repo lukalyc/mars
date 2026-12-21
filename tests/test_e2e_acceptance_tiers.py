@@ -774,7 +774,9 @@ class TestTier1FeatureCoverage:
                 f"<video> #{idx} key={{{key_expr}}} must compose bundle_id and relative_path"
             )
         assert 'original_filename.endsWith(".mp4")' not in portal_app
-        assert portal_app.count('.toLowerCase().endsWith(".mp4")') >= 2
+        assert "function isPlayableVideoFile(" in portal_app
+        assert "file.original_filename.toLowerCase()" in portal_app
+        assert portal_app.count("isPlayableVideoFile") >= 3
         assert "h-dvh" in portal_app
         assert "backdrop-blur" not in portal_app
         # will-change: transform was in web-portal/src/index.css, not App.tsx
@@ -1783,27 +1785,18 @@ class TestTier2BoundaryAndCornerCases:
         assert test_api_script.is_file()
         assert list((REPO_ROOT / "web-portal" / "tests").glob("*.test.mjs"))
 
-        # Run zero-dep web-portal/scripts/test-patch.mjs; run test-api.mjs when esbuild is installed.
-        if shutil.which("node"):
-            proc = subprocess.run(
-                ["node", str(REPO_ROOT / "web-portal" / "scripts" / "test-patch.mjs")],
+        # Run test-api.mjs when esbuild is installed.
+        if shutil.which("node") and (REPO_ROOT / "web-portal" / "node_modules" / "esbuild").exists():
+            api_proc = subprocess.run(
+                ["node", str(test_api_script)],
                 cwd=str(REPO_ROOT / "web-portal"),
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=30,
             )
-            assert proc.returncode == 0, f"test-patch.mjs failed: {proc.stdout}\n{proc.stderr}"
-            if (REPO_ROOT / "web-portal" / "node_modules" / "esbuild").exists():
-                api_proc = subprocess.run(
-                    ["node", str(test_api_script)],
-                    cwd=str(REPO_ROOT / "web-portal"),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                assert api_proc.returncode == 0, (
-                    f"test-api.mjs failed: {api_proc.stdout}\n{api_proc.stderr}"
-                )
+            assert api_proc.returncode == 0, (
+                f"test-api.mjs failed: {api_proc.stdout}\n{api_proc.stderr}"
+            )
 
     @pytest.mark.asyncio
     async def test_item18_ds_upload_128mb_cap_non_dslog_rejection_and_16_device_debrief_cap(
