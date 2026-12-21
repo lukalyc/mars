@@ -136,6 +136,14 @@ jobs:
               throw "LAN addressing policy test failed (exit $LASTEXITCODE)."
           }
 
+      - name: Run non-destructive installer and OTA smoke tests
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test-installer-ota-smoke.ps1
+          if ($LASTEXITCODE -ne 0) {
+              throw "Installer/OTA smoke test failed (exit $LASTEXITCODE)."
+          }
+
   playwright-e2e:
     name: Playwright E2E Suite
     runs-on: ubuntu-latest

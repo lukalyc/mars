@@ -50,6 +50,7 @@ def test_ci_workflow_gates_and_matrix() -> None:
     ps_job = jobs["powershell-syntax"]
     ps_runs = "\n".join(s.get("run", "") for s in ps_job["steps"])
     assert "test-lan-policy.ps1" in ps_runs
+    assert "test-installer-ota-smoke.ps1" in ps_runs
     assert "$LASTEXITCODE" in ps_runs
 
     e2e_job = jobs["playwright-e2e"]
@@ -101,6 +102,7 @@ def test_release_workflow_verify_and_package_assertions() -> None:
         "deploy/provision-cart-win11.ps1",
         "deploy/provision-pit-win11.ps1",
         "deploy/provision-debrief-win11.ps1",
+        "deploy/provision-field-recorder-win11.ps1",
         "deploy/enable-cart-kiosk.ps1",
         "deploy/verify-node.ps1",
         "deploy/update.ps1",
@@ -108,6 +110,10 @@ def test_release_workflow_verify_and_package_assertions() -> None:
         "deploy/winsw/Team118-CartHub.xml",
         "deploy/winsw/Team118-PitAgent.xml",
         "deploy/winsw/Team118-DebriefAgent.xml",
+        "deploy/winsw/Team118-FieldRecorder.xml",
+        "field-recorder/recorder.mjs",
+        "bin/node.exe",
+        "bin/ffprobe.exe",
         "frontend/cart-hub/index.html",
         "frontend/pit-agent/index.html",
         "frontend/debrief-agent/index.html",
@@ -142,6 +148,10 @@ def test_build_release_and_cut_release_structure() -> None:
         "Resolve-GitHubAssetSha256 -ReleaseApiUrl $PythonStandaloneReleaseApiUrl",
         "tool_sha256",
         "debrief-agent",
+        "field-recorder",
+        "ffprobe.exe",
+        "node.exe",
+        "node_bundled",
     ):
         assert token in build_ps1
     assert '"$PythonStandaloneUrl.sha256"' not in build_ps1
