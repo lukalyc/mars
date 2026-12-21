@@ -152,12 +152,12 @@ function DockDiagram() {
       aria-label="Cart Hub connected to this laptop by a USB-C Ethernet cable"
     >
       <path d="M20.5 28.5H150.5V120.5H20.5ZM356.5 38.5H500.5V110.5H356.5ZM340.5 110.5H516.5V116.5H340.5ZM150.5 74.5H356.5" />
-      <g opacity="0.5">
-        <path d="M30.5 38.5H140.5V110.5H30.5ZM364.5 46.5H492.5V102.5H364.5Z" />
+      <path opacity="0.5" d="M30.5 38.5H140.5V110.5H30.5ZM364.5 46.5H492.5V102.5H364.5Z" />
+      <g stroke="var(--cyan)">
         <path d="M250.5 74.5L268.5 50.5H284.5" />
         <path d="M85.5 16.5V132.5M428.5 26.5V126.5" strokeDasharray="14 4 3 4" />
       </g>
-      <circle cx="250.5" cy="74.5" r="3" fill="currentColor" stroke="none" />
+      <circle cx="250.5" cy="74.5" r="3" fill="var(--cyan)" stroke="none" />
       <g fill="currentColor" stroke="none" fontSize="13" textAnchor="middle">
         <text x="85" y="152">Cart Hub</text>
         <text x="428" y="152">This laptop</text>
@@ -349,7 +349,7 @@ export function FolderBrowser({
                     <span className="flex min-w-0 items-center gap-4">
                       <span className="truncate text-[21px]">{ev.event_dir}</span>
                       {ev.event_dir === activeEventDir && (
-                        <span className="border border-(--ink) px-2 py-1 text-[12px] leading-none">Active</span>
+                        <span className="border border-(--amber) text-(--amber) px-2 py-1 text-[12px] leading-none">Active</span>
                       )}
                     </span>
                     <span className="index-num">{ev.match_count}</span>

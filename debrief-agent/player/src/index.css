@@ -5,7 +5,11 @@
  *
  * Line vocabulary follows engineering drawing practice, so each line style means something:
  *   bright line = primary object or action    dim line = secondary object or annotation
- *   dashed line = hidden / not playable       red       = markup, used only for errors
+ *   dashed line = hidden / not playable
+ *
+ * Color works like CAD layers:
+ *   white = objects and text      cyan = annotation (balloons, dimensions, center marks)
+ *   amber = active or primary     red  = markup, used only for errors
  *
  * There are no filters over video, blurs, or canvases, which keeps the CPU/GPU free for playback.
  */
@@ -21,8 +25,11 @@
   --ink-2: oklch(0.8 0.004 250);
   --ink-3: oklch(0.68 0.005 250);
   --line-thin: oklch(0.5 0.005 250);
-  --grid: oklch(0.165 0.004 250);
-  --grid-major: oklch(0.22 0.005 250);
+  --grid: oklch(0.17 0.014 225);
+  --grid-major: oklch(0.235 0.026 225);
+  --cyan: oklch(0.81 0.115 215);
+  --cyan-dim: oklch(0.58 0.085 215);
+  --amber: oklch(0.83 0.155 80);
   --redline: oklch(0.7 0.19 25);
   --lettering: "Routed Gothic", "Segoe UI", sans-serif;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -80,7 +87,7 @@ button {
 }
 
 :focus-visible {
-  outline: 2px solid var(--ink);
+  outline: 2px solid var(--amber);
   outline-offset: 5px;
 }
 
@@ -183,10 +190,12 @@ button {
 }
 
 .lamp[data-state="docked_ready"] {
+  color: var(--cyan);
   background: currentColor;
 }
 
 .lamp[data-state="docked_syncing"] {
+  color: var(--amber);
   background: linear-gradient(90deg, currentColor 50%, transparent 50%);
 }
 
@@ -226,7 +235,7 @@ button {
 }
 
 .bp-solid {
-  background-color: var(--ink);
+  background-color: var(--amber);
   color: var(--sheet);
 }
 
@@ -296,12 +305,12 @@ button.index-row {
 
 .view-frame::before {
   inset: -9px calc(50% - 0.5px);
-  background: linear-gradient(var(--ink-3) 7px, transparent 7px calc(100% - 7px), var(--ink-3) 0);
+  background: linear-gradient(var(--cyan-dim) 7px, transparent 7px calc(100% - 7px), var(--cyan-dim) 0);
 }
 
 .view-frame::after {
   inset: calc(50% - 0.5px) -9px;
-  background: linear-gradient(90deg, var(--ink-3) 7px, transparent 7px calc(100% - 7px), var(--ink-3) 0);
+  background: linear-gradient(90deg, var(--cyan-dim) 7px, transparent 7px calc(100% - 7px), var(--cyan-dim) 0);
 }
 
 .view-frame img {
@@ -333,7 +342,7 @@ button.index-row {
   width: 56px;
   height: 56px;
   flex-shrink: 0;
-  border: 1px solid var(--ink);
+  border: 1px solid var(--cyan);
   border-radius: 50%;
   background-color: var(--sheet);
   font-size: 17px;
@@ -349,7 +358,7 @@ button.index-row {
   left: 50%;
   width: 1px;
   height: 42px;
-  background: var(--ink);
+  background: var(--cyan);
   transform: rotate(18deg);
   transform-origin: bottom;
 }
@@ -362,7 +371,7 @@ button.index-row {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ink);
+  background: var(--cyan);
   box-shadow: 0 0 0 2px var(--sheet);
 }
 
@@ -434,8 +443,8 @@ button.index-row {
 }
 
 .source-main .play-tag {
-  border-color: var(--ink);
-  background: var(--ink);
+  border-color: var(--amber);
+  background: var(--amber);
   color: var(--sheet);
 }
 
@@ -445,8 +454,8 @@ button.index-row {
   align-items: center;
   gap: 10px;
   height: 20px;
-  border-inline: 1px solid var(--ink-2);
-  color: var(--ink-2);
+  border-inline: 1px solid var(--cyan);
+  color: var(--cyan);
   font-size: 14px;
   line-height: 1;
 }
@@ -455,7 +464,7 @@ button.index-row {
   position: relative;
   flex: 1;
   height: 1px;
-  background: var(--ink-2);
+  background: var(--cyan);
 }
 
 .dimension > i::before {
@@ -468,13 +477,13 @@ button.index-row {
 .dimension > i:first-child::before {
   left: 0;
   border-left-width: 0;
-  border-right: 11px solid var(--ink-2);
+  border-right: 11px solid var(--cyan);
 }
 
 .dimension > i:last-child::before {
   right: 0;
   border-right-width: 0;
-  border-left: 11px solid var(--ink-2);
+  border-left: 11px solid var(--cyan);
 }
 
 /* ---------- Player ---------- */
@@ -526,7 +535,7 @@ button.index-row {
   inset-block: auto 0;
   left: 0;
   height: 22px;
-  background: repeating-linear-gradient(135deg, var(--ink-2) 0 1px, transparent 1px 6px);
+  background: repeating-linear-gradient(135deg, var(--cyan-dim) 0 1px, transparent 1px 6px);
 }
 
 .scale-needle {
@@ -534,7 +543,7 @@ button.index-row {
   top: 0;
   bottom: 0;
   width: 1px;
-  background: var(--ink);
+  background: var(--amber);
   transform: translateX(-50%);
 }
 
@@ -544,7 +553,7 @@ button.index-row {
   top: 0;
   left: 50%;
   border: 6px solid transparent;
-  border-top: 11px solid var(--ink);
+  border-top: 11px solid var(--amber);
   border-bottom: 0;
   transform: translateX(-50%);
 }
@@ -561,7 +570,7 @@ button.index-row {
 
   .bp-btn.line-thin:not(:disabled):hover,
   button:not(:disabled):hover > .view-frame {
-    border-color: var(--ink);
+    border-color: var(--amber);
   }
 }
 
