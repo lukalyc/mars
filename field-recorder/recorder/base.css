@@ -1,0 +1,40 @@
+:root {
+  color-scheme: dark;
+  --gold: #f6b511;
+  --red: #c71b29;
+  --muted: #b1b1b1;
+  --line: #303030;
+  --panel: #111;
+  font-family: Arial, Helvetica, sans-serif;
+  color: #fff;
+  background: #090909;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+.frame { max-width: 1440px; margin: auto; padding-inline: clamp(16px, 4vw, 56px); }
+.masthead { background: #050505; border-bottom: 2px solid var(--red); }
+.bar, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.bar { min-height: 82px; }
+.brand { display: flex; align-items: center; gap: 14px; font: 18px Arial, sans-serif; }
+.brand img { width: 64px; height: 64px; object-fit: contain; }
+.brand small { display: block; color: var(--muted); font: 700 11px Arial, sans-serif; letter-spacing: .21em; margin-top: 6px; }
+main { padding-bottom: 38px; }
+h1, h2 { font: 400 20px Arial, sans-serif; margin: 0; }
+h1 { font-size: clamp(30px, 5vw, 48px); }
+.network { border: 1px solid var(--line); border-radius: 6px; color: var(--muted); padding: 9px 13px; white-space: nowrap; }
+.network::before { content: ''; display: inline-block; background: var(--gold); width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; }
+button, .action { min-height: 48px; padding: 10px 15px; touch-action: manipulation; border-radius: 7px; font: inherit; font-weight: 700; cursor: pointer; }
+button { background: #1c1c1c; border: 1px solid #404040; color: #fff; }
+button:hover { background: #282828; }
+button:disabled { opacity: .55; cursor: wait; }
+:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.panel-head { border-bottom: 1px solid var(--line); padding: 11px 16px; min-height: 70px; }
+.screen { background: #050505; min-height: 180px; position: relative; aspect-ratio: 16 / 9; }
+video { width: 100%; height: 100%; position: absolute; inset: 0; }
+.waiting { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; text-align:center; padding: 14px; }
+.waiting span { display:grid; place-items:center; border: 1px solid #635120; background: #241b08; color: var(--gold); border-radius: 12px; width: 58px; height: 54px; }
+.waiting small { color: var(--muted); }
+#error { color: #ffb4bd; }
+@media (max-width: 650px) { .brand { font-size: 14px; gap: 7px; } .panel-head { padding-inline: 12px; } }

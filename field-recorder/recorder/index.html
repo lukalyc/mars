@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ROBONAUTS MATCH RECORDER</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/recorder.css">
+  <script src="/x3.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame bar">
+      <div class="brand">
+        <img id="team-logo" src="/robonauts-logo.png" alt="Robonauts Team 118">
+        <h1>ROBONAUTS MATCH RECORDER</h1>
+      </div>
+      <div class="recorder-status">
+        <span id="x3-status" class="network" role="status">X3 off</span>
+        <output id="elapsed" aria-label="Recording duration">00:00</output>
+        <button id="settings-tab" aria-expanded="false" aria-controls="settings-panel">Settings</button>
+      </div>
+    </div>
+  </header>
+  <main class="frame recorder-main">
+    <section class="panel" id="settings-panel" hidden>
+      <section id="x3-settings">
+        <h2>Insta360 X3</h2>
+        <p>Pair over Bluetooth to link the X3 to Start and Stop. Set the camera to normal video mode first.</p>
+        <button id="pair-x3">Pair X3</button>
+        <button id="disable-x3" hidden>Disable X3</button>
+        <p id="x3-device"></p>
+      </section>
+    </section>
+    <p id="x3-message" role="status" hidden></p>
+    <p id="error" role="alert" hidden></p>
+    <div class="recorder-layout">
+      <section class="panel" aria-labelledby="preview-heading">
+        <div class="panel-head"><h2 id="preview-heading">Live preview</h2><span id="signal">Camera disconnected</span></div>
+        <div class="screen">
+          <video id="preview" muted autoplay playsinline hidden></video>
+          <div id="waiting" class="waiting"><strong>Connect the capture card</strong><small>Enable the camera, then select your HDMI capture input.</small></div>
+        </div>
+        <div class="record-controls">
+          <button id="connect">Enable camera</button>
+          <button id="start" class="primary" disabled>Start recording</button>
+          <button id="stop" class="stop" hidden>Stop recording</button>
+        </div>
+        <details id="device-settings">
+          <summary>Capture settings</summary>
+          <label>Video input<select id="video-input" disabled></select></label>
+          <label>Audio input<select id="audio-input" disabled><option value="">No audio</option></select></label>
+          <button id="detect-audio" disabled>Detect audio inputs</button>
+          <button id="apply" disabled>Use selected inputs</button>
+        </details>
+      </section>
+
+      <section class="panel" aria-labelledby="match-heading">
+        <div class="panel-head"><h2 id="match-heading">Match details</h2></div>
+        <form id="match-form">
+          <label>Event<input id="event" required maxlength="64" autocomplete="off" list="events" placeholder="e.g. Houston District"></label>
+          <datalist id="events"></datalist>
+          <label>Year<input id="year" required inputmode="numeric" pattern="[1-9][0-9]{3}" maxlength="4" placeholder="e.g. 2027"></label>
+          <label>Match number<input id="match" required maxlength="24" autocomplete="off" placeholder="e.g. Q17"></label>
+          <label>Camera view<select id="view" required><option>Field-side</option><option>Full field</option></select></label>
+          <div id="finish" hidden>
+            <canvas id="title-card" width="3840" height="2160" aria-label="Title card preview" hidden></canvas>
+            <button id="generate" type="button">Generate title card</button>
+            <button id="save-title" class="primary" type="submit" disabled>Save with title card</button>
+            <button id="save-plain" type="button">Save without title card</button>
+          </div>
+        </form>
+        <p id="status" role="status">Connect a camera to begin.</p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
