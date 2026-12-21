@@ -319,7 +319,7 @@ export function VideoPlayer({
                 setVideoError(null);
                 videoRef.current?.load();
               }}
-              className="touch-btn bp-btn bp-solid h-14 w-20"
+              className="touch-btn bp-btn bp-solid"
             >
               Retry
             </button>

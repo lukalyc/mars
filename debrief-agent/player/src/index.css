@@ -510,7 +510,8 @@ button.index-row::after,
   inset-inline: 0;
   z-index: 20;
   padding: 14px 28px;
-  background-color: var(--sheet);
+  /* See-through so the edges of the field stay visible while paused or scrubbing. */
+  background-color: oklch(0.13 0.003 250 / 0.66);
   letter-spacing: 0.07em;
   text-transform: uppercase;
   transition: opacity 180ms ease, transform 240ms var(--ease-out);

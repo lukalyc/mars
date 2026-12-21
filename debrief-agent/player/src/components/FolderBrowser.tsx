@@ -50,6 +50,11 @@ function matchLabel(match: DebriefMatchItem): string {
   );
 }
 
+/** Test runs (`include_test_runs`) have long timestamped names that belong in the caption instead. */
+function fitsBalloon(match: DebriefMatchItem): boolean {
+  return matchLabel(match).length <= 5;
+}
+
 function formatDay(iso: string): string {
   return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
 }
@@ -365,7 +370,7 @@ export function FolderBrowser({
                     type="button"
                     data-testid={`event-folder-${ev.event_dir}`}
                     onClick={() => onSelectEvent(ev.event_dir)}
-                    aria-label={`${ev.event_dir}, ${ev.match_count} matches, ${ev.video_count} videos`}
+                    aria-label={`${ev.event_dir}${ev.event_dir === activeEventDir ? ", active" : ""}, ${ev.match_count} matches, ${ev.video_count} videos`}
                     style={drawOrder(index)}
                     className="touch-btn index-row"
                   >
@@ -408,9 +413,12 @@ export function FolderBrowser({
                       <svg aria-hidden viewBox="0 0 56 56">
                         <circle cx="28" cy="28" r="27.5" pathLength={1} />
                       </svg>
-                      {matchLabel(m)}
+                      {fitsBalloon(m) ? matchLabel(m) : "Test"}
                     </span>
                     <div className="min-w-0 pt-1">
+                      {!fitsBalloon(m) && (
+                        <div className="literal mb-1 text-[15px] wrap-anywhere">{matchLabel(m)}</div>
+                      )}
                       <div className="text-[15px]">{formatDayTime(m.created_at)}</div>
                       <div className="mt-1.5 text-[13px] leading-relaxed text-(--ink-3)">
                         {m.videos.length > 0
