@@ -13,18 +13,19 @@ MatchType = Literal["P", "Q", "E"]
 
 WPILOG_REGEX = re.compile(
     r"^FRC_(?P<date>\d{8})_(?P<time>\d{6})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog$"
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?(?i:\.wpilog(?:xz)?)$"
 )
 _AKIT_COMPACT_REGEX = re.compile(
     r"^akit_(?P<date>\d{8})_(?P<time>\d{6})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog$",
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog(?:xz)?$",
     re.IGNORECASE,
 )
 _AKIT_DASH_REGEX = re.compile(
     r"^akit_(?P<y>\d{2,4})-(?P<m>\d{2})-(?P<d>\d{2})_(?P<H>\d{2})-(?P<M>\d{2})-(?P<S>\d{2})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog$",
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog(?:xz)?$",
     re.IGNORECASE,
 )
+_TBD_TEMP_WPILOG_REGEX = re.compile(r"^FRC_TBD_.*\.wpilog(?:xz)?$", re.IGNORECASE)
 
 _MANUAL_MATCH_REGEX = re.compile(r"^\s*(?P<match_type>[PQE])\s*(?P<match_num>\d+)\s*$", re.IGNORECASE)
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
@@ -222,6 +223,16 @@ class ParsedMatchHint:
         return f"{self.match_type}{self.match_number}"
 
 
+def is_wpilog_filename(filename: str) -> bool:
+    """Return True if filename is a WPILib DataLog (`.wpilog` or `.wpilogxz`)."""
+    return filename.lower().endswith((".wpilog", ".wpilogxz"))
+
+
+def is_tbd_temp_wpilog(filename: str) -> bool:
+    """Return True if filename is an undated WPILib temporary log (`FRC_TBD_*.wpilog[xz]`)."""
+    return _TBD_TEMP_WPILOG_REGEX.match(filename) is not None
+
+
 def is_hoot_log(filename: str) -> bool:
     """Return True if filename is a CTRE Phoenix `.hoot` log."""
     return filename.lower().endswith(".hoot")
@@ -371,7 +382,7 @@ def extract_capture_timestamp(
     """Extract the real-world capture timestamp (UTC) and source tag for a file."""
     lower = filename.lower()
 
-    if lower.endswith(".wpilog"):
+    if is_wpilog_filename(filename):
         parsed = parse_wpilog_filename(filename)
         if parsed is not None:
             return parsed.started_at_utc, "wpilog_filename"
