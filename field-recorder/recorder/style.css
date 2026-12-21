@@ -43,3 +43,12 @@ input, select { min-height: 48px; width: 100%; font: inherit; border: 1px solid 
 @media (max-width: 1100px) { .bar { flex-wrap: wrap; } .brand h1 { font-size: 17px; } .recorder-status { flex-wrap: wrap; gap: 6px; } }
 
 #settings-tab[aria-expanded="true"] { background: var(--gold); color: #090909; }
+
+#cart-status[data-state="connected"]::before { background: #64d889; }
+#cart-status[data-state="syncing"]::before { background: var(--gold); }
+#cart-status[data-state="offline"]::before { background: var(--muted); }
+#cart-status[data-state="disabled"]::before { background: #555; }
+#cart-status[data-state="error"]::before { background: #ff6973; }
+#cart-sync { min-height: 40px; padding: 6px 12px; font-size: 14px; white-space: nowrap; }
+#cart-hint { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); background: #151515; font-size: 13px; color: var(--muted); }
+#cart-hint button { min-height: 36px; padding: 6px 10px; font-size: 13px; white-space: nowrap; }

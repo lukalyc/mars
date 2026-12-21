@@ -1,0 +1,7 @@
+{
+  "cartUrl": "http://10.1.18.250:8080",
+  "deviceId": "field-recorder-1",
+  "autoPushToCart": true,
+  "pushDeprioritized": false,
+  "eventCode": ""
+}

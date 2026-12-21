@@ -1,31 +1,140 @@
 import http from 'node:http'
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, rm, rmdir, stat, truncate, utimes, writeFile, appendFile } from 'node:fs/promises'
+import https from 'node:https'
+import { createHash, randomUUID } from 'node:crypto'
+import { createReadStream, existsSync } from 'node:fs'
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  truncate,
+  utimes,
+  writeFile
+} from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { join, resolve } from 'node:path'
+import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const exec = promisify(execFile)
 const root = fileURLToPath(new URL('.', import.meta.url))
+const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8').catch(() => '{"version":"0.0.0"}'))
+const appVersion = String(pkg.version || '0.0.0')
+
+const DEFAULT_CONFIG = {
+  cartUrl: 'http://10.1.18.250:8080',
+  deviceId: 'field-recorder-1',
+  autoPushToCart: true,
+  pushDeprioritized: false,
+  eventCode: ''
+}
+
+const configPath = resolve(process.env.RECORDER_CONFIG || join(root, 'recorder.config.json'))
+const fileConfig = await readFile(configPath, 'utf8')
+  .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
+  .catch(error => {
+    if (error.code !== 'ENOENT') console.error('Unable to read recorder config:', error.message)
+    return {}
+  })
+
+const config = {
+  ...DEFAULT_CONFIG,
+  ...(fileConfig && typeof fileConfig === 'object' ? fileConfig : {})
+}
+if (Object.hasOwn(process.env, 'RECORDER_CART_URL')) {
+  config.cartUrl = String(process.env.RECORDER_CART_URL || '').trim()
+}
+if (Object.hasOwn(process.env, 'RECORDER_DEVICE_ID')) {
+  config.deviceId = String(process.env.RECORDER_DEVICE_ID || '').trim() || DEFAULT_CONFIG.deviceId
+}
+config.cartUrl = String(config.cartUrl || '').trim().replace(/\/+$/, '')
+
 const storage = resolve(process.env.RECORDER_DATA || join(root, 'data', 'recorder'))
 const pending = join(storage, 'Pending')
 const priority = join(storage, 'Match Footage')
 const secondary = join(storage, 'Deprioritized Footage')
+const syncStatePath = join(storage, '.cart-sync-state.json')
 await Promise.all([pending, priority, secondary].map(path => mkdir(path, { recursive: true })))
-const ffmpeg = process.env.RECORDER_FFMPEG || 'ffmpeg'
-const ffprobe = process.env.RECORDER_FFPROBE || 'ffprobe'
+
+function resolveTool(envKey, binaryName) {
+  const override = process.env[envKey]
+  if (override) return override
+  if (process.platform === 'win32') {
+    for (const dir of ['C:\\Team118\\current\\bin', 'C:\\Team118\\bin']) {
+      const candidate = join(dir, binaryName + '.exe')
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return binaryName
+}
+
+const ffmpeg = resolveTool('RECORDER_FFMPEG', 'ffmpeg')
+const ffprobe = resolveTool('RECORDER_FFPROBE', 'ffprobe')
 const command = { windowsHide: true, maxBuffer: 32 * 1024 * 1024 }
 const sessions = new Map()
 let toolsReady = false
-const send = (res, code, body) => res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
+let syncInFlight = null
+let syncedBySha = {}
+
+const cartStatus = {
+  configured: Boolean(config.cartUrl),
+  connected: false,
+  cartUrl: config.cartUrl || null,
+  activeEventCode: null,
+  activeEventYear: null,
+  activeMatchLabel: null,
+  syncing: false,
+  pendingCount: 0,
+  syncedCount: 0,
+  lastError: null,
+  lastSyncedClip: null
+}
+
+const send = (res, code, body) =>
+  res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
 const fail = (message, status = 400) => Object.assign(new Error(message), { status })
+
+async function loadSyncState() {
+  try {
+    const raw = JSON.parse((await readFile(syncStatePath, 'utf8')).replace(/^\uFEFF/, ''))
+    if (raw && typeof raw === 'object' && raw.synced && typeof raw.synced === 'object') {
+      syncedBySha = raw.synced
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error('Unable to read cart sync state:', error.message)
+    syncedBySha = {}
+  }
+  cartStatus.syncedCount = Object.keys(syncedBySha).length
+}
+
+async function saveSyncState() {
+  const tmp = syncStatePath + '.partial'
+  await writeFile(tmp, JSON.stringify({ schema_version: 1, synced: syncedBySha }, null, 2), 'utf8')
+  await rename(tmp, syncStatePath)
+  cartStatus.syncedCount = Object.keys(syncedBySha).length
+}
+
+await loadSyncState()
+
+function getCartStatus() {
+  return { ...cartStatus }
+}
 
 async function checkTools() {
   if (toolsReady) return
-  const [encoders] = await Promise.all([exec(ffmpeg, ['-hide_banner', '-encoders'], command), exec(ffprobe, ['-version'], command)])
-    .catch(() => { throw fail('Install FFmpeg and FFprobe on the tablet before recording.', 503) })
-  if (!/\blibx264\b/.test(encoders.stdout)) throw fail('Use an FFmpeg build with the libx264 encoder.', 503)
+  const [encoders] = await Promise.all([
+    exec(ffmpeg, ['-hide_banner', '-encoders'], command),
+    exec(ffprobe, ['-version'], command)
+  ]).catch(() => {
+    throw fail('Install FFmpeg and FFprobe on the tablet before recording.', 503)
+  })
+  if (!/\blibx264\b/.test(encoders.stdout)) {
+    throw fail('Use an FFmpeg build with the libx264 encoder.', 503)
+  }
   toolsReady = true
 }
 
@@ -61,12 +170,78 @@ function cleanName(value) {
 }
 
 function textField(value, label, max) {
-  if (typeof value !== 'string' || !value.trim() || value.trim().length > max) throw fail('Enter a valid ' + label + '.')
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > max) {
+    throw fail('Enter a valid ' + label + '.')
+  }
   return value.trim()
 }
 
+function normalizeEventCode(raw, year) {
+  let cleaned = String(raw || '').trim()
+  if (year) {
+    const prefix = new RegExp(`^${year}[_\\s-]+`)
+    cleaned = cleaned.replace(prefix, '')
+  }
+  cleaned = cleaned
+    .replace(/\s+/g, '_')
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 24)
+  if (!cleaned || !/^[A-Za-z0-9_]/.test(cleaned)) {
+    return 'EVENT'
+  }
+  return cleaned
+}
+
+function parseMatchLabel(raw) {
+  const text = String(raw || '').trim()
+  const matched = /^([PQE])\s*0*([1-9]\d*)$/i.exec(text)
+  if (matched) {
+    const matchType = matched[1].toUpperCase()
+    const matchNumber = Number(matched[2])
+    return { matchType, matchNumber, matchLabel: `${matchType}${matchNumber}` }
+  }
+  return { matchType: null, matchNumber: null, matchLabel: cleanName(text) || 'footage' }
+}
+
+function slugifyView(view) {
+  return view.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'field-side'
+}
+
+function compactUtcStamp(isoString) {
+  const d = new Date(isoString)
+  const pad = n => String(n).padStart(2, '0')
+  return (
+    String(d.getUTCFullYear()) +
+    pad(d.getUTCMonth() + 1) +
+    pad(d.getUTCDate()) +
+    '_' +
+    pad(d.getUTCHours()) +
+    pad(d.getUTCMinutes()) +
+    pad(d.getUTCSeconds())
+  )
+}
+
+function hashFile(filePath) {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256')
+    let size = 0
+    const stream = createReadStream(filePath)
+    stream.on('data', chunk => {
+      hash.update(chunk)
+      size += chunk.length
+    })
+    stream.on('error', rejectHash)
+    stream.on('end', () => resolveHash({ sha256: hash.digest('hex'), size_bytes: size }))
+  })
+}
+
 async function inspect(path) {
-  const streams = await exec(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,avg_frame_rate,r_frame_rate', '-of', 'json', path], command)
+  const streams = await exec(
+    ffprobe,
+    ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,avg_frame_rate,r_frame_rate', '-of', 'json', path],
+    command
+  )
   const tracks = JSON.parse(streams.stdout).streams
   const video = tracks.find(track => track.codec_type === 'video')
   if (!video) throw fail('The capture does not contain video.')
@@ -77,10 +252,15 @@ async function inspect(path) {
   const [nominal, average] = rates
   const usableRate = rate => Number.isFinite(rate) && rate >= 1 && rate <= 60
   const fps = usableRate(nominal) && (!usableRate(average) || Math.abs(nominal - average) <= 2)
-    ? nominal : rates.slice().reverse().find(usableRate) || 30
+    ? nominal
+    : rates.slice().reverse().find(usableRate) || 30
   const frameDuration = 1 / fps
   // MediaRecorder WebM can omit container duration. Read the actual video timestamps.
-  const packets = await exec(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', path], command)
+  const packets = await exec(
+    ffprobe,
+    ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', path],
+    command
+  )
   let first = Infinity
   let last = -Infinity
   for (const row of packets.stdout.trim().split(/\r?\n/)) {
@@ -90,22 +270,40 @@ async function inspect(path) {
     last = Math.max(last, Number(pts) + (Number(length) || frameDuration))
   }
   if (!Number.isFinite(last)) throw fail('The capture does not contain video frames.')
-  return { duration: last - first, fps, width: video.width, height: video.height, audio: tracks.some(track => track.codec_type === 'audio') }
+  return {
+    duration: last - first,
+    fps,
+    width: video.width,
+    height: video.height,
+    audio: tracks.some(track => track.codec_type === 'audio')
+  }
 }
 
 async function publish(session, form) {
   if (session.result) return session.result
   const event = textField(form.event, 'event', 64)
-  const year = form.year === undefined ? '' : form.year
-  if (form.year !== undefined && (typeof year !== 'string' || !/^[1-9][0-9]{3}$/.test(year))) {
+  const year = form.year === undefined ? String(new Date().getUTCFullYear()) : String(form.year)
+  if (!/^[1-9][0-9]{3}$/.test(year)) {
     throw fail('Enter a four-digit season year.')
   }
-  const match = textField(form.match, 'match number', 24)
+  const matchRaw = textField(form.match, 'match number', 24)
   const view = form.view
   if (!['Full field', 'Field-side'].includes(view)) throw fail('Choose a camera view.')
   const cleanEvent = cleanName(event)
-  if (!cleanEvent || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleanEvent)) throw fail('Use a different event name.')
-  const eventFolder = year ? year + ' - ' + cleanEvent : cleanEvent
+  if (!cleanEvent || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleanEvent)) {
+    throw fail('Use a different event name.')
+  }
+  const explicitEventCode =
+    typeof form.eventCode === 'string' && form.eventCode.trim()
+      ? form.eventCode.trim()
+      : (typeof config.eventCode === 'string' && config.eventCode.trim() ? config.eventCode.trim() : '')
+  const eventSlug = normalizeEventCode(explicitEventCode || cleanEvent, year)
+  const resolvedEventCode = explicitEventCode ? normalizeEventCode(explicitEventCode, year) : null
+  const eventFolder = `${year}_${eventSlug}`
+  const parsedMatch = parseMatchLabel(matchRaw)
+  const safeMatch = parsedMatch.matchLabel.replace(/[^A-Za-z0-9_-]/g, '-').replace(/^-+|-+$/g, '') || 'footage'
+  const viewSlug = slugifyView(view)
+
   const capture = session.capture
   const media = await inspect(capture)
   const width = Math.ceil(media.width / 2) * 2
@@ -115,10 +313,16 @@ async function publish(session, form) {
   const withCard = typeof form.card === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(form.card)
   if (form.card && !withCard) throw fail('Generate the title card again.')
   const destination = media.duration >= 90 && withCard ? priority : secondary
+  const location = destination === priority ? 'Match Footage' : 'Deprioritized Footage'
   const directory = join(destination, eventFolder)
   await mkdir(directory, { recursive: true })
-  const name = session.started.replace(/:/g, '-') + ' - Match ' + (cleanName(match) || 'footage') + ' - ' + view + ' - ' + session.id.slice(0, 8) + '.mp4'
+
+  const stamp = compactUtcStamp(session.started)
+  const name = `${stamp}_${eventSlug}_${safeMatch}_${viewSlug}_${session.id.slice(0, 8)}.mp4`
+  const stem = name.slice(0, -extname(name).length)
   const target = join(directory, name)
+  const sidecarPath = join(directory, `${stem}.match.json`)
+  const sidecarTmp = `${sidecarPath}.partial`
   const output = join(session.path, 'export.mp4')
   const hasAudio = media.audio
   const intermediate = join(session.path, 'titled-video.mp4')
@@ -150,18 +354,338 @@ async function publish(session, form) {
       '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], command)
     await Promise.all([intermediate, audio].map(path => rm(path, { force: true })))
   }
+
   // Preserve capture order even when exports complete in a different order.
   const started = new Date(session.started)
   await utimes(output, started, started)
+  const { sha256, size_bytes } = await hashFile(output)
+  const sidecar = {
+    schema_version: 1,
+    event_code: resolvedEventCode,
+    event_display_name: event,
+    season_year: Number(year),
+    match_label: parsedMatch.matchLabel,
+    match_type: parsedMatch.matchType,
+    match_number: parsedMatch.matchNumber,
+    camera_view: view,
+    view_slug: viewSlug,
+    recorded_at_utc: session.started,
+    duration_seconds: Number(media.duration.toFixed(3)),
+    title_card_seconds: withCard ? 1.0 : 0.0,
+    has_audio: hasAudio,
+    sha256,
+    size_bytes,
+    source_app: 'mars-field-recorder',
+    source_version: appVersion,
+    location
+  }
+  await writeFile(sidecarTmp, JSON.stringify(sidecar, null, 2), 'utf8')
+  await rename(sidecarTmp, sidecarPath)
   await rename(output, target)
+
   session.result = {
-    name, event: eventFolder, duration: media.duration, card: withCard,
-    location: destination === priority ? 'Match Footage' : 'Deprioritized Footage'
+    name,
+    event: eventFolder,
+    event_slug: eventSlug,
+    event_code: resolvedEventCode,
+    duration: media.duration,
+    card: withCard,
+    title_card_seconds: sidecar.title_card_seconds,
+    camera_view: view,
+    sha256,
+    size_bytes,
+    sidecar: `${stem}.match.json`,
+    location
   }
   await rm(capture, { force: true }).catch(console.error)
   await rm(join(session.path, 'title.png'), { force: true }).catch(console.error)
   await rmdir(session.path).catch(console.error)
+
+  if (config.cartUrl && config.autoPushToCart) {
+    void triggerCartSync()
+  }
   return session.result
+}
+
+async function listExportedClips() {
+  const roots = [[priority, 'Match Footage']]
+  if (config.pushDeprioritized) {
+    roots.push([secondary, 'Deprioritized Footage'])
+  }
+  const clips = []
+  for (const [baseDir, location] of roots) {
+    const events = await readdir(baseDir, { withFileTypes: true }).catch(() => [])
+    for (const event of events) {
+      if (!event.isDirectory() || event.name.startsWith('.')) continue
+      const folder = join(baseDir, event.name)
+      const entries = await readdir(folder, { withFileTypes: true }).catch(() => [])
+      for (const entry of entries) {
+        if (!entry.isFile() || !/\.(mp4|mov|m4v|webm|mkv)$/i.test(entry.name) || entry.name.startsWith('.')) {
+          continue
+        }
+        const filePath = join(folder, entry.name)
+        const info = await stat(filePath).catch(() => null)
+        if (!info || info.size <= 0) continue
+        const sidecarPath = join(folder, entry.name.slice(0, -extname(entry.name).length) + '.match.json')
+        let sidecar = null
+        try {
+          sidecar = JSON.parse((await readFile(sidecarPath, 'utf8')).replace(/^\uFEFF/, ''))
+        } catch {
+          sidecar = null
+        }
+        clips.push({
+          name: entry.name,
+          location,
+          eventFolder: event.name,
+          filePath,
+          mtimeMs: info.mtimeMs,
+          sizeBytes: info.size,
+          sidecar
+        })
+      }
+    }
+  }
+  clips.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name))
+  return clips
+}
+
+function httpGetJson(urlString, timeoutMs = 1500) {
+  return new Promise((resolveReq, rejectReq) => {
+    const parsed = new URL(urlString)
+    const client = parsed.protocol === 'https:' ? https : http
+    const req = client.request(
+      parsed,
+      { method: 'GET', timeout: timeoutMs, headers: { Accept: 'application/json' } },
+      res => {
+        const chunks = []
+        res.on('data', chunk => chunks.push(chunk))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return rejectReq(new Error(`HTTP ${res.statusCode}`))
+          }
+          try {
+            resolveReq(JSON.parse(text))
+          } catch (error) {
+            rejectReq(error)
+          }
+        })
+      }
+    )
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'))
+    })
+    req.on('error', rejectReq)
+    req.end()
+  })
+}
+
+function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fields }) {
+  return new Promise((resolveReq, rejectReq) => {
+    const parsed = new URL(targetUrl)
+    const client = parsed.protocol === 'https:' ? https : http
+    const boundary = `----Team118MarsBoundary${randomUUID().replace(/-/g, '')}`
+    const fieldParts = []
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue
+      fieldParts.push(
+        Buffer.from(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="${key}"\r\n\r\n` +
+            `${String(value)}\r\n`,
+          'utf8'
+        )
+      )
+    }
+    const safeFileName = basename(fileName).replace(/"/g, '_')
+    const fileHeader = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
+        'Content-Type: video/mp4\r\n\r\n',
+      'utf8'
+    )
+    const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
+    const totalLength =
+      fieldParts.reduce((sum, buf) => sum + buf.length, 0) +
+      fileHeader.length +
+      fileSize +
+      footer.length
+
+    const req = client.request(
+      parsed,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(totalLength),
+          Accept: 'application/json'
+        }
+      },
+      res => {
+        const chunks = []
+        res.on('data', chunk => chunks.push(chunk))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          let json = null
+          try {
+            json = JSON.parse(text)
+          } catch {
+            json = null
+          }
+          resolveReq({ statusCode: res.statusCode || 0, json, text })
+        })
+      }
+    )
+
+    req.on('error', rejectReq)
+    for (const buf of fieldParts) {
+      req.write(buf)
+    }
+    req.write(fileHeader)
+    const fileStream = createReadStream(filePath)
+    fileStream.on('error', err => req.destroy(err))
+    fileStream.on('end', () => {
+      req.write(footer)
+      req.end()
+    })
+    fileStream.pipe(req, { end: false })
+  })
+}
+
+async function probeCartHealth() {
+  if (!config.cartUrl) {
+    cartStatus.configured = false
+    cartStatus.connected = false
+    cartStatus.activeEventCode = null
+    cartStatus.activeEventYear = null
+    cartStatus.activeMatchLabel = null
+    return false
+  }
+  cartStatus.configured = true
+  try {
+    const data = await httpGetJson(`${config.cartUrl}/api/health`, 1500)
+    cartStatus.connected = data?.status === 'ok'
+    cartStatus.activeEventCode = typeof data?.active_event_code === 'string' ? data.active_event_code : null
+    cartStatus.activeEventYear = Number.isInteger(data?.active_event_year) ? data.active_event_year : null
+    cartStatus.activeMatchLabel = typeof data?.active_match_label === 'string' ? data.active_match_label : null
+    if (cartStatus.connected && !cartStatus.syncing && cartStatus.lastError === 'Cart Hub unreachable') {
+      cartStatus.lastError = null
+    }
+    return cartStatus.connected
+  } catch {
+    cartStatus.connected = false
+    cartStatus.activeEventCode = null
+    cartStatus.activeEventYear = null
+    cartStatus.activeMatchLabel = null
+    return false
+  }
+}
+
+async function countPendingClips(clips) {
+  let pendingCount = 0
+  for (const clip of clips) {
+    const sha = typeof clip.sidecar?.sha256 === 'string' ? clip.sidecar.sha256.toLowerCase() : null
+    if (sha && syncedBySha[sha]) continue
+    pendingCount++
+  }
+  return pendingCount
+}
+
+async function runCartSyncPass({ force = false } = {}) {
+  if (!config.cartUrl) return getCartStatus()
+  if (!force && !config.autoPushToCart) {
+    await probeCartHealth()
+    const clips = await listExportedClips()
+    cartStatus.pendingCount = await countPendingClips(clips)
+    return getCartStatus()
+  }
+
+  const online = await probeCartHealth()
+  const clips = await listExportedClips()
+  cartStatus.pendingCount = await countPendingClips(clips)
+  if (!online) {
+    if (force) cartStatus.lastError = 'Cart Hub unreachable'
+    return getCartStatus()
+  }
+
+  const unsynced = []
+  for (const clip of clips) {
+    const sidecarSha =
+      typeof clip.sidecar?.sha256 === 'string' ? clip.sidecar.sha256.toLowerCase() : null
+    if (sidecarSha && syncedBySha[sidecarSha]) continue
+    unsynced.push(clip)
+  }
+  cartStatus.pendingCount = unsynced.length
+  if (!unsynced.length) return getCartStatus()
+
+  cartStatus.syncing = true
+  try {
+    for (const clip of unsynced) {
+      const digestInfo =
+        typeof clip.sidecar?.sha256 === 'string' &&
+        /^[0-9a-f]{64}$/i.test(clip.sidecar.sha256) &&
+        Number(clip.sidecar?.size_bytes) === clip.sizeBytes
+          ? { sha256: clip.sidecar.sha256.toLowerCase(), size_bytes: clip.sizeBytes }
+          : await hashFile(clip.filePath)
+
+      if (syncedBySha[digestInfo.sha256]) {
+        cartStatus.pendingCount = Math.max(0, cartStatus.pendingCount - 1)
+        continue
+      }
+
+      const metadata = {
+        ...(clip.sidecar && typeof clip.sidecar === 'object' ? clip.sidecar : {}),
+        device_id: config.deviceId,
+        sha256: digestInfo.sha256,
+        size_bytes: digestInfo.size_bytes
+      }
+
+      const resp = await streamMultipartPush(`${config.cartUrl}/api/media/push`, {
+        filePath: clip.filePath,
+        fileName: clip.name,
+        fileSize: digestInfo.size_bytes,
+        fields: {
+          device_id: config.deviceId,
+          expected_sha256: digestInfo.sha256,
+          metadata: JSON.stringify(metadata)
+        }
+      })
+
+      if (resp.statusCode !== 200 || !resp.json) {
+        const detail = resp.json?.detail || `HTTP ${resp.statusCode}`
+        throw new Error(`Push rejected for ${clip.name}: ${detail}`)
+      }
+      const ackSha = String(resp.json.sha256 || '').toLowerCase()
+      if (ackSha !== digestInfo.sha256) {
+        throw new Error(`SHA-256 ACK mismatch for ${clip.name}`)
+      }
+
+      syncedBySha[digestInfo.sha256] = {
+        name: clip.name,
+        bundle_id: resp.json.bundle_id || null,
+        display_name: resp.json.display_name || null,
+        relative_path: resp.json.relative_path || null,
+        synced_at_utc: new Date().toISOString()
+      }
+      await saveSyncState()
+      cartStatus.lastSyncedClip = clip.name
+      cartStatus.lastError = null
+      cartStatus.pendingCount = Math.max(0, cartStatus.pendingCount - 1)
+    }
+  } catch (error) {
+    cartStatus.lastError = error.message
+  } finally {
+    cartStatus.syncing = false
+  }
+  return getCartStatus()
+}
+
+function triggerCartSync({ force = false } = {}) {
+  if (syncInFlight) return syncInFlight
+  syncInFlight = runCartSyncPass({ force }).finally(() => {
+    syncInFlight = null
+  })
+  return syncInFlight
 }
 
 async function footage() {
@@ -174,7 +698,9 @@ async function footage() {
       if (clips.length) groups.push({ location, event: event.name, clips })
     }
   }
-  return groups.sort((a, b) => (a.location === b.location ? b.clips[0].localeCompare(a.clips[0]) : a.location === 'Match Footage' ? -1 : 1))
+  return groups.sort((a, b) =>
+    a.location === b.location ? b.clips[0].localeCompare(a.clips[0]) : a.location === 'Match Footage' ? -1 : 1
+  )
 }
 
 const assets = new Map([
@@ -186,14 +712,27 @@ const assets = new Map([
   ['/style.css', ['recorder/base.css', 'text/css; charset=utf-8']],
   ['/robonauts-logo.png', ['recorder/robonauts-logo.png', 'image/png']]
 ])
+
 const service = http.createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('X-Content-Type-Options', 'nosniff')
   try {
     const port = service.address().port
-    if (![ '127.0.0.1:' + port, 'localhost:' + port ].includes(req.headers.host)) throw fail('Local access only.', 403)
+    if (!['127.0.0.1:' + port, 'localhost:' + port].includes(req.headers.host)) {
+      throw fail('Local access only.', 403)
+    }
     const url = new URL(req.url, 'http://' + req.headers.host)
     if (req.method === 'GET') {
+      if (url.pathname === '/api/health') {
+        return send(res, 200, {
+          status: 'ok',
+          service: 'field-recorder',
+          version: appVersion,
+          data_dir: storage,
+          cart: getCartStatus()
+        })
+      }
+      if (url.pathname === '/api/cart/status') return send(res, 200, getCartStatus())
       if (url.pathname === '/api/library') return send(res, 200, await footage())
       if (url.pathname === '/api/pending') {
         const session = await findSession(url.searchParams.get('id'))
@@ -205,7 +744,12 @@ const service = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': asset[1] }).end(content)
       return
     }
-    if (req.method !== 'POST' || req.headers.origin !== url.origin) throw fail('Request must come from the local recorder.', 403)
+    if (req.method !== 'POST' || req.headers.origin !== url.origin) {
+      throw fail('Request must come from the local recorder.', 403)
+    }
+    if (url.pathname === '/api/cart/sync') {
+      return send(res, 200, await triggerCartSync({ force: true }))
+    }
     if (url.pathname === '/api/start') {
       await checkTools()
       const id = randomUUID()
@@ -222,7 +766,9 @@ const service = http.createServer(async (req, res) => {
     session.busy = true
     try {
       if (url.pathname === '/api/chunk') {
-        if (session.result || url.searchParams.get('offset') !== String(session.bytes)) throw fail('Recording data is out of order.', 409)
+        if (session.result || url.searchParams.get('offset') !== String(session.bytes)) {
+          throw fail('Recording data is out of order.', 409)
+        }
         const chunk = await body(req, 32 * 1024 * 1024)
         await appendFile(session.capture, chunk).catch(async error => {
           await truncate(session.capture, session.bytes)
@@ -242,13 +788,40 @@ const service = http.createServer(async (req, res) => {
     }
   } catch (error) {
     if (!error.status) console.error(error.message)
-    if (!res.headersSent) send(res, error.status || 500, { error: error.status ? error.message : 'Unable to finish. Captured footage remains in Pending. Check the launcher window and retry.' })
-    else res.destroy()
+    if (!res.headersSent) {
+      send(res, error.status || 500, {
+        error: error.status
+          ? error.message
+          : 'Unable to finish. Captured footage remains in Pending. Check the launcher window and retry.'
+      })
+    } else {
+      res.destroy()
+    }
   }
 })
+
+let pollTimer = null
+function shutdown() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  service.close(() => process.exit(0))
+  setTimeout(() => process.exit(0), 2000).unref()
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
+
 service.listen(Number(process.env.RECORDER_PORT ?? 1185), '127.0.0.1', () => {
   const url = 'http://127.0.0.1:' + service.address().port
   console.log('Robonauts Camera Recorder ' + url)
+  if (config.cartUrl) {
+    void triggerCartSync()
+    pollTimer = setInterval(() => {
+      void triggerCartSync()
+    }, 3000)
+    pollTimer.unref()
+  }
   if (process.argv.includes('--open') && process.platform === 'win32') {
     spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { stdio: 'ignore', windowsHide: true })
       .on('error', error => console.error(error.message))

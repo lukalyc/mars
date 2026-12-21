@@ -1,0 +1,10 @@
+{
+  "name": "mars-field-recorder",
+  "private": true,
+  "version": "1.3.2",
+  "scripts": {
+    "check": "node --check recorder.mjs && node --check recorder/app.js && node --check recorder/x3.js && node --check tests/smoke.mjs && node --check tests/cart-sync.test.mjs",
+    "test": "node tests/cart-sync.test.mjs",
+    "test:smoke": "node tests/smoke.mjs"
+  }
+}

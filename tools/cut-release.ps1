@@ -146,6 +146,7 @@ try {
         "cart-hub\frontend\package.json",
         "pit-agent\dashboard\package.json",
         "debrief-agent\player\package.json",
+        "field-recorder\package.json",
         "web-portal\package.json"
     )
     $pyInits = @(
