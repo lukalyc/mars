@@ -1,3 +1,10 @@
+# Unsorted
+
+- Cart does not recognize correctly when debreif laptop is plugged it and when it is unplugged. same behavior for the debrief agent, the UI showing connection to cart is either extremely laggy or completely wrong. the behavior is the exact same as what has happened in previous versions between the pit and the cart.
+- When updating the PIT and CART from version 1.3.2 to 1.4.0, I first started by updating the PIT using the update button in the dashboard. The update proceeded smoothly. I then, in the PIT dashboard UI, saw the option in the drop-down box when clicking the update button to update the CART up. I clicked this update CART button in the PIT and nothing happened. This button that says update CART that is in the PIT UI should not be there because the UI or the update can only be started from the CART. So I went over to the CART, clicked update, and everything proceeded smoothly.
+- debrief tablets on boot take 1+ minute to load debrief website
+- debrief tablets open edge, should open chrome instead. also debrief tablets do not open in full screen, they should open to a full screen view.
+
 # Todo
 
 Sorted by **reasoning & effort required** (easiest/quickest first, full architectural rethink last), and within each tier by **urgency / system impact** (highest-impact & most actionable at the top, purely cosmetic at the bottom).
