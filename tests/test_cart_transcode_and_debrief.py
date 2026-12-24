@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 import httpx
 import pytest
 from cart_hub.app import CartHubController, create_app
 from cart_hub.config import CartConfig
+from cart_hub.state import DEBRIEF_ONLINE_TTL_SECONDS
 from frc_match_core import BundleFileEntry, LimelightConfig, compute_file_sha256
 from frc_match_core.models import utc_now
 from pit_agent.app import PitAgentController
@@ -222,3 +224,56 @@ async def test_debrief_fallback_pulls_avi_when_cart_ffmpeg_disabled(tmp_path: Pa
         assert status["debrief_any_ready"] is True
 
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_cart_debrief_ttl_expiry_and_force_notify_on_reconnect(tmp_path: Path) -> None:
+    """Cart marks debrief tablets unplugged after DEBRIEF_ONLINE_TTL_SECONDS and force-notifies on reconnect."""
+    cart_cfg = CartConfig(data_dir=str(tmp_path / "cart_data"), enable_mdns=False, ffmpeg_enabled=False)
+    ctrl = CartHubController(cart_cfg)
+    app = create_app(cart_cfg, start_workers=False, controller=ctrl)
+    await ctrl.initialize()
+
+    broadcasts: list[dict] = []
+
+    async def _capture(payload: dict) -> None:
+        broadcasts.append(payload)
+
+    ctrl.state.set_broadcast_callback(_capture)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cart.local") as client:
+        # First heartbeat connects tablet and immediately broadcasts.
+        resp = await client.post(
+            "/api/debrief/heartbeat",
+            json={
+                "device_id": "debrief-1",
+                "label": "Debrief 1",
+                "status": "ready",
+                "detail": "Q1 ready",
+            },
+        )
+        assert resp.status_code == 200
+        assert len(broadcasts) >= 1
+        assert broadcasts[-1]["debrief_devices"][0]["connected"] is True
+
+        # Advance last_seen past DEBRIEF_ONLINE_TTL_SECONDS -> expiry loop broadcasts unplugged.
+        ctrl.state.debrief_last_seen_mono["debrief-1"] = time.monotonic() - (
+            DEBRIEF_ONLINE_TTL_SECONDS + 1.0
+        )
+        await ctrl.state.notify(force=True)
+        assert broadcasts[-1]["debrief_devices"][0]["connected"] is False
+        assert broadcasts[-1]["debrief_devices"][0]["status"] == "unplugged"
+        status = (await client.get("/api/status")).json()
+        assert status["debrief_devices"][0]["connected"] is False
+        assert status["debrief_devices"][0]["status"] == "unplugged"
+        assert status["debrief_any_ready"] is False
+
+        # Reconnect via /api/bundles?role=debrief&device_id=debrief-1 force-notifies online immediately.
+        prev_count = len(broadcasts)
+        b_resp = await client.get(
+            "/api/bundles", params={"role": "debrief", "device_id": "debrief-1"}
+        )
+        assert b_resp.status_code == 200
+        assert len(broadcasts) > prev_count
+        assert broadcasts[-1]["debrief_devices"][0]["connected"] is True

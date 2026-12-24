@@ -324,14 +324,19 @@ export const LiveView = memo(function LiveView({
   const mediaTransferring = status?.media_card_status === "transferring";
   const mediaError = status?.media_card_status === "error";
 
-  const debriefDevices = status?.debrief_devices ?? [];
+  const debriefDevices = [...(status?.debrief_devices ?? [])].sort(
+    (a, b) => Number(Boolean(b.connected)) - Number(Boolean(a.connected))
+  );
+  const connectedDebriefCount = debriefDevices.filter((d) => d.connected).length;
   const readyDebriefCount = debriefDevices.filter(
-    (d) => d.ready_to_unplug || d.status === "ready"
+    (d) => d.connected && (d.ready_to_unplug || d.status === "ready")
   ).length;
-  const syncingDebriefCount = debriefDevices.filter((d) => d.status === "syncing").length;
+  const syncingDebriefCount = debriefDevices.filter(
+    (d) => d.connected && d.status === "syncing"
+  ).length;
   const debriefSummary = status?.ffmpeg_active_file
     ? `Converting ${status.ffmpeg_active_file} → .mp4`
-    : debriefDevices.length === 0
+    : connectedDebriefCount === 0
       ? "No tablets docked"
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
 

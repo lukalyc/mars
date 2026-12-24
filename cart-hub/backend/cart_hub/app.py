@@ -90,7 +90,11 @@ from pydantic import BaseModel, field_validator
 
 from .config import CartConfig, load_cart_config, save_cart_config
 from .mdns import CartMdnsAdvertiser
-from .state import STAGING_BUNDLE_ID, CartRuntimeState
+from .state import (
+    DEBRIEF_ONLINE_TTL_SECONDS,
+    STAGING_BUNDLE_ID,
+    CartRuntimeState,
+)
 from .workers.limelight_worker import LimelightWorker
 from .workers.media_worker import PUSH_VIDEO_EXTENSIONS, MediaIngestAdapter, MediaIngestWorker
 from .workers.robot_worker import RobotLogAdapter, RobotLogWorker
@@ -423,7 +427,7 @@ class CartHubController:
             ds_on = (now_mono - self.state.ds_last_seen_mono) < 20.0 if self.state.ds_last_seen_mono else False
             debrief_on = {
                 dev_id: (
-                    (now_mono - self.state.debrief_last_seen_mono.get(dev_id, 0.0)) < 12.0
+                    (now_mono - self.state.debrief_last_seen_mono.get(dev_id, 0.0)) < DEBRIEF_ONLINE_TTL_SECONDS
                     if self.state.debrief_last_seen_mono.get(dev_id, 0.0)
                     else False
                 )
@@ -433,7 +437,7 @@ class CartHubController:
 
         prev = _snapshot_online()
         while True:
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(1.5)
             curr = _snapshot_online()
             if curr != prev:
                 prev = curr
@@ -902,6 +906,18 @@ def create_app(
             if not was_ds:
                 await ctrl.state.notify(force=True)
             can_see_unsorted = False
+        elif client_role == "debrief":
+            debrief_device_id = (
+                request.headers.get("x-debrief-device-id") or request.query_params.get("device_id") or ""
+            ).strip()
+            if debrief_device_id and debrief_device_id in ctrl.state.debrief_devices:
+                now_mono = time.monotonic()
+                prev_seen = ctrl.state.debrief_last_seen_mono.get(debrief_device_id, 0.0)
+                was_online = (now_mono - prev_seen) < DEBRIEF_ONLINE_TTL_SECONDS if prev_seen else False
+                ctrl.state.touch_debrief_seen(debrief_device_id)
+                if not was_online:
+                    await ctrl.state.notify(force=True)
+            can_see_unsorted = False
         elif include_unsorted:
             await require_kiosk_or_paired_pit(request)
             can_see_unsorted = True
@@ -1007,7 +1023,7 @@ def create_app(
                         break
                     remaining -= len(chunk)
                     now_tick = time.monotonic()
-                    if now_tick - last_seen_tick >= 5.0:
+                    if now_tick - last_seen_tick >= 2.5:
                         if client_role == "pit" and (pit_verified or not pairing_configured):
                             ctrl.state.mark_pit_seen(sync_completed=False)
                         elif client_role == "ds":
@@ -1504,7 +1520,16 @@ def create_app(
         if client_role == "pit":
             await require_kiosk_or_paired_pit(request)
         elif client_role == "debrief":
-            pass
+            debrief_device_id = (
+                request.headers.get("x-debrief-device-id") or request.query_params.get("device_id") or ""
+            ).strip()
+            if debrief_device_id and debrief_device_id in ctrl.state.debrief_devices:
+                now_mono = time.monotonic()
+                prev_seen = ctrl.state.debrief_last_seen_mono.get(debrief_device_id, 0.0)
+                was_online = (now_mono - prev_seen) < DEBRIEF_ONLINE_TTL_SECONDS if prev_seen else False
+                ctrl.state.touch_debrief_seen(debrief_device_id)
+                if not was_online:
+                    await ctrl.state.notify(force=True)
         else:
             require_kiosk(request)
         ops = await ctrl.ledger.list_edits(since=since)
@@ -1846,6 +1871,11 @@ def create_app(
         """Receive live sync status from a cart-docked flight crew debrief tablet."""
         client_ip = request.client.host if request.client else None
         valid_status = body.status if body.status in ("idle", "syncing", "ready", "error", "unplugged") else "idle"
+        now_mono = time.monotonic()
+        prev_dev = ctrl.state.debrief_devices.get(body.device_id)
+        prev_seen = ctrl.state.debrief_last_seen_mono.get(body.device_id, 0.0)
+        was_online = (now_mono - prev_seen) < DEBRIEF_ONLINE_TTL_SECONDS if prev_seen else False
+        prev_status = prev_dev.status if prev_dev is not None else None
         dev = ctrl.state.update_debrief_device(
             device_id=body.device_id,
             label=body.label or body.device_id,
@@ -1861,7 +1891,7 @@ def create_app(
             evicted_count=body.evicted_count,
             agent_version=body.agent_version,
         )
-        await ctrl.state.notify(force=False)
+        await ctrl.state.notify(force=(not was_online or prev_status != dev.status))
         return dev.model_dump(mode="json")
 
     @app.post("/api/debrief/ack")
