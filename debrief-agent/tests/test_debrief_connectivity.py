@@ -226,3 +226,72 @@ def test_network_retriggers_ps_when_up_interface_index_changes(
     if_state[0] = frozenset({17})
     assert network.ensure_usb_ethernet_static_ip("10.1.18.245") is False
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_debrief_new_bundle_hash_keepalive_never_reports_ready(tmp_path: Path) -> None:
+    """While docked_ready from Q1, slow hashing of a newly arrived Q2 MUST send idle, not ready."""
+    import json as _json
+
+    statuses: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/debrief/heartbeat":
+            body = _json.loads(request.content.decode())
+            statuses.append((body["status"], body.get("synced_bundle_id")))
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    clock = [0.0]
+
+    def _tick_mono() -> float:
+        clock[0] += 3.0
+        return clock[0]
+
+    debrief_cfg = DebriefConfig(
+        archive_root=str(tmp_path / "debrief_archive"),
+        data_dir=str(tmp_path / "debrief_data"),
+        cart_url="http://cart.local",
+        auto_configure_usb_nic=False,
+        auto_open_on_disconnect=False,
+    )
+    engine = DebriefSyncEngine(debrief_cfg, monotonic_fn=_tick_mono)
+    engine.link_state = "docked_ready"
+    engine.last_synced_bundle_id = "2026_TXHOU_Q1"
+
+    bdir, manifest_q2 = engine.store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=2026,
+        match_type="Q",
+        match_number=2,
+        display_name="Q2",
+    )
+    fp = bdir / "video" / "field.mp4"
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_bytes(b"NEW_Q2_VIDEO")
+    entry_q2 = BundleFileEntry(
+        relative_path="video/field.mp4",
+        category="field_video",
+        source_device="field",
+        original_filename="field.mp4",
+        size_bytes=fp.stat().st_size,
+        sha256="0" * 64,  # mismatch -> triggers download after hash check
+        ingested_at=utc_now(),
+    )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cart.local") as client:
+        # Stub out space check + stream by invoking _sync_single_bundle with a local-only check:
+        # returning missing_bytes > 0 triggers keepalive before download.
+        await engine._sync_single_bundle(
+            client,
+            manifest_q2,
+            [entry_q2],
+            protected_bundle_ids={manifest_q2.bundle_id},
+            cart_active_event="2026_TXHOU",
+            is_latest_phase=True,
+        )
+
+    assert statuses
+    assert all(st != "ready" for st, _ in statuses), f"Unexpected ready heartbeat: {statuses}"
+    assert statuses[0] == ("idle", manifest_q2.bundle_id)

@@ -1023,7 +1023,7 @@ def create_app(
                         break
                     remaining -= len(chunk)
                     now_tick = time.monotonic()
-                    if now_tick - last_seen_tick >= 5.0:
+                    if now_tick - last_seen_tick >= 2.5:
                         if client_role == "pit" and (pit_verified or not pairing_configured):
                             ctrl.state.mark_pit_seen(sync_completed=False)
                         elif client_role == "ds":

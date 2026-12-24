@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 _last_ip_snapshot: frozenset[str] | None = None
 _last_if_snapshot: frozenset[int] | None = None
 _last_ps_attempt_mono: float = -1e9
-_PS_RETRY_INTERVAL_SECONDS = 5.0
+_PS_RETRY_INTERVAL_SECONDS = 20.0
 
 
 def _reset_nic_cache() -> None:

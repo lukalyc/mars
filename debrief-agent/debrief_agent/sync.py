@@ -414,7 +414,7 @@ class DebriefSyncEngine:
                     "evicted_count": self.evicted_count,
                     "agent_version": __version__,
                 },
-                timeout=3.0,
+                timeout=httpx.Timeout(connect=2.0, read=3.0, write=3.0, pool=2.0),
             )
         except (httpx.TransportError, OSError):
             if raise_on_transport_error:
@@ -612,14 +612,18 @@ class DebriefSyncEngine:
                     client, **backfill_heartbeat, raise_on_transport_error=True
                 )
             elif is_latest_phase:
-                hb_status = "ready" if self.link_state == "docked_ready" else "idle"
+                is_already_synced = (
+                    self.link_state == "docked_ready"
+                    and self.last_synced_bundle_id == rmanifest.bundle_id
+                )
+                hb_status = "ready" if is_already_synced else "idle"
                 await self._send_heartbeat(
                     client,
                     status=hb_status,
                     bundle=rmanifest,
                     detail=(
                         f"{rmanifest.display_name} synced · Ready to grab"
-                        if hb_status == "ready"
+                        if is_already_synced
                         else f"Checking {rmanifest.display_name}..."
                     ),
                     raise_on_transport_error=True,
@@ -885,13 +889,13 @@ class DebriefSyncEngine:
             self._consecutive_disconnects = 0
             was_undocked = self._docked_since_mono is None
             if was_undocked:
-                self._docked_since_mono = now
                 await self._send_heartbeat(
                     client,
                     status="idle",
                     detail="Docked · Checking matches...",
                     raise_on_transport_error=True,
                 )
+                self._docked_since_mono = now
 
             await self._reconcile_cart_edits(client)
 

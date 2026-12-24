@@ -37,12 +37,16 @@ export function App() {
 
   const startupRetryRef = useRef<number | null>(null);
   const startupAttemptRef = useRef(0);
+  const healthSeqRef = useRef(0);
 
   const refreshAll = useCallback(async (quiet = false): Promise<boolean> => {
     if (!quiet) setLoading(true);
+    const seq = ++healthSeqRef.current;
     try {
       const [hRes, evRes] = await Promise.all([getHealth(), getEvents()]);
-      setHealth(hRes);
+      if (seq === healthSeqRef.current) {
+        setHealth(hRes);
+      }
       setEvents(evRes.events);
       setActiveEventDir(evRes.active_event_dir);
 
@@ -140,7 +144,18 @@ export function App() {
     const onUpdate = () => {
       void refreshAll(true);
     };
+    const fetchHealthLatest = () => {
+      const seq = ++healthSeqRef.current;
+      void getHealth()
+        .then((h) => {
+          if (seq === healthSeqRef.current) {
+            setHealth(h);
+          }
+        })
+        .catch(() => {});
+    };
     const onStatus = (ev: Event) => {
+      ++healthSeqRef.current;
       try {
         const raw = (ev as MessageEvent<string>).data;
         if (raw) {
@@ -164,9 +179,7 @@ export function App() {
       } catch {
         // Fall through to full health fetch
       }
-      void getHealth()
-        .then((h) => setHealth(h))
-        .catch(() => {});
+      fetchHealthLatest();
     };
     es.addEventListener("ready", onReady);
     es.addEventListener("catalog_updated", onUpdate);
@@ -180,9 +193,7 @@ export function App() {
     // Lightweight fallback poll so link status stays accurate even if SSE stalls.
     const pollId = window.setInterval(() => {
       if (!document.hidden) {
-        void getHealth()
-          .then((h) => setHealth(h))
-          .catch(() => {});
+        fetchHealthLatest();
       }
     }, 3000);
 
