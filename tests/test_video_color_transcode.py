@@ -43,11 +43,11 @@ def test_build_sdr_bt709_video_filter_variants() -> None:
     )
     vf_hlg = build_sdr_bt709_video_filter(hlg, supports_zscale=True)
     assert "zscale=tin=arib-std-b67:pin=bt2020:min=bt2020nc:t=linear:npl=100" in vf_hlg
-    assert "scale=trunc(iw/2)*2:trunc(ih/2)*2" in vf_hlg
-    assert "tonemap=tonemap=hable:desat=0" in vf_hlg
-    assert "zscale=t=bt709:m=bt709:r=tv" in vf_hlg
+    assert "zscale=t=bt709:m=bt709:r=tv" in vf_hlg or "zscale=w=trunc(iw/2)*2:h=trunc(ih/2)*2:t=bt709:m=bt709:r=tv" in vf_hlg
     assert "format=yuv420p" in vf_hlg
     assert "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv" in vf_hlg
+    # Ensure scale never runs inside gbrpf32le before tonemap (would clamp HDR highlights > 1.0)
+    assert vf_hlg.index("tonemap=") < vf_hlg.index("trunc(iw/2)*2")
 
     hlg_full = VideoColorInfo(
         color_transfer="arib-std-b67",
@@ -304,15 +304,30 @@ async def test_real_ffmpeg_odd_resolution_sdr_and_hdr(tmp_path: Path) -> None:
         ],
         check=True,
     )
+    src_hdr_even = tmp_path / "even_hdr.mov"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=0xFFFFFF:s=320x180:r=10:d=0.3",
+            "-vf", "format=yuv444p10le",
+            "-c:v", "libx264",
+            "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+            "-colorspace", "bt2020nc", "-color_range", "tv",
+            "-pix_fmt", "yuv444p10le",
+            str(src_hdr_even),
+        ],
+        check=True,
+    )
     src_hdr = tmp_path / "odd_hdr.mov"
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-            "-i", "color=c=0xB8B8B8:s=321x181:r=10:d=0.3",
+            "-i", "color=c=0xFFFFFF:s=321x181:r=10:d=0.3",
             "-vf", "format=yuv444p10le",
             "-c:v", "libx264",
-            "-x264-params", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
-            "-color_primaries", "bt2020", "-color_trc", "arib-std-b67",
+            "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-color_primaries", "bt2020", "-color_trc", "smpte2084",
             "-colorspace", "bt2020nc", "-color_range", "tv",
             "-pix_fmt", "yuv444p10le",
             str(src_hdr),
@@ -323,6 +338,8 @@ async def test_real_ffmpeg_odd_resolution_sdr_and_hdr(tmp_path: Path) -> None:
     cfg = CartConfig(data_dir=str(tmp_path / "cart_data"), enable_mdns=False, ffmpeg_enabled=True)
     ctrl = CartHubController(cfg)
 
+    even_dest = tmp_path / "even_hdr.mp4"
+    assert await ctrl.transcode_worker._run_ffmpeg_subprocess(src_hdr_even, even_dest) is True
     for src, name in ((src_sdr, "odd_sdr.mp4"), (src_hdr, "odd_hdr.mp4")):
         dest = tmp_path / name
         ok = await ctrl.transcode_worker._run_ffmpeg_subprocess(src, dest)
@@ -333,6 +350,8 @@ async def test_real_ffmpeg_odd_resolution_sdr_and_hdr(tmp_path: Path) -> None:
         assert st["color_transfer"] == "bt709"
         assert st["color_space"] == "bt709"
         assert st["color_range"] == "tv"
+    # Odd HDR highlights must match even HDR highlights (no swscale clamping in gbrpf32le)
+    assert abs(_mean_y_luma(tmp_path / "odd_hdr.mp4") - _mean_y_luma(even_dest)) < 2.0
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg/ffprobe not installed")

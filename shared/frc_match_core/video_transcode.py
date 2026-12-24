@@ -218,14 +218,14 @@ def build_sdr_bt709_video_filter(
             min_mat = "bt2020nc"
         if supports_zscale:
             rin_opt = ":rin=full" if color.is_full_range else ""
-            # Round to even dimensions in planar RGB float space (before yuv420p subsampling)
-            # so odd-sized HDR inputs (e.g., 321x181 yuv444p10le) never fail in zscale/libx264.
+            # Round to even dimensions AFTER tonemapping (on the final zscale) so swscale never
+            # runs on linear HDR float RGB (gbrpf32le), where it would clamp highlights > 1.0.
             return (
                 f"zscale=tin={tin}:pin={pin}:min={min_mat}{rin_opt}:t=linear:npl=100,"
-                f"format=gbrpf32le,{_EVEN_SCALE_BASE},"
+                "format=gbrpf32le,"
                 "zscale=p=bt709,"
                 "tonemap=tonemap=hable:desat=0,"
-                "zscale=t=bt709:m=bt709:r=tv,"
+                "zscale=w=trunc(iw/2)*2:h=trunc(ih/2)*2:t=bt709:m=bt709:r=tv,"
                 f"format=yuv420p,{_BT709_SETPARAMS}"
             )
         logger.warning(
