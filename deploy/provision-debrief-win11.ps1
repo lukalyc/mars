@@ -23,6 +23,7 @@ param(
     [switch]$ForceConfig,
     [switch]$SkipPower,
     [switch]$SkipServiceRegistration,
+    [switch]$SkipBrowserAutoLaunch,
     [switch]$WarnMissingNic,
     [string]$ConfigOverridesJson = "",
     [bool]$CreateDesktopShortcuts = $true,
@@ -108,10 +109,12 @@ function Write-NetworkBackup {
 
 function Find-ChromiumBrowser {
     $candidates = @(
+        "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe",
         "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
         "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe",
-        "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+        "${env:LOCALAPPDATA}\Microsoft\Edge\Application\msedge.exe"
     )
     foreach ($c in $candidates) {
         if ($c -and (Test-Path $c)) { return $c }
@@ -136,7 +139,7 @@ function New-AppUrlShortcut {
         $sc = $WshShell.CreateShortcut($lnkPath)
         $localApp = [Environment]::GetFolderPath("LocalApplicationData")
         $profileDir = if ($localApp) { Join-Path $localApp "Team118\DebriefBrowser" } else { "" }
-        $appArgs = "--app=$Url --start-maximized --no-first-run --no-default-browser-check"
+        $appArgs = "--app=$Url --start-fullscreen --no-first-run --no-default-browser-check --noerrdialogs --disable-infobars --disable-session-crashed-bubble"
         if ($profileDir) { $appArgs = "$appArgs --user-data-dir=`"$profileDir`"" }
         $sc.TargetPath = $browser
         $sc.Arguments = $appArgs
@@ -314,7 +317,7 @@ if (-not $SkipPower) {
 }
 
 if ($IsAdmin) {
-    Invoke-Step -Optional "Apply debrief laptop OS hardening (IPEnableRouter=0, no auto-reboot, Edge clean launch)" {
+    Invoke-Step -Optional "Apply debrief laptop OS hardening (IPEnableRouter=0, no auto-reboot, Chrome/Edge clean launch)" {
         Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "IPEnableRouter" -Value 0
         $wuKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
         if (-not (Test-Path $wuKey)) { New-Item -Path $wuKey -Force | Out-Null }
@@ -322,6 +325,17 @@ if ($IsAdmin) {
         $edgeKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
         if (-not (Test-Path $edgeKey)) { New-Item -Path $edgeKey -Force | Out-Null }
         Set-ItemProperty -Path $edgeKey -Name "HideFirstRunExperience" -Type DWord -Value 1
+        $chromeKey = "HKLM:\SOFTWARE\Policies\Google\Chrome"
+        if (-not (Test-Path $chromeKey)) { New-Item -Path $chromeKey -Force | Out-Null }
+        Set-ItemProperty -Path $chromeKey -Name "PromotionalTabsEnabled" -Type DWord -Value 0
+        Set-ItemProperty -Path $chromeKey -Name "MetricsReportingEnabled" -Type DWord -Value 0
+        Set-ItemProperty -Path $chromeKey -Name "RestoreOnStartup" -Type DWord -Value 4
+    }
+
+    Invoke-Step -Optional "Add Windows Defender exclusions for faster cold-boot startup" {
+        if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+            Add-MpPreference -ExclusionPath $InstallRoot, $DataRoot, $ArchiveRoot -ErrorAction Stop
+        }
     }
 }
 
@@ -394,6 +408,99 @@ exit `$LASTEXITCODE
 
 $PlayerUrl = "http://127.0.0.1:$PlayerPort"
 $DeployDir = Join-Path $CurrentDir "deploy"
+$BrowserLauncher = Join-Path $DataRoot "launch-debrief-browser.ps1"
+
+if (-not $SkipServiceRegistration -and -not $SkipBrowserAutoLaunch) {
+    Invoke-Step "Register fast Debrief Video Browser auto-launch task (Team118-DebriefBrowser)" {
+        $launcherBody = @"
+`$ErrorActionPreference = "SilentlyContinue"
+`$port = $PlayerPort
+`$url = "http://127.0.0.1:`$port/"
+`$healthUrl = "http://127.0.0.1:`$port/api/health"
+
+# Fast .NET TCP + HttpWebRequest probe (Proxy = `$null) avoids PS 5.1 Invoke-WebRequest WinINet cold-start lag.
+`$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt `$deadline) {
+    `$tcp = `$null
+    try {
+        `$tcp = New-Object System.Net.Sockets.TcpClient
+        `$iar = `$tcp.BeginConnect("127.0.0.1", `$port, `$null, `$null)
+        if (`$iar.AsyncWaitHandle.WaitOne(250, `$false) -and `$tcp.Connected) {
+            `$tcp.EndConnect(`$iar)
+            `$req = [System.Net.HttpWebRequest]::Create(`$healthUrl)
+            `$req.Proxy = `$null
+            `$req.Timeout = 1000
+            `$req.ReadWriteTimeout = 1000
+            `$resp = `$req.GetResponse()
+            `$code = [int]`$resp.StatusCode
+            `$resp.Close()
+            if (`$code -eq 200) { break }
+        }
+    }
+    catch {}
+    finally {
+        if (`$null -ne `$tcp) { `$tcp.Close() }
+    }
+    Start-Sleep -Milliseconds 250
+}
+
+`$localApp = [Environment]::GetFolderPath("LocalApplicationData")
+`$profileDir = if (`$localApp) { Join-Path `$localApp "Team118\DebriefBrowser" } else { "" }
+if (`$profileDir) {
+    `$lockfile = Join-Path `$profileDir "lockfile"
+    if (Test-Path `$lockfile) {
+        try {
+            `$fs = [System.IO.File]::Open(`$lockfile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            `$fs.Close()
+        }
+        catch [System.UnauthorizedAccessException] { exit 0 }
+        catch [System.IO.IOException] { exit 0 }
+    }
+}
+
+`$browserCandidates = @(
+    "`${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+    "`${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+    "`${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe",
+    "`${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "`${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe",
+    "`${env:LOCALAPPDATA}\Microsoft\Edge\Application\msedge.exe"
+)
+`$browser = `$browserCandidates | Where-Object { `$_ -and (Test-Path `$_) } | Select-Object -First 1
+if (-not `$browser) {
+    `$cmd = Get-Command chrome, msedge -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (`$cmd) { `$browser = `$cmd.Source }
+}
+
+if (`$browser) {
+    `$argsList = @(
+        "--app=`$url",
+        "--start-fullscreen",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--noerrdialogs",
+        "--disable-infobars",
+        "--disable-session-crashed-bubble"
+    )
+    if (`$profileDir) { `$argsList += ('--user-data-dir="' + `$profileDir + '"') }
+    Start-Process -FilePath `$browser -ArgumentList `$argsList
+}
+else {
+    Start-Process `$url
+}
+"@
+        [System.IO.File]::WriteAllText($BrowserLauncher, $launcherBody, (New-Object System.Text.UTF8Encoding($false)))
+        $launcherErrors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile($BrowserLauncher, [ref]$null, [ref]$launcherErrors) | Out-Null
+        if ($launcherErrors -and $launcherErrors.Count -gt 0) {
+            throw "Generated $BrowserLauncher has a syntax error at line $($launcherErrors[0].Extent.StartLineNumber): $($launcherErrors[0].Message)."
+        }
+        $browserAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BrowserLauncher`""
+        $browserTrigger = New-ScheduledTaskTrigger -AtLogOn
+        $browserSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName "Team118-DebriefBrowser" -Action $browserAction -Trigger $browserTrigger -Settings $browserSettings -Description "Team 118 Debrief Video Browser Fast Fullscreen Auto-Launch" -Force | Out-Null
+    }
+}
 
 if ($CreateDesktopShortcuts) {
     Invoke-Step "Create Desktop shortcuts (Video Browser & Match Data Folder)" {

@@ -70,7 +70,7 @@ foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAg
 }
 
 # 2. Stop and unregister Scheduled Tasks
-foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk", "Team118-DebriefAgent", "Team118-FieldRecorder")) {
+foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk", "Team118-DebriefAgent", "Team118-DebriefBrowser", "Team118-FieldRecorder")) {
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Write-Host "Removing Scheduled Task $taskName..." -ForegroundColor Cyan
@@ -81,6 +81,7 @@ foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-Car
 
 foreach ($launcherPath in @(
     (Join-Path $DataRoot "launch-pit-dashboard.ps1"),
+    (Join-Path $DataRoot "launch-debrief-browser.ps1"),
     (Join-Path $InstallRoot "launch-pit-dashboard.ps1"),
     (Join-Path $InstallRoot "run-debriefagent.ps1"),
     (Join-Path $InstallRoot "run-field-recorder.ps1")

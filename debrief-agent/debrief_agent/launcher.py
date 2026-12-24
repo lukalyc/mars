@@ -48,7 +48,7 @@ def normalize_root_browser_url(url: str) -> str:
 
 
 def find_browser_executable(configured_path: str | None = None) -> Path | None:
-    """Locate Microsoft Edge or Google Chrome/Chromium for app-mode launch."""
+    """Locate Google Chrome/Chromium (preferred) or Microsoft Edge fallback for app-mode launch."""
     if configured_path:
         cfg = Path(configured_path.strip().strip('"').strip("'"))
         if cfg.is_file():
@@ -60,29 +60,35 @@ def find_browser_executable(configured_path: str | None = None) -> Path | None:
         local_app = os.environ.get("LOCALAPPDATA", "")
 
         candidates: list[Path] = [
-            Path(pf_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
             Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
             Path(pf_x86) / "Google" / "Chrome" / "Application" / "chrome.exe",
         ]
         if local_app:
-            candidates.append(Path(local_app) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
             candidates.append(Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe")
-
         active_profile = active_session_user_profile_dir()
         if active_profile is not None:
             candidates.append(
-                active_profile / "AppData" / "Local" / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-            )
-            candidates.append(
                 active_profile / "AppData" / "Local" / "Google" / "Chrome" / "Application" / "chrome.exe"
+            )
+
+        candidates.extend(
+            [
+                Path(pf_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            ]
+        )
+        if local_app:
+            candidates.append(Path(local_app) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+        if active_profile is not None:
+            candidates.append(
+                active_profile / "AppData" / "Local" / "Microsoft" / "Edge" / "Application" / "msedge.exe"
             )
 
         for candidate in candidates:
             if candidate.is_file():
                 return candidate
 
-    for name in ("msedge", "microsoft-edge", "google-chrome", "chromium", "chromium-browser"):
+    for name in ("google-chrome", "chromium", "chromium-browser", "msedge", "microsoft-edge"):
         hit = shutil.which(name)
         if hit:
             return Path(hit)
@@ -122,9 +128,12 @@ def open_video_browser(
     root_url = normalize_root_browser_url(base_url)
     args = [
         f"--app={root_url}",
-        "--start-maximized",
+        "--start-fullscreen",
         "--no-first-run",
         "--no-default-browser-check",
+        "--noerrdialogs",
+        "--disable-infobars",
+        "--disable-session-crashed-bubble",
     ]
     if profile_dir is not None:
         # Never pre-create the user's profile dir from Session 0 (LocalSystem) so the

@@ -137,10 +137,12 @@ def test_open_video_browser_skips_session0_mkdir_maximizes_and_deduplicates(
     # Session 0 MUST NOT pre-create the user's profile dir as SYSTEM
     assert not profile_dir.exists()
     assert len(launched) == 1
-    assert "--start-maximized" in launched[0]
+    assert "--start-fullscreen" in launched[0]
+    assert "--noerrdialogs" in launched[0]
+    assert "--disable-session-crashed-bubble" in launched[0]
     assert "--app=http://127.0.0.1:8095/" in launched[0]
 
-    # When profile lock is already held, skip duplicate Edge window launch
+    # When profile lock is already held, skip duplicate browser window launch
     monkeypatch.setattr(launcher, "_is_profile_in_use", lambda _p: True)
     assert (
         launcher.open_video_browser(
@@ -151,3 +153,30 @@ def test_open_video_browser_skips_session0_mkdir_maximizes_and_deduplicates(
         is True
     )
     assert len(launched) == 1
+
+
+def test_find_browser_executable_prefers_chrome_over_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pf = tmp_path / "ProgramFiles"
+    pf_x86 = tmp_path / "ProgramFilesX86"
+    local_app = tmp_path / "LocalApp"
+    chrome = pf / "Google" / "Chrome" / "Application" / "chrome.exe"
+    edge = pf_x86 / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    chrome.parent.mkdir(parents=True)
+    edge.parent.mkdir(parents=True)
+    chrome.write_bytes(b"MZ")
+    edge.write_bytes(b"MZ")
+
+    monkeypatch.setattr(launcher.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(launcher, "active_session_user_profile_dir", lambda: None)
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.setenv("ProgramFiles(x86)", str(pf_x86))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+
+    # Prefers Chrome when both Chrome and Edge are installed
+    assert launcher.find_browser_executable() == chrome
+
+    # Falls back to Edge when Chrome is absent
+    chrome.unlink()
+    assert launcher.find_browser_executable() == edge
