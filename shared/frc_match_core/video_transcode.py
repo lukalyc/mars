@@ -26,6 +26,9 @@ BT709_VUI_ARGS = (
     "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off",
 )
 _BT709_SETPARAMS = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+_EVEN_SCALE_BASE = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+_ZSCALE_FILTER_RE = re.compile(r"^\s*[TSC.]{2,3}\s+zscale\s+", re.MULTILINE)
+_TONEMAP_FILTER_RE = re.compile(r"^\s*[TSC.]{2,3}\s+tonemap\s+", re.MULTILINE)
 
 _KNOWN_ZSCALE_PRIMARIES = frozenset(
     {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "bt2020", "smpte431", "smpte432"}
@@ -110,15 +113,20 @@ async def probe_video_color(
         )
         try:
             out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except asyncio.TimeoutError:
             try:
                 proc.kill()
                 await proc.wait()
             except Exception:
                 pass
-            if asyncio.current_task() and asyncio.current_task().cancelling():
-                raise
             return VideoColorInfo()
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         if proc.returncode != 0 or not out_b:
             return VideoColorInfo()
         payload = json.loads(out_b.decode(errors="replace"))
@@ -133,6 +141,8 @@ async def probe_video_color(
             color_range=_clean_tag(st.get("color_range")),
             pix_fmt=_clean_tag(st.get("pix_fmt")),
         )
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.debug("ffprobe color metadata probe failed for %s: %s", src.name, exc)
         return VideoColorInfo()
@@ -158,23 +168,31 @@ async def ffmpeg_supports_zscale_tonemap(
         )
         try:
             out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except asyncio.TimeoutError:
             try:
                 proc.kill()
                 await proc.wait()
             except Exception:
                 pass
-            if asyncio.current_task() and asyncio.current_task().cancelling():
-                raise
             return False
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         text = out_b.decode(errors="replace")
         supported = bool(
             proc.returncode == 0
-            and re.search(r"\bzscale\b", text)
-            and re.search(r"\btonemap\b", text)
+            and _ZSCALE_FILTER_RE.search(text)
+            and _TONEMAP_FILTER_RE.search(text)
         )
-        _zscale_support_cache[ffmpeg_bin] = supported
+        if proc.returncode == 0:
+            _zscale_support_cache[ffmpeg_bin] = supported
         return supported
+    except asyncio.CancelledError:
+        raise
     except Exception:
         return False
 
@@ -184,7 +202,12 @@ def build_sdr_bt709_video_filter(
     *,
     supports_zscale: bool,
 ) -> str:
-    """Build an FFmpeg ``-vf`` graph producing BT.709 TV-range ``yuv420p`` output."""
+    """Build an FFmpeg ``-vf`` graph producing even-sized BT.709 TV-range ``yuv420p`` output.
+
+    When the source is HDR (`arib-std-b67` / `smpte2084`) and this FFmpeg build lacks
+    `zscale`/`tonemap`, we log a warning and preserve the source color curve without
+    falsely stamping BT.709 onto untonemapped HDR data.
+    """
     if color.is_hdr:
         tin = (color.color_transfer or "").strip().lower()
         pin = (color.color_primaries or "").strip().lower()
@@ -194,23 +217,52 @@ def build_sdr_bt709_video_filter(
         if min_mat not in _KNOWN_ZSCALE_MATRICES:
             min_mat = "bt2020nc"
         if supports_zscale:
+            rin_opt = ":rin=full" if color.is_full_range else ""
+            # Round to even dimensions in planar RGB float space (before yuv420p subsampling)
+            # so odd-sized HDR inputs (e.g., 321x181 yuv444p10le) never fail in zscale/libx264.
             return (
-                f"zscale=tin={tin}:pin={pin}:min={min_mat}:t=linear:npl=100,"
-                "format=gbrpf32le,"
+                f"zscale=tin={tin}:pin={pin}:min={min_mat}{rin_opt}:t=linear:npl=100,"
+                f"format=gbrpf32le,{_EVEN_SCALE_BASE},"
                 "zscale=p=bt709,"
                 "tonemap=tonemap=hable:desat=0,"
                 "zscale=t=bt709:m=bt709:r=tv,"
                 f"format=yuv420p,{_BT709_SETPARAMS}"
             )
         logger.warning(
-            "FFmpeg build lacks zscale/tonemap filters; falling back to colorspace filter for HDR transfer=%s",
+            "FFmpeg build lacks zscale/tonemap filters; cannot tone-map HDR transfer=%s — preserving source color tags instead of stamping BT.709",
             tin,
         )
-        return f"colorspace=all=bt709:iall=bt2020:fast=1:range=tv,format=yuv420p,{_BT709_SETPARAMS}"
+        return f"{_EVEN_SCALE_BASE},format=yuv420p"
 
-    if color.is_full_range:
-        return f"scale=in_range=full:out_color_matrix=bt709:out_range=tv,format=yuv420p,{_BT709_SETPARAMS}"
-    return f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{_BT709_SETPARAMS}"
+    in_range = ":in_range=full" if color.is_full_range else ""
+    return f"{_EVEN_SCALE_BASE}{in_range}:out_color_matrix=bt709:out_range=tv,format=yuv420p,{_BT709_SETPARAMS}"
+
+
+def _build_output_vui_args(color: VideoColorInfo, *, supports_zscale: bool) -> tuple[str, ...]:
+    """Emit BT.709 TV-range VUI args unless HDR could not be tone-mapped."""
+    if color.is_hdr and not supports_zscale:
+        tin = (color.color_transfer or "").strip().lower()
+        pin = (color.color_primaries or "").strip().lower()
+        if pin not in _KNOWN_ZSCALE_PRIMARIES:
+            pin = "bt2020"
+        min_mat = (color.color_space or "").strip().lower()
+        if min_mat not in _KNOWN_ZSCALE_MATRICES:
+            min_mat = "bt2020nc"
+        rng = "pc" if color.is_full_range else "tv"
+        fullrange = "on" if color.is_full_range else "off"
+        return (
+            "-colorspace",
+            min_mat,
+            "-color_primaries",
+            pin,
+            "-color_trc",
+            tin,
+            "-color_range",
+            rng,
+            "-x264-params",
+            f"colorprim={pin}:transfer={tin}:colormatrix={min_mat}:fullrange={fullrange}",
+        )
+    return BT709_VUI_ARGS
 
 
 def build_mp4_transcode_args(
@@ -223,8 +275,9 @@ def build_mp4_transcode_args(
     preset: str = "veryfast",
     crf: int = 23,
 ) -> list[str]:
-    """Build complete FFmpeg CLI arguments for H.264 BT.709 TV-range MP4 output."""
+    """Build complete FFmpeg CLI arguments for H.264 MP4 output with accurate VUI metadata."""
     vf = build_sdr_bt709_video_filter(color, supports_zscale=supports_zscale)
+    vui_args = _build_output_vui_args(color, supports_zscale=supports_zscale)
     return [
         ffmpeg_bin,
         "-y",
@@ -240,7 +293,7 @@ def build_mp4_transcode_args(
         str(crf),
         "-pix_fmt",
         "yuv420p",
-        *BT709_VUI_ARGS,
+        *vui_args,
         "-movflags",
         "+faststart",
         "-f",
