@@ -2,6 +2,7 @@
   "name": "carthub-kiosk-ui",
   "private": true,
   "version": "1.4.0",
+  "license": "BSD-3-Clause",
   "type": "module",
   "scripts": {
     "dev": "vite",

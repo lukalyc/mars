@@ -1347,7 +1347,7 @@ class TestTier1FeatureCoverage:
 
         assert Team118Defaults().cart_robot_ip == "10.1.18.250"
         assert PitConfig().ffmpeg_enabled is False
-        assert not (REPO_ROOT / "LICENSE").exists(), "Do not add LICENSE without explicit user sign-off"
+        assert (REPO_ROOT / "LICENSE").read_text(encoding="utf-8").startswith("BSD 3-Clause License")
 
         assert cart_hub.__version__ != "0.1.0"
         assert pit_agent.__version__ != "0.1.0"

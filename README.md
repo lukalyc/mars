@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Python%203.12-0a0a0a)
 
-**Status:** Actively maintained (`v1.2+`). **License:** No open-source license file is currently included in this repository (all rights reserved unless a license is added).
+**Status:** Actively maintained (`v1.2+`). **License:** [BSD 3-Clause](LICENSE).
 
 ## Why MARS?
 

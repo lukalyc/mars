@@ -271,7 +271,8 @@ def test_docs_and_readme_item20_accuracy() -> None:
     assert "The interactive wizard verifies the SHA-256 checksum and Ed25519 signature," not in readme
     assert "64-byte" in readme and ".sha256" in readme
     assert "--no-deps" not in readme
-    assert not (REPO_ROOT / "LICENSE").exists()
+    assert (REPO_ROOT / "LICENSE").read_text(encoding="utf-8").startswith("BSD 3-Clause License")
+    assert "[BSD 3-Clause](LICENSE)" in readme
 
     doc01 = (REPO_ROOT / "docs/01-workflow-overview.md").read_text(encoding="utf-8")
     assert "Cloudflare Pages + Workers" not in doc01
