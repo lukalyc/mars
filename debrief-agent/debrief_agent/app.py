@@ -358,6 +358,7 @@ def create_app(
         return out
 
     def _build_events_payload() -> dict[str, Any]:
+        active_event = ctrl.sync_engine.cart_active_event
         grouped: dict[str, dict[str, Any]] = {}
         for m in _filtered_local_bundles():
             bdir = ctrl.store.bundle_path(m.event_dir, m.match_dir)
@@ -384,7 +385,7 @@ def create_app(
 
         events_sorted = sorted(
             grouped.values(),
-            key=lambda e: (e["event_dir"] == ctrl.sync_engine.cart_active_event, e["latest_match_at"]),
+            key=lambda e: (e["event_dir"] == active_event, e["latest_match_at"]),
             reverse=True,
         )
         for ev in events_sorted:
@@ -392,7 +393,7 @@ def create_app(
 
         return {
             "archive_root": str(ctrl.store.root),
-            "active_event_dir": ctrl.sync_engine.cart_active_event,
+            "active_event_dir": active_event,
             "events": events_sorted,
         }
 

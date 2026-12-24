@@ -92,11 +92,18 @@ foreach ($launcherPath in @(
     }
 }
 
-# 3. Remove Firewall Rules (if admin)
+# 3. Remove Firewall Rules & best-effort Defender exclusions (if admin)
 foreach ($fwName in @("Team118-PitAgent-mDNS", "Team118-CartHub-HTTP", "Team118-CartHub-mDNS")) {
     if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
         Remove-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue
     }
+}
+if (Get-Command Remove-MpPreference -ErrorAction SilentlyContinue) {
+    try {
+        $mpPaths = @($InstallRoot, $DataRoot, "C:\FRC_DebriefData") | Where-Object { $_ }
+        Remove-MpPreference -ExclusionPath $mpPaths -ErrorAction SilentlyContinue
+    }
+    catch {}
 }
 
 # 4. Remove Desktop & Start Menu shortcuts
