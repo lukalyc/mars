@@ -1,6 +1,7 @@
 {
   "name": "mars-e2e",
   "version": "1.0.0",
+  "license": "BSD-3-Clause",
   "private": true,
   "description": "Playwright end-to-end browser tests for Team 118 MARS Pit Dashboard and Cart Kiosk",
   "scripts": {
