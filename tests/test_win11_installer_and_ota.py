@@ -29,8 +29,17 @@ def test_debrief_provisioner_respects_replace_address_and_aligns_shortcut_profil
     assert "-Backup $backup" in text
     assert "if ($lan.Ok)" in text
     assert "--user-data-dir=" in text
-    assert "--start-maximized" in text
+    assert "--start-fullscreen" in text
+    assert "--start-maximized" not in text
     assert r"Team118\DebriefBrowser" in text
+    assert text.index("chrome.exe") < text.index("msedge.exe")
+    assert "Team118-DebriefBrowser" in text
+    assert "launch-debrief-browser.ps1" in text
+    assert "System.Net.Sockets.TcpClient" in text
+    assert not any(
+        "Invoke-WebRequest" in line and not line.lstrip().startswith("#")
+        for line in text.splitlines()
+    )
 
 
 def test_install_and_update_wait_for_uac_elevation_and_propagate_exit_code() -> None:

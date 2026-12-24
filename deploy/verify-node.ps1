@@ -475,19 +475,27 @@ elseif ($Role -eq "Debrief") {
         -Detail "Unit $debriefUnit (IP $debriefIpSetting; verify each ThinkPad uses a unique unit_number / .245-.247)"
 
     $edgeCandidates = @()
-    if (${env:ProgramFiles(x86)}) {
-        $edgeCandidates += (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe")
-    }
     if ($env:ProgramFiles) {
-        $edgeCandidates += (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe")
         $edgeCandidates += (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe")
     }
     if (${env:ProgramFiles(x86)}) {
         $edgeCandidates += (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe")
     }
+    if ($env:LOCALAPPDATA) {
+        $edgeCandidates += (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $edgeCandidates += (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe")
+    }
+    if ($env:ProgramFiles) {
+        $edgeCandidates += (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe")
+    }
+    if ($env:LOCALAPPDATA) {
+        $edgeCandidates += (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\Application\msedge.exe")
+    }
     $foundBrowser = $edgeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     Add-Check -Name "Debrief Video Browser (Edge/Chrome)" -Passed ([bool]$foundBrowser) -Critical $false `
-        -Detail $(if ($foundBrowser) { $foundBrowser } else { "No Edge/Chrome executable found for disconnect auto-open" })
+        -Detail $(if ($foundBrowser) { $foundBrowser } else { "No Chrome/Edge executable found for disconnect auto-open" })
 
     Add-Check -Name "Debrief Archive Directory" -Passed (Test-Path $ArchiveRoot) `
         -Detail $(if (Test-Path $ArchiveRoot) { $ArchiveRoot } else { "$ArchiveRoot does not exist yet (created on first sync)" }) -Critical $false

@@ -357,8 +357,8 @@ def create_app(
             out.append(m)
         return out
 
-    @app.get("/api/events", dependencies=local_only)
-    async def list_events() -> dict[str, Any]:
+    def _build_events_payload() -> dict[str, Any]:
+        active_event = ctrl.sync_engine.cart_active_event
         grouped: dict[str, dict[str, Any]] = {}
         for m in _filtered_local_bundles():
             bdir = ctrl.store.bundle_path(m.event_dir, m.match_dir)
@@ -385,7 +385,7 @@ def create_app(
 
         events_sorted = sorted(
             grouped.values(),
-            key=lambda e: (e["event_dir"] == ctrl.sync_engine.cart_active_event, e["latest_match_at"]),
+            key=lambda e: (e["event_dir"] == active_event, e["latest_match_at"]),
             reverse=True,
         )
         for ev in events_sorted:
@@ -393,14 +393,17 @@ def create_app(
 
         return {
             "archive_root": str(ctrl.store.root),
-            "active_event_dir": ctrl.sync_engine.cart_active_event,
+            "active_event_dir": active_event,
             "events": events_sorted,
         }
 
-    @app.get("/api/events/{event_dir}/matches", dependencies=local_only)
-    async def list_event_matches(
+    @app.get("/api/events", dependencies=local_only)
+    async def list_events() -> dict[str, Any]:
+        return await asyncio.to_thread(_build_events_payload)
+
+    def _build_event_matches_payload(
         event_dir: str,
-        sort: Literal["newest", "match"] = "newest",
+        sort: Literal["newest", "match"],
     ) -> dict[str, Any]:
         matches = [m for m in _filtered_local_bundles() if m.event_dir == event_dir]
         if sort == "match":
@@ -449,6 +452,13 @@ def create_app(
             "sort": sort,
             "matches": items,
         }
+
+    @app.get("/api/events/{event_dir}/matches", dependencies=local_only)
+    async def list_event_matches(
+        event_dir: str,
+        sort: Literal["newest", "match"] = "newest",
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(_build_event_matches_payload, event_dir, sort)
 
     def _resolve_video_file(bundle_id: str, file_path: str) -> tuple[Path, str, int, int, float]:
         found = ctrl.store.get_bundle(bundle_id)
