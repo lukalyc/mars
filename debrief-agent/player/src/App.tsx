@@ -35,11 +35,18 @@ export function App() {
   const matchSortRef = useRef<"newest" | "match">(matchSort);
   matchSortRef.current = matchSort;
 
-  const refreshAll = useCallback(async (quiet = false) => {
+  const startupRetryRef = useRef<number | null>(null);
+  const startupAttemptRef = useRef(0);
+  const healthSeqRef = useRef(0);
+
+  const refreshAll = useCallback(async (quiet = false): Promise<boolean> => {
     if (!quiet) setLoading(true);
+    const seq = ++healthSeqRef.current;
     try {
       const [hRes, evRes] = await Promise.all([getHealth(), getEvents()]);
-      setHealth(hRes);
+      if (seq === healthSeqRef.current) {
+        setHealth(hRes);
+      }
       setEvents(evRes.events);
       setActiveEventDir(evRes.active_event_dir);
 
@@ -49,8 +56,15 @@ export function App() {
         setMatches(mRes.matches);
       }
       setError(null);
+      startupAttemptRef.current = 0;
+      if (startupRetryRef.current !== null) {
+        window.clearTimeout(startupRetryRef.current);
+        startupRetryRef.current = null;
+      }
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load local matches");
+      return false;
     } finally {
       if (!quiet) setLoading(false);
     }
@@ -70,7 +84,26 @@ export function App() {
   }, [refreshAll, syncing]);
 
   useEffect(() => {
-    void refreshAll();
+    let cancelled = false;
+    const bootLoad = async () => {
+      const ok = await refreshAll(startupAttemptRef.current > 0);
+      if (cancelled || ok) return;
+      const attempt = startupAttemptRef.current;
+      if (attempt >= 5) return;
+      startupAttemptRef.current = attempt + 1;
+      const delayMs = Math.min(2000, 500 * 2 ** attempt);
+      startupRetryRef.current = window.setTimeout(() => {
+        if (!cancelled) void bootLoad();
+      }, delayMs);
+    };
+    void bootLoad();
+    return () => {
+      cancelled = true;
+      if (startupRetryRef.current !== null) {
+        window.clearTimeout(startupRetryRef.current);
+        startupRetryRef.current = null;
+      }
+    };
   }, [refreshAll]);
 
   // Reload match list whenever user navigates into an event folder or changes sort.
@@ -105,20 +138,72 @@ export function App() {
   // Background SSE listener updates event/match lists and link state live without stealing focus.
   useEffect(() => {
     const es = new EventSource("/api/stream");
+    const onReady = () => {
+      void refreshAll(true);
+    };
     const onUpdate = () => {
       void refreshAll(true);
     };
-    const onStatus = () => {
+    const fetchHealthLatest = () => {
+      const seq = ++healthSeqRef.current;
       void getHealth()
-        .then((h) => setHealth(h))
+        .then((h) => {
+          if (seq === healthSeqRef.current) {
+            setHealth(h);
+          }
+        })
         .catch(() => {});
     };
+    const onStatus = (ev: Event) => {
+      ++healthSeqRef.current;
+      try {
+        const raw = (ev as MessageEvent<string>).data;
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            link_state?: DebriefHealth["link_state"];
+            last_error?: string | null;
+          };
+          if (parsed.link_state) {
+            setHealth((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    link_state: parsed.link_state ?? prev.link_state,
+                    last_error:
+                      parsed.last_error !== undefined ? parsed.last_error : prev.last_error,
+                  }
+                : prev
+            );
+          }
+        }
+      } catch {
+        // Fall through to full health fetch
+      }
+      fetchHealthLatest();
+    };
+    es.addEventListener("ready", onReady);
     es.addEventListener("catalog_updated", onUpdate);
     es.addEventListener("status_updated", onStatus);
+
+    const onVisibility = () => {
+      if (!document.hidden) void refreshAll(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    // Lightweight fallback poll so link status stays accurate even if SSE stalls.
+    const pollId = window.setInterval(() => {
+      if (!document.hidden) {
+        fetchHealthLatest();
+      }
+    }, 3000);
+
     return () => {
+      es.removeEventListener("ready", onReady);
       es.removeEventListener("catalog_updated", onUpdate);
       es.removeEventListener("status_updated", onStatus);
       es.close();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(pollId);
     };
   }, [refreshAll]);
 

@@ -63,6 +63,7 @@ DeviceStatus = Literal[
 ]
 ShuttleState = Literal["disconnected", "syncing", "synced", "ejecting", "safe_to_pull", "error"]
 STAGING_BUNDLE_ID = "_STAGING_INBOX"
+DEBRIEF_ONLINE_TTL_SECONDS = 8.0
 
 
 class DeviceTransferState(BaseModel):
@@ -1626,14 +1627,14 @@ class CartRuntimeState:
             f"Pit Online · {unsynced_pit} pending" if pit_connected else f"Plug into Pit Ethernet ({unsynced_pit} pending)"
         )
 
-        # Evaluate docked debrief tablets; evict stale (>1h) entries and mark silent devices (>12s) as unplugged
+        # Evaluate docked debrief tablets; evict stale (>1h) entries and mark silent devices (>DEBRIEF_ONLINE_TTL_SECONDS) as unplugged
         self._prune_debrief_devices(now_mono)
         debrief_list: list[DebriefDeviceState] = []
         ready_labels: list[str] = []
         for dev_id in sorted(self.debrief_devices.keys()):
             dev = self.debrief_devices[dev_id]
             last_seen = self.debrief_last_seen_mono.get(dev_id, 0.0)
-            is_online = (now_mono - last_seen) < 12.0 if last_seen else False
+            is_online = (now_mono - last_seen) < DEBRIEF_ONLINE_TTL_SECONDS if last_seen else False
             if not is_online:
                 dev = dev.model_copy(
                     update={

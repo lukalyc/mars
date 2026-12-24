@@ -416,8 +416,6 @@ interface PitFeedbackOverlayProps {
   onRecheckDrive?: () => void;
   onOpenSettings?: () => void;
   onApplyPitUpdate?: () => void;
-  onApplyCartUpdate?: () => void;
-  onApplyAllUpdates?: () => void;
   onDismissUpdates?: () => void;
   onDismiss?: () => void;
   onRetry?: () => void;
@@ -443,8 +441,6 @@ export function PitFeedbackOverlay({
   onRecheckDrive,
   onOpenSettings,
   onApplyPitUpdate,
-  onApplyCartUpdate,
-  onApplyAllUpdates,
   onDismissUpdates,
   onDismiss,
   onRetry,
@@ -459,7 +455,13 @@ export function PitFeedbackOverlay({
       );
     const pitNeeds = Boolean(updates?.pit_update_available);
     const cartNeeds = Boolean(updates?.cart_update_available);
-    const bothNeed = pitNeeds && cartNeeds && Boolean(updates?.cart_connected);
+    const cartBusy = [
+      "requested",
+      "transferring",
+      "downloading",
+      "installing",
+      "restarting",
+    ].includes(updates?.cart_update_state ?? "");
 
     return (
       <div
@@ -537,15 +539,14 @@ export function PitFeedbackOverlay({
               </div>
             </div>
           </div>
-          {updates?.cart_connected && cartNeeds ? (
-            <PressableButton
-              onClick={onApplyCartUpdate}
-              disabled={busy}
-              className="flex h-9 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-3.5 text-[13px] font-bold text-hig-ink-inverse"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Update Cart</span>
-            </PressableButton>
+          {updates?.cart_connected && cartBusy ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-hig-active-border bg-hig-active-surface px-2.5 py-1 font-mono text-[11px] font-bold text-hig-active-text">
+              Updating…
+            </span>
+          ) : updates?.cart_connected && cartNeeds ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-hig-warn-border bg-hig-warn-surface px-2.5 py-1 font-mono text-[11px] font-bold text-hig-warn-text">
+              Start on Cart
+            </span>
           ) : updates?.cart_connected ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-2.5 py-1 font-mono text-[11px] font-bold text-hig-ok-text">
               <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />
@@ -561,22 +562,13 @@ export function PitFeedbackOverlay({
         {updates && <PitUpdateSteps updates={updates} />}
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          {bothNeed ? (
-            <PressableButton
-              onClick={onApplyAllUpdates}
-              disabled={busy}
-              className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
-            >
-              <Download className="h-4 w-4" />
-              <span>Update Cart &amp; Pit</span>
-            </PressableButton>
-          ) : (
-            <span className="text-[12px] text-hig-ink-tertiary">
-              {updates?.cart_connected
-                ? "Cart updates over Pit Ethernet"
+          <span className="text-[12px] text-hig-ink-tertiary">
+            {updates?.cart_connected && cartNeeds
+              ? "Start Cart updates from the Cart touchscreen"
+              : updates?.cart_connected
+                ? "Cart updates are started on the Cart touchscreen"
                 : "Pit updates directly via GitHub Releases"}
-            </span>
-          )}
+          </span>
           <PressableButton
             onClick={pitNeeds || cartNeeds ? onDismissUpdates : onDismiss}
             className="flex h-10 shrink-0 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"

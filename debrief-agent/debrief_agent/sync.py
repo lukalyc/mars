@@ -91,6 +91,7 @@ class DebriefSyncEngine:
         self._consecutive_disconnects: int = 0
         self._last_auto_open_mono: float = -1e9
         self._last_nic_heal_mono: float = -1e9
+        self._nic_just_configured: bool = False
         self._applied_edit_order: list[str] = self._load_applied_edit_ids()
         self._applied_edit_ids: set[str] = set(self._applied_edit_order)
         self._evicted_bundle_ids: set[str] = self._load_evicted_ids()
@@ -392,6 +393,7 @@ class DebriefSyncEngine:
         detail: str = "",
         free_bytes: int | None = None,
         total_bytes: int | None = None,
+        raise_on_transport_error: bool = False,
     ) -> None:
         if free_bytes is None or total_bytes is None:
             free_bytes, total_bytes = await asyncio.to_thread(self.disk_metrics)
@@ -412,7 +414,11 @@ class DebriefSyncEngine:
                     "evicted_count": self.evicted_count,
                     "agent_version": __version__,
                 },
+                timeout=httpx.Timeout(connect=2.0, read=3.0, write=3.0, pool=2.0),
             )
+        except (httpx.TransportError, OSError):
+            if raise_on_transport_error:
+                raise
         except Exception:
             pass
 
@@ -421,7 +427,7 @@ class DebriefSyncEngine:
         try:
             resp = await client.get(
                 f"{self.cart_url}/api/edits",
-                params={"role": "debrief", "limit": 500},
+                params={"role": "debrief", "device_id": self.config.device_id, "limit": 500},
             )
             if resp.status_code != 200:
                 return
@@ -494,10 +500,15 @@ class DebriefSyncEngine:
         return selected
 
     async def _estimate_missing_bytes(
-        self, rmanifest: MatchManifest, entries: list[BundleFileEntry]
+        self,
+        rmanifest: MatchManifest,
+        entries: list[BundleFileEntry],
+        *,
+        heartbeat_cb: Callable[[], Awaitable[None]] | None = None,
     ) -> int:
         bdir = self.store.bundle_path(rmanifest.event_dir, rmanifest.match_dir)
         missing = 0
+        last_hb_mono = self._monotonic_fn()
         for entry in entries:
             try:
                 dest = safe_join(bdir, entry.relative_path)
@@ -508,6 +519,9 @@ class DebriefSyncEngine:
             except OSError:
                 st = None
             if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == entry.size_bytes:
+                if heartbeat_cb is not None and (self._monotonic_fn() - last_hb_mono) >= 2.5:
+                    last_hb_mono = self._monotonic_fn()
+                    await heartbeat_cb()
                 if await self._cached_file_sha256(dest, st.st_size, st.st_mtime_ns) == entry.sha256:
                     continue
             missing += int(entry.size_bytes)
@@ -572,9 +586,15 @@ class DebriefSyncEngine:
         pulled = 0
         had_missing = False
 
-        async def _report_progress(filename: str, bytes_done: int, files_done: int) -> None:
+        async def _report_progress(
+            filename: str, bytes_done: int, files_done: int, *, raise_on_transport_error: bool = False
+        ) -> None:
             if backfill_heartbeat is not None:
-                await self._send_heartbeat(client, **backfill_heartbeat)
+                await self._send_heartbeat(
+                    client,
+                    **backfill_heartbeat,
+                    raise_on_transport_error=raise_on_transport_error,
+                )
                 return
             await self._send_heartbeat(
                 client,
@@ -583,10 +603,38 @@ class DebriefSyncEngine:
                 progress_pct=min(99.0, (bytes_done / total_bundle_bytes) * 100.0),
                 files_synced=files_done,
                 detail=f"Pulling {rmanifest.display_name}: {filename}",
+                raise_on_transport_error=raise_on_transport_error,
             )
 
-        missing_bytes = await self._estimate_missing_bytes(rmanifest, entries)
+        async def _hash_keepalive() -> None:
+            if backfill_heartbeat is not None:
+                await self._send_heartbeat(
+                    client, **backfill_heartbeat, raise_on_transport_error=True
+                )
+            elif is_latest_phase:
+                is_already_synced = (
+                    self.link_state == "docked_ready"
+                    and self.last_synced_bundle_id == rmanifest.bundle_id
+                )
+                hb_status = "ready" if is_already_synced else "idle"
+                await self._send_heartbeat(
+                    client,
+                    status=hb_status,
+                    bundle=rmanifest,
+                    detail=(
+                        f"{rmanifest.display_name} synced · Ready to grab"
+                        if is_already_synced
+                        else f"Checking {rmanifest.display_name}..."
+                    ),
+                    raise_on_transport_error=True,
+                )
+
+        missing_bytes = await self._estimate_missing_bytes(
+            rmanifest, entries, heartbeat_cb=_hash_keepalive
+        )
         if missing_bytes > 0:
+            if is_latest_phase:
+                await self._set_link_state("docked_syncing")
             ok_space, free_bytes, total_bytes = await self._ensure_space_for_bytes(
                 missing_bytes,
                 protected_bundle_ids=protected_bundle_ids | {rmanifest.bundle_id},
@@ -674,12 +722,13 @@ class DebriefSyncEngine:
                         async for chunk in sresp.aiter_bytes(chunk_size=1024 * 1024):
                             await asyncio.to_thread(writer.write, chunk)
                             now_hb = self._monotonic_fn()
-                            if (now_hb - last_hb_mono) >= 4.0:
+                            if (now_hb - last_hb_mono) >= 2.5:
                                 last_hb_mono = now_hb
                                 await _report_progress(
                                     entry.original_filename,
                                     done_bytes + writer.bytes_written,
                                     done_files,
+                                    raise_on_transport_error=True,
                                 )
                         await asyncio.to_thread(writer.commit)
                     except BaseException:
@@ -742,10 +791,12 @@ class DebriefSyncEngine:
         self._consecutive_disconnects += 1
         await self._set_link_state("undocked")
 
-        if self.config.auto_configure_usb_nic and (now - self._last_nic_heal_mono) >= 5.0:
+        if self.config.auto_configure_usb_nic and (now - self._last_nic_heal_mono) >= 2.0:
             self._last_nic_heal_mono = now
             try:
-                await asyncio.to_thread(self._nic_heal_fn, self.config.debrief_ip, 24)
+                configured = await asyncio.to_thread(self._nic_heal_fn, self.config.debrief_ip, 24)
+                if configured:
+                    self._nic_just_configured = True
             except Exception:
                 pass
 
@@ -777,7 +828,7 @@ class DebriefSyncEngine:
         self, client: httpx.AsyncClient
     ) -> tuple[list[MatchManifest], set[str]]:
         """List Cart matches (active event first, then newest) and bundle IDs still transcoding."""
-        params: dict[str, str] = {"role": "debrief"}
+        params: dict[str, str] = {"role": "debrief", "device_id": self.config.device_id}
         if self.config.include_test_runs:
             params["include_test_runs"] = "1"
         resp = await client.get(f"{self.cart_url}/api/bundles", params=params)
@@ -826,7 +877,9 @@ class DebriefSyncEngine:
             await asyncio.to_thread(self.cleanup_startup_parts)
 
         own_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(3.0, read=120.0))
+        client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=2.0, read=8.0, write=5.0, pool=2.0)
+        )
         pulled = 0
         try:
             manifests, pending_transcode = await self._fetch_cart_bundles(client)
@@ -834,7 +887,14 @@ class DebriefSyncEngine:
             now = self._monotonic_fn()
             last_cart_check_mono = now
             self._consecutive_disconnects = 0
-            if self._docked_since_mono is None:
+            was_undocked = self._docked_since_mono is None
+            if was_undocked:
+                await self._send_heartbeat(
+                    client,
+                    status="idle",
+                    detail="Docked · Checking matches...",
+                    raise_on_transport_error=True,
+                )
                 self._docked_since_mono = now
 
             await self._reconcile_cart_edits(client)
@@ -883,7 +943,8 @@ class DebriefSyncEngine:
             latest = targets[0]
             latest_entries = self._select_bundle_entries(latest, pending_transcode=pending_transcode)
             protected = {latest.bundle_id}
-            await self._set_link_state("docked_syncing")
+            if latest.bundle_id in pending_transcode:
+                await self._set_link_state("docked_syncing")
 
             # Phase 1: Pull newest match first & ACK immediately so flight crew can grab tablet fast.
             p1, had_404, low_space_latest = await self._sync_single_bundle(
@@ -1015,10 +1076,13 @@ class DebriefSyncEngine:
                 await self.sync_once()
             except Exception as exc:
                 logger.warning("Debrief sync loop error: %s", exc)
+            if self._nic_just_configured:
+                self._nic_just_configured = False
+                sleep_seconds = 0.3
+            else:
+                sleep_seconds = max(0.5, float(self.config.poll_interval_seconds))
             try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=max(0.5, float(self.config.poll_interval_seconds))
-                )
+                await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_seconds)
             except asyncio.TimeoutError:
                 pass
 

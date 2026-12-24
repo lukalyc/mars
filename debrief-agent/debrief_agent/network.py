@@ -27,14 +27,16 @@ import time
 logger = logging.getLogger(__name__)
 
 _last_ip_snapshot: frozenset[str] | None = None
+_last_if_snapshot: frozenset[int] | None = None
 _last_ps_attempt_mono: float = -1e9
 _PS_RETRY_INTERVAL_SECONDS = 20.0
 
 
 def _reset_nic_cache() -> None:
-    """Reset the IPv4 change-detection cache (used by unit tests)."""
-    global _last_ip_snapshot, _last_ps_attempt_mono
+    """Reset the IPv4 and interface-up change-detection cache (used by unit tests)."""
+    global _last_ip_snapshot, _last_if_snapshot, _last_ps_attempt_mono
     _last_ip_snapshot = None
+    _last_if_snapshot = None
     _last_ps_attempt_mono = -1e9
 
 
@@ -102,6 +104,74 @@ def _current_ipv4_snapshot() -> frozenset[str]:
     return frozenset(addrs)
 
 
+def _windows_up_if_indices() -> frozenset[int] | None:
+    """Enumerate indices of Up wired Ethernet interfaces via GetIfTable (no PowerShell)."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        iphlpapi = ctypes.windll.iphlpapi  # type: ignore[attr-defined]
+        # MIB_IF_TYPE_ETHERNET = 6; MIB_IF_OPER_STATUS_CONNECTED = 4, OPERATIONAL = 5
+        max_if_name = 256
+        max_phys_addr = 8
+        max_descr = 256
+
+        class _MIB_IFROW(ctypes.Structure):
+            _fields_ = [
+                ("wszName", ctypes.c_wchar * max_if_name),
+                ("dwIndex", ctypes.c_uint32),
+                ("dwType", ctypes.c_uint32),
+                ("dwMtu", ctypes.c_uint32),
+                ("dwSpeed", ctypes.c_uint32),
+                ("dwPhysAddrLen", ctypes.c_uint32),
+                ("bPhysAddr", ctypes.c_byte * max_phys_addr),
+                ("dwAdminStatus", ctypes.c_uint32),
+                ("dwOperStatus", ctypes.c_uint32),
+                ("dwLastChange", ctypes.c_uint32),
+                ("dwInOctets", ctypes.c_uint32),
+                ("dwInUcastPkts", ctypes.c_uint32),
+                ("dwInNUcastPkts", ctypes.c_uint32),
+                ("dwInDiscards", ctypes.c_uint32),
+                ("dwInErrors", ctypes.c_uint32),
+                ("dwInUnknownProtos", ctypes.c_uint32),
+                ("dwOutOctets", ctypes.c_uint32),
+                ("dwOutUcastPkts", ctypes.c_uint32),
+                ("dwOutNUcastPkts", ctypes.c_uint32),
+                ("dwOutDiscards", ctypes.c_uint32),
+                ("dwOutErrors", ctypes.c_uint32),
+                ("dwOutQLen", ctypes.c_uint32),
+                ("dwDescrLen", ctypes.c_uint32),
+                ("bDescr", ctypes.c_byte * max_descr),
+            ]
+
+        size = ctypes.c_uint32(0)
+        rc = iphlpapi.GetIfTable(None, ctypes.byref(size), False)
+        if rc not in (0, 122) or size.value < 4:
+            return None
+        buf = (ctypes.c_byte * size.value)()
+        rc = iphlpapi.GetIfTable(ctypes.byref(buf), ctypes.byref(size), False)
+        if rc != 0:
+            return None
+        num_entries = ctypes.c_uint32.from_buffer(buf, 0).value
+        row_size = ctypes.sizeof(_MIB_IFROW)
+        up_indices: set[int] = set()
+        for i in range(num_entries):
+            offset = 4 + (i * row_size)
+            if offset + row_size > size.value:
+                break
+            row = _MIB_IFROW.from_buffer(buf, offset)
+            if row.dwType == 6 and row.dwOperStatus in (4, 5):
+                up_indices.add(int(row.dwIndex))
+        return frozenset(up_indices)
+    except Exception:
+        return None
+
+
+def _current_network_snapshot() -> tuple[frozenset[str], frozenset[int]]:
+    ip_snap = _current_ipv4_snapshot()
+    if_snap = _windows_up_if_indices()
+    return ip_snap, (if_snap if if_snap is not None else frozenset())
+
+
 def _build_nic_config_ps_script(target_ip: str, prefix_len: int, team_prefix: str) -> str:
     return f"""
 $ErrorActionPreference = "Stop"
@@ -152,7 +222,7 @@ if (-not $changed) {{ Write-Output "NOCHANGE" }}
 
 def ensure_usb_ethernet_static_ip(debrief_ip: str, prefix_length: int = 24) -> bool:
     """Assign static 10.TE.AM.x in ActiveStore to an unconfigured Up wired USB Ethernet dongle."""
-    global _last_ip_snapshot, _last_ps_attempt_mono
+    global _last_ip_snapshot, _last_if_snapshot, _last_ps_attempt_mono
 
     if platform.system() != "Windows":
         return False
@@ -164,18 +234,22 @@ def ensure_usb_ethernet_static_ip(debrief_ip: str, prefix_length: int = 24) -> b
         return False
 
     now = time.monotonic()
-    snapshot = _current_ipv4_snapshot()
+    snapshot, if_snapshot = _current_network_snapshot()
     if target_ip in snapshot:
         _last_ip_snapshot = snapshot
+        _last_if_snapshot = if_snapshot
         return False
     if (
         _last_ip_snapshot is not None
+        and _last_if_snapshot is not None
         and snapshot == _last_ip_snapshot
+        and if_snapshot == _last_if_snapshot
         and (now - _last_ps_attempt_mono) < _PS_RETRY_INTERVAL_SECONDS
     ):
         return False
 
     _last_ip_snapshot = snapshot
+    _last_if_snapshot = if_snapshot
     _last_ps_attempt_mono = now
 
     team_prefix = _subnet_prefix(target_ip)
@@ -209,7 +283,7 @@ def ensure_usb_ethernet_static_ip(debrief_ip: str, prefix_length: int = 24) -> b
             return False
         if "CONFIGURED:" in out:
             logger.info("Auto-configured Cart USB Ethernet adapter with %s/%d (%s)", target_ip, prefix_len, out)
-            _last_ip_snapshot = _current_ipv4_snapshot()
+            _last_ip_snapshot, _last_if_snapshot = _current_network_snapshot()
             return True
     except Exception as exc:
         logger.warning("USB Ethernet auto-config failed: %s", exc)

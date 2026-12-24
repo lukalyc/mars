@@ -329,7 +329,6 @@ button.index-row::after,
   width: 100%;
   height: 100%;
   object-fit: cover;
-  filter: grayscale(1) contrast(1.1);
 }
 
 /* Crossed box: the drafting symbol for an opening, used when there is no frame to show. */
@@ -400,6 +399,10 @@ button.index-row::after,
   padding: 8px;
 }
 
+.source-sheet[data-split="false"] {
+  max-width: min(100%, max(320px, calc((100dvh - 390px) * 16 / 9)));
+}
+
 @media (min-width: 900px) {
   .source-sheet[data-split="true"] {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
@@ -427,6 +430,10 @@ button.index-row::after,
   width: 100%;
   min-height: 72px;
   text-align: left;
+}
+
+.source-main {
+  max-width: min(100%, max(320px, calc((100dvh - 390px) * 16 / 9)));
 }
 
 .source-aux {
