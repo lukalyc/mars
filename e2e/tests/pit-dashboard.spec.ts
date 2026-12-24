@@ -651,11 +651,18 @@ test.describe("Pit Agent Dashboard E2E", () => {
 
     const updatesDialog = page.getByRole("dialog", { name: "Software updates" });
     await expect(updatesDialog).toBeVisible();
-    for (const btnName of ["Check", "Update Pit", "Update Cart", "Update Cart & Pit"]) {
+    for (const btnName of ["Check", "Update Pit"]) {
       const btn = updatesDialog.getByRole("button", { name: btnName, exact: true });
       await expect(btn).toBeVisible();
       await expect(btn).toBeDisabled();
     }
+    await expect(
+      updatesDialog.getByRole("button", { name: "Update Cart", exact: true })
+    ).toHaveCount(0);
+    await expect(
+      updatesDialog.getByRole("button", { name: "Update Cart & Pit", exact: true })
+    ).toHaveCount(0);
+    await expect(updatesDialog.getByText(/Updating…|Start on Cart/i)).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
   });

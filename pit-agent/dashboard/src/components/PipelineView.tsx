@@ -37,8 +37,6 @@ interface PipelineViewProps {
   onRetryUploads: () => void;
   onCheckUpdates: () => void;
   onApplyPitUpdate: () => void;
-  onApplyCartUpdate: () => void;
-  onApplyAllUpdates: () => void;
   onSaveCartConfigOverrides?: (
     overrides: Record<string, unknown>
   ) => Promise<boolean | void>;
@@ -93,8 +91,6 @@ export function PipelineView({
   onRetryUploads,
   onCheckUpdates,
   onApplyPitUpdate,
-  onApplyCartUpdate,
-  onApplyAllUpdates,
   onSaveCartConfigOverrides,
   onRestartPitAgent,
   onBackToMatches,
@@ -137,14 +133,18 @@ export function PipelineView({
   const rcloneAvailable = Boolean(status?.rclone_available);
   const rcloneDisabledByConfig = status?.rclone_enabled === false;
   const driveDisabled = rcloneDisabledByConfig || !rcloneAvailable;
+  const cartBusy = [
+    "requested",
+    "transferring",
+    "downloading",
+    "installing",
+    "restarting",
+  ].includes(updates?.cart_update_state ?? "");
   // Mirrors the update overlay's guard so the in-page buttons cannot start a second run.
   const updateBusy =
     ["checking", "downloading", "transferring", "installing", "restarting"].includes(
       updates?.state ?? ""
-    ) ||
-    ["requested", "transferring", "downloading", "installing", "restarting"].includes(
-      updates?.cart_update_state ?? ""
-    );
+    ) || cartBusy;
 
   return (
     <div className="flex min-h-full w-full flex-col gap-5 p-6">
@@ -526,18 +526,6 @@ export function PipelineView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {updates?.pit_update_available &&
-                  updates?.cart_update_available &&
-                  updates?.cart_connected && (
-                    <PressableButton
-                      onClick={onApplyAllUpdates}
-                      disabled={updateBusy}
-                      className="flex h-11 items-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span>Update Cart &amp; Pit</span>
-                    </PressableButton>
-                  )}
                 <PressableButton
                   onClick={onCheckUpdates}
                   disabled={checkingUpdates || updateBusy}
@@ -638,15 +626,14 @@ export function PipelineView({
                     </div>
                   </div>
                 </div>
-                {updates?.cart_connected && updates.cart_update_available ? (
-                  <PressableButton
-                    onClick={onApplyCartUpdate}
-                    disabled={updateBusy}
-                    className="flex h-10 shrink-0 items-center gap-1.5 rounded-hig-control bg-hig-brand px-4 text-[13px] font-bold text-hig-ink-inverse"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Update Cart</span>
-                  </PressableButton>
+                {updates?.cart_connected && cartBusy ? (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-hig-active-border bg-hig-active-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-active-text">
+                    Updating…
+                  </span>
+                ) : updates?.cart_connected && updates.cart_update_available ? (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-hig-warn-border bg-hig-warn-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-warn-text">
+                    Start on Cart
+                  </span>
                 ) : updates?.cart_connected ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono text-[12px] font-bold text-hig-ok-text">
                     <Check className="h-3 w-3 text-hig-ok" strokeWidth={3} />

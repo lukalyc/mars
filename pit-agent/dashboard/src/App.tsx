@@ -539,68 +539,6 @@ export function App() {
     }
   };
 
-  const applyCartUpdate = async () => {
-    if (isDemo) {
-      showToast("Pushing v1.1.0 to Cart Hub over Ethernet…");
-      setActiveOverlay(null);
-      return;
-    }
-    try {
-      const data = await apiPost<{ status?: string; version?: string }>(
-        "/api/updates/apply-cart",
-        undefined,
-        "Cart update failed"
-      );
-      if (data?.status === "awaiting_cart_confirmation") {
-        showToast(
-          `Tap "Update Cart Now" on the Cart touchscreen to install v${data.version ?? ""}.`
-        );
-      } else {
-        showToast("Pushed update to Cart Hub — Cart is restarting…");
-      }
-      await refreshUpdates();
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : "Could not push update to Cart Hub",
-        true
-      );
-    }
-  };
-
-  const applyAllUpdates = async () => {
-    if (isDemo) {
-      showToast("Updating Cart Hub first, then Pit Station…");
-      setActiveOverlay(null);
-      return;
-    }
-    try {
-      const data = await apiPost<{
-        status?: string;
-        cart?: { status?: string };
-      }>("/api/updates/apply-all", undefined, "Update failed");
-      if (data?.status === "already_running") {
-        showToast("An update is already in progress.");
-      } else if (
-        data?.status === "awaiting_cart_confirmation" ||
-        data?.cart?.status === "awaiting_cart_confirmation"
-      ) {
-        showToast(
-          'Pit Station is updating… Tap "Update Cart Now" on the Cart touchscreen to confirm Cart.'
-        );
-      } else if (data?.status === "started") {
-        showToast("Updating Cart Hub & Pit Station…");
-      } else {
-        showToast("Updating Cart Hub & Pit Station…");
-      }
-      await refreshUpdates();
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : "Could not start combined update",
-        true
-      );
-    }
-  };
-
   const saveCartConfigOverrides = async (
     overrides: Record<string, unknown>
   ): Promise<boolean> => {
@@ -983,8 +921,6 @@ export function App() {
                 setShowSettings(true);
               }}
               onApplyPitUpdate={applyPitUpdate}
-              onApplyCartUpdate={applyCartUpdate}
-              onApplyAllUpdates={applyAllUpdates}
               onDismissUpdates={dismissUpdates}
               onDismiss={() => setActiveOverlay(null)}
               onRetry={retryUploads}
@@ -1064,8 +1000,6 @@ export function App() {
             onRetryUploads={retryUploads}
             onCheckUpdates={checkUpdatesNow}
             onApplyPitUpdate={applyPitUpdate}
-            onApplyCartUpdate={applyCartUpdate}
-            onApplyAllUpdates={applyAllUpdates}
             onSaveCartConfigOverrides={saveCartConfigOverrides}
             onRestartPitAgent={restartPitAgent}
             onBackToMatches={() => setTab("matches")}
