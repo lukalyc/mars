@@ -17,6 +17,11 @@ from frc_match_core import (
 )
 from frc_match_core.models import utc_now
 from frc_match_core.storage import UnsafePathError, _replace_with_retry, safe_join
+from frc_match_core.video_transcode import (
+    build_mp4_transcode_args,
+    ffmpeg_supports_zscale_tonemap,
+    probe_video_color,
+)
 
 from .config import PitConfig
 from .sync_engine import PitLiveStatus
@@ -117,24 +122,21 @@ class PostProcessWorker:
             if self._on_status_change:
                 await self._on_status_change()
 
-            proc = await asyncio.create_subprocess_exec(
+            color = await probe_video_color(src, ffmpeg_bin=ffmpeg_bin)
+            supports_zscale = (
+                await ffmpeg_supports_zscale_tonemap(ffmpeg_bin) if color.is_hdr else False
+            )
+            cmd = build_mp4_transcode_args(
                 ffmpeg_bin,
-                "-y",
-                "-i",
-                str(src),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-                str(part_dest),
+                src,
+                part_dest,
+                color,
+                supports_zscale=supports_zscale,
+                preset="veryfast",
+                crf=23,
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

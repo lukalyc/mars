@@ -302,6 +302,12 @@ async def test_postprocess_worker_dedup_timeout_kill_and_deleted_bundle_safety(
     worker = PostProcessWorker(cfg, store, status)
 
     monkeypatch.setattr("pit_agent.postprocess.shutil.which", lambda _exe: sys.executable)
+    from frc_match_core.video_transcode import VideoColorInfo
+
+    async def _noop_probe(*_args: Any, **_kwargs: Any) -> VideoColorInfo:
+        return VideoColorInfo()
+
+    monkeypatch.setattr("pit_agent.postprocess.probe_video_color", _noop_probe)
 
     # 1) Queue deduplication via _queued_keys and _in_flight_keys
     await worker.enqueue_bundle_entries(bdir, manifest, [entry])
@@ -1670,6 +1676,12 @@ async def test_postprocess_partial_move_delete_and_local_only_preservation_mid_t
 
     worker = PostProcessWorker(cfg, store, status, on_mp4_ready=on_ready)
     monkeypatch.setattr("pit_agent.postprocess.shutil.which", lambda _exe: sys.executable)
+    from frc_match_core.video_transcode import VideoColorInfo
+
+    async def _noop_probe(*_args: Any, **_kwargs: Any) -> VideoColorInfo:
+        return VideoColorInfo()
+
+    monkeypatch.setattr("pit_agent.postprocess.probe_video_color", _noop_probe)
     real_create_subproc = asyncio.create_subprocess_exec
 
     # Subcase A: Partial move_file of clip.avi to Q19 while keep.wpilog keeps Q18 alive

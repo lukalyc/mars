@@ -80,6 +80,7 @@ const ffprobe = resolveTool('RECORDER_FFPROBE', 'ffprobe')
 const command = { windowsHide: true, maxBuffer: 32 * 1024 * 1024 }
 const sessions = new Map()
 let toolsReady = false
+let zscaleTonemapSupported = null
 let syncInFlight = null
 let syncInFlightForce = false
 let syncedBySha = {}
@@ -240,10 +241,100 @@ function hashFile(filePath) {
   })
 }
 
+const ZSCALE_FILTER_RE = /^\s*[TSC.]{2,3}\s+zscale\s+/m
+const TONEMAP_FILTER_RE = /^\s*[TSC.]{2,3}\s+tonemap\s+/m
+
+async function checkZscaleTonemap() {
+  if (zscaleTonemapSupported !== null) return zscaleTonemapSupported
+  try {
+    const { stdout } = await exec(ffmpeg, ['-hide_banner', '-filters'], command)
+    zscaleTonemapSupported = ZSCALE_FILTER_RE.test(stdout) && TONEMAP_FILTER_RE.test(stdout)
+    return zscaleTonemapSupported
+  } catch {
+    return false
+  }
+}
+
+const HDR_TRANSFERS = new Set(['arib-std-b67', 'smpte2084'])
+const KNOWN_ZSCALE_PRIMARIES = new Set([
+  'bt709', 'bt470m', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020', 'smpte431', 'smpte432'
+])
+const KNOWN_ZSCALE_MATRICES = new Set([
+  'bt709', 'fcc', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020nc', 'bt2020c'
+])
+
+function cleanColorTag(value) {
+  if (typeof value !== 'string') return null
+  const cleaned = value.trim().toLowerCase()
+  return cleaned && cleaned !== 'unknown' ? cleaned : null
+}
+
+function buildGameColorFilter(media, width, height, fps, supportsZscale) {
+  const fit = `scale=${width}:${height}:force_original_aspect_ratio=decrease`
+  const bt709Tail = `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`
+  const tin = cleanColorTag(media.colorTransfer)
+  const colorRange = cleanColorTag(media.colorRange)
+  const pixFmt = cleanColorTag(media.pixFmt) || ''
+  const isFullRange = colorRange === 'pc' || pixFmt.startsWith('yuvj')
+  if (tin && HDR_TRANSFERS.has(tin)) {
+    const rawPin = cleanColorTag(media.colorPrimaries)
+    const pin = rawPin && KNOWN_ZSCALE_PRIMARIES.has(rawPin) ? rawPin : 'bt2020'
+    const rawMin = cleanColorTag(media.colorSpace)
+    const min = rawMin && KNOWN_ZSCALE_MATRICES.has(rawMin) ? rawMin : 'bt2020nc'
+    if (supportsZscale) {
+      const rinOpt = isFullRange ? ':rin=full' : ''
+      return (
+        `zscale=tin=${tin}:pin=${pin}:min=${min}${rinOpt}:t=linear:npl=100,` +
+        'format=gbrpf32le,' +
+        'zscale=p=bt709,' +
+        'tonemap=tonemap=hable:desat=0,' +
+        'zscale=t=bt709:m=bt709:r=tv,' +
+        `${fit}:out_color_matrix=bt709:out_range=tv,${bt709Tail}`
+      )
+    }
+    console.warn(`FFmpeg lacks zscale/tonemap; preserving source HDR tags (${tin}) instead of stamping BT.709`)
+    return `${fit},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p`
+  }
+  const inRange = isFullRange ? ':in_range=full' : ''
+  return `${fit}${inRange}:out_color_matrix=bt709:out_range=tv,${bt709Tail}`
+}
+
+function buildOutputVuiArgs(media, supportsZscale) {
+  const tin = cleanColorTag(media.colorTransfer)
+  if (tin && HDR_TRANSFERS.has(tin) && !supportsZscale) {
+    const rawPin = cleanColorTag(media.colorPrimaries)
+    const pin = rawPin && KNOWN_ZSCALE_PRIMARIES.has(rawPin) ? rawPin : 'bt2020'
+    const rawMin = cleanColorTag(media.colorSpace)
+    const min = rawMin && KNOWN_ZSCALE_MATRICES.has(rawMin) ? rawMin : 'bt2020nc'
+    const colorRange = cleanColorTag(media.colorRange)
+    const pixFmt = cleanColorTag(media.pixFmt) || ''
+    const isFullRange = colorRange === 'pc' || pixFmt.startsWith('yuvj')
+    return [
+      '-colorspace', min,
+      '-color_primaries', pin,
+      '-color_trc', tin,
+      '-color_range', isFullRange ? 'pc' : 'tv',
+      '-x264-params', `colorprim=${pin}:transfer=${tin}:colormatrix=${min}:fullrange=${isFullRange ? 'on' : 'off'}`
+    ]
+  }
+  return [
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+    '-color_range', 'tv',
+    '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off'
+  ]
+}
+
 async function inspect(path) {
   const streams = await exec(
     ffprobe,
-    ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,avg_frame_rate,r_frame_rate', '-of', 'json', path],
+    [
+      '-v', 'error',
+      '-show_entries', 'stream=codec_type,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt',
+      '-of', 'json',
+      path
+    ],
     command
   )
   const tracks = JSON.parse(streams.stdout).streams
@@ -279,7 +370,12 @@ async function inspect(path) {
     fps,
     width: video.width,
     height: video.height,
-    audio: tracks.some(track => track.codec_type === 'audio')
+    audio: tracks.some(track => track.codec_type === 'audio'),
+    colorTransfer: cleanColorTag(video.color_transfer),
+    colorPrimaries: cleanColorTag(video.color_primaries),
+    colorSpace: cleanColorTag(video.color_space),
+    colorRange: cleanColorTag(video.color_range),
+    pixFmt: cleanColorTag(video.pix_fmt)
   }
 }
 
@@ -313,7 +409,13 @@ async function publish(session, form) {
   const width = Math.ceil(media.width / 2) * 2
   const height = Math.ceil(media.height / 2) * 2
   const fps = Math.round(media.fps)
-  const frame = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p`
+  const isHdr = Boolean(media.colorTransfer && HDR_TRANSFERS.has(media.colorTransfer))
+  const supportsZscale = isHdr ? await checkZscaleTonemap() : false
+  const preserveUntonemappedHdr = isHdr && !supportsZscale
+  const cardFrame = preserveUntonemappedHdr
+    ? `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p`
+    : `scale=${width}:${height}:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`
+  const gameFrame = buildGameColorFilter(media, width, height, fps, supportsZscale)
   const withCard = typeof form.card === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(form.card)
   if (form.card && !withCard) throw fail('Generate the title card again.')
   const destination = media.duration >= 90 && withCard ? priority : secondary
@@ -336,27 +438,39 @@ async function publish(session, form) {
     await writeFile(card, Buffer.from(form.card.split(',')[1], 'base64'))
     args.push('-framerate', String(fps), '-i', card)
     const filters = [
-      `[1:v]tpad=stop_mode=clone:stop=${fps - 1},${frame},setpts=PTS-STARTPTS[card]`,
-      `[0:v]${frame},setpts=PTS-STARTPTS[game]`,
+      `[1:v]tpad=stop_mode=clone:stop=${fps - 1},${cardFrame},setpts=PTS-STARTPTS[card]`,
+      `[0:v]${gameFrame},setpts=PTS-STARTPTS[game]`,
       '[card][game]concat=n=2:v=1:a=0[video]'
     ]
     args.push('-filter_complex', filters.join(';'), '-map', '[video]')
   } else {
-    args.push('-map', '0:v:0', '-vf', frame)
+    args.push('-map', '0:v:0', '-vf', gameFrame)
   }
-  args.push('-c:v', 'libx264', '-threads:v', '4', '-preset', 'ultrafast', '-crf', '21')
+  args.push(
+    '-c:v', 'libx264',
+    '-threads:v', '4',
+    '-preset', 'ultrafast',
+    '-crf', '21',
+    '-pix_fmt', 'yuv420p',
+    ...buildOutputVuiArgs(media, supportsZscale)
+  )
   if (hasAudio) args.push(intermediate)
   else args.push('-movflags', '+faststart', output)
-  await exec(ffmpeg, args, command)
-  if (hasAudio) {
-    // Encode separate tracks before muxing to avoid a stall on interleaved capture input.
-    const audio = join(session.path, 'titled-audio.m4a')
-    const audioFilter = withCard ? 'asetpts=PTS-STARTPTS,adelay=1000:all=1' : 'asetpts=PTS-STARTPTS'
-    await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', capture, '-map', '0:a:0',
-      '-af', audioFilter, '-c:a', 'aac', '-b:a', '192k', audio], command)
-    await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', intermediate, '-i', audio,
-      '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], command)
-    await Promise.all([intermediate, audio].map(path => rm(path, { force: true })))
+  const audio = join(session.path, 'titled-audio.m4a')
+  try {
+    await exec(ffmpeg, args, command)
+    if (hasAudio) {
+      // Encode separate tracks before muxing to avoid a stall on interleaved capture input.
+      const audioFilter = withCard ? 'asetpts=PTS-STARTPTS,adelay=1000:all=1' : 'asetpts=PTS-STARTPTS'
+      await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', capture, '-map', '0:a:0',
+        '-af', audioFilter, '-c:a', 'aac', '-b:a', '192k', audio], command)
+      await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', intermediate, '-i', audio,
+        '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], command)
+    }
+  } finally {
+    if (hasAudio) {
+      await Promise.all([intermediate, audio].map(path => rm(path, { force: true })))
+    }
   }
 
   // Preserve capture order even when exports complete in a different order.
