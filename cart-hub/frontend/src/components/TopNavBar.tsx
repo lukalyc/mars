@@ -24,6 +24,7 @@ interface TopNavBarProps {
   usbState: UsbVisualState;
   usbRemainingFiles: number;
   usbProgressPct: number;
+  usbErrorDetail?: string;
   usbPopoverOpen: boolean;
   onUsbClick: () => void;
   pitState: PitVisualState;
@@ -48,6 +49,7 @@ export const TopNavBar = memo(function TopNavBar({
   usbState,
   usbRemainingFiles,
   usbProgressPct,
+  usbErrorDetail,
   usbPopoverOpen,
   onUsbClick,
   pitState,
@@ -200,6 +202,7 @@ export const TopNavBar = memo(function TopNavBar({
           state={usbState}
           remainingFiles={usbRemainingFiles}
           progressPct={usbProgressPct}
+          errorDetail={usbErrorDetail}
           ariaExpanded={usbPopoverOpen}
           onClick={onUsbClick}
         />

@@ -48,6 +48,7 @@ function mapShuttleVisualState(status: CartLiveStatus | null): UsbVisualState {
     case "safe_to_pull":
       return "ejected";
     case "error":
+      return "error";
     case "disconnected":
     default:
       return "missing";
@@ -814,6 +815,7 @@ export function App() {
         usbState={usbVisualState}
         usbRemainingFiles={usbRemainingFiles}
         usbProgressPct={usbProgressPct}
+        usbErrorDetail={status?.shuttle_device?.detail}
         usbPopoverOpen={usbPopoverOpen}
         onUsbClick={() => {
           setPitPopoverOpen(false);
@@ -868,6 +870,7 @@ export function App() {
               matchCount={matchCount}
               remainingFiles={usbRemainingFiles}
               progressPct={usbProgressPct}
+              errorDetail={status?.shuttle_device?.detail}
               etaText={
                 status?.shuttle_device?.eta_seconds != null
                   ? `~${Math.max(1, Math.round(status.shuttle_device.eta_seconds))}s left`

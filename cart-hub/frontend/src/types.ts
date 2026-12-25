@@ -228,8 +228,10 @@ export interface CartLiveStatus {
   match_count: number;
   disk_cart_free_gb: number;
   disk_cart_total_gb: number;
+  disk_cart_low?: boolean;
   disk_shuttle_free_gb: number | null;
   disk_shuttle_total_gb: number | null;
+  disk_shuttle_low?: boolean;
   audio_chimes: boolean;
   app_version?: string;
   install_managed?: boolean;

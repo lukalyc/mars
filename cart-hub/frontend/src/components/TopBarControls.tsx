@@ -14,7 +14,7 @@ import type { ReactNode } from "react";
 import { PressableButton } from "./PressableButton";
 import { UsbGlyph } from "./UsbGlyph";
 
-export type UsbVisualState = "ready" | "syncing" | "missing" | "ejected" | "disabled";
+export type UsbVisualState = "ready" | "syncing" | "error" | "missing" | "ejected" | "disabled";
 export type PitVisualState = "online" | "pending" | "offline" | "disabled";
 export type DsVisualState = "connected" | "none";
 
@@ -22,6 +22,7 @@ interface UsbShuttleButtonProps {
   state: UsbVisualState;
   remainingFiles?: number;
   progressPct?: number;
+  errorDetail?: string;
   onClick?: () => void;
   ariaExpanded?: boolean;
 }
@@ -30,6 +31,7 @@ export function UsbShuttleButton({
   state,
   remainingFiles = 0,
   progressPct = 0,
+  errorDetail,
   onClick,
   ariaExpanded,
 }: UsbShuttleButtonProps) {
@@ -66,6 +68,16 @@ export function UsbShuttleButton({
       badgeContent: remainingFiles > 0 ? String(remainingFiles) : "…",
       label: `USB shuttle syncing ${remainingFiles} files (${Math.round(progressPct)}%).`,
       tip: "Mirroring to USB shuttle.",
+    },
+    error: {
+      frame:
+        "border border-hig-err-border bg-hig-err-surface",
+      glyph: "text-hig-err",
+      badgeBg: "bg-hig-alert",
+      badgeInk: "text-hig-ink-primary",
+      badgeContent: "!",
+      label: errorDetail || "USB shuttle error. Check drive space or swap shuttle SSD.",
+      tip: errorDetail || "USB shuttle error.",
     },
     missing: {
       frame:
@@ -341,6 +353,7 @@ interface UsbFeedbackOverlayProps {
   remainingFiles?: number;
   progressPct?: number;
   etaText?: string;
+  errorDetail?: string;
   onEject: () => void;
   onRescan: () => void;
   onDismiss: () => void;
@@ -356,6 +369,7 @@ export function UsbFeedbackOverlay({
   remainingFiles = 0,
   progressPct = 0,
   etaText = "",
+  errorDetail,
   onEject,
   onRescan,
   onDismiss,
@@ -426,6 +440,37 @@ export function UsbFeedbackOverlay({
             style={{ transform: `scaleX(${(clampedPct / 100).toFixed(4)})` }}
           />
         </div>
+      </div>
+    );
+  }
+
+  if (state === "error") {
+    const isFull = Boolean(errorDetail && errorDetail.toLowerCase().includes("full"));
+    return (
+      <div
+        role="alert"
+        className="hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <UsbShuttleButton state="error" errorDetail={errorDetail} />
+          <div className="min-w-0">
+            <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+              {errorDetail || "USB shuttle error"}
+            </div>
+            <div className="text-[13px] text-hig-err-text">
+              {isFull
+                ? "Swap or free space on FRC_SHUTTLE drive · Cart NVMe still recording"
+                : "Check USB shuttle drive · Cart NVMe still recording"}
+            </div>
+          </div>
+        </div>
+        <PressableButton
+          onClick={onRescan}
+          data-testid="toast-usb-rescan"
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+        >
+          Rescan
+        </PressableButton>
       </div>
     );
   }

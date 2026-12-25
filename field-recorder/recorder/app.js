@@ -153,6 +153,7 @@ async function connectCamera(videoId, audioId = '') {
 function upload(session, fragment) {
   if (!fragment.size) return
   session.chain = session.chain.then(async () => {
+    if (session.failure) return
     const result = await request('/api/chunk?id=' + session.id + '&offset=' + session.bytes, {
       method: 'POST', body: fragment, signal: AbortSignal.timeout(20000)
     })
@@ -187,14 +188,24 @@ start.addEventListener('click', async () => {
       updateControls()
       await session.chain
       active = null
-      if (session.failure) sayError(session.failure.message + ' Any captured data is in the Pending folder.')
-      if (session.bytes && !session.failure) {
+      if (session.failure) {
+        const suffix = session.bytes > 0 && !/pending/i.test(session.failure.message)
+          ? ' Any captured data is in the Pending folder.'
+          : ''
+        sayError(session.failure.message + suffix)
+      }
+      if (session.bytes) {
         draft = session
         localStorage.setItem(pendingKey, session.id)
-        byId('match').focus()
+        if (!session.failure) byId('match').focus()
       }
-      if (draft) status.textContent = 'Generate a title card or save without one.'
-      else status.textContent = hasVideo() ? 'Ready to record again.' : 'Reconnect the camera to record again.'
+      if (draft) {
+        status.textContent = session.failure
+          ? 'Capture stopped early. Save captured footage or check Pending.'
+          : 'Generate a title card or save without one.'
+      } else {
+        status.textContent = hasVideo() ? 'Ready to record again.' : 'Reconnect the camera to record again.'
+      }
       updateControls()
     })
     recorder.start(1000)

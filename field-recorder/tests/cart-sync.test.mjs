@@ -2,7 +2,7 @@ import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -357,11 +357,178 @@ try {
     const cfgHealth = await (await fetch(`${cfgUrl}/api/health`)).json()
     assert.equal(cfgHealth.status, 'ok')
     assert.equal(cfgHealth.data_dir, cfgDataDir)
+    assert.equal(typeof cfgHealth.disk?.free_bytes, 'number')
+    assert.equal(typeof cfgHealth.disk?.total_bytes, 'number')
+    assert.equal(typeof cfgHealth.disk?.free_gb, 'number')
+    assert.equal(typeof cfgHealth.disk?.low_warning, 'boolean')
   } finally {
     await stopProcess(cfgChild)
   }
 
-  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, offline resilience, and config dataDir/port defaults.')
+  // Verify HTTP 507 guards on /api/start, /api/chunk, /api/publish, and FFmpeg ENOSPC (no real ffmpeg needed on CI).
+  const fakeToolEnv = {}
+  if (process.platform !== 'win32') {
+    const fakeBinDir = join(tempRoot, 'fake-bin')
+    await mkdir(fakeBinDir, { recursive: true })
+    const fakeFfmpeg = join(fakeBinDir, 'ffmpeg')
+    const fakeFfprobe = join(fakeBinDir, 'ffprobe')
+    await writeFile(
+      fakeFfmpeg,
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *-encoders*) printf " V..... libx264\\n"; exit 0 ;;',
+        '  *-filters*) exit 0 ;;',
+        'esac',
+        'if [ "$FAKE_FFMPEG_ENOSPC" = "1" ]; then',
+        '  echo "Error writing trailer: No space left on device" >&2',
+        '  exit 1',
+        'fi',
+        'exit 0',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    await writeFile(
+      fakeFfprobe,
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *-version*) printf "ffprobe version fake\\n"; exit 0 ;;',
+        '  *"csv=p=0"*) printf "0.000,0.033\\n5.000,0.033\\n"; exit 0 ;;',
+        '  *"-of json"*) printf \'{"streams":[{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"30/1","avg_frame_rate":"30/1"}]}\\n\'; exit 0 ;;',
+        'esac',
+        'exit 0',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    await chmod(fakeFfmpeg, 0o755)
+    await chmod(fakeFfprobe, 0o755)
+    fakeToolEnv.RECORDER_FFMPEG = fakeFfmpeg
+    fakeToolEnv.RECORDER_FFPROBE = fakeFfprobe
+  }
+
+  const hugeThreshold = '999999999999999'
+  const lowStartData = join(tempRoot, 'low-start')
+  await mkdir(lowStartData, { recursive: true })
+  const lowStart = await startRecorder(lowStartData, { ...fakeToolEnv, RECORDER_MIN_START_BYTES: hugeThreshold })
+  try {
+    const startRes = await fetch(`${lowStart.url}/api/start`, {
+      method: 'POST',
+      headers: { Origin: lowStart.url }
+    })
+    assert.equal(startRes.status, 507)
+    const startJson = await startRes.json()
+    assert.match(startJson.error, /tablet/i)
+  } finally {
+    await stopProcess(lowStart.child)
+  }
+
+  const lowChunkData = join(tempRoot, 'low-chunk')
+  await mkdir(lowChunkData, { recursive: true })
+  const lowChunk = await startRecorder(lowChunkData, { ...fakeToolEnv, RECORDER_MIN_CHUNK_BYTES: hugeThreshold })
+  try {
+    const startRes = await fetch(`${lowChunk.url}/api/start`, {
+      method: 'POST',
+      headers: { Origin: lowChunk.url }
+    })
+    assert.equal(startRes.status, 201)
+    const { id } = await startRes.json()
+    const chunkRes = await fetch(`${lowChunk.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+      method: 'POST',
+      headers: { Origin: lowChunk.url },
+      body: Buffer.from('partial-webm-bytes')
+    })
+    assert.equal(chunkRes.status, 507)
+    const chunkJson = await chunkRes.json()
+    assert.ok(!/pending/i.test(chunkJson.error), `chunk-0 507 should not mention Pending: ${chunkJson.error}`)
+    await assert.rejects(() => stat(join(lowChunkData, 'Pending', id)), { code: 'ENOENT' })
+    const pendRes = await (await fetch(`${lowChunk.url}/api/pending?id=${encodeURIComponent(id)}`)).json()
+    assert.equal(pendRes.available, false)
+  } finally {
+    await stopProcess(lowChunk.child)
+  }
+
+  const lowPubData = join(tempRoot, 'low-publish')
+  await mkdir(lowPubData, { recursive: true })
+  const lowPub = await startRecorder(lowPubData, {
+    ...fakeToolEnv,
+    RECORDER_MIN_START_BYTES: '0',
+    RECORDER_MIN_CHUNK_BYTES: '0',
+    RECORDER_MIN_PUBLISH_BYTES: hugeThreshold
+  })
+  try {
+    const startRes = await fetch(`${lowPub.url}/api/start`, {
+      method: 'POST',
+      headers: { Origin: lowPub.url }
+    })
+    assert.equal(startRes.status, 201)
+    const { id } = await startRes.json()
+    const chunkRes = await fetch(`${lowPub.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+      method: 'POST',
+      headers: { Origin: lowPub.url },
+      body: Buffer.from('captured-match-bytes')
+    })
+    assert.equal(chunkRes.status, 200)
+    const pubRes = await fetch(`${lowPub.url}/api/publish?id=${encodeURIComponent(id)}`, {
+      method: 'POST',
+      headers: { Origin: lowPub.url, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'Houston', match: 'Q1', view: 'Field-side' })
+    })
+    assert.equal(pubRes.status, 507)
+    const savedCapture = await readFile(join(lowPubData, 'Pending', id, 'capture.webm'))
+    assert.equal(savedCapture.toString('utf8'), 'captured-match-bytes')
+  } finally {
+    await stopProcess(lowPub.child)
+  }
+
+  if (process.platform !== 'win32') {
+    const enospcPubData = join(tempRoot, 'ffmpeg-enospc')
+    await mkdir(enospcPubData, { recursive: true })
+    const enospcPub = await startRecorder(enospcPubData, {
+      ...fakeToolEnv,
+      FAKE_FFMPEG_ENOSPC: '1',
+      RECORDER_MIN_START_BYTES: '0',
+      RECORDER_MIN_CHUNK_BYTES: '0',
+      RECORDER_MIN_PUBLISH_BYTES: '0'
+    })
+    try {
+      const startRes = await fetch(`${enospcPub.url}/api/start`, {
+        method: 'POST',
+        headers: { Origin: enospcPub.url }
+      })
+      assert.equal(startRes.status, 201)
+      const { id } = await startRes.json()
+      const chunkRes = await fetch(`${enospcPub.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+        method: 'POST',
+        headers: { Origin: enospcPub.url },
+        body: Buffer.from('captured-match-bytes')
+      })
+      assert.equal(chunkRes.status, 200)
+      const pubRes = await fetch(`${enospcPub.url}/api/publish?id=${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: { Origin: enospcPub.url, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'Houston', match: 'Q1', view: 'Field-side' })
+      })
+      assert.equal(pubRes.status, 507)
+      const pubJson = await pubRes.json()
+      assert.match(pubJson.error, /disk is full/i)
+      const savedCapture = await readFile(join(enospcPubData, 'Pending', id, 'capture.webm'))
+      assert.equal(savedCapture.toString('utf8'), 'captured-match-bytes')
+    } finally {
+      await stopProcess(enospcPub.child)
+    }
+  }
+
+  // Verify app.js keeps captured draft on failure, stops queued uploads, and avoids duplicate Pending text.
+  const appJs = await readFile(fileURLToPath(new URL('../recorder/app.js', import.meta.url)), 'utf8')
+  assert.ok(appJs.includes('if (session.bytes) {'))
+  assert.ok(!appJs.includes('if (session.bytes && !session.failure)'))
+  assert.ok(appJs.includes('if (session.failure) return'))
+  assert.ok(appJs.includes('!/pending/i.test('))
+
+  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, offline resilience, disk 507 guards, FFmpeg ENOSPC, and draft recovery.')
 } finally {
   await stopProcess(recorder?.child)
   await stopProcess(offlineRecorder?.child)

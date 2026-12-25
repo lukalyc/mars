@@ -255,10 +255,13 @@ export function SystemView({
   const mediaConnected =
     Boolean(diag?.adb_devices && diag.adb_devices.length > 0) ||
     Boolean(status?.media_device?.connected);
+  const shuttleErrored = status?.shuttle_state === "error";
+  const shuttleLow = Boolean(status?.disk_shuttle_low);
   const shuttleOk =
-    status?.shuttle_state === "synced" ||
-    status?.shuttle_state === "safe_to_pull" ||
-    Boolean(diag?.shuttle_mount);
+    !shuttleErrored &&
+    (status?.shuttle_state === "synced" ||
+      status?.shuttle_state === "safe_to_pull" ||
+      Boolean(diag?.shuttle_mount));
   const ffmpegOk = Boolean(diag?.ffmpeg_installed ?? status?.ffmpeg_available);
 
   const hardwareRows = [
@@ -290,22 +293,34 @@ export function SystemView({
     },
     {
       name: "USB shuttle",
-      sub: diag?.shuttle_mount
-        ? `${diag.shuttle_mount}${
-            status?.disk_shuttle_free_gb != null
-              ? ` · ${status.disk_shuttle_free_gb} GB free`
-              : ""
-          }`
-        : "Not mounted",
+      sub:
+        shuttleErrored && status?.shuttle_device?.detail
+          ? `${status.shuttle_device.detail}${
+              status?.disk_shuttle_free_gb != null
+                ? ` · ${status.disk_shuttle_free_gb} GB free`
+                : ""
+            }`
+          : diag?.shuttle_mount
+            ? `${diag.shuttle_mount}${
+                status?.disk_shuttle_free_gb != null
+                  ? ` · ${status.disk_shuttle_free_gb} GB free`
+                  : ""
+              }`
+            : "Not mounted",
       icon: HardDrive,
       ok: shuttleOk,
-      status:
-        status?.shuttle_state === "synced"
+      status: shuttleErrored
+        ? status?.shuttle_device?.detail?.toLowerCase().includes("full")
+          ? "Full"
+          : "Error"
+        : status?.shuttle_state === "synced"
           ? "Synced"
           : status?.shuttle_state === "syncing"
             ? "Syncing"
             : shuttleOk
-              ? "Mounted"
+              ? shuttleLow
+                ? "Low space"
+                : "Mounted"
               : "Missing",
     },
     {
@@ -523,7 +538,13 @@ export function SystemView({
                 <span className="text-[15px] font-semibold text-hig-ink-primary">
                   Cart NVMe storage
                 </span>
-                <span className="font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
+                <span
+                  className={`font-mono text-[14px] font-semibold hig-tabular ${
+                    status?.disk_cart_low || (freeGb != null && freeGb < 15)
+                      ? "text-hig-err"
+                      : "text-hig-ink-secondary"
+                  }`}
+                >
                   {freeGb != null && totalGb != null
                     ? `${freeGb} / ${totalGb} GB free`
                     : "—"}
@@ -531,7 +552,11 @@ export function SystemView({
               </div>
               <div className="h-2.5 w-full overflow-hidden rounded-full bg-hig-inset">
                 <div
-                  className="h-full rounded-full bg-hig-brand"
+                  className={`h-full rounded-full ${
+                    status?.disk_cart_low || (freeGb != null && freeGb < 15)
+                      ? "bg-hig-alert"
+                      : "bg-hig-brand"
+                  }`}
                   style={{ width: `${usedPct}%` }}
                 />
               </div>

@@ -16,7 +16,14 @@ from frc_match_core import (
     compute_file_sha256,
 )
 from frc_match_core.models import utc_now
-from frc_match_core.storage import UnsafePathError, _replace_with_retry, safe_join
+from frc_match_core.storage import (
+    MIN_FREE_VIDEO_BYTES,
+    DiskSpaceError,
+    UnsafePathError,
+    _replace_with_retry,
+    ensure_disk_space,
+    safe_join,
+)
 from frc_match_core.video_transcode import (
     build_mp4_transcode_args,
     ffmpeg_supports_zscale_tonemap,
@@ -109,6 +116,17 @@ class PostProcessWorker:
         except UnsafePathError:
             return None
         if not src.is_file():
+            return None
+
+        try:
+            ensure_disk_space(
+                dest.parent,
+                needed_bytes=src.stat().st_size,
+                min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                label="Pit archive disk",
+            )
+        except DiskSpaceError as exc:
+            logger.warning("Skipping Pit transcode of %s: %s", src.name, exc)
             return None
 
         in_flight_key = (bundle_id, entry.relative_path)

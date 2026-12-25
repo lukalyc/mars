@@ -393,6 +393,7 @@ class PitAgentController:
 
     async def broadcast_status(self) -> None:
         self.refresh_status_counts()
+        await self.sync_engine.refresh_disk_usage()
         payload = self.status.model_dump(mode="json")
         comparable = {k: v for k, v in payload.items() if k != "updated_at"}
         if self._last_broadcast_payload == comparable:
@@ -803,6 +804,7 @@ def create_app(
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
         ctrl.refresh_status_counts()
+        await ctrl.sync_engine.refresh_disk_usage()
         ctrl.refresh_advantagescope_available()
         ctrl.refresh_doglog_studio_available()
         return ctrl.status.model_dump(mode="json")
@@ -812,6 +814,7 @@ def create_app(
         await ctrl.ws_hub.connect(ws)
         try:
             ctrl.refresh_status_counts()
+            await ctrl.sync_engine.refresh_disk_usage()
             ctrl.refresh_advantagescope_available()
             ctrl.refresh_doglog_studio_available()
             await ws.send_json(ctrl.status.model_dump(mode="json"))

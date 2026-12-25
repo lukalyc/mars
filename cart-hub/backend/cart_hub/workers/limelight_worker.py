@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -20,7 +21,15 @@ from frc_match_core import (
 )
 from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
-from frc_match_core.storage import UnsafePathError, _unique_dest_path, safe_join, safe_path_segment
+from frc_match_core.storage import (
+    MIN_FREE_VIDEO_BYTES,
+    DiskSpaceError,
+    UnsafePathError,
+    _unique_dest_path,
+    ensure_disk_space,
+    safe_join,
+    safe_path_segment,
+)
 
 from ..state import CartRuntimeState
 
@@ -409,6 +418,12 @@ class LimelightWorker:
                         if await self._is_clip_ingested(source_id, video_name, stable_size):
                             continue
 
+                        ensure_disk_space(
+                            self.state.config.archive_dir,
+                            needed_bytes=stable_size,
+                            min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                            label="Cart NVMe",
+                        )
                         parent_bundle = await self._download_limelight_file(
                             client,
                             ll_cfg,
@@ -418,7 +433,45 @@ class LimelightWorker:
                             stage_reason=stage_reason,
                         )
                         pulled += 1
-                    except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
+                    except DiskSpaceError as exc:
+                        logger.warning(
+                            "Limelight %s skipped clip %s due to low disk: %s",
+                            ll_cfg.name,
+                            video_name,
+                            exc,
+                        )
+                        if pulled > 0:
+                            ll_state.files_completed += pulled
+                            self.state.shuttle_sync_event.set()
+                        self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                        self.state.invalidate_disk_usage_cache()
+                        ll_state.status = "error"
+                        ll_state.current_file = None
+                        ll_state.error = str(exc)
+                        ll_state.detail = "Low disk space on Cart NVMe"
+                        await self.state.notify(force=True)
+                        return pulled
+                    except OSError as exc:
+                        if exc.errno == errno.ENOSPC:
+                            logger.warning(
+                                "Limelight %s hit ENOSPC on clip %s: %s",
+                                ll_cfg.name,
+                                video_name,
+                                exc,
+                            )
+                            if pulled > 0:
+                                ll_state.files_completed += pulled
+                                self.state.shuttle_sync_event.set()
+                            self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                            self.state.invalidate_disk_usage_cache()
+                            ll_state.status = "error"
+                            ll_state.current_file = None
+                            ll_state.error = str(exc)
+                            ll_state.detail = "Low disk space on Cart NVMe"
+                            await self.state.notify(force=True)
+                            return pulled
+                        raise
+                    except (httpx.ConnectError, httpx.TimeoutException, asyncio.CancelledError):
                         raise
                     except Exception as exc:
                         logger.warning(
@@ -455,7 +508,27 @@ class LimelightWorker:
                                 target_bundle=parent_bundle,
                                 dest_filename_override=dest_override,
                             )
-                        except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
+                        except OSError as exc:
+                            if exc.errno == errno.ENOSPC or isinstance(exc, DiskSpaceError):
+                                logger.warning(
+                                    "Limelight %s hit ENOSPC on manifest %s: %s",
+                                    ll_cfg.name,
+                                    manifest_name,
+                                    exc,
+                                )
+                                if pulled > 0:
+                                    ll_state.files_completed += pulled
+                                    self.state.shuttle_sync_event.set()
+                                self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                                self.state.invalidate_disk_usage_cache()
+                                ll_state.status = "error"
+                                ll_state.current_file = None
+                                ll_state.error = str(exc)
+                                ll_state.detail = "Low disk space on Cart NVMe"
+                                await self.state.notify(force=True)
+                                return pulled
+                            raise
+                        except (httpx.ConnectError, httpx.TimeoutException, asyncio.CancelledError):
                             raise
                         except Exception as exc:
                             logger.debug("Optional manifest fetch skipped (%s): %s", manifest_name, exc)
@@ -476,7 +549,27 @@ class LimelightWorker:
                                 target_bundle=parent_bundle,
                                 dest_filename_override=dest_override,
                             )
-                        except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
+                        except OSError as exc:
+                            if exc.errno == errno.ENOSPC or isinstance(exc, DiskSpaceError):
+                                logger.warning(
+                                    "Limelight %s hit ENOSPC on bootlog %s: %s",
+                                    ll_cfg.name,
+                                    bootlog_name,
+                                    exc,
+                                )
+                                if pulled > 0:
+                                    ll_state.files_completed += pulled
+                                    self.state.shuttle_sync_event.set()
+                                self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                                self.state.invalidate_disk_usage_cache()
+                                ll_state.status = "error"
+                                ll_state.current_file = None
+                                ll_state.error = str(exc)
+                                ll_state.detail = "Low disk space on Cart NVMe"
+                                await self.state.notify(force=True)
+                                return pulled
+                            raise
+                        except (httpx.ConnectError, httpx.TimeoutException, asyncio.CancelledError):
                             raise
                         except Exception as exc:
                             logger.debug("Optional bootlog fetch skipped (%s): %s", bootlog_name, exc)
@@ -524,7 +617,19 @@ class LimelightWorker:
                     await self.state.notify(force=True)
                 return pulled
 
-        except (httpx.ConnectError, httpx.TimeoutException, OSError):
+        except (httpx.ConnectError, httpx.TimeoutException, OSError) as exc:
+            if isinstance(exc, DiskSpaceError) or (
+                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+            ):
+                logger.warning("Limelight %s hit low disk error: %s", ll_cfg.name, exc)
+                self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
+                self.state.invalidate_disk_usage_cache()
+                ll_state.status = "error"
+                ll_state.current_file = None
+                ll_state.error = str(exc)
+                ll_state.detail = "Low disk space on Cart NVMe"
+                await self.state.notify(force=True)
+                return 0
             prev_gen = self.state.limelight_probed_gen.get(ll_cfg.name, -1)
             self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
             if (
