@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { CartLiveStatus, MatchManifest } from "../types";
 import {
+  PAIRING_BODY_SHA256_HEADER,
   PAIRING_CHALLENGE_HEADER,
   PAIRING_NONCE_HEADER,
   PAIRING_SIGNATURE_HEADER,
@@ -25,6 +26,7 @@ import {
 import { formatBytes, formatMatchDisplayLabel, formatTime, readErrorDetail } from "../utils";
 
 const PAIRING_TOKEN_STORAGE_KEY = "team118_ds_pairing_token";
+const MAX_DS_LOG_BYTES = 128 * 1024 * 1024;
 
 function loadStoredPairingToken(): string {
   try {
@@ -89,6 +91,8 @@ export function DriverStationView() {
   const [verifyingPairing, setVerifyingPairing] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pairingInputRef = useRef<HTMLInputElement>(null);
+  const verifySeqRef = useRef(0);
   const pairingTokenRef = useRef<string>(pairingToken);
 
   const lastRawRef = useRef<string>("");
@@ -96,6 +100,8 @@ export function DriverStationView() {
     typeof window !== "undefined" && isLoopbackHost(window.location.hostname);
 
   const handlePairingTokenChange = (nextValue: string) => {
+    verifySeqRef.current += 1;
+    setVerifyingPairing(false);
     pairingTokenRef.current = nextValue;
     setPairingToken(nextValue);
     saveStoredPairingToken(nextValue);
@@ -125,20 +131,23 @@ export function DriverStationView() {
     const candidate = pairingToken.trim();
     if (!candidate) {
       setPairingVerified(false);
-      setPairingError("Enter the pairing token shown on the Cart Hub.");
+      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
       return;
     }
+    const seq = ++verifySeqRef.current;
     setVerifyingPairing(true);
     setPairingError(null);
     try {
       const ok = await verifyPairingToken(candidate);
-      if (pairingTokenRef.current.trim() !== candidate) return;
+      if (verifySeqRef.current !== seq || pairingTokenRef.current.trim() !== candidate) return;
       setPairingVerified(ok);
       if (!ok) {
         setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
       }
     } finally {
-      setVerifyingPairing(false);
+      if (verifySeqRef.current === seq) {
+        setVerifyingPairing(false);
+      }
     }
   };
 
@@ -195,12 +204,22 @@ export function DriverStationView() {
     };
   }, []);
 
+  const handleUploadClick = () => {
+    if (pairingRequired && !pairingToken.trim()) {
+      setPairingVerified(false);
+      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      pairingInputRef.current?.focus();
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
   const handleUploadDsLogs = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const token = pairingToken.trim();
     if (pairingRequired && !token) {
       setPairingVerified(false);
-      setPairingError("Enter the pairing token shown on the Cart Hub.");
+      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
       setUploadSummary({
         successMessage: null,
         errors: ["Pairing token required to upload Driver Station logs."],
@@ -221,8 +240,10 @@ export function DriverStationView() {
       if (pairingRequired) {
         const verified = await verifyPairingToken(token);
         if (!verified) {
-          setPairingVerified(false);
-          setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
+          if (pairingTokenRef.current.trim() === token) {
+            setPairingVerified(false);
+            setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
+          }
           setUploadSummary({
             successMessage: null,
             errors: ["Cart Hub pairing verification failed — upload aborted."],
@@ -236,6 +257,11 @@ export function DriverStationView() {
       }
 
       for (const file of Array.from(files)) {
+        if (file.size > MAX_DS_LOG_BYTES) {
+          errors.push(`${file.name}: exceeds maximum allowed size (128 MB)`);
+          continue;
+        }
+        let phase: "local" | "network" = "local";
         try {
           let resp: Response;
           if (pairingRequired) {
@@ -246,6 +272,7 @@ export function DriverStationView() {
               bytes,
               "application/octet-stream"
             );
+            phase = "network";
             const nonceResp = await fetch("/api/pairing/nonce", { cache: "no-store" });
             if (!nonceResp.ok) {
               const detail = await readErrorDetail(nonceResp);
@@ -260,6 +287,7 @@ export function DriverStationView() {
               errors.push(`${file.name}: Cart Hub returned an invalid pairing nonce`);
               continue;
             }
+            phase = "local";
             const challenge = newPairingChallenge();
             const signature = computeRequestSignature(
               token,
@@ -274,10 +302,12 @@ export function DriverStationView() {
               errors.push(`${file.name}: could not sign upload request`);
               break;
             }
+            phase = "network";
             resp = await fetch("/api/ds/upload", {
               method: "POST",
               headers: {
                 "Content-Type": `multipart/form-data; boundary=${boundary}`,
+                [PAIRING_BODY_SHA256_HEADER]: bodySha256,
                 [PAIRING_NONCE_HEADER]: nonce,
                 [PAIRING_CHALLENGE_HEADER]: challenge,
                 [PAIRING_SIGNATURE_HEADER]: signature,
@@ -286,8 +316,10 @@ export function DriverStationView() {
             });
             if (resp.status === 403) {
               const detail = await readErrorDetail(resp);
-              setPairingVerified(false);
-              setPairingError("Pairing token was rejected by Cart Hub.");
+              if (pairingTokenRef.current.trim() === token) {
+                setPairingVerified(false);
+                setPairingError("Pairing token was rejected by Cart Hub.");
+              }
               errors.push(
                 `${file.name}: pairing rejected (${detail ?? "HTTP 403"}) — check the pairing token and try again.`
               );
@@ -296,6 +328,7 @@ export function DriverStationView() {
           } else {
             const form = new FormData();
             form.append("file", file, file.name);
+            phase = "network";
             resp = await fetch("/api/ds/upload", { method: "POST", body: form });
           }
           if (!resp.ok) {
@@ -321,8 +354,14 @@ export function DriverStationView() {
               activeTargets.add(data.bundle_id);
             }
           }
-        } catch {
-          errors.push(`${file.name}: could not reach Cart Hub`);
+        } catch (err) {
+          if (phase === "local") {
+            errors.push(
+              `${file.name}: ${err instanceof Error ? err.message : "could not read or sign file"}`
+            );
+          } else {
+            errors.push(`${file.name}: could not reach Cart Hub`);
+          }
         }
       }
 
@@ -451,7 +490,7 @@ export function DriverStationView() {
               <button
                 type="button"
                 disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={handleUploadClick}
                 className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-primary px-4 text-sm"
               >
                 <Upload className="h-4 w-4" />
@@ -483,6 +522,7 @@ export function DriverStationView() {
                 </label>
                 <div className="flex h-10 min-w-[200px] max-w-xs flex-1 items-center rounded-hig-sm border border-hig-sep-subtle bg-hig-inset pl-3 pr-1 focus-within:border-hig-sep-strong">
                   <input
+                    ref={pairingInputRef}
                     id="ds-pairing-token"
                     type={showPairingToken ? "text" : "password"}
                     value={pairingToken}
@@ -496,7 +536,8 @@ export function DriverStationView() {
                     type="button"
                     onClick={() => setShowPairingToken((prev) => !prev)}
                     aria-label={showPairingToken ? "Hide pairing token" : "Show pairing token"}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-hig-sm text-hig-ink-secondary hig-hover-surface"
+                    aria-pressed={showPairingToken}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-hig-sm text-hig-ink-secondary hig-hover-surface hig-pressable"
                   >
                     {showPairingToken ? (
                       <EyeOff className="h-4 w-4" />
@@ -508,7 +549,7 @@ export function DriverStationView() {
                 <button
                   type="submit"
                   disabled={verifyingPairing || !pairingToken.trim()}
-                  className="flex h-10 items-center rounded-hig-control hig-btn-tertiary hig-hover-surface px-3 text-xs disabled:opacity-50"
+                  className="flex h-10 items-center rounded-hig-control hig-btn-tertiary hig-hover-surface hig-pressable px-3 text-xs disabled:opacity-50"
                 >
                   {verifyingPairing ? "Verifying..." : "Verify"}
                 </button>

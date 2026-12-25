@@ -9,6 +9,7 @@
 export const PAIRING_NONCE_HEADER = "X-Team118-Pair-Nonce";
 export const PAIRING_CHALLENGE_HEADER = "X-Team118-Pair-Challenge";
 export const PAIRING_SIGNATURE_HEADER = "X-Team118-Pair-Signature";
+export const PAIRING_BODY_SHA256_HEADER = "X-Team118-Pair-Body-Sha256";
 
 const CART_PROOF_CONTEXT = "team118-cart-proof-v2";
 const PIT_REQUEST_CONTEXT = "team118-pit-request-v2";
@@ -248,16 +249,18 @@ export function timingSafeEqualHex(a: string | null | undefined, b: string): boo
   const right = (b ?? "").trim().toLowerCase();
   const maxLen = Math.max(left.length, right.length);
   let diff = left.length ^ right.length;
-  let nonAscii = 0;
+  let nonHex = 0;
 
   for (let i = 0; i < maxLen; i += 1) {
     const ca = i < left.length ? left.charCodeAt(i) : 0;
     const cb = i < right.length ? right.charCodeAt(i) : 0;
     diff |= ca ^ cb;
-    nonAscii |= (ca > 0x7f ? 1 : 0) | (cb > 0x7f ? 1 : 0);
+    const aOk = (ca >= 0x30 && ca <= 0x39) || (ca >= 0x61 && ca <= 0x66);
+    const bOk = (cb >= 0x30 && cb <= 0x39) || (cb >= 0x61 && cb <= 0x66);
+    nonHex |= (aOk ? 0 : 1) | (bOk ? 0 : 1);
   }
 
-  return left.length > 0 && right.length > 0 && nonAscii === 0 && diff === 0;
+  return left.length > 0 && right.length > 0 && nonHex === 0 && diff === 0;
 }
 
 export function buildSingleFileMultipart(
