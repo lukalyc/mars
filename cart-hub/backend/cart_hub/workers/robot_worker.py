@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import stat
@@ -592,6 +593,7 @@ class RobotLogWorker:
                             )
                         except DiskSpaceError as exc:
                             logger.warning("Stopping roboRIO download due to low disk: %s", exc)
+                            self.state.invalidate_disk_usage_cache()
                             self._last_sftp_scan_monotonic = time.monotonic()
                             self._consecutive_error_scans = max(2, self._consecutive_error_scans + 1)
                             rio.status = "error"
@@ -607,6 +609,26 @@ class RobotLogWorker:
                             )
                         except asyncio.CancelledError:
                             raise
+                        except OSError as exc:
+                            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                logger.warning(
+                                    "Stopping roboRIO download due to ENOSPC on %s: %s",
+                                    remote_file.filename,
+                                    exc,
+                                )
+                                self.state.invalidate_disk_usage_cache()
+                                self._last_sftp_scan_monotonic = time.monotonic()
+                                self._consecutive_error_scans = max(2, self._consecutive_error_scans + 1)
+                                rio.status = "error"
+                                rio.error = str(exc)
+                                rio.detail = "Low disk space on Cart NVMe"
+                                await self.state.notify(force=True)
+                                return downloaded_count
+                            logger.warning(
+                                "Failed downloading roboRIO log %s: %s", remote_file.filename, exc
+                            )
+                            errors.append(f"{remote_file.filename}: {exc}")
+                            continue
                         except Exception as exc:
                             logger.warning(
                                 "Failed downloading roboRIO log %s: %s", remote_file.filename, exc

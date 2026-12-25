@@ -52,6 +52,7 @@ from frc_match_core.storage import (
     WARN_FREE_PIT_GB,
     DiskSpaceError,
     UnsafePathError,
+    _existing_ancestor,
     ensure_disk_space,
     safe_join,
 )
@@ -352,15 +353,18 @@ class PitSyncEngine:
         self._shuttle_sync_lock = asyncio.Lock()
         self._bundle_sync_locks: dict[str, asyncio.Lock] = {}
         self._disk_usage_cache: tuple[float, float, float, bool] | None = None
+        self._disk_usage_gen: int = 0
+
+    def invalidate_disk_usage_cache(self) -> None:
+        self._disk_usage_gen += 1
+        self._disk_usage_cache = None
 
     def _read_disk_usage_sync(self) -> tuple[float, float, bool]:
-        target = self.config.archive_path
-        while not target.exists() and target.parent != target:
-            target = target.parent
+        target = _existing_ancestor(self.config.archive_path)
         usage = shutil.disk_usage(target)
         free_gb = round(usage.free / (1024**3), 1)
         total_gb = round(usage.total / (1024**3), 1)
-        low = bool(total_gb > 0 and free_gb < WARN_FREE_PIT_GB)
+        low = bool(usage.total > 0 and usage.free < int(WARN_FREE_PIT_GB * (1024**3)))
         return free_gb, total_gb, low
 
     async def refresh_disk_usage(self, *, force: bool = False) -> None:
@@ -369,11 +373,13 @@ class PitSyncEngine:
         if not force and cached is not None and (now - cached[0]) < 5.0:
             free_gb, total_gb, low = cached[1], cached[2], cached[3]
         else:
+            gen = self._disk_usage_gen
             try:
                 free_gb, total_gb, low = await asyncio.to_thread(self._read_disk_usage_sync)
             except OSError:
                 return
-            self._disk_usage_cache = (now, free_gb, total_gb, low)
+            if self._disk_usage_gen == gen:
+                self._disk_usage_cache = (now, free_gb, total_gb, low)
         self.status.disk_pit_free_gb = free_gb
         self.status.disk_pit_total_gb = total_gb
         self.status.disk_pit_low = low
@@ -658,6 +664,21 @@ class PitSyncEngine:
                         except UnsafePathError as exc:
                             logger.warning("Skipping unsafe Cart bundle %r: %s", rmanifest.bundle_id, exc)
                             continue
+                        except OSError as exc:
+                            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                any_bundle_error = True
+                                low_disk_error = True
+                                self.invalidate_disk_usage_cache()
+                                if self.status.cart_detail != "Low disk space on Pit PC":
+                                    self.status.cart_detail = "Low disk space on Pit PC"
+                                    await self._notify()
+                                logger.warning(
+                                    "Low disk creating bundle %s from Cart: %s",
+                                    rmanifest.bundle_id,
+                                    exc,
+                                )
+                                continue
+                            raise
 
                         prev_uploadable = should_upload_to_drive(existing_local)
                         if (
@@ -667,7 +688,18 @@ class PitSyncEngine:
                             and rmanifest.event_code != "_STAGING"
                         ):
                             existing_local.drive_approval = "local_only"
-                            self.store.save_manifest(bdir, existing_local)
+                            try:
+                                self.store.save_manifest(bdir, existing_local)
+                            except OSError as exc:
+                                if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                    any_bundle_error = True
+                                    low_disk_error = True
+                                    self.invalidate_disk_usage_cache()
+                                    if self.status.cart_detail != "Low disk space on Pit PC":
+                                        self.status.cart_detail = "Low disk space on Pit PC"
+                                        await self._notify()
+                                    continue
+                                raise
 
                         newly_added: list[BundleFileEntry] = []
                         bundle_had_error = False
@@ -702,6 +734,17 @@ class PitSyncEngine:
                                     except FileNotFoundError:
                                         bundle_had_error = True
                                         break
+                                    except OSError as exc:
+                                        if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                            bundle_had_error = True
+                                            any_bundle_error = True
+                                            low_disk_error = True
+                                            self.invalidate_disk_usage_cache()
+                                            if self.status.cart_detail != "Low disk space on Pit PC":
+                                                self.status.cart_detail = "Low disk space on Pit PC"
+                                                await self._notify()
+                                            break
+                                        raise
                                     newly_added.append(entry)
                                     continue
 
@@ -721,6 +764,10 @@ class PitSyncEngine:
                                     bundle_had_error = True
                                     any_bundle_error = True
                                     low_disk_error = True
+                                    self.invalidate_disk_usage_cache()
+                                    detail_changed = (
+                                        self.status.cart_detail != "Low disk space on Pit PC"
+                                    )
                                     self.status.cart_detail = "Low disk space on Pit PC"
                                     logger.warning(
                                         "Stopping Cart pull for %s/%s: %s",
@@ -728,7 +775,8 @@ class PitSyncEngine:
                                         entry.relative_path,
                                         exc,
                                     )
-                                    await self._notify()
+                                    if detail_changed:
+                                        await self._notify()
                                     continue
 
                                 self.status.cart_syncing = True
@@ -761,8 +809,11 @@ class PitSyncEngine:
                                 except Exception as exc:
                                     bundle_had_error = True
                                     any_bundle_error = True
-                                    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                                    if isinstance(exc, DiskSpaceError) or (
+                                        isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+                                    ):
                                         low_disk_error = True
+                                        self.invalidate_disk_usage_cache()
                                     logger.warning(
                                         "Failed pulling Cart file %s/%s: %s",
                                         rmanifest.bundle_id,
@@ -782,6 +833,18 @@ class PitSyncEngine:
                                     dest.unlink(missing_ok=True)
                                     bundle_had_error = True
                                     break
+                                except OSError as exc:
+                                    if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                        dest.unlink(missing_ok=True)
+                                        bundle_had_error = True
+                                        any_bundle_error = True
+                                        low_disk_error = True
+                                        self.invalidate_disk_usage_cache()
+                                        if self.status.cart_detail != "Low disk space on Pit PC":
+                                            self.status.cart_detail = "Low disk space on Pit PC"
+                                            await self._notify()
+                                        break
+                                    raise
                                 await self.ledger.mark_sync_status(
                                     bundle_id=rmanifest.bundle_id,
                                     relative_path=entry.relative_path,
@@ -989,6 +1052,22 @@ class PitSyncEngine:
                                 "Skipping unsafe shuttle bundle %r: %s", smanifest.bundle_id, exc
                             )
                             continue
+                        except OSError as exc:
+                            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                had_file_error = True
+                                shuttle_low_disk = True
+                                self.status.shuttle_safe_to_remove = False
+                                self.invalidate_disk_usage_cache()
+                                if self.status.shuttle_detail != "Low disk space on Pit PC":
+                                    self.status.shuttle_detail = "Low disk space on Pit PC"
+                                    await self._notify()
+                                logger.warning(
+                                    "Low disk creating shuttle bundle %s: %s",
+                                    smanifest.bundle_id,
+                                    exc,
+                                )
+                                continue
+                            raise
 
                         prev_uploadable = should_upload_to_drive(existing_local)
                         if (
@@ -998,7 +1077,19 @@ class PitSyncEngine:
                             and smanifest.event_code != "_STAGING"
                         ):
                             existing_local.drive_approval = "local_only"
-                            self.store.save_manifest(bdir, existing_local)
+                            try:
+                                self.store.save_manifest(bdir, existing_local)
+                            except OSError as exc:
+                                if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                    had_file_error = True
+                                    shuttle_low_disk = True
+                                    self.status.shuttle_safe_to_remove = False
+                                    self.invalidate_disk_usage_cache()
+                                    if self.status.shuttle_detail != "Low disk space on Pit PC":
+                                        self.status.shuttle_detail = "Low disk space on Pit PC"
+                                        await self._notify()
+                                    continue
+                                raise
 
                         newly_added: list[BundleFileEntry] = []
                         bundle_had_error = False
@@ -1041,6 +1132,18 @@ class PitSyncEngine:
                                     except FileNotFoundError:
                                         bundle_had_error = True
                                         break
+                                    except OSError as exc:
+                                        if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                            bundle_had_error = True
+                                            had_file_error = True
+                                            shuttle_low_disk = True
+                                            self.status.shuttle_safe_to_remove = False
+                                            self.invalidate_disk_usage_cache()
+                                            if self.status.shuttle_detail != "Low disk space on Pit PC":
+                                                self.status.shuttle_detail = "Low disk space on Pit PC"
+                                                await self._notify()
+                                            break
+                                        raise
                                     newly_added.append(entry)
                                     continue
 
@@ -1061,6 +1164,10 @@ class PitSyncEngine:
                                     had_file_error = True
                                     shuttle_low_disk = True
                                     self.status.shuttle_safe_to_remove = False
+                                    self.invalidate_disk_usage_cache()
+                                    detail_changed = (
+                                        self.status.shuttle_detail != "Low disk space on Pit PC"
+                                    )
                                     self.status.shuttle_detail = "Low disk space on Pit PC"
                                     logger.warning(
                                         "Stopping Shuttle copy for %s/%s: %s",
@@ -1068,7 +1175,8 @@ class PitSyncEngine:
                                         entry.relative_path,
                                         exc,
                                     )
-                                    await self._notify()
+                                    if detail_changed:
+                                        await self._notify()
                                     continue
 
                                 self.status.shuttle_syncing = True
@@ -1085,8 +1193,11 @@ class PitSyncEngine:
                                 except Exception as exc:
                                     bundle_had_error = True
                                     had_file_error = True
-                                    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                                    if isinstance(exc, DiskSpaceError) or (
+                                        isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+                                    ):
                                         shuttle_low_disk = True
+                                        self.invalidate_disk_usage_cache()
                                     logger.warning(
                                         "Failed copying shuttle file %s/%s: %s",
                                         smanifest.bundle_id,
@@ -1106,6 +1217,19 @@ class PitSyncEngine:
                                     dest.unlink(missing_ok=True)
                                     bundle_had_error = True
                                     break
+                                except OSError as exc:
+                                    if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                                        dest.unlink(missing_ok=True)
+                                        bundle_had_error = True
+                                        had_file_error = True
+                                        shuttle_low_disk = True
+                                        self.status.shuttle_safe_to_remove = False
+                                        self.invalidate_disk_usage_cache()
+                                        if self.status.shuttle_detail != "Low disk space on Pit PC":
+                                            self.status.shuttle_detail = "Low disk space on Pit PC"
+                                            await self._notify()
+                                        break
+                                    raise
                                 await self.ledger.mark_sync_status(
                                     bundle_id=smanifest.bundle_id,
                                     relative_path=entry.relative_path,

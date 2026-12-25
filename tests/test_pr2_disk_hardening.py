@@ -327,3 +327,330 @@ async def test_pit_disk_metrics_and_low_disk_halts_cart_shuttle_and_postprocess(
 
     await pit_ledger.close()
     await ctrl.ledger.close()
+
+
+def test_storage_broken_symlink_negative_inputs_and_atomic_write_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from frc_match_core.storage import _existing_ancestor, atomic_write_json
+
+    target_dir = tmp_path / "real_target"
+    target_dir.mkdir()
+    broken_link = tmp_path / "link_to_missing"
+    try:
+        broken_link.symlink_to(target_dir / "nested" / "missing.mp4")
+    except OSError:
+        # Windows without symlink privilege
+        pass
+    else:
+        assert _existing_ancestor(broken_link) == target_dir
+
+    # Negative needed/min_free clamped to 0 and total==0 suppresses low_warning.
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: _DiskUsage(0, 0, 0))
+    chk = check_disk_space(
+        tmp_path, needed_bytes=-100, min_free_bytes=-50, warn_free_bytes=10 * _GIB
+    )
+    assert chk.ok is True
+    assert chk.required_bytes == 0
+    assert chk.low_warning is False
+
+    # atomic_write_json cleans up temp file on BaseException and does not mask original error.
+    orig_unlink = Path.unlink
+
+    def _boom_replace(_src: Path | str, _dst: Path | str) -> None:
+        raise KeyboardInterrupt("aborted")
+
+    def _boom_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".tmp"):
+            raise OSError(errno.EACCES, "locked")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(KeyboardInterrupt, match="aborted"):
+        atomic_write_json(tmp_path / "manifest.json", {"ok": True})
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    monkeypatch.setattr(Path, "unlink", _boom_unlink)
+    with pytest.raises(KeyboardInterrupt, match="aborted"):
+        atomic_write_json(tmp_path / "manifest2.json", {"ok": True})
+
+
+@pytest.mark.asyncio
+async def test_limelight_media_robot_mid_stream_enospc_and_staging_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cart_hub.workers.media_worker import MediaClip, MediaDevice, MediaIngestAdapter
+    from frc_match_core.config import LimelightConfig
+    from frc_match_core.storage import StreamingAtomicWriter
+
+    cfg = CartConfig(data_dir=str(tmp_path / "cart"), enable_mdns=False, ffmpeg_enabled=False)
+    ctrl = CartHubController(cfg)
+    await ctrl.initialize()
+    await ctrl.state.set_active_event("TXMAN", source="pit")
+    await ctrl.state.set_manual_match(
+        event_code="TXMAN", match_type="Q", match_number=7, season_year=2026
+    )
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: _DiskUsage(100 * _GIB, 50 * _GIB, 50 * _GIB))
+
+    # 1) LimelightWorker mid-stream ENOSPC is NOT misclassified as disconnected robot.
+    ll_w = LimelightWorker(ctrl.state)
+    ll_cfg = LimelightConfig(name="ll-front", host="10.1.18.11", port=5807)
+    ctrl.state.config.limelights.append(ll_cfg)
+    ctrl.state.rebuild_limelight_states()
+    monkeypatch.setattr(
+        ll_w, "_fetch_recordings", AsyncMock(return_value=[{"video": "clip1.avi", "size": 10}, {"video": "clip2.avi", "size": 10}])
+    )
+    monkeypatch.setattr(
+        ll_w, "_wait_until_flushed", AsyncMock(side_effect=[({"video": "clip1.avi", "size": 10}, 10, True), ({"video": "clip2.avi", "size": 10}, 10, True)])
+    )
+    call_count = 0
+
+    async def _dl_side_effect(*_args: object, **_kwargs: object) -> object:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            bdir, m = ctrl.state.ensure_active_match_bundle()
+            return (bdir, m, None)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(ll_w, "_download_limelight_file", _dl_side_effect)
+    pulled = await ll_w.sync_limelight(ll_cfg)
+    assert pulled == 1
+    ll_state = ctrl.state.limelight_states["ll-front"]
+    assert ll_state.status == "error"
+    assert ll_state.detail == "Low disk space on Cart NVMe"
+    assert ll_state.files_completed == 1
+    assert ctrl.state.limelight_probed_gen.get("ll-front", -1) >= 0
+
+    # 2) MediaIngestWorker mid-stream ENOSPC resets media.status="error" and protects _STAGING / sibling .part files.
+    staging_bdir, _ = ctrl.state.ensure_staging_bundle()
+    sibling_part = staging_bdir / "video" / "other.part"
+    sibling_part.parent.mkdir(parents=True, exist_ok=True)
+    sibling_part.write_bytes(b"in-flight")
+
+    def _writer_enospc(self: StreamingAtomicWriter, _data: bytes) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(StreamingAtomicWriter, "write", _writer_enospc)
+    with pytest.raises(OSError) as exc_info:
+        await ctrl.media_worker.ingest_pushed_clip("fail.mp4", io.BytesIO(b"video-data"))
+    assert exc_info.value.errno == errno.ENOSPC
+    assert ctrl.state.media_state.status == "error"
+    assert ctrl.state.media_state.detail == "Low disk space on Cart NVMe"
+    assert sibling_part.is_file()
+
+    with pytest.raises(OSError):
+        await ctrl.media_worker.ingest_uploaded_stream("fail2.mp4", io.BytesIO(b"video-data"))
+    assert ctrl.state.media_state.status == "error"
+    assert ctrl.state.media_state.detail == "Low disk space on Cart NVMe"
+    assert sibling_part.is_file()
+
+    # _pull_one mid-stream ENOSPC raises DiskSpaceError and sets error detail.
+    class _EnospcAdapter(MediaIngestAdapter):
+        name = "mass_storage"
+
+        async def detect_devices(self, config: CartConfig) -> list[MediaDevice]:
+            return []
+
+        async def list_clips(self, config: CartConfig, device: MediaDevice) -> list[MediaClip]:
+            return []
+
+        async def pull_clip(
+            self, config: CartConfig, device: MediaDevice, clip: MediaClip, dest: Path, on_progress: object
+        ) -> tuple[int, str]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    dev = MediaDevice(adapter_name="mass_storage", device_id="sd1", label="SD")
+    clip = MediaClip(
+        clip_id="c1",
+        adapter_name="mass_storage",
+        device_id="sd1",
+        device_label="SD",
+        filename="c1.mp4",
+        remote_path=str(tmp_path / "c1.mp4"),
+        size_bytes=10,
+        mtime_epoch=time.time(),
+    )
+    with pytest.raises(DiskSpaceError):
+        await ctrl.media_worker._pull_one(_EnospcAdapter(), dev, clip)
+    assert ctrl.state.media_state.status == "error"
+    assert ctrl.state.media_state.detail == "Low disk space on Cart NVMe"
+
+    # 3) RobotLogWorker mid-stream ENOSPC sets error status and engages consecutive backoff.
+    class _EnospcRioAdapter(RoboRioSftpAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.list_calls = 0
+
+        async def is_reachable(self, config: CartConfig) -> bool:
+            return True
+
+        async def list_logs(self, config: CartConfig) -> list[RemoteLogFile]:
+            self.list_calls += 1
+            return [
+                RemoteLogFile(
+                    remote_path="/U/logs/FRC_TXMAN_Q7.wpilog",
+                    filename="FRC_TXMAN_Q7.wpilog",
+                    size_bytes=100,
+                    mtime_epoch=time.time(),
+                    log_kind="wpilog",
+                    is_fms=True,
+                    event_code="TXMAN",
+                    match_id="Q7",
+                    is_stub=False,
+                )
+            ]
+
+    rio_adapter = _EnospcRioAdapter()
+    robot_w = RobotLogWorker(ctrl.state, adapter=rio_adapter)
+    monkeypatch.setattr(robot_w, "_download_one", AsyncMock(side_effect=OSError(errno.ENOSPC, "disk full")))
+    assert await robot_w.sync_once() == 0
+    assert ctrl.state.roborio_state.status == "error"
+    assert ctrl.state.roborio_state.detail == "Low disk space on Cart NVMe"
+    assert rio_adapter.list_calls == 1
+    # Immediate second scan should back off without re-listing.
+    assert await robot_w.sync_once() == 0
+    assert rio_adapter.list_calls == 1
+
+    await ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_shuttle_tiered_copy_pit_ensure_bundle_enospc_and_cart_api_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Seed Cart bundle with 1 log and 1 video.
+    shuttle_dir = tmp_path / "shuttle"
+    shuttle_dir.mkdir()
+    (shuttle_dir / ".frc-shuttle.json").write_text(
+        '{"schema_version":1,"label":"FRC_SHUTTLE","team_number":118,"shuttle_id":"test-shuttle"}',
+        encoding="utf-8",
+    )
+    cfg = CartConfig(
+        data_dir=str(tmp_path / "cart"),
+        enable_mdns=False,
+        ffmpeg_enabled=False,
+        shuttle_mount_paths=[str(shuttle_dir)],
+        scan_system_drives=False,
+    )
+    ctrl = CartHubController(cfg)
+    await ctrl.initialize()
+    await ctrl.state.set_active_event("TXMAN", source="pit")
+    await ctrl.state.set_manual_match(
+        event_code="TXMAN", match_type="Q", match_number=9, season_year=2026
+    )
+    bdir, manifest = ctrl.state.ensure_active_match_bundle()
+    log_file = bdir / "robot" / "q9.wpilog"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_bytes(b"wpilog-data")
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="robot/q9.wpilog",
+            category="robot_log",
+            source_device="roborio",
+            original_filename="q9.wpilog",
+            size_bytes=11,
+            sha256=compute_file_sha256(log_file),
+        ),
+    )
+    vid_file = bdir / "video" / "q9.mp4"
+    vid_file.parent.mkdir(parents=True, exist_ok=True)
+    vid_file.write_bytes(b"video-data")
+    ctrl.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="video/q9.mp4",
+            category="field_video",
+            source_device="field-recorder-1",
+            original_filename="q9.mp4",
+            size_bytes=10,
+            sha256=compute_file_sha256(vid_file),
+        ),
+    )
+
+    # 2 GiB free on Shuttle -> copies .wpilog (1 GiB floor), skips video (5 GiB floor), stays error/incomplete.
+    def _shuttle_2g(path: Path) -> _DiskUsage:
+        if "shuttle" in str(path):
+            return _DiskUsage(100 * _GIB, 98 * _GIB, 2 * _GIB)
+        return _DiskUsage(100 * _GIB, 50 * _GIB, 50 * _GIB)
+
+    monkeypatch.setattr(shutil, "disk_usage", _shuttle_2g)
+    shuttle_w = ShuttleMirrorWorker(ctrl.state)
+    assert await shuttle_w.mirror_once() == 1
+    assert ctrl.state.shuttle_state_obj == "error"
+    assert ctrl.state.shuttle_device.detail == "Shuttle SSD full"
+    assert ctrl.store.get_bundle(manifest.bundle_id)[1].sync_state.shuttle_ssd != "complete"  # type: ignore[index]
+    assert list(shuttle_dir.rglob("q9.wpilog"))
+    assert not list(shuttle_dir.rglob("q9.mp4"))
+
+    # Pit ensure_bundle ENOSPC resets previously-true shuttle_safe_to_remove to False.
+    pit_shuttle = tmp_path / "pit_shuttle"
+    pit_shuttle_store = BundleStore(pit_shuttle)
+    (pit_shuttle / ".frc-shuttle.json").write_text(
+        '{"schema_version":1,"label":"FRC_SHUTTLE","team_number":118,"shuttle_id":"test-shuttle"}',
+        encoding="utf-8",
+    )
+    psb, _ = pit_shuttle_store.ensure_bundle(
+        event_code="TXMAN", season_year=2026, match_type="Q", match_number=9, display_name="Q9"
+    )
+    (psb / "robot").mkdir(parents=True, exist_ok=True)
+    (psb / "robot" / "q9.wpilog").write_bytes(b"wpilog-data")
+    pit_shuttle_store.record_file(
+        psb,
+        BundleFileEntry(
+            relative_path="robot/q9.wpilog",
+            category="robot_log",
+            source_device="roborio",
+            original_filename="q9.wpilog",
+            size_bytes=11,
+            sha256=compute_file_sha256(psb / "robot" / "q9.wpilog"),
+        ),
+    )
+    pit_archive = tmp_path / "pit_archive"
+    pit_store = BundleStore(pit_archive)
+    pit_ledger = TransferLedger(tmp_path / "pit.db")
+    await pit_ledger.init()
+    pit_status = PitLiveStatus(shuttle_safe_to_remove=True)
+    pit_cfg = PitConfig(archive_root=str(pit_archive), data_dir=str(tmp_path / "pit_data"), ffmpeg_enabled=False)
+    pit_engine = PitSyncEngine(pit_cfg, pit_store, pit_ledger, pit_status)
+    monkeypatch.setattr(pit_store, "ensure_bundle", lambda **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    assert await pit_engine.sync_from_shuttle_dir(pit_shuttle) == 0
+    assert pit_status.shuttle_safe_to_remove is False
+    assert "Low disk" in pit_status.shuttle_detail
+
+    # Cart /api/update/apply mkdir ENOSPC returns 507 and resets update_state="error".
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: _DiskUsage(100 * _GIB, 50 * _GIB, 50 * _GIB))
+    ctrl.state.update_state = "requested"
+    ctrl.state.update_requested_version = "9.9.9"
+    ctrl.state.update_confirmed_ip = "127.0.0.1"
+    ctrl.deploy_executor = AsyncMock()
+    import frc_match_core.updater as upd_mod
+    from cart_hub import app as cart_app_mod
+
+    monkeypatch.setattr(cart_app_mod, "verify_release_signature", lambda *a, **kw: True)
+    monkeypatch.setattr(upd_mod, "verify_release_signature", lambda *a, **kw: True)
+    orig_mkdir = Path.mkdir
+
+    def _fail_updates_mkdir(self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if "updates" in self.parts and "incoming" in self.parts:
+            raise OSError(errno.ENOSPC, "disk full")
+        orig_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", _fail_updates_mkdir)
+    app = create_app(cfg, start_workers=False, controller=ctrl)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as api:
+        upd_res = await api.post(
+            "/api/update/apply",
+            data={"version": "9.9.9", "sha256": "a" * 64, "signature": "sig"},
+            files={"package": ("team118-mars-9.9.9.zip", b"zip-bytes", "application/zip")},
+        )
+        assert upd_res.status_code == 507
+        assert ctrl.state.update_state == "error"
+
+    await pit_ledger.close()
+    await ctrl.ledger.close()

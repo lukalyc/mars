@@ -792,7 +792,6 @@ def create_app(
             ctrl.state.update_detail = ctrl.state.update_error
             await ctrl.state.notify(force=True)
             raise HTTPException(status_code=507, detail=str(exc)) from exc
-        updates_dir.mkdir(parents=True, exist_ok=True)
         dest_zip = updates_dir / f"team118-mars-{clean_ver}.zip"
 
         class _UploadTooLarge(Exception):
@@ -800,6 +799,7 @@ def create_app(
 
         total_written = 0
         try:
+            updates_dir.mkdir(parents=True, exist_ok=True)
             with StreamingAtomicWriter(dest_zip) as writer:
                 while True:
                     chunk = await package.read(1024 * 1024)
@@ -1712,9 +1712,14 @@ def create_app(
     @app.post("/api/media/upload", dependencies=kiosk_only)
     async def upload_media_clip(file: UploadFile = File(...)) -> dict[str, Any]:
         filename = file.filename or "field_upload.mp4"
+        upload_size = (
+            file.size
+            if file.size is not None
+            else await asyncio.to_thread(_measure_upload_size, file.file)
+        )
         try:
             entry = await ctrl.media_worker.ingest_uploaded_stream(
-                filename, file.file, expected_size=file.size
+                filename, file.file, expected_size=upload_size
             )
         except DiskSpaceError as exc:
             raise HTTPException(status_code=507, detail=str(exc)) from exc
@@ -1854,54 +1859,63 @@ def create_app(
         if captured_at is None:
             captured_at = utc_now()
 
-        async with ctrl.state.session_lock:
-            active_lbl = ctrl.state.active_match_label
-            has_staged = ctrl.state.has_unresolved_staged_files()
-            stage_reason: str | None = None
-            if active_lbl is None:
-                stage_reason = "No Active Match set"
-            elif has_staged:
-                stage_reason = "Pending match triage"
-            else:
-                bdir, manifest = ctrl.state.ensure_active_match_bundle()
-                now_utc = utc_now()
-                old_ds = any(
-                    f.category == "ds_log"
-                    and (now_utc - (f.ingested_at if f.ingested_at.tzinfo else f.ingested_at.replace(tzinfo=timezone.utc)))
-                    > timedelta(minutes=5)
-                    for f in manifest.files
-                )
-                if old_ds:
-                    stage_reason = f"{active_lbl} already has DS log — verify match"
+        try:
+            async with ctrl.state.session_lock:
+                active_lbl = ctrl.state.active_match_label
+                has_staged = ctrl.state.has_unresolved_staged_files()
+                stage_reason: str | None = None
+                if active_lbl is None:
+                    stage_reason = "No Active Match set"
+                elif has_staged:
+                    stage_reason = "Pending match triage"
+                else:
+                    bdir, manifest = ctrl.state.ensure_active_match_bundle()
+                    now_utc = utc_now()
+                    old_ds = any(
+                        f.category == "ds_log"
+                        and (now_utc - (f.ingested_at if f.ingested_at.tzinfo else f.ingested_at.replace(tzinfo=timezone.utc)))
+                        > timedelta(minutes=5)
+                        for f in manifest.files
+                    )
+                    if old_ds:
+                        stage_reason = f"{active_lbl} already has DS log — verify match"
 
-            if stage_reason is not None:
-                bdir, manifest = ctrl.state.ensure_staging_bundle()
-                decision = SortDecision(
-                    target_kind="staged",
-                    event_code=manifest.event_code,
-                    season_year=manifest.season_year,
-                    display_name=manifest.display_name,
-                    event_dir=manifest.event_dir,
-                    match_dir=manifest.match_dir,
-                    bundle_id=manifest.bundle_id,
-                    confidence="needs_review",
-                    reason=stage_reason,
-                )
-            else:
-                bdir, manifest = ctrl.state.ensure_active_match_bundle()
-                decision = SortDecision(
-                    target_kind="match",
-                    event_code=manifest.event_code,
-                    season_year=manifest.season_year,
-                    match_type=manifest.match_type,
-                    match_number=manifest.match_number,
-                    display_name=manifest.display_name,
-                    event_dir=manifest.event_dir,
-                    match_dir=manifest.match_dir,
-                    bundle_id=manifest.bundle_id,
-                    confidence="verified",
-                    reason=f"Active match ({active_lbl})",
-                )
+                if stage_reason is not None:
+                    bdir, manifest = ctrl.state.ensure_staging_bundle()
+                    decision = SortDecision(
+                        target_kind="staged",
+                        event_code=manifest.event_code,
+                        season_year=manifest.season_year,
+                        display_name=manifest.display_name,
+                        event_dir=manifest.event_dir,
+                        match_dir=manifest.match_dir,
+                        bundle_id=manifest.bundle_id,
+                        confidence="needs_review",
+                        reason=stage_reason,
+                    )
+                else:
+                    bdir, manifest = ctrl.state.ensure_active_match_bundle()
+                    decision = SortDecision(
+                        target_kind="match",
+                        event_code=manifest.event_code,
+                        season_year=manifest.season_year,
+                        match_type=manifest.match_type,
+                        match_number=manifest.match_number,
+                        display_name=manifest.display_name,
+                        event_dir=manifest.event_dir,
+                        match_dir=manifest.match_dir,
+                        bundle_id=manifest.bundle_id,
+                        confidence="verified",
+                        reason=f"Active match ({active_lbl})",
+                    )
+        except DiskSpaceError as exc:
+            ctrl.state.invalidate_disk_usage_cache()
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                ctrl.state.invalidate_disk_usage_cache()
+                raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
+            raise
         rel_path = f"driverstation/{safe_name}"
         dest = safe_join(bdir, rel_path)
 
@@ -1929,9 +1943,11 @@ def create_app(
         except _DsUploadTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except DiskSpaceError as exc:
+            ctrl.state.invalidate_disk_usage_cache()
             raise HTTPException(status_code=507, detail=str(exc)) from exc
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
+                ctrl.state.invalidate_disk_usage_cache()
                 raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
             raise
 
@@ -1949,7 +1965,18 @@ def create_app(
             suggested_match_label=decision.suggested_match_label,
             suggested_event_code=decision.suggested_event_code,
         )
-        await asyncio.to_thread(ctrl.store.record_file, bdir, entry)
+        try:
+            await asyncio.to_thread(ctrl.store.record_file, bdir, entry)
+        except DiskSpaceError as exc:
+            dest.unlink(missing_ok=True)
+            ctrl.state.invalidate_disk_usage_cache()
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                dest.unlink(missing_ok=True)
+                ctrl.state.invalidate_disk_usage_cache()
+                raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
+            raise
         await ctrl.ledger.mark_ingested(
             source_id=source_id,
             original_name=safe_name,

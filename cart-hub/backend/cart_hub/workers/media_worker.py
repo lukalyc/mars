@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import platform
 import re
@@ -926,13 +927,15 @@ class MediaIngestWorker:
         cfg = self.state.config
         media = self.state.media_state
         try:
+            needed = clip.size_bytes * 2 if adapter.name == "adb" else clip.size_bytes
             ensure_disk_space(
                 cfg.archive_dir,
-                needed_bytes=clip.size_bytes,
+                needed_bytes=needed,
                 min_free_bytes=MIN_FREE_VIDEO_BYTES,
                 label="Cart NVMe",
             )
         except DiskSpaceError as exc:
+            self.state.invalidate_disk_usage_cache()
             media.status = "error"
             media.error = str(exc)
             media.detail = "Low disk space on Cart NVMe"
@@ -995,7 +998,19 @@ class MediaIngestWorker:
                 except RuntimeError:
                     pass
 
-        bytes_written, sha256 = await adapter.pull_clip(cfg, dev, clip, dest, on_progress)
+        try:
+            bytes_written, sha256 = await adapter.pull_clip(cfg, dev, clip, dest, on_progress)
+        except OSError as exc:
+            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                self.state.invalidate_disk_usage_cache()
+                media.status = "error"
+                media.error = str(exc)
+                media.detail = "Low disk space on Cart NVMe"
+                await self.state.notify(force=True)
+                if isinstance(exc, DiskSpaceError):
+                    raise
+                raise DiskSpaceError(str(exc), path=dest) from exc
+            raise
 
         entry = BundleFileEntry(
             relative_path=rel_path,
@@ -1014,7 +1029,22 @@ class MediaIngestWorker:
             title_card_seconds=hint.title_card_seconds if hint is not None else None,
             duration_seconds=hint.duration_seconds if hint is not None else None,
         )
-        updated_manifest = self.state.store.record_file(bdir, entry)
+        try:
+            updated_manifest = self.state.store.record_file(bdir, entry)
+        except OSError as exc:
+            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
+                await self._cleanup_empty_bundle_if_unused(
+                    manifest.bundle_id, bdir, committed_dest=dest
+                )
+                self.state.invalidate_disk_usage_cache()
+                media.status = "error"
+                media.error = str(exc)
+                media.detail = "Low disk space on Cart NVMe"
+                await self.state.notify(force=True)
+                if isinstance(exc, DiskSpaceError):
+                    raise
+                raise DiskSpaceError(str(exc), path=dest) from exc
+            raise
         await self.state.ledger.mark_ingested(
             source_id=dev.device_id,
             original_name=clip.filename,
@@ -1188,12 +1218,22 @@ class MediaIngestWorker:
                 recorded_at_utc=recorded_at,
             )
 
-        ensure_disk_space(
-            self.state.config.archive_dir,
-            needed_bytes=expected_size or 0,
-            min_free_bytes=MIN_FREE_VIDEO_BYTES,
-            label="Cart NVMe",
-        )
+        media = self.state.media_state
+        try:
+            ensure_disk_space(
+                self.state.config.archive_dir,
+                needed_bytes=expected_size or 0,
+                min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                label="Cart NVMe",
+            )
+        except DiskSpaceError as exc:
+            self.state.invalidate_disk_usage_cache()
+            media.status = "error"
+            media.current_file = filename
+            media.error = str(exc)
+            media.detail = "Low disk space on Cart NVMe"
+            await self.state.notify(force=True)
+            raise
         bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(
             filename,
             explicit_hint=explicit_hint,
@@ -1214,7 +1254,6 @@ class MediaIngestWorker:
         dest = _unique_dest_path(safe_join(bdir, rel_path))
         rel_path = dest.relative_to(bdir).as_posix()
 
-        media = self.state.media_state
         media.connected = True
         media.name = effective_device
         media.status = "transferring"
@@ -1225,12 +1264,6 @@ class MediaIngestWorker:
         media.error = None
         media.detail = f"Receiving {filename} from Field Recorder"
         await self.state.notify(force=True)
-
-        def _cleanup_empty_bundle() -> None:
-            dest.unlink(missing_ok=True)
-            current = self.state.store.get_bundle(manifest.bundle_id)
-            if current is not None and not current[1].files:
-                self.state.store.delete_bundle(manifest.bundle_id)
 
         def _write() -> tuple[int, str]:
             try:
@@ -1249,11 +1282,28 @@ class MediaIngestWorker:
 
         try:
             bytes_written, sha256 = await asyncio.to_thread(_write)
-        except Exception:
-            await asyncio.to_thread(_cleanup_empty_bundle)
+        except Exception as exc:
+            await self._cleanup_empty_bundle_if_unused(
+                manifest.bundle_id, bdir, committed_dest=None
+            )
+            is_low_disk = isinstance(exc, DiskSpaceError) or (
+                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+            )
+            if is_low_disk:
+                self.state.invalidate_disk_usage_cache()
+            media.status = "error"
+            media.error = str(exc)
+            media.detail = (
+                "Low disk space on Cart NVMe"
+                if is_low_disk
+                else f"Upload failed ({filename})"
+            )
+            await self.state.notify(force=True)
             raise
         if norm_sha256 is not None and sha256.lower() != norm_sha256:
-            await asyncio.to_thread(_cleanup_empty_bundle)
+            await self._cleanup_empty_bundle_if_unused(
+                manifest.bundle_id, bdir, committed_dest=dest
+            )
             media.status = "error"
             media.error = "SHA-256 checksum mismatch"
             media.detail = f"Rejected {filename} (checksum mismatch)"
@@ -1277,7 +1327,20 @@ class MediaIngestWorker:
             title_card_seconds=title_card_s,
             duration_seconds=duration_s,
         )
-        updated_manifest = self.state.store.record_file(bdir, entry)
+        try:
+            updated_manifest = self.state.store.record_file(bdir, entry)
+        except OSError as exc:
+            is_low_disk = isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC
+            if is_low_disk:
+                await self._cleanup_empty_bundle_if_unused(
+                    manifest.bundle_id, bdir, committed_dest=dest
+                )
+                self.state.invalidate_disk_usage_cache()
+                media.status = "error"
+                media.error = str(exc)
+                media.detail = "Low disk space on Cart NVMe"
+                await self.state.notify(force=True)
+            raise
         await self.state.ledger.mark_ingested(
             source_id=effective_device,
             original_name=filename,
@@ -1322,17 +1385,54 @@ class MediaIngestWorker:
             "duration_seconds": duration_s,
         }
 
+    async def _cleanup_empty_bundle_if_unused(
+        self, bundle_id: str, bdir: Path, *, committed_dest: Path | None = None
+    ) -> None:
+        if committed_dest is not None:
+            try:
+                committed_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        async with self.state.session_lock:
+            def _check_and_delete() -> None:
+                current = self.state.store.get_bundle(bundle_id)
+                if current is None:
+                    return
+                cur_manifest = current[1]
+                if (
+                    cur_manifest.files
+                    or cur_manifest.bundle_kind == "staged"
+                    or cur_manifest.event_code == "_STAGING"
+                ):
+                    return
+                if bdir.exists() and any(
+                    p.is_file() and p.name != "manifest.json" for p in bdir.rglob("*")
+                ):
+                    return
+                self.state.store.delete_bundle(bundle_id)
+
+            await asyncio.to_thread(_check_and_delete)
+
     async def ingest_uploaded_stream(
         self, filename: str, file_stream: BinaryIO, expected_size: int | None = None
     ) -> BundleFileEntry:
         """Fallback HTTP upload endpoint handler for field video."""
         media = self.state.media_state
-        ensure_disk_space(
-            self.state.config.archive_dir,
-            needed_bytes=expected_size or 0,
-            min_free_bytes=MIN_FREE_VIDEO_BYTES,
-            label="Cart NVMe",
-        )
+        try:
+            ensure_disk_space(
+                self.state.config.archive_dir,
+                needed_bytes=expected_size or 0,
+                min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                label="Cart NVMe",
+            )
+        except DiskSpaceError as exc:
+            self.state.invalidate_disk_usage_cache()
+            media.status = "error"
+            media.current_file = filename
+            media.error = str(exc)
+            media.detail = "Low disk space on Cart NVMe"
+            await self.state.notify(force=True)
+            raise
         bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(filename)
         target_name = self._build_target_filename(
             manifest.event_code, manifest.display_name, filename, captured_at=captured_at
@@ -1348,21 +1448,34 @@ class MediaIngestWorker:
         await self.state.notify(force=True)
 
         def _write() -> tuple[int, str]:
+            try:
+                file_stream.seek(0)
+            except Exception:
+                pass
             with StreamingAtomicWriter(dest, expected_size=expected_size) as writer:
                 while chunk := file_stream.read(1024 * 1024):
                     writer.write(chunk)
             return writer.bytes_written, writer.sha256
 
-        def _cleanup_empty_bundle() -> None:
-            dest.unlink(missing_ok=True)
-            current = self.state.store.get_bundle(manifest.bundle_id)
-            if current is not None and not current[1].files:
-                self.state.store.delete_bundle(manifest.bundle_id)
-
         try:
             bytes_written, sha256 = await asyncio.to_thread(_write)
-        except Exception:
-            await asyncio.to_thread(_cleanup_empty_bundle)
+        except Exception as exc:
+            await self._cleanup_empty_bundle_if_unused(
+                manifest.bundle_id, bdir, committed_dest=None
+            )
+            is_low_disk = isinstance(exc, DiskSpaceError) or (
+                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+            )
+            if is_low_disk:
+                self.state.invalidate_disk_usage_cache()
+            media.status = "error"
+            media.error = str(exc)
+            media.detail = (
+                "Low disk space on Cart NVMe"
+                if is_low_disk
+                else f"Upload failed ({filename})"
+            )
+            await self.state.notify(force=True)
             raise
         entry = BundleFileEntry(
             relative_path=rel_path,
@@ -1378,7 +1491,20 @@ class MediaIngestWorker:
             suggested_match_label=decision.suggested_match_label,
             suggested_event_code=decision.suggested_event_code,
         )
-        updated_manifest = self.state.store.record_file(bdir, entry)
+        try:
+            updated_manifest = self.state.store.record_file(bdir, entry)
+        except OSError as exc:
+            is_low_disk = isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC
+            if is_low_disk:
+                await self._cleanup_empty_bundle_if_unused(
+                    manifest.bundle_id, bdir, committed_dest=dest
+                )
+                self.state.invalidate_disk_usage_cache()
+                media.status = "error"
+                media.error = str(exc)
+                media.detail = "Low disk space on Cart NVMe"
+                await self.state.notify(force=True)
+            raise
         if decision.target_kind != "staged":
             await self.state.record_arrival(
                 manifest=updated_manifest,

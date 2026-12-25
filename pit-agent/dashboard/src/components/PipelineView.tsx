@@ -122,6 +122,8 @@ export function PipelineView({
     };
   }, []);
   const cartOnline = Boolean(status?.cart_connected);
+  const cartLowDisk =
+    cartOnline && /low disk/i.test(status?.cart_detail ?? "");
   const shuttleSyncing = Boolean(
     status?.shuttle_syncing || (status?.shuttle_connected && !status?.shuttle_safe_to_remove)
   );
@@ -188,45 +190,65 @@ export function PipelineView({
             aria-label="Cart Ethernet uplink"
             className="flex shrink-0 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
           >
-            <div
-              className={`flex flex-col gap-2.5 rounded-hig-tile border px-6 py-5 ${
-                cartOnline
-                  ? "border-hig-ok-border bg-hig-ok-surface"
-                  : "border-hig-sep-hairline bg-hig-inset"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <Network
-                    className={`h-[22px] w-[22px] ${
-                      cartOnline ? "text-hig-ok" : "text-hig-ink-tertiary"
-                    }`}
-                  />
-                  <h2 className="text-[20px] font-bold tracking-[-0.015em] text-hig-ink-primary">
-                    Cart Ethernet uplink
-                  </h2>
-                </div>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[12px] font-bold ${
-                    cartOnline
-                      ? "bg-hig-ok text-hig-ok-ink"
-                      : "bg-hig-control text-hig-ink-secondary"
+                <div
+                  className={`flex flex-col gap-2.5 rounded-hig-tile border px-6 py-5 ${
+                    cartLowDisk
+                      ? "border-hig-err-border bg-hig-err-surface"
+                      : cartOnline
+                        ? "border-hig-ok-border bg-hig-ok-surface"
+                        : "border-hig-sep-hairline bg-hig-inset"
                   }`}
                 >
-                  {cartOnline && <Check className="h-3 w-3" strokeWidth={3.2} />}
-                  <span>{cartOnline ? "ONLINE" : "WAITING"}</span>
-                </span>
-              </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <Network
+                        className={`h-[22px] w-[22px] ${
+                          cartLowDisk
+                            ? "text-hig-err"
+                            : cartOnline
+                              ? "text-hig-ok"
+                              : "text-hig-ink-tertiary"
+                        }`}
+                      />
+                      <h2 className="text-[20px] font-bold tracking-[-0.015em] text-hig-ink-primary">
+                        Cart Ethernet uplink
+                      </h2>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[12px] font-bold ${
+                        cartLowDisk
+                          ? "bg-hig-alert text-hig-ink-primary"
+                          : cartOnline
+                            ? "bg-hig-ok text-hig-ok-ink"
+                            : "bg-hig-control text-hig-ink-secondary"
+                      }`}
+                    >
+                      {cartOnline && !cartLowDisk && (
+                        <Check className="h-3 w-3" strokeWidth={3.2} />
+                      )}
+                      <span>
+                        {cartLowDisk
+                          ? "LOW DISK"
+                          : cartOnline
+                            ? "ONLINE"
+                            : "WAITING"}
+                      </span>
+                    </span>
+                  </div>
 
-              <p
-                className={`text-[15px] ${
-                  cartOnline ? "text-hig-ok-text" : "text-hig-ink-secondary"
-                }`}
-              >
-                {status?.cart_detail ||
-                  "Waiting for Cart Hub on Pit Ethernet"}
-              </p>
-            </div>
+                  <p
+                    className={`text-[15px] ${
+                      cartLowDisk
+                        ? "text-hig-err-text"
+                        : cartOnline
+                          ? "text-hig-ok-text"
+                          : "text-hig-ink-secondary"
+                    }`}
+                  >
+                    {status?.cart_detail ||
+                      "Waiting for Cart Hub on Pit Ethernet"}
+                  </p>
+                </div>
 
             <div className="flex items-center gap-3">
               <input

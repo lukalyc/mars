@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import time
@@ -66,7 +67,7 @@ class ShuttleMirrorWorker:
             mount = await asyncio.to_thread(self.find_shuttle_mount)
             if mount is None:
                 if self.state.shuttle_mount_root is not None:
-                    self.state._disk_usage_cache = None
+                    self.state.invalidate_disk_usage_cache()
                 self.state.shuttle_mount_root = None
                 self._eject_requested = False
                 self._cleaned_mount_key = None
@@ -91,7 +92,7 @@ class ShuttleMirrorWorker:
                     self._cleaned_mount_key = mount_key
 
                 if self.state.shuttle_mount_root != mount:
-                    self.state._disk_usage_cache = None
+                    self.state.invalidate_disk_usage_cache()
                 self.state.shuttle_mount_root = mount
                 self.state.shuttle_device.connected = True
                 self.state.shuttle_device.error = None
@@ -179,11 +180,13 @@ class ShuttleMirrorWorker:
 
                 any_pending_transcode = False
                 complete_count = 0
+                shuttle_low_disk = False
+                shuttle_low_disk_err: str | None = None
                 for manifest in manifests:
                     has_pending_transcode = False
+                    bundle_low_disk = False
                     src_dir = self.state.store.bundle_path(manifest.event_dir, manifest.match_dir)
                     dest_dir = shuttle_store.bundle_path(manifest.event_dir, manifest.match_dir)
-                    dest_dir.mkdir(parents=True, exist_ok=True)
 
                     bundle_dirty = False
                     live_rels = live_files_by_bundle[manifest.bundle_id]
@@ -240,15 +243,13 @@ class ShuttleMirrorWorker:
                                 label="Shuttle SSD",
                             )
                         except DiskSpaceError as exc:
-                            logger.warning("Shuttle SSD full while mirroring %s: %s", manifest.bundle_id, exc)
-                            self.state._disk_usage_cache = None
-                            self.state.shuttle_state_obj = "error"
-                            self.state.shuttle_device.status = "error"
-                            self.state.shuttle_device.error = str(exc)
-                            self.state.shuttle_device.detail = "Shuttle SSD full"
-                            await self.state.notify(force=True)
-                            return copied_files
+                            bundle_low_disk = True
+                            shuttle_low_disk = True
+                            shuttle_low_disk_err = str(exc)
+                            self.state.invalidate_disk_usage_cache()
+                            continue
 
+                        dest_dir.mkdir(parents=True, exist_ok=True)
                         self.state.shuttle_state_obj = "syncing"
                         self.state.shuttle_device.status = "transferring"
                         self.state.shuttle_device.current_file = entry.original_filename
@@ -270,8 +271,10 @@ class ShuttleMirrorWorker:
 
                     # Ensure Shuttle manifest.json reflects latest Cart bundle metadata even when files unchanged
                     dest_manifest = dest_dir / "manifest.json"
-                    target_shuttle_status = "pending" if has_pending_transcode else "complete"
-                    if not has_pending_transcode:
+                    target_shuttle_status = (
+                        "pending" if (has_pending_transcode or bundle_low_disk) else "complete"
+                    )
+                    if not has_pending_transcode and not bundle_low_disk:
                         complete_count += 1
                     updated = manifest.model_copy(
                         update={
@@ -280,7 +283,11 @@ class ShuttleMirrorWorker:
                             )
                         }
                     )
+                    if bundle_low_disk:
+                        # Avoid writing a partial/complete manifest when Shuttle SSD is full.
+                        continue
                     if bundle_dirty or not dest_manifest.is_file() or existing_shuttle != updated:
+                        dest_dir.mkdir(parents=True, exist_ok=True)
                         await asyncio.to_thread(
                             atomic_write_json, dest_manifest, updated.model_dump(mode="json")
                         )
@@ -292,6 +299,29 @@ class ShuttleMirrorWorker:
                             manifest.bundle_id, shuttle_ssd="complete"
                         )
 
+                if shuttle_low_disk:
+                    new_detail = "Shuttle SSD full"
+                    new_state = "error"
+                    new_dev_status = "error"
+                    changed = (
+                        copied_files > 0
+                        or self.state.shuttle_state_obj != new_state
+                        or self.state.shuttle_device.status != new_dev_status
+                        or self.state.shuttle_device.detail != new_detail
+                        or self.state.shuttle_device.error != shuttle_low_disk_err
+                    )
+                    self.state.shuttle_state_obj = new_state
+                    self.state.shuttle_device.status = new_dev_status
+                    self.state.shuttle_device.error = shuttle_low_disk_err
+                    self.state.shuttle_device.detail = new_detail
+                    if changed:
+                        logger.warning(
+                            "Shuttle SSD full while mirroring on %s: %s",
+                            mount,
+                            shuttle_low_disk_err,
+                        )
+                        await self.state.notify(force=True)
+                    return copied_files
                 if any_pending_transcode:
                     new_detail = (
                         f"Mirrored {complete_count}/{len(manifests)} · Waiting on video conversion"
@@ -318,12 +348,23 @@ class ShuttleMirrorWorker:
                     await self.state.notify(force=True)
                 return copied_files
             except OSError as exc:
-                logger.warning("Shuttle SSD I/O error on %s: %s", mount, exc)
+                is_full = exc.errno == errno.ENOSPC or isinstance(exc, DiskSpaceError)
+                new_detail = "Shuttle SSD full" if is_full else "Shuttle drive read/write error"
+                if is_full:
+                    self.state.invalidate_disk_usage_cache()
+                changed = (
+                    self.state.shuttle_state_obj != "error"
+                    or self.state.shuttle_device.status != "error"
+                    or self.state.shuttle_device.detail != new_detail
+                    or self.state.shuttle_device.error != str(exc)
+                )
                 self.state.shuttle_state_obj = "error"
                 self.state.shuttle_device.status = "error"
                 self.state.shuttle_device.error = str(exc)
-                self.state.shuttle_device.detail = "Shuttle drive read/write error"
-                await self.state.notify(force=True)
+                self.state.shuttle_device.detail = new_detail
+                if changed:
+                    logger.warning("Shuttle SSD I/O error on %s: %s", mount, exc)
+                    await self.state.notify(force=True)
                 return copied_files
 
     async def _copy_file_atomic(

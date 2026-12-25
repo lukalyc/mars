@@ -66,13 +66,20 @@ class DiskSpaceCheck:
 
 
 def _existing_ancestor(path: Path) -> Path:
-    probe = path
-    while not probe.exists():
+    try:
+        probe = path.resolve(strict=False)
+    except OSError:
+        probe = path
+    while True:
+        try:
+            if probe.exists():
+                return probe
+        except OSError:
+            pass
         parent = probe.parent
         if parent == probe:
-            break
+            return probe
         probe = parent
-    return probe
 
 
 def check_disk_space(
@@ -87,7 +94,11 @@ def check_disk_space(
     usage = shutil.disk_usage(target)
     reserve = max(0, int(min_free_bytes))
     required = max(0, int(needed_bytes)) + reserve
-    low_warning = warn_free_bytes is not None and usage.free < int(warn_free_bytes)
+    low_warning = (
+        warn_free_bytes is not None
+        and usage.total > 0
+        and usage.free < int(warn_free_bytes)
+    )
     return DiskSpaceCheck(
         ok=usage.free >= required,
         free_bytes=int(usage.free),
@@ -335,8 +346,10 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         _replace_with_retry(tmp_path, path)
     except BaseException:
-        if tmp_path.exists():
+        try:
             tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
 

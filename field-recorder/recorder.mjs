@@ -559,19 +559,36 @@ async function publish(session, form) {
     try {
       await exec(ffmpeg, buildEncodeArgs(chosenEncoder), command)
     } catch (encodeError) {
+      if (await isDiskFullFailure(encodeError)) {
+        throw fail('Disk is full on this tablet while exporting. Captured footage remains in Pending. Free space and retry.', 507)
+      }
       if (chosenEncoder === 'libx264') throw encodeError
       console.warn(`Hardware encoder ${chosenEncoder} failed; demoting and retrying with libx264: ${encodeError.message}`)
       failedEncoders.add(chosenEncoder)
       await rm(hasAudio ? intermediate : output, { force: true }).catch(() => {})
-      await exec(ffmpeg, buildEncodeArgs('libx264'), command)
+      try {
+        await exec(ffmpeg, buildEncodeArgs('libx264'), command)
+      } catch (retryError) {
+        if (await isDiskFullFailure(retryError)) {
+          throw fail('Disk is full on this tablet while exporting. Captured footage remains in Pending. Free space and retry.', 507)
+        }
+        throw retryError
+      }
     }
     if (hasAudio) {
       // Encode separate tracks before muxing to avoid a stall on interleaved capture input.
       const audioFilter = withCard ? 'asetpts=PTS-STARTPTS,adelay=1000:all=1' : 'asetpts=PTS-STARTPTS'
-      await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', capture, '-map', '0:a:0',
-        '-af', audioFilter, '-c:a', 'aac', '-b:a', '192k', audio], command)
-      await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', intermediate, '-i', audio,
-        '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], command)
+      try {
+        await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', capture, '-map', '0:a:0',
+          '-af', audioFilter, '-c:a', 'aac', '-b:a', '192k', audio], command)
+        await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', intermediate, '-i', audio,
+          '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], command)
+      } catch (muxError) {
+        if (await isDiskFullFailure(muxError)) {
+          throw fail('Disk is full on this tablet while exporting. Captured footage remains in Pending. Free space and retry.', 507)
+        }
+        throw muxError
+      }
     }
 
     // Preserve capture order even when exports complete in a different order.
@@ -599,12 +616,12 @@ async function publish(session, form) {
       location
     }
     await writeFile(sidecarTmp, JSON.stringify(sidecar, null, 2), 'utf8')
-    await rename(output, target)
+    await rename(sidecarTmp, sidecarPath)
     try {
-      await rename(sidecarTmp, sidecarPath)
-    } catch (sidecarErr) {
-      await rm(target, { force: true }).catch(() => {})
-      throw sidecarErr
+      await rename(output, target)
+    } catch (renameErr) {
+      await rm(sidecarPath, { force: true }).catch(() => {})
+      throw renameErr
     }
     publishedOk = true
 
@@ -961,6 +978,7 @@ const RECORDER_MIN_CHUNK_BYTES = parseEnvBytes('RECORDER_MIN_CHUNK_BYTES', 512 *
 const RECORDER_MIN_PUBLISH_BYTES = parseEnvBytes('RECORDER_MIN_PUBLISH_BYTES', 2 * GIB)
 const RECORDER_WARN_BYTES = 10 * GIB
 
+let diskMetricsWarned = false
 async function getDiskMetrics() {
   try {
     const info = await statfs(storage)
@@ -973,9 +991,26 @@ async function getDiskMetrics() {
       total_gb: Number((total_bytes / GIB).toFixed(1)),
       low_warning: total_bytes > 0 && free_bytes < RECORDER_WARN_BYTES
     }
-  } catch {
+  } catch (error) {
+    if (!diskMetricsWarned) {
+      diskMetricsWarned = true
+      console.warn('Unable to read disk metrics:', error?.message || error)
+    }
     return null
   }
+}
+
+function isDiskFullError(error) {
+  if (!error) return false
+  if (error.code === 'ENOSPC') return true
+  const text = `${error.stderr || ''}\n${error.message || ''}`
+  return /no space left on device|enospc/i.test(text)
+}
+
+async function isDiskFullFailure(error) {
+  if (isDiskFullError(error)) return true
+  const metrics = await getDiskMetrics()
+  return Boolean(metrics && metrics.free_bytes < RECORDER_MIN_CHUNK_BYTES)
 }
 
 async function checkDiskSpace(requiredBytes, message) {
@@ -1025,15 +1060,21 @@ const service = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/start') {
       await checkTools()
+      const minStartGb = Number((RECORDER_MIN_START_BYTES / GIB).toFixed(1))
       await checkDiskSpace(
         RECORDER_MIN_START_BYTES,
-        'Not enough free disk space to start recording (need at least 2 GB free).'
+        `Not enough free disk space on this tablet to start recording (need at least ${minStartGb} GB free).`
       )
       const id = randomUUID()
       const path = join(pending, id)
       await mkdir(path)
       const session = { id, path, started: new Date().toISOString(), capture: join(path, 'capture.webm'), bytes: 0 }
-      await writeFile(session.capture, '')
+      try {
+        await writeFile(session.capture, '')
+      } catch (error) {
+        await rm(path, { recursive: true, force: true }).catch(() => {})
+        throw error
+      }
       sessions.set(id, session)
       return send(res, 201, { id })
     }
@@ -1047,14 +1088,29 @@ const service = http.createServer(async (req, res) => {
           throw fail('Recording data is out of order.', 409)
         }
         const chunk = await body(req, 32 * 1024 * 1024)
-        await checkDiskSpace(
-          RECORDER_MIN_CHUNK_BYTES + chunk.length,
-          'Disk space critically low. Stopping capture — captured footage remains in Pending.'
-        )
+        const lowChunkMsg = session.bytes > 0
+          ? 'Disk space critically low on this tablet. Stopping capture — captured footage remains in Pending.'
+          : 'Disk space critically low on this tablet. Recording stopped.'
+        try {
+          await checkDiskSpace(RECORDER_MIN_CHUNK_BYTES + chunk.length, lowChunkMsg)
+        } catch (error) {
+          if (error?.status === 507 && session.bytes === 0) {
+            sessions.delete(session.id)
+            await rm(session.path, { recursive: true, force: true }).catch(() => {})
+          }
+          throw error
+        }
         await appendFile(session.capture, chunk).catch(async error => {
-          await truncate(session.capture, session.bytes).catch(() => {})
+          await truncate(session.capture, session.bytes).catch(truncErr => {
+            console.error('Failed to truncate partial chunk:', truncErr?.message || truncErr)
+          })
           if (error?.code === 'ENOSPC') {
-            throw fail('Disk is full. Captured footage remains in Pending.', 507)
+            if (session.bytes === 0) {
+              sessions.delete(session.id)
+              await rm(session.path, { recursive: true, force: true }).catch(() => {})
+              throw fail('Disk is full on this tablet. Recording stopped.', 507)
+            }
+            throw fail('Disk is full on this tablet. Captured footage remains in Pending.', 507)
           }
           throw error
         })
@@ -1062,12 +1118,13 @@ const service = http.createServer(async (req, res) => {
         return send(res, 200, { bytes: session.bytes })
       }
       if (url.pathname === '/api/publish') {
+        if (session.result) return send(res, 200, session.result)
         if (!session.bytes) throw fail('No footage was captured.')
         const captureInfo = await stat(session.capture).catch(() => ({ size: session.bytes }))
         const needed = Math.max(RECORDER_MIN_PUBLISH_BYTES, captureInfo.size * 2)
         await checkDiskSpace(
           needed,
-          'Not enough free disk space to export this match. Captured footage remains in Pending.'
+          'Not enough free disk space on this tablet to export this match. Captured footage remains in Pending.'
         )
         const form = JSON.parse(await body(req, 8 * 1024 * 1024))
         return send(res, 200, await publish(session, form))

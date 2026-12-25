@@ -46,7 +46,7 @@ from frc_match_core import (
 )
 from frc_match_core.models import BundleKind, utc_now
 from frc_match_core.parser import MatchType
-from frc_match_core.storage import _SPECIAL_EVENT_DIRS
+from frc_match_core.storage import _SPECIAL_EVENT_DIRS, WARN_FREE_CART_GB
 from pydantic import BaseModel, Field
 
 from .config import CartConfig
@@ -317,7 +317,14 @@ class CartRuntimeState:
         self._last_broadcast_payload: dict[str, Any] | None = None
         self._notify_lock = asyncio.Lock()
         self._deferred_notify_task: asyncio.Task[None] | None = None
-        self._disk_usage_cache: tuple[float, float, float, float | None, float | None] | None = None
+        self._disk_usage_cache: (
+            tuple[float, float, float, bool, float | None, float | None, bool] | None
+        ) = None
+        self._disk_usage_gen: int = 0
+
+    def invalidate_disk_usage_cache(self) -> None:
+        self._disk_usage_gen += 1
+        self._disk_usage_cache = None
 
     def set_broadcast_callback(self, cb: BroadcastFn) -> None:
         self._broadcast_cb = cb
@@ -1599,31 +1606,54 @@ class CartRuntimeState:
             return "error", False
         return "idle", False
 
-    def _read_disk_usage_sync(self) -> tuple[float, float, float | None, float | None]:
+    def _read_disk_usage_sync(
+        self,
+    ) -> tuple[float, float, bool, float | None, float | None, bool]:
+        warn_bytes = int(WARN_FREE_CART_GB * (1024**3))
         cart_usage = shutil.disk_usage(self.config.archive_dir)
         cart_free = round(cart_usage.free / (1024**3), 1)
         cart_total = round(cart_usage.total / (1024**3), 1)
+        cart_low = bool(cart_usage.total > 0 and cart_usage.free < warn_bytes)
         shuttle_free: float | None = None
         shuttle_total: float | None = None
+        shuttle_low = False
         if self.shuttle_mount_root and self.shuttle_mount_root.exists():
             try:
                 su = shutil.disk_usage(self.shuttle_mount_root)
                 shuttle_free = round(su.free / (1024**3), 1)
                 shuttle_total = round(su.total / (1024**3), 1)
+                shuttle_low = bool(su.total > 0 and su.free < warn_bytes)
             except OSError:
                 pass
-        return cart_free, cart_total, shuttle_free, shuttle_total
+        return cart_free, cart_total, cart_low, shuttle_free, shuttle_total, shuttle_low
 
-    async def _get_disk_usage(self) -> tuple[float, float, float | None, float | None]:
+    async def _get_disk_usage(
+        self,
+    ) -> tuple[float, float, bool, float | None, float | None, bool]:
         now = time.monotonic()
         cached = self._disk_usage_cache
         if cached is not None and (now - cached[0]) < 5.0:
-            return cached[1], cached[2], cached[3], cached[4]
-        cart_free, cart_total, shuttle_free, shuttle_total = await asyncio.to_thread(
-            self._read_disk_usage_sync
-        )
-        self._disk_usage_cache = (now, cart_free, cart_total, shuttle_free, shuttle_total)
-        return cart_free, cart_total, shuttle_free, shuttle_total
+            return cached[1], cached[2], cached[3], cached[4], cached[5], cached[6]
+        gen = self._disk_usage_gen
+        (
+            cart_free,
+            cart_total,
+            cart_low,
+            shuttle_free,
+            shuttle_total,
+            shuttle_low,
+        ) = await asyncio.to_thread(self._read_disk_usage_sync)
+        if self._disk_usage_gen == gen:
+            self._disk_usage_cache = (
+                now,
+                cart_free,
+                cart_total,
+                cart_low,
+                shuttle_free,
+                shuttle_total,
+                shuttle_low,
+            )
+        return cart_free, cart_total, cart_low, shuttle_free, shuttle_total, shuttle_low
 
     async def build_live_status(self) -> CartLiveStatus:
         all_manifests = self.store.list_bundles()
@@ -1640,7 +1670,14 @@ class CartRuntimeState:
         robot_card_status, safe_robot = self._compute_robot_card()
         media_card_status, safe_media = self._compute_media_card()
 
-        cart_free_gb, cart_total_gb, shuttle_free, shuttle_total = await self._get_disk_usage()
+        (
+            cart_free_gb,
+            cart_total_gb,
+            cart_low,
+            shuttle_free,
+            shuttle_total,
+            shuttle_low,
+        ) = await self._get_disk_usage()
 
         unsynced_pit = sum(1 for m in pit_manifests if m.sync_state.pit_pc != "complete")
         mirrored_count = sum(1 for m in pit_manifests if m.sync_state.shuttle_ssd == "complete")
@@ -1766,10 +1803,10 @@ class CartRuntimeState:
             match_count=len(visible_manifests),
             disk_cart_free_gb=cart_free_gb,
             disk_cart_total_gb=cart_total_gb,
-            disk_cart_low=bool(cart_total_gb > 0 and cart_free_gb < 15.0),
+            disk_cart_low=cart_low,
             disk_shuttle_free_gb=shuttle_free,
             disk_shuttle_total_gb=shuttle_total,
-            disk_shuttle_low=bool(shuttle_free is not None and shuttle_free < 15.0),
+            disk_shuttle_low=shuttle_low,
             audio_chimes=self.config.audio_chimes,
             app_version=self.app_version,
             install_managed=self.install_managed,

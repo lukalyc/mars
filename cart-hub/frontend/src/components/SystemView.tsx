@@ -255,10 +255,13 @@ export function SystemView({
   const mediaConnected =
     Boolean(diag?.adb_devices && diag.adb_devices.length > 0) ||
     Boolean(status?.media_device?.connected);
+  const shuttleErrored = status?.shuttle_state === "error";
+  const shuttleLow = Boolean(status?.disk_shuttle_low);
   const shuttleOk =
-    status?.shuttle_state === "synced" ||
-    status?.shuttle_state === "safe_to_pull" ||
-    Boolean(diag?.shuttle_mount);
+    !shuttleErrored &&
+    (status?.shuttle_state === "synced" ||
+      status?.shuttle_state === "safe_to_pull" ||
+      Boolean(diag?.shuttle_mount));
   const ffmpegOk = Boolean(diag?.ffmpeg_installed ?? status?.ffmpeg_available);
 
   const hardwareRows = [
@@ -290,22 +293,34 @@ export function SystemView({
     },
     {
       name: "USB shuttle",
-      sub: diag?.shuttle_mount
-        ? `${diag.shuttle_mount}${
-            status?.disk_shuttle_free_gb != null
-              ? ` · ${status.disk_shuttle_free_gb} GB free`
-              : ""
-          }`
-        : "Not mounted",
+      sub:
+        shuttleErrored && status?.shuttle_device?.detail
+          ? `${status.shuttle_device.detail}${
+              status?.disk_shuttle_free_gb != null
+                ? ` · ${status.disk_shuttle_free_gb} GB free`
+                : ""
+            }`
+          : diag?.shuttle_mount
+            ? `${diag.shuttle_mount}${
+                status?.disk_shuttle_free_gb != null
+                  ? ` · ${status.disk_shuttle_free_gb} GB free`
+                  : ""
+              }`
+            : "Not mounted",
       icon: HardDrive,
       ok: shuttleOk,
-      status:
-        status?.shuttle_state === "synced"
+      status: shuttleErrored
+        ? status?.shuttle_device?.detail?.toLowerCase().includes("full")
+          ? "Full"
+          : "Error"
+        : status?.shuttle_state === "synced"
           ? "Synced"
           : status?.shuttle_state === "syncing"
             ? "Syncing"
             : shuttleOk
-              ? "Mounted"
+              ? shuttleLow
+                ? "Low space"
+                : "Mounted"
               : "Missing",
     },
     {
