@@ -1,0 +1,364 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+
+const BUILD_DIR = process.env.WEB_PORTAL_API_BUILD_DIR;
+if (!BUILD_DIR) {
+  throw new Error("WEB_PORTAL_API_BUILD_DIR is not set; run via `npm run test:api`.");
+}
+
+const {
+  buildPortalShareUrl,
+  findMatchByParam,
+  formatBytes,
+  formatMatchDisplayLabel,
+  getPlayableMatchVideos,
+  getWpilogFiles,
+  isAbortError,
+  isPlayableVideoFile,
+  isWpilogPath,
+  parsePortalUrlParams,
+  resolveSyncedCamera,
+  roundOffsetSec,
+} = await import(pathToFileURL(path.join(BUILD_DIR, "src/utils/portalHelpers.js")).href);
+
+function makeFile(overrides = {}) {
+  return {
+    relative_path: "logs/robot.wpilog",
+    original_filename: "robot.wpilog",
+    category: "robot_log",
+    size_bytes: 1024,
+    ...overrides,
+  };
+}
+
+function makeMatch(overrides = {}) {
+  return {
+    bundle_id: "2026_TXHOU_Q42",
+    event_dir: "2026_TXHOU",
+    event_code: "TXHOU",
+    match_dir: "042_Q42",
+    display_name: "Q42",
+    match_type: "Q",
+    match_number: 42,
+    files: [],
+    ...overrides,
+  };
+}
+
+describe("Web Portal helpers", () => {
+  describe("formatMatchDisplayLabel", () => {
+    it("maps modern finals E14-E16 to F1-F3 and preserves other labels", () => {
+      assert.equal(
+        formatMatchDisplayLabel(
+          makeMatch({
+            event_dir: "2026_TXHOU",
+            display_name: "E14",
+            match_type: "E",
+            match_number: 14,
+          })
+        ),
+        "F1"
+      );
+      assert.equal(
+        formatMatchDisplayLabel(
+          makeMatch({
+            event_dir: "2026_TXHOU",
+            display_name: "E16",
+            match_type: "E",
+            match_number: 16,
+          })
+        ),
+        "F3"
+      );
+      assert.equal(
+        formatMatchDisplayLabel(
+          makeMatch({
+            event_dir: "2026_TXHOU",
+            display_name: "E13",
+            match_type: "E",
+            match_number: 13,
+          })
+        ),
+        "E13"
+      );
+      assert.equal(
+        formatMatchDisplayLabel(
+          makeMatch({
+            event_dir: "2022_TXHOU",
+            display_name: "E14",
+            match_type: "E",
+            match_number: 14,
+          })
+        ),
+        "E14"
+      );
+      assert.equal(
+        formatMatchDisplayLabel(
+          makeMatch({
+            event_dir: "2026_TXHOU",
+            display_name: "Q42",
+            match_type: "Q",
+            match_number: 42,
+          })
+        ),
+        "Q42"
+      );
+    });
+  });
+
+  describe("isPlayableVideoFile and getPlayableMatchVideos", () => {
+    it("keeps .mp4/.mov/.webm/.m4v and excludes .avi", () => {
+      const mp4 = makeFile({
+        category: "field_video",
+        relative_path: "video/field.mp4",
+        original_filename: "field.mp4",
+      });
+      const mov = makeFile({
+        category: "field_video",
+        relative_path: "video/alt.MOV",
+        original_filename: "alt.MOV",
+      });
+      const webm = makeFile({
+        category: "limelight_video",
+        relative_path: "limelight/front.webm",
+        original_filename: "front.webm",
+      });
+      const m4v = makeFile({
+        category: "limelight_video",
+        relative_path: "limelight/rear.m4v",
+        original_filename: "rear.m4v",
+      });
+      const avi = makeFile({
+        category: "limelight_video",
+        relative_path: "limelight/raw.avi",
+        original_filename: "raw.avi",
+      });
+
+      assert.equal(isPlayableVideoFile(mp4), true);
+      assert.equal(isPlayableVideoFile(mov), true);
+      assert.equal(isPlayableVideoFile(webm), true);
+      assert.equal(isPlayableVideoFile(m4v), true);
+      assert.equal(isPlayableVideoFile(avi), false);
+
+      const grouped = getPlayableMatchVideos(
+        makeMatch({ files: [mp4, mov, webm, m4v, avi] })
+      );
+      assert.deepEqual(
+        grouped.field.map((f) => f.relative_path),
+        ["video/field.mp4", "video/alt.MOV"]
+      );
+      assert.deepEqual(
+        grouped.limelight.map((f) => f.relative_path),
+        ["limelight/front.webm", "limelight/rear.m4v"]
+      );
+      assert.deepEqual(
+        grouped.all.map((f) => f.relative_path),
+        ["video/field.mp4", "video/alt.MOV", "limelight/front.webm", "limelight/rear.m4v"]
+      );
+      assert.deepEqual(getPlayableMatchVideos(null), {
+        field: [],
+        limelight: [],
+        all: [],
+      });
+    });
+  });
+
+  describe("resolveSyncedCamera", () => {
+    const field1 = makeFile({
+      category: "field_video",
+      relative_path: "video/field1.mp4",
+      original_filename: "field1.mp4",
+    });
+    const llMp4 = makeFile({
+      category: "limelight_video",
+      relative_path: "limelight/front.mp4",
+      original_filename: "front.mp4",
+    });
+    const llAvi = makeFile({
+      category: "limelight_video",
+      relative_path: "limelight/raw.avi",
+      original_filename: "raw.avi",
+    });
+
+    it("prefers requested playable camera and falls back cleanly", () => {
+      const match = makeMatch({ files: [llAvi, llMp4, field1] });
+      assert.equal(
+        resolveSyncedCamera(match, "limelight/front.mp4")?.relative_path,
+        "limelight/front.mp4"
+      );
+      assert.equal(
+        resolveSyncedCamera(match, "limelight/raw.avi")?.relative_path,
+        "video/field1.mp4"
+      );
+      assert.equal(resolveSyncedCamera(match)?.relative_path, "video/field1.mp4");
+      assert.equal(
+        resolveSyncedCamera(makeMatch({ files: [llAvi, llMp4] }))?.relative_path,
+        "limelight/front.mp4"
+      );
+      assert.equal(resolveSyncedCamera(makeMatch({ files: [llAvi] })), null);
+      assert.equal(resolveSyncedCamera(null, "video/field1.mp4"), null);
+    });
+  });
+
+  describe("parsePortalUrlParams", () => {
+    it("parses valid params, boolean split variants, and negative offset", () => {
+      assert.deepEqual(
+        parsePortalUrlParams(
+          "?event=2026_TXHOU&match=Q42&tab=field_video&split=1&cam=limelight%2Ffront.mp4&t=12.5&offset=-0.75"
+        ),
+        {
+          event: "2026_TXHOU",
+          match: "Q42",
+          tab: "field_video",
+          split: true,
+          cam: "limelight/front.mp4",
+          t: 12.5,
+          offset: -0.75,
+        }
+      );
+      assert.equal(parsePortalUrlParams("?split=true").split, true);
+      assert.equal(parsePortalUrlParams("?split=1").split, true);
+      assert.equal(parsePortalUrlParams("?split=false").split, false);
+      assert.equal(parsePortalUrlParams("?split=0").split, false);
+    });
+
+    it("ignores invalid tabs, negative or NaN timestamps, invalid offsets, and blanks", () => {
+      assert.deepEqual(
+        parsePortalUrlParams(
+          "?event=%20%20&match=&tab=bogus&split=maybe&cam=&t=-3&offset=notanumber"
+        ),
+        {}
+      );
+      assert.deepEqual(parsePortalUrlParams("?t=NaN&offset=Infinity"), {});
+    });
+  });
+
+  describe("buildPortalShareUrl", () => {
+    it("omits defaults without trailing '?' and round-trips through parsePortalUrlParams", () => {
+      assert.equal(
+        buildPortalShareUrl("/portal", {
+          tab: "telemetry",
+          split: false,
+          t: 0,
+          offset: 0,
+        }),
+        "/portal"
+      );
+      assert.equal(
+        buildPortalShareUrl("https://mars.example/portal", {
+          t: -5,
+          offset: -0,
+        }),
+        "https://mars.example/portal"
+      );
+
+      const url = buildPortalShareUrl("https://mars.example/portal", {
+        event: "2026_TXHOU",
+        match: "2026_TXHOU_Q42",
+        tab: "limelight",
+        split: true,
+        cam: "limelight/front.mp4",
+        t: 14.26,
+        offset: -1.346,
+      });
+      const parsedUrl = new URL(url);
+      assert.deepEqual(parsePortalUrlParams(parsedUrl.search), {
+        event: "2026_TXHOU",
+        match: "2026_TXHOU_Q42",
+        tab: "limelight",
+        split: true,
+        cam: "limelight/front.mp4",
+        t: 14.3,
+        offset: -1.35,
+      });
+    });
+  });
+
+  describe("findMatchByParam", () => {
+    it("matches by bundle_id, match_dir, display_name, then formatted label (case-insensitive)", () => {
+      const m1 = makeMatch({
+        bundle_id: "2026_TXHOU_E14",
+        match_dir: "099_E14",
+        display_name: "E14",
+        match_type: "E",
+        match_number: 14,
+      });
+      const m2 = makeMatch({
+        bundle_id: "f1",
+        match_dir: "001_Q1",
+        display_name: "Q1",
+        match_type: "Q",
+        match_number: 1,
+      });
+      const m3 = makeMatch({
+        bundle_id: "other_match_dir",
+        match_dir: "E14",
+        display_name: "Q2",
+        match_type: "Q",
+        match_number: 2,
+      });
+      const matches = [m3, m1, m2];
+
+      // bundle_id beats formatted label F1
+      assert.equal(findMatchByParam(matches, "F1"), m2);
+      // match_dir beats display_name
+      assert.equal(findMatchByParam(matches, "e14"), m3);
+      // display_name match
+      assert.equal(findMatchByParam(matches, "q1"), m2);
+      // formatted label match when no bundle_id/match_dir/display_name collides
+      assert.equal(findMatchByParam([m1], "f1"), m1);
+      // bundle_id exact (case-insensitive)
+      assert.equal(findMatchByParam(matches, "2026_txhou_e14"), m1);
+      assert.equal(findMatchByParam(matches, "missing"), null);
+      assert.equal(findMatchByParam(matches, "   "), null);
+    });
+  });
+
+  describe("formatting, log detection, offset rounding, and abort detection", () => {
+    it("formats byte sizes", () => {
+      assert.equal(formatBytes(0), "0 B");
+      assert.equal(formatBytes(-5), "0 B");
+      assert.equal(formatBytes(512), "512 B");
+      assert.equal(formatBytes(1536), "1.5 KB");
+      assert.equal(formatBytes(150 * 1024), "150 KB");
+      assert.equal(formatBytes(2.5 * 1024 * 1024), "2.5 MB");
+      assert.equal(formatBytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    });
+
+    it("detects .wpilog and .wpilogxz files", () => {
+      const wpilog = makeFile({ relative_path: "logs/a.wpilog" });
+      const wpilogxz = makeFile({ relative_path: "logs/b.WPILOGXZ" });
+      const hoot = makeFile({ relative_path: "logs/c.hoot", category: "hoot_log" });
+
+      assert.equal(isWpilogPath("logs/a.wpilog"), true);
+      assert.equal(isWpilogPath("logs/b.WPILOGXZ"), true);
+      assert.equal(isWpilogPath("logs/c.hoot"), false);
+      assert.deepEqual(
+        getWpilogFiles(makeMatch({ files: [wpilog, hoot, wpilogxz] })).map(
+          (f) => f.relative_path
+        ),
+        ["logs/a.wpilog", "logs/b.WPILOGXZ"]
+      );
+      assert.deepEqual(getWpilogFiles(null), []);
+    });
+
+    it("rounds offsets to 2 decimal places without -0", () => {
+      assert.equal(roundOffsetSec(1.234), 1.23);
+      assert.equal(roundOffsetSec(-1.236), -1.24);
+      assert.equal(Object.is(roundOffsetSec(-0.001), 0), true);
+    });
+
+    it("detects AbortError instances", () => {
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      assert.equal(isAbortError(err), true);
+      if (typeof DOMException !== "undefined") {
+        assert.equal(isAbortError(new DOMException("aborted", "AbortError")), true);
+      }
+      assert.equal(isAbortError(new Error("network")), false);
+      assert.equal(isAbortError("AbortError"), false);
+    });
+  });
+});

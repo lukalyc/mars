@@ -53,6 +53,18 @@ async function main() {
       logLevel: "warning",
     });
 
+    await esbuild.build({
+      absWorkingDir: PORTAL_ROOT,
+      entryPoints: ["src/utils/portalHelpers.ts"],
+      outfile: path.join(tmpDir, "src/utils/portalHelpers.js"),
+      format: "esm",
+      platform: "node",
+      target: "node20",
+      bundle: true,
+      sourcemap: "inline",
+      logLevel: "warning",
+    });
+
     const testFiles = fs
       .readdirSync(TESTS_DIR)
       .filter((f) => f.endsWith(".test.mjs"))
