@@ -357,11 +357,85 @@ try {
     const cfgHealth = await (await fetch(`${cfgUrl}/api/health`)).json()
     assert.equal(cfgHealth.status, 'ok')
     assert.equal(cfgHealth.data_dir, cfgDataDir)
+    assert.equal(typeof cfgHealth.disk?.free_bytes, 'number')
+    assert.equal(typeof cfgHealth.disk?.total_bytes, 'number')
+    assert.equal(typeof cfgHealth.disk?.free_gb, 'number')
+    assert.equal(typeof cfgHealth.disk?.low_warning, 'boolean')
   } finally {
     await stopProcess(cfgChild)
   }
 
-  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, offline resilience, and config dataDir/port defaults.')
+  // Verify HTTP 507 guards on /api/start, /api/chunk, and /api/publish (preserving capture.webm in Pending).
+  const hugeThreshold = '999999999999999'
+  const lowStartData = join(tempRoot, 'low-start')
+  await mkdir(lowStartData, { recursive: true })
+  const lowStart = await startRecorder(lowStartData, { RECORDER_MIN_START_BYTES: hugeThreshold })
+  try {
+    const startRes = await fetch(`${lowStart.url}/api/start`, {
+      method: 'POST',
+      headers: { Origin: lowStart.url }
+    })
+    assert.equal(startRes.status, 507)
+  } finally {
+    await stopProcess(lowStart.child)
+  }
+
+  const lowChunkData = join(tempRoot, 'low-chunk')
+  await mkdir(lowChunkData, { recursive: true })
+  const lowChunk = await startRecorder(lowChunkData, { RECORDER_MIN_CHUNK_BYTES: hugeThreshold })
+  try {
+    const startRes = await fetch(`${lowChunk.url}/api/start`, {
+      method: 'POST',
+      headers: { Origin: lowChunk.url }
+    })
+    assert.equal(startRes.status, 201)
+    const { id } = await startRes.json()
+    const chunkRes = await fetch(`${lowChunk.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+      method: 'POST',
+      headers: { Origin: lowChunk.url },
+      body: Buffer.from('partial-webm-bytes')
+    })
+    assert.equal(chunkRes.status, 507)
+    const pendRes = await (await fetch(`${lowChunk.url}/api/pending?id=${encodeURIComponent(id)}`)).json()
+    assert.equal(pendRes.available, false)
+  } finally {
+    await stopProcess(lowChunk.child)
+  }
+
+  const lowPubData = join(tempRoot, 'low-publish')
+  await mkdir(lowPubData, { recursive: true })
+  const lowPub = await startRecorder(lowPubData, { RECORDER_MIN_PUBLISH_BYTES: hugeThreshold })
+  try {
+    const startRes = await fetch(`${lowPub.url}/api/start`, {
+      method: 'POST',
+      headers: { Origin: lowPub.url }
+    })
+    assert.equal(startRes.status, 201)
+    const { id } = await startRes.json()
+    const chunkRes = await fetch(`${lowPub.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+      method: 'POST',
+      headers: { Origin: lowPub.url },
+      body: Buffer.from('captured-match-bytes')
+    })
+    assert.equal(chunkRes.status, 200)
+    const pubRes = await fetch(`${lowPub.url}/api/publish?id=${encodeURIComponent(id)}`, {
+      method: 'POST',
+      headers: { Origin: lowPub.url, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'Houston', match: 'Q1', view: 'Field-side' })
+    })
+    assert.equal(pubRes.status, 507)
+    const savedCapture = await readFile(join(lowPubData, 'Pending', id, 'capture.webm'))
+    assert.equal(savedCapture.toString('utf8'), 'captured-match-bytes')
+  } finally {
+    await stopProcess(lowPub.child)
+  }
+
+  // Verify app.js keeps captured draft even when session.failure is set.
+  const appJs = await readFile(fileURLToPath(new URL('../recorder/app.js', import.meta.url)), 'utf8')
+  assert.ok(appJs.includes('if (session.bytes) {'))
+  assert.ok(!appJs.includes('if (session.bytes && !session.failure)'))
+
+  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, offline resilience, disk 507 guards, and draft recovery.')
 } finally {
   await stopProcess(recorder?.child)
   await stopProcess(offlineRecorder?.child)

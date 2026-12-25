@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,95 @@ from .models import (
 )
 
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
+
+MIN_FREE_LOG_BYTES = 1 * 1024 * 1024 * 1024
+MIN_FREE_VIDEO_BYTES = 5 * 1024 * 1024 * 1024
+WARN_FREE_CART_GB = 15.0
+WARN_FREE_PIT_GB = 20.0
+WARN_FREE_RECORDER_GB = 10.0
+
+
+class DiskSpaceError(OSError):
+    """Raised when a target volume lacks required free space (errno=ENOSPC)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: Path | None = None,
+        free_bytes: int = 0,
+        required_bytes: int = 0,
+    ) -> None:
+        super().__init__(errno.ENOSPC, message, str(path) if path is not None else None)
+        self.path = path
+        self.free_bytes = free_bytes
+        self.required_bytes = required_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class DiskSpaceCheck:
+    """Result of probing free space on the volume hosting a destination path."""
+
+    ok: bool
+    free_bytes: int
+    total_bytes: int
+    required_bytes: int
+    min_reserve_bytes: int
+    low_warning: bool
+
+
+def _existing_ancestor(path: Path) -> Path:
+    probe = path
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    return probe
+
+
+def check_disk_space(
+    path: Path,
+    *,
+    needed_bytes: int = 0,
+    min_free_bytes: int = MIN_FREE_LOG_BYTES,
+    warn_free_bytes: int | None = None,
+) -> DiskSpaceCheck:
+    """Check whether the volume hosting ``path`` meets ``needed_bytes + min_free_bytes``."""
+    target = _existing_ancestor(path)
+    usage = shutil.disk_usage(target)
+    reserve = max(0, int(min_free_bytes))
+    required = max(0, int(needed_bytes)) + reserve
+    low_warning = warn_free_bytes is not None and usage.free < int(warn_free_bytes)
+    return DiskSpaceCheck(
+        ok=usage.free >= required,
+        free_bytes=int(usage.free),
+        total_bytes=int(usage.total),
+        required_bytes=required,
+        min_reserve_bytes=reserve,
+        low_warning=low_warning,
+    )
+
+
+def ensure_disk_space(
+    path: Path,
+    *,
+    needed_bytes: int = 0,
+    min_free_bytes: int = MIN_FREE_LOG_BYTES,
+    label: str = "disk",
+) -> DiskSpaceCheck:
+    """Verify free space on ``path``'s volume or raise :class:`DiskSpaceError`."""
+    check = check_disk_space(path, needed_bytes=needed_bytes, min_free_bytes=min_free_bytes)
+    if not check.ok:
+        free_gb = check.free_bytes / (1024**3)
+        req_gb = check.required_bytes / (1024**3)
+        raise DiskSpaceError(
+            f"Not enough free space on {label} ({free_gb:.1f} GB free, need at least {req_gb:.1f} GB).",
+            path=path,
+            free_bytes=check.free_bytes,
+            required_bytes=check.required_bytes,
+        )
+    return check
 
 # FRC event codes/names are short alphanumerics/underscores/hyphens (e.g. TXHOU, Manor, _UNSORTED).
 _EVENT_CODE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,23}$")
@@ -243,7 +334,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         _replace_with_retry(tmp_path, path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise

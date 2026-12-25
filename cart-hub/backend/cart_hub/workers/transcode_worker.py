@@ -25,7 +25,14 @@ from typing import Literal
 
 from frc_match_core import BundleEditOp, BundleFileEntry, MatchManifest, compute_file_sha256
 from frc_match_core.models import utc_now
-from frc_match_core.storage import UnsafePathError, _replace_with_retry, safe_join
+from frc_match_core.storage import (
+    MIN_FREE_VIDEO_BYTES,
+    DiskSpaceError,
+    UnsafePathError,
+    _replace_with_retry,
+    ensure_disk_space,
+    safe_join,
+)
 from frc_match_core.video_transcode import (
     VideoColorInfo,
     build_mp4_transcode_args,
@@ -581,6 +588,19 @@ class CartTranscodeWorker:
                             (manifest.bundle_id, effective_pre_rel, matched_pre.sha256)
                         )
                     return None
+
+            try:
+                src_size = src.stat().st_size
+                ensure_disk_space(
+                    dest.parent,
+                    needed_bytes=src_size,
+                    min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                    label="Cart NVMe",
+                )
+            except DiskSpaceError as exc:
+                self.state.ffmpeg_last_error = "Low disk space on Cart NVMe; skipping conversion"
+                logger.warning("Skipping transcode of %s: %s", src.name, exc)
+                return None
 
             part_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
             dest.parent.mkdir(parents=True, exist_ok=True)

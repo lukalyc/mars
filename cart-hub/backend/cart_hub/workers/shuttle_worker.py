@@ -19,7 +19,14 @@ from frc_match_core import (
     eject_volume,
     list_candidate_volume_roots,
 )
-from frc_match_core.storage import UnsafePathError, safe_join
+from frc_match_core.storage import (
+    MIN_FREE_LOG_BYTES,
+    MIN_FREE_VIDEO_BYTES,
+    DiskSpaceError,
+    UnsafePathError,
+    ensure_disk_space,
+    safe_join,
+)
 
 from ..state import CartRuntimeState
 
@@ -58,6 +65,8 @@ class ShuttleMirrorWorker:
         async with self._sync_lock:
             mount = await asyncio.to_thread(self.find_shuttle_mount)
             if mount is None:
+                if self.state.shuttle_mount_root is not None:
+                    self.state._disk_usage_cache = None
                 self.state.shuttle_mount_root = None
                 self._eject_requested = False
                 self._cleaned_mount_key = None
@@ -81,6 +90,8 @@ class ShuttleMirrorWorker:
                     await asyncio.to_thread(cleanup_part_files, mount)
                     self._cleaned_mount_key = mount_key
 
+                if self.state.shuttle_mount_root != mount:
+                    self.state._disk_usage_cache = None
                 self.state.shuttle_mount_root = mount
                 self.state.shuttle_device.connected = True
                 self.state.shuttle_device.error = None
@@ -215,6 +226,28 @@ class ShuttleMirrorWorker:
                             continue
                         if not src_file.is_file():
                             continue
+
+                        min_reserve = (
+                            MIN_FREE_VIDEO_BYTES
+                            if entry.category in ("field_video", "limelight_video")
+                            else MIN_FREE_LOG_BYTES
+                        )
+                        try:
+                            ensure_disk_space(
+                                dest_file.parent,
+                                needed_bytes=entry.size_bytes,
+                                min_free_bytes=min_reserve,
+                                label="Shuttle SSD",
+                            )
+                        except DiskSpaceError as exc:
+                            logger.warning("Shuttle SSD full while mirroring %s: %s", manifest.bundle_id, exc)
+                            self.state._disk_usage_cache = None
+                            self.state.shuttle_state_obj = "error"
+                            self.state.shuttle_device.status = "error"
+                            self.state.shuttle_device.error = str(exc)
+                            self.state.shuttle_device.detail = "Shuttle SSD full"
+                            await self.state.notify(force=True)
+                            return copied_files
 
                         self.state.shuttle_state_obj = "syncing"
                         self.state.shuttle_device.status = "transferring"

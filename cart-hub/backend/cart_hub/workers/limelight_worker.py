@@ -20,7 +20,15 @@ from frc_match_core import (
 )
 from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
-from frc_match_core.storage import UnsafePathError, _unique_dest_path, safe_join, safe_path_segment
+from frc_match_core.storage import (
+    MIN_FREE_VIDEO_BYTES,
+    DiskSpaceError,
+    UnsafePathError,
+    _unique_dest_path,
+    ensure_disk_space,
+    safe_join,
+    safe_path_segment,
+)
 
 from ..state import CartRuntimeState
 
@@ -409,6 +417,12 @@ class LimelightWorker:
                         if await self._is_clip_ingested(source_id, video_name, stable_size):
                             continue
 
+                        ensure_disk_space(
+                            self.state.config.archive_dir,
+                            needed_bytes=stable_size,
+                            min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                            label="Cart NVMe",
+                        )
                         parent_bundle = await self._download_limelight_file(
                             client,
                             ll_cfg,
@@ -418,6 +432,18 @@ class LimelightWorker:
                             stage_reason=stage_reason,
                         )
                         pulled += 1
+                    except DiskSpaceError as exc:
+                        logger.warning(
+                            "Limelight %s skipped clip %s due to low disk: %s",
+                            ll_cfg.name,
+                            video_name,
+                            exc,
+                        )
+                        ll_state.status = "error"
+                        ll_state.error = str(exc)
+                        ll_state.detail = "Low disk space on Cart NVMe"
+                        await self.state.notify(force=True)
+                        return pulled
                     except (httpx.ConnectError, httpx.TimeoutException, OSError, asyncio.CancelledError):
                         raise
                     except Exception as exc:

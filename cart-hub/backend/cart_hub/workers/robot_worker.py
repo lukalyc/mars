@@ -29,7 +29,15 @@ from frc_match_core import (
     parse_wpilog_filename,
 )
 from frc_match_core.models import utc_now
-from frc_match_core.storage import _replace_with_retry, _unique_dest_path, safe_join, safe_path_segment
+from frc_match_core.storage import (
+    MIN_FREE_LOG_BYTES,
+    DiskSpaceError,
+    _replace_with_retry,
+    _unique_dest_path,
+    ensure_disk_space,
+    safe_join,
+    safe_path_segment,
+)
 
 from ..config import CartConfig
 from ..state import STAGING_BUNDLE_ID, CartRuntimeState
@@ -575,6 +583,22 @@ class RobotLogWorker:
 
                     total_in_batch = len(to_pull)
                     for idx, remote_file in enumerate(to_pull):
+                        try:
+                            ensure_disk_space(
+                                cfg.archive_dir,
+                                needed_bytes=remote_file.size_bytes,
+                                min_free_bytes=MIN_FREE_LOG_BYTES,
+                                label="Cart NVMe",
+                            )
+                        except DiskSpaceError as exc:
+                            logger.warning("Stopping roboRIO download due to low disk: %s", exc)
+                            self._last_sftp_scan_monotonic = time.monotonic()
+                            self._consecutive_error_scans = max(2, self._consecutive_error_scans + 1)
+                            rio.status = "error"
+                            rio.error = str(exc)
+                            rio.detail = "Low disk space on Cart NVMe"
+                            await self.state.notify(force=True)
+                            return downloaded_count
                         try:
                             entry = await self._download_one(
                                 remote_file,

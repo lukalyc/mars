@@ -199,8 +199,10 @@ class CartLiveStatus(BaseModel):
     match_count: int = 0
     disk_cart_free_gb: float = 0.0
     disk_cart_total_gb: float = 0.0
+    disk_cart_low: bool = False
     disk_shuttle_free_gb: float | None = None
     disk_shuttle_total_gb: float | None = None
+    disk_shuttle_low: bool = False
 
     audio_chimes: bool = True
     app_version: str = "0.0.0"
@@ -1764,8 +1766,10 @@ class CartRuntimeState:
             match_count=len(visible_manifests),
             disk_cart_free_gb=cart_free_gb,
             disk_cart_total_gb=cart_total_gb,
+            disk_cart_low=bool(cart_total_gb > 0 and cart_free_gb < 15.0),
             disk_shuttle_free_gb=shuttle_free,
             disk_shuttle_total_gb=shuttle_total,
+            disk_shuttle_low=bool(shuttle_free is not None and shuttle_free < 15.0),
             audio_chimes=self.config.audio_chimes,
             app_version=self.app_version,
             install_managed=self.install_managed,

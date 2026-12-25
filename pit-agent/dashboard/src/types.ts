@@ -94,6 +94,9 @@ export interface PitLiveStatus {
   ffmpeg_pending_count?: number;
   matches_total: number;
   archive_root: string;
+  disk_pit_free_gb?: number;
+  disk_pit_total_gb?: number;
+  disk_pit_low?: boolean;
   active_event_code?: string;
   active_event_name?: string | null;
   tba_configured?: boolean;

@@ -34,7 +34,13 @@ from frc_match_core import (
 )
 from frc_match_core.models import utc_now
 from frc_match_core.parser import _parse_iso_utc, _parse_optional_float
-from frc_match_core.storage import _unique_dest_path, safe_join
+from frc_match_core.storage import (
+    MIN_FREE_VIDEO_BYTES,
+    DiskSpaceError,
+    _unique_dest_path,
+    ensure_disk_space,
+    safe_join,
+)
 
 from ..config import CartConfig
 from ..state import CartRuntimeState
@@ -759,6 +765,10 @@ class MediaIngestWorker:
                     await self._pull_one(adapter, dev, clip, force_stage_reason=batch_stage_reason)
                 except asyncio.CancelledError:
                     raise
+                except DiskSpaceError:
+                    if pulled > 0:
+                        self.state.shuttle_sync_event.set()
+                    return pulled
                 except Exception as exc:
                     logger.warning(
                         "Failed pulling media clip %s (%s): %s", clip.filename, dev.label, exc
@@ -915,6 +925,19 @@ class MediaIngestWorker:
     ) -> None:
         cfg = self.state.config
         media = self.state.media_state
+        try:
+            ensure_disk_space(
+                cfg.archive_dir,
+                needed_bytes=clip.size_bytes,
+                min_free_bytes=MIN_FREE_VIDEO_BYTES,
+                label="Cart NVMe",
+            )
+        except DiskSpaceError as exc:
+            media.status = "error"
+            media.error = str(exc)
+            media.detail = "Low disk space on Cart NVMe"
+            await self.state.notify(force=True)
+            raise
         local_src = Path(clip.remote_path) if adapter.name == "mass_storage" else None
         sidecar = (
             local_src.with_name(f"{local_src.stem}.match.json")
@@ -1165,6 +1188,12 @@ class MediaIngestWorker:
                 recorded_at_utc=recorded_at,
             )
 
+        ensure_disk_space(
+            self.state.config.archive_dir,
+            needed_bytes=expected_size or 0,
+            min_free_bytes=MIN_FREE_VIDEO_BYTES,
+            label="Cart NVMe",
+        )
         bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(
             filename,
             explicit_hint=explicit_hint,
@@ -1298,6 +1327,12 @@ class MediaIngestWorker:
     ) -> BundleFileEntry:
         """Fallback HTTP upload endpoint handler for field video."""
         media = self.state.media_state
+        ensure_disk_space(
+            self.state.config.archive_dir,
+            needed_bytes=expected_size or 0,
+            min_free_bytes=MIN_FREE_VIDEO_BYTES,
+            label="Cart NVMe",
+        )
         bdir, manifest, decision, captured_at = await self._resolve_bundle_for_video(filename)
         target_name = self._build_target_filename(
             manifest.event_code, manifest.display_name, filename, captured_at=captured_at
@@ -1318,7 +1353,17 @@ class MediaIngestWorker:
                     writer.write(chunk)
             return writer.bytes_written, writer.sha256
 
-        bytes_written, sha256 = await asyncio.to_thread(_write)
+        def _cleanup_empty_bundle() -> None:
+            dest.unlink(missing_ok=True)
+            current = self.state.store.get_bundle(manifest.bundle_id)
+            if current is not None and not current[1].files:
+                self.state.store.delete_bundle(manifest.bundle_id)
+
+        try:
+            bytes_written, sha256 = await asyncio.to_thread(_write)
+        except Exception:
+            await asyncio.to_thread(_cleanup_empty_bundle)
+            raise
         entry = BundleFileEntry(
             relative_path=rel_path,
             category="field_video",

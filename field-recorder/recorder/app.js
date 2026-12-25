@@ -188,10 +188,10 @@ start.addEventListener('click', async () => {
       await session.chain
       active = null
       if (session.failure) sayError(session.failure.message + ' Any captured data is in the Pending folder.')
-      if (session.bytes && !session.failure) {
+      if (session.bytes) {
         draft = session
         localStorage.setItem(pendingKey, session.id)
-        byId('match').focus()
+        if (!session.failure) byId('match').focus()
       }
       if (draft) status.textContent = 'Generate a title card or save without one.'
       else status.textContent = hasVideo() ? 'Ready to record again.' : 'Reconnect the camera to record again.'

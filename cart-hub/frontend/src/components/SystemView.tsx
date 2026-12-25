@@ -523,7 +523,13 @@ export function SystemView({
                 <span className="text-[15px] font-semibold text-hig-ink-primary">
                   Cart NVMe storage
                 </span>
-                <span className="font-mono text-[14px] font-semibold text-hig-ink-secondary hig-tabular">
+                <span
+                  className={`font-mono text-[14px] font-semibold hig-tabular ${
+                    status?.disk_cart_low || (freeGb != null && freeGb < 15)
+                      ? "text-hig-err"
+                      : "text-hig-ink-secondary"
+                  }`}
+                >
                   {freeGb != null && totalGb != null
                     ? `${freeGb} / ${totalGb} GB free`
                     : "—"}
@@ -531,7 +537,11 @@ export function SystemView({
               </div>
               <div className="h-2.5 w-full overflow-hidden rounded-full bg-hig-inset">
                 <div
-                  className="h-full rounded-full bg-hig-brand"
+                  className={`h-full rounded-full ${
+                    status?.disk_cart_low || (freeGb != null && freeGb < 15)
+                      ? "bg-hig-alert"
+                      : "bg-hig-brand"
+                  }`}
                   style={{ width: `${usedPct}%` }}
                 />
               </div>

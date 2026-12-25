@@ -11,6 +11,7 @@ import {
   rm,
   rmdir,
   stat,
+  statfs,
   truncate,
   utimes,
   writeFile
@@ -530,9 +531,7 @@ async function publish(session, form) {
   const intermediate = join(session.path, 'titled-video.mp4')
   const baseArgs = ['-nostdin', '-v', 'error', '-y', '-filter_threads', '2', '-filter_complex_threads', '2', '-threads', '4', '-i', capture]
   if (withCard) {
-    const card = join(session.path, 'title.png')
-    await writeFile(card, Buffer.from(form.card.split(',')[1], 'base64'))
-    baseArgs.push('-framerate', String(fps), '-i', card)
+    baseArgs.push('-framerate', String(fps), '-i', join(session.path, 'title.png'))
     const filters = [
       `[1:v]tpad=stop_mode=clone:stop=${fps - 1},${cardFrame},setpts=PTS-STARTPTS[card]`,
       `[0:v]${gameFrame},setpts=PTS-STARTPTS[game]`,
@@ -549,9 +548,14 @@ async function publish(session, form) {
     ...buildOutputVuiArgs(media, supportsZscale, encoder),
     ...(hasAudio ? [intermediate] : ['-movflags', '+faststart', output])
   ]
+  const cardPath = join(session.path, 'title.png')
   const chosenEncoder = await resolveVideoEncoder()
   const audio = join(session.path, 'titled-audio.m4a')
+  let publishedOk = false
   try {
+    if (withCard) {
+      await writeFile(cardPath, Buffer.from(form.card.split(',')[1], 'base64'))
+    }
     try {
       await exec(ffmpeg, buildEncodeArgs(chosenEncoder), command)
     } catch (encodeError) {
@@ -569,56 +573,61 @@ async function publish(session, form) {
       await exec(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', intermediate, '-i', audio,
         '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], command)
     }
-  } finally {
-    if (hasAudio) {
-      await Promise.all([intermediate, audio].map(path => rm(path, { force: true })))
+
+    // Preserve capture order even when exports complete in a different order.
+    const started = new Date(session.started)
+    await utimes(output, started, started)
+    const { sha256, size_bytes } = await hashFile(output)
+    const sidecar = {
+      schema_version: 1,
+      event_code: resolvedEventCode,
+      event_display_name: event,
+      season_year: Number(year),
+      match_label: parsedMatch.matchLabel,
+      match_type: parsedMatch.matchType,
+      match_number: parsedMatch.matchNumber,
+      camera_view: view,
+      view_slug: viewSlug,
+      recorded_at_utc: session.started,
+      duration_seconds: Number(media.duration.toFixed(3)),
+      title_card_seconds: withCard ? 1.0 : 0.0,
+      has_audio: hasAudio,
+      sha256,
+      size_bytes,
+      source_app: 'mars-field-recorder',
+      source_version: appVersion,
+      location
     }
-  }
+    await writeFile(sidecarTmp, JSON.stringify(sidecar, null, 2), 'utf8')
+    await rename(output, target)
+    try {
+      await rename(sidecarTmp, sidecarPath)
+    } catch (sidecarErr) {
+      await rm(target, { force: true }).catch(() => {})
+      throw sidecarErr
+    }
+    publishedOk = true
 
-  // Preserve capture order even when exports complete in a different order.
-  const started = new Date(session.started)
-  await utimes(output, started, started)
-  const { sha256, size_bytes } = await hashFile(output)
-  const sidecar = {
-    schema_version: 1,
-    event_code: resolvedEventCode,
-    event_display_name: event,
-    season_year: Number(year),
-    match_label: parsedMatch.matchLabel,
-    match_type: parsedMatch.matchType,
-    match_number: parsedMatch.matchNumber,
-    camera_view: view,
-    view_slug: viewSlug,
-    recorded_at_utc: session.started,
-    duration_seconds: Number(media.duration.toFixed(3)),
-    title_card_seconds: withCard ? 1.0 : 0.0,
-    has_audio: hasAudio,
-    sha256,
-    size_bytes,
-    source_app: 'mars-field-recorder',
-    source_version: appVersion,
-    location
-  }
-  await writeFile(sidecarTmp, JSON.stringify(sidecar, null, 2), 'utf8')
-  await rename(sidecarTmp, sidecarPath)
-  await rename(output, target)
-
-  session.result = {
-    name,
-    event: eventFolder,
-    event_slug: eventSlug,
-    event_code: resolvedEventCode,
-    duration: media.duration,
-    card: withCard,
-    title_card_seconds: sidecar.title_card_seconds,
-    camera_view: view,
-    sha256,
-    size_bytes,
-    sidecar: `${stem}.match.json`,
-    location
+    session.result = {
+      name,
+      event: eventFolder,
+      event_slug: eventSlug,
+      event_code: resolvedEventCode,
+      duration: media.duration,
+      card: withCard,
+      title_card_seconds: sidecar.title_card_seconds,
+      camera_view: view,
+      sha256,
+      size_bytes,
+      sidecar: `${stem}.match.json`,
+      location
+    }
+  } finally {
+    const temps = [intermediate, audio, cardPath, sidecarTmp]
+    if (!publishedOk) temps.push(output)
+    await Promise.all(temps.map(path => rm(path, { force: true }).catch(() => {})))
   }
   await rm(capture, { force: true }).catch(console.error)
-  await rm(join(session.path, 'title.png'), { force: true }).catch(console.error)
   await rmdir(session.path).catch(console.error)
 
   if (config.cartUrl && config.autoPushToCart) {
@@ -938,6 +947,44 @@ const assets = new Map([
   ['/robonauts-logo.png', ['recorder/robonauts-logo.png', 'image/png']]
 ])
 
+function parseEnvBytes(name, fallback) {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const num = Number(raw)
+  return Number.isFinite(num) && num >= 0 ? num : fallback
+}
+
+const GIB = 1024 ** 3
+const MIB = 1024 ** 2
+const RECORDER_MIN_START_BYTES = parseEnvBytes('RECORDER_MIN_START_BYTES', 2 * GIB)
+const RECORDER_MIN_CHUNK_BYTES = parseEnvBytes('RECORDER_MIN_CHUNK_BYTES', 512 * MIB)
+const RECORDER_MIN_PUBLISH_BYTES = parseEnvBytes('RECORDER_MIN_PUBLISH_BYTES', 2 * GIB)
+const RECORDER_WARN_BYTES = 10 * GIB
+
+async function getDiskMetrics() {
+  try {
+    const info = await statfs(storage)
+    const free_bytes = Math.max(0, Math.floor(Number(info.bavail) * Number(info.bsize)))
+    const total_bytes = Math.max(0, Math.floor(Number(info.blocks) * Number(info.bsize)))
+    return {
+      free_bytes,
+      total_bytes,
+      free_gb: Number((free_bytes / GIB).toFixed(1)),
+      total_gb: Number((total_bytes / GIB).toFixed(1)),
+      low_warning: total_bytes > 0 && free_bytes < RECORDER_WARN_BYTES
+    }
+  } catch {
+    return null
+  }
+}
+
+async function checkDiskSpace(requiredBytes, message) {
+  const metrics = await getDiskMetrics()
+  if (metrics && metrics.free_bytes < requiredBytes) {
+    throw fail(message, 507)
+  }
+}
+
 const service = http.createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -954,6 +1001,7 @@ const service = http.createServer(async (req, res) => {
           service: 'field-recorder',
           version: appVersion,
           data_dir: storage,
+          disk: await getDiskMetrics(),
           cart: getCartStatus()
         })
       }
@@ -977,6 +1025,10 @@ const service = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/start') {
       await checkTools()
+      await checkDiskSpace(
+        RECORDER_MIN_START_BYTES,
+        'Not enough free disk space to start recording (need at least 2 GB free).'
+      )
       const id = randomUUID()
       const path = join(pending, id)
       await mkdir(path)
@@ -995,8 +1047,15 @@ const service = http.createServer(async (req, res) => {
           throw fail('Recording data is out of order.', 409)
         }
         const chunk = await body(req, 32 * 1024 * 1024)
+        await checkDiskSpace(
+          RECORDER_MIN_CHUNK_BYTES + chunk.length,
+          'Disk space critically low. Stopping capture — captured footage remains in Pending.'
+        )
         await appendFile(session.capture, chunk).catch(async error => {
-          await truncate(session.capture, session.bytes)
+          await truncate(session.capture, session.bytes).catch(() => {})
+          if (error?.code === 'ENOSPC') {
+            throw fail('Disk is full. Captured footage remains in Pending.', 507)
+          }
           throw error
         })
         session.bytes += chunk.length
@@ -1004,6 +1063,12 @@ const service = http.createServer(async (req, res) => {
       }
       if (url.pathname === '/api/publish') {
         if (!session.bytes) throw fail('No footage was captured.')
+        const captureInfo = await stat(session.capture).catch(() => ({ size: session.bytes }))
+        const needed = Math.max(RECORDER_MIN_PUBLISH_BYTES, captureInfo.size * 2)
+        await checkDiskSpace(
+          needed,
+          'Not enough free disk space to export this match. Captured footage remains in Pending.'
+        )
         const form = JSON.parse(await body(req, 8 * 1024 * 1024))
         return send(res, 200, await publish(session, form))
       }
@@ -1012,6 +1077,10 @@ const service = http.createServer(async (req, res) => {
       session.busy = false
     }
   } catch (error) {
+    if (error?.code === 'ENOSPC' && !error.status) {
+      error.status = 507
+      error.message = 'Disk is full. Captured footage remains in Pending. Free space and retry.'
+    }
     if (!error.status) console.error(error.message)
     if (!res.headersSent) {
       send(res, error.status || 500, {
