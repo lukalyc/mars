@@ -290,6 +290,21 @@ function createHarness(options = {}) {
     enumerateDevices: async () => []
   }
 
+  class FakeMediaStream {
+    constructor(tracks = []) {
+      this._tracks = [...tracks]
+    }
+    getVideoTracks() {
+      return this._tracks.filter(track => track.kind === 'video')
+    }
+    getAudioTracks() {
+      return this._tracks.filter(track => track.kind === 'audio')
+    }
+    getTracks() {
+      return [...this._tracks]
+    }
+  }
+
   const sandbox = {
     document,
     window,
@@ -297,6 +312,7 @@ function createHarness(options = {}) {
     fetch: fetchFn,
     navigator: { mediaDevices },
     MediaRecorder: FakeMediaRecorder,
+    MediaStream: FakeMediaStream,
     Option: FakeOption,
     Image: FakeImage,
     performance: { now: () => now },
@@ -456,9 +472,22 @@ async function runTests() {
       { deviceId: 'm8', groupId: 'grp-vid', label: 'Communications Device' },
       { deviceId: 'm9', groupId: 'grp-vid', label: 'Webcam Capture' },
       { deviceId: 'm10', groupId: 'grp-vid', label: 'Integrated Audio' },
-      { deviceId: 'm11', groupId: 'grp-vid', label: 'AirPods Hands-Free' }
+      { deviceId: 'm11', groupId: 'grp-vid', label: 'AirPods Hands-Free' },
+      { deviceId: 'm12', groupId: 'grp-vid', label: 'Laptop Mic' },
+      { deviceId: 'm13', groupId: 'grp-vid', label: 'Intel(R) Smart Sound Technology (DMIC)' },
+      { deviceId: 'm14', groupId: 'grp-vid', label: '' },
+      { deviceId: 'm15', groupId: 'grp-vid', label: '   ' }
     ]
     assert.equal(findAudio({ deviceId: 'vid-1', groupId: 'grp-vid' }, rejected), null)
+
+    // Rejects same-groupId audio when the video device itself is a built-in webcam.
+    assert.equal(
+      findAudio(
+        { deviceId: 'vid-webcam', groupId: 'grp-wc', label: 'Built-in Webcam' },
+        [{ deviceId: 'aud-wc', groupId: 'grp-wc', label: 'USB Audio Device' }]
+      ),
+      null
+    )
 
     // Returns null when only built-in mics exist.
     assert.equal(
@@ -605,6 +634,144 @@ async function runTests() {
     assert.equal(hActive.recorders[0].stopCalls, 1)
   })
 
+  test('connectCamera falls back silently when audio upgrade fails and skips auto-detect for explicit audioId ""', async () => {
+    const videoTrack = createTrack({
+      kind: 'video',
+      label: 'Cam Link 4K',
+      settings: { deviceId: 'vid-1', width: 3840, height: 2160, frameRate: 60 }
+    })
+    const gumCalls = []
+    const hFallback = createHarness({
+      mediaDevices: {
+        getUserMedia: async constraints => {
+          gumCalls.push(constraints)
+          if (gumCalls.length === 1) return createStream({ videoTracks: [videoTrack], audioTracks: [] })
+          throw new Error('Capture audio busy')
+        },
+        enumerateDevices: async () => [
+          { kind: 'videoinput', deviceId: 'vid-1', groupId: 'grp-cap', label: 'Cam Link 4K' },
+          { kind: 'audioinput', deviceId: 'aud-1', groupId: 'grp-cap', label: 'HDMI Audio' }
+        ]
+      }
+    })
+    await flushMicrotasks()
+
+    await hFallback.el('connect').dispatchEventAsync('click')
+    await flushMicrotasks()
+    assert.equal(gumCalls.length, 2)
+    assert.equal(gumCalls[0].audio, false)
+    assert.equal(gumCalls[1].audio.deviceId.exact, 'aud-1')
+    assert.equal(videoTrack.stopped, false)
+    assert.equal(hFallback.el('error').hidden, true)
+    assert.equal(hFallback.el('preview').hidden, false)
+    assert.equal(hFallback.el('start').disabled, false)
+    assert.equal(hFallback.run('selectedAudio'), '')
+    assert.match(hFallback.el('status').textContent, /video only/i)
+
+    const noAudioVideoTrack = createTrack({
+      kind: 'video',
+      label: 'Cam Link 4K',
+      settings: { deviceId: 'vid-1', width: 3840, height: 2160, frameRate: 60 }
+    })
+    const noAudioGumCalls = []
+    const hNoAudio = createHarness({
+      mediaDevices: {
+        getUserMedia: async constraints => {
+          noAudioGumCalls.push(constraints)
+          return createStream({ videoTracks: [noAudioVideoTrack], audioTracks: [] })
+        },
+        enumerateDevices: async () => [
+          { kind: 'videoinput', deviceId: 'vid-1', groupId: 'grp-cap', label: 'Cam Link 4K' },
+          { kind: 'audioinput', deviceId: 'aud-1', groupId: 'grp-cap', label: 'HDMI Audio' }
+        ]
+      }
+    })
+    await flushMicrotasks()
+
+    await hNoAudio.run("connectCamera('vid-1', '')")
+    assert.equal(noAudioGumCalls.length, 1)
+    assert.equal(noAudioGumCalls[0].audio, false)
+    assert.equal(hNoAudio.el('start').disabled, false)
+    assert.equal(hNoAudio.run('selectedAudio'), '')
+    assert.match(hNoAudio.el('status').textContent, /video only/i)
+  })
+
+  test('connectCamera cleans up stream when enumerateDevices() rejects', async () => {
+    const videoTrack = createTrack({
+      kind: 'video',
+      label: 'Cam Link 4K',
+      settings: { deviceId: 'vid-1', width: 3840, height: 2160, frameRate: 60 }
+    })
+    const h = createHarness({
+      mediaDevices: {
+        getUserMedia: async () => createStream({ videoTracks: [videoTrack], audioTracks: [] }),
+        enumerateDevices: async () => { throw new Error('Device list failed') }
+      }
+    })
+    await flushMicrotasks()
+
+    await h.el('connect').dispatchEventAsync('click')
+    await flushMicrotasks()
+    assert.equal(videoTrack.stopped, true)
+    assert.equal(videoTrack.readyState, 'ended')
+    assert.equal(h.run('stream'), null)
+    assert.equal(h.el('preview').hidden, true)
+    assert.equal(h.el('preview').srcObject, null)
+    assert.equal(h.el('waiting').hidden, false)
+    assert.equal(h.el('signal').textContent, 'Camera disconnected')
+    assert.equal(h.el('start').disabled, true)
+    assert.equal(h.el('error').hidden, false)
+    assert.equal(h.el('error').textContent, 'Device list failed')
+  })
+
+  test('idle audio drop clears selectedAudio and Start passes a video-only MediaStream to MediaRecorder', async () => {
+    const initialVideoTrack = createTrack({
+      kind: 'video',
+      label: 'Cam Link 4K',
+      settings: { deviceId: 'vid-1', width: 3840, height: 2160, frameRate: 60 }
+    })
+    const upgradedVideoTrack = createTrack({
+      kind: 'video',
+      label: 'Cam Link 4K',
+      settings: { deviceId: 'vid-1', width: 3840, height: 2160, frameRate: 60 }
+    })
+    const audioTrack = createTrack({ kind: 'audio', label: 'HDMI Audio' })
+    let callCount = 0
+    const h = createHarness({
+      mediaDevices: {
+        getUserMedia: async () => {
+          callCount++
+          return callCount === 1
+            ? createStream({ videoTracks: [initialVideoTrack], audioTracks: [] })
+            : createStream({ videoTracks: [upgradedVideoTrack], audioTracks: [audioTrack] })
+        },
+        enumerateDevices: async () => [
+          { kind: 'videoinput', deviceId: 'vid-1', groupId: 'grp-cap', label: 'Cam Link 4K' },
+          { kind: 'audioinput', deviceId: 'aud-1', groupId: 'grp-cap', label: 'HDMI Audio' }
+        ]
+      }
+    })
+    await flushMicrotasks()
+
+    await h.el('connect').dispatchEventAsync('click')
+    await flushMicrotasks()
+    assert.equal(h.run('selectedAudio'), 'aud-1')
+
+    audioTrack.readyState = 'ended'
+    audioTrack.emit('ended')
+    assert.equal(h.run('selectedAudio'), '')
+    assert.match(h.el('status').textContent, /video only/i)
+
+    await h.el('start').dispatchEventAsync('click')
+    assert.equal(h.recorders.length, 1)
+    const recorder = h.recorders[0]
+    assert.equal(recorder.stream.getAudioTracks().length, 0)
+    assert.equal(recorder.stream.getVideoTracks().length, 1)
+    assert.equal(recorder.stream.getVideoTracks()[0], upgradedVideoTrack)
+    assert.equal(recorder.options.mimeType, 'video/mp4;codecs=avc1.640034')
+    assert.equal('audioBitsPerSecond' in recorder.options, false)
+  })
+
   // 5. Match label formatting, +1, safe auto-fill, and unconditional manual Fill
   test('formatMatchLabel and incrementMatchLabel handle playoff conversion and increments', async () => {
     const h = createHarness()
@@ -618,6 +785,8 @@ async function runTests() {
 
     assert.equal(h.run("incrementMatchLabel('Q17', '')"), 'Q18')
     assert.equal(h.run("incrementMatchLabel('F1', '')"), 'F2')
+    assert.equal(h.run("incrementMatchLabel('F3', '')"), 'F3')
+    assert.equal(h.run("incrementMatchLabel('E13', '', 2026)"), 'F1')
     assert.equal(h.run("incrementMatchLabel('P3', '')"), 'P4')
     assert.equal(h.run("incrementMatchLabel('E5', '')"), 'E6')
     assert.equal(h.run("incrementMatchLabel('', 'Q17')"), 'Q18')
@@ -702,8 +871,260 @@ async function runTests() {
     assert.equal(h.el('match').value, 'F2')
   })
 
+  test('renderCartStatus surfaces errors accurately and preserves manual year, event, and post-save match guards', async () => {
+    const h = createHarness()
+    await flushMicrotasks()
+
+    // Non-"Cart Hub unreachable" error alone shows in #cart-hint with #fill-from-cart hidden.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: false,
+      lastError: 'Auth token rejected',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('cart-hint').hidden, false)
+    assert.equal(h.el('fill-from-cart').hidden, true)
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart error: Auth token rejected')
+    assert.equal(h.el('cart-status').dataset.state, 'error')
+
+    // Error + connected with activeParts shows both active context and error.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q17',
+      lastError: 'Upload failed (HTTP 500)',
+      pendingCount: 1
+    })})`)
+    assert.equal(h.el('cart-hint').hidden, false)
+    assert.equal(h.el('fill-from-cart').hidden, false)
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q17 — Cart error: Upload failed (HTTP 500)')
+
+    // Error + !connected with stale activeParts hides #fill-from-cart.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: false,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q17',
+      lastError: 'Upload failed (HTTP 500)',
+      pendingCount: 1
+    })})`)
+    assert.equal(h.el('cart-hint').hidden, false)
+    assert.equal(h.el('fill-from-cart').hidden, true)
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart error: Upload failed (HTTP 500)')
+
+    // "Cart Hub unreachable" stays suppressed from #cart-hint error copy.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: false,
+      lastError: 'Cart Hub unreachable',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('cart-hint').hidden, true)
+    assert.equal(h.el('cart-status').dataset.state, 'offline')
+
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q17',
+      lastError: 'Cart Hub unreachable',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('cart-hint').hidden, false)
+    assert.equal(h.el('fill-from-cart').hidden, false)
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q17')
+    assert.doesNotMatch(h.el('cart-hint-text').textContent, /Cart Hub unreachable/i)
+
+    // Manually typing the current calendar year is not overwritten by Cart's activeEventYear.
+    const currentYear = String(new Date().getFullYear())
+    const otherYear = Number(currentYear) - 1
+    const hManual = createHarness()
+    await flushMicrotasks()
+    hManual.el('year').value = currentYear
+    hManual.el('year').dispatchEvent('input')
+    hManual.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: otherYear,
+      activeMatchLabel: 'Q1',
+      pendingCount: 0
+    })})`)
+    assert.equal(hManual.el('year').value, currentYear)
+
+    // Manually typing #event matching Cart's code does not re-arm cartEventCode or overwrite on event switch.
+    const hEvent = createHarness()
+    await flushMicrotasks()
+    hEvent.el('event').value = 'TXHOU'
+    hEvent.el('event').dispatchEvent('input')
+    hEvent.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q1',
+      pendingCount: 0
+    })})`)
+    assert.equal(hEvent.run('cartEventCode'), '')
+    assert.equal(hEvent.el('event').value, 'TXHOU')
+    hEvent.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXAUS',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q2',
+      pendingCount: 0
+    })})`)
+    assert.equal(hEvent.el('event').value, 'TXHOU')
+    assert.equal(hEvent.run('cartEventCode'), '')
+
+    // Post-save lastSavedMatch is not refilled by Cart until Cart advances to a different match label.
+    const hSaved = createHarness({
+      localStorage: { 'robonauts-pending-recording': 'pending-saved-1' }
+    })
+    await flushMicrotasks()
+    hSaved.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q17',
+      pendingCount: 0
+    })})`)
+    await hSaved.el('fill-from-cart').dispatchEventAsync('click')
+    hSaved.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(hSaved.run('saving'), false)
+    assert.equal(hSaved.run('lastSavedMatch'), 'Q17')
+    assert.equal(hSaved.el('match').value, '')
+
+    hSaved.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q17',
+      pendingCount: 0
+    })})`)
+    assert.equal(hSaved.el('match').value, '')
+
+    hSaved.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'q17',
+      pendingCount: 0
+    })})`)
+    assert.equal(hSaved.el('match').value, '')
+
+    hSaved.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q18',
+      pendingCount: 0
+    })})`)
+    assert.equal(hSaved.el('match').value, 'Q18')
+  })
+
+  test('save() forwards eventCode, notes Deprioritized Footage, resets matchManuallyEdited, and disables controls while saving', async () => {
+    // save(true) after #fill-from-cart includes eventCode: 'TXHOU' in POST body.
+    const hTitle = createHarness({
+      localStorage: { 'robonauts-pending-recording': 'pending-title-1' }
+    })
+    await flushMicrotasks()
+    hTitle.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q17',
+      pendingCount: 0
+    })})`)
+    await hTitle.el('fill-from-cart').dispatchEventAsync('click')
+    await hTitle.el('generate').dispatchEventAsync('click')
+    hTitle.el('match-form').dispatchEvent('submit')
+    await flushMicrotasks(30)
+    assert.equal(hTitle.run('saving'), false)
+
+    const titlePublish = hTitle.fetchCalls.find(call => call.path.startsWith('/api/publish'))
+    assert.ok(titlePublish, 'Expected POST /api/publish call for save(true)')
+    assert.equal(titlePublish.init.method, 'POST')
+    const titleBody = JSON.parse(titlePublish.init.body)
+    assert.equal(titleBody.eventCode, 'TXHOU')
+    assert.equal(titleBody.event, 'TXHOU')
+    assert.equal(titleBody.year, '2026')
+    assert.equal(titleBody.match, 'Q17')
+    assert.match(titleBody.card, /^data:image\/png;base64,/)
+
+    // save(false) returning Deprioritized Footage appends local note, resets matchManuallyEdited,
+    // and disables #fill-from-cart and #match-next while saving === true.
+    let resolvePublish
+    const publishCalls = []
+    const hPlain = createHarness({
+      localStorage: { 'robonauts-pending-recording': 'pending-plain-1' },
+      fetch: async (path, init) => {
+        if (path === '/api/library') return makeJsonResponse(200, [])
+        if (path === '/api/cart/status') return makeJsonResponse(200, { configured: false })
+        if (path.startsWith('/api/pending')) return makeJsonResponse(200, { available: true })
+        if (path.startsWith('/api/publish')) {
+          publishCalls.push({ path, init })
+          return await new Promise(resolve => {
+            resolvePublish = () => resolve(makeJsonResponse(200, {
+              location: 'Deprioritized Footage',
+              event: '2026_TXHOU',
+              duration: 42.5
+            }))
+          })
+        }
+        return makeJsonResponse(200, '')
+      }
+    })
+    await flushMicrotasks()
+    hPlain.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q19',
+      pendingCount: 0
+    })})`)
+    hPlain.el('event').value = 'TXHOU'
+    hPlain.el('year').value = '2026'
+    hPlain.el('match').value = 'Q12'
+    hPlain.el('match').dispatchEvent('input')
+    assert.equal(hPlain.run('matchManuallyEdited'), true)
+
+    hPlain.el('save-plain').dispatchEvent('click')
+    assert.equal(hPlain.run('saving'), true)
+    assert.equal(hPlain.el('fill-from-cart').disabled, true)
+    assert.equal(hPlain.el('match-next').disabled, true)
+
+    // Guards inside click handlers also ignore clicks while saving === true.
+    await hPlain.el('fill-from-cart').dispatchEventAsync('click')
+    hPlain.el('match-next').dispatchEvent('click')
+    assert.equal(hPlain.el('match').value, 'Q12')
+
+    resolvePublish()
+    await flushMicrotasks(30)
+    assert.equal(hPlain.run('saving'), false)
+    assert.equal(hPlain.el('fill-from-cart').disabled, false)
+    assert.equal(hPlain.el('match-next').disabled, false)
+    assert.equal(hPlain.run('matchManuallyEdited'), false)
+    assert.equal(hPlain.el('match').value, '')
+    assert.equal(publishCalls.length, 1)
+    assert.equal('card' in JSON.parse(publishCalls[0].init.body), false)
+    assert.match(hPlain.el('status').textContent, /\(saved locally — not auto-pushed to Cart\)$/)
+  })
+
   // 6. Defensive request()
-  test('request() handles HTML 502, JSON 507 error payload, and empty 200 body', async () => {
+  test('request() handles HTML 502, JSON 507 error payload, HTML 200 body, and empty 200 body', async () => {
     const h = createHarness()
     await flushMicrotasks()
     const VmError = h.run('Error')
@@ -730,6 +1151,17 @@ async function runTests() {
       }
     )
 
+    h.setFetch(async () => makeJsonResponse(200, '<html>200 OK</html>'))
+    await assert.rejects(
+      () => h.run("request('/api/html')"),
+      err => {
+        assert.ok(err instanceof VmError)
+        assert.ok(!(err instanceof VmSyntaxError))
+        assert.equal(err.message, 'Invalid JSON response (HTTP 200)')
+        return true
+      }
+    )
+
     h.setFetch(async () => makeJsonResponse(200, ''))
     assert.equal(await h.run("request('/api/empty')"), null)
   })
@@ -740,6 +1172,10 @@ async function runTests() {
     assert.ok(disabledRule, 'Expected button:disabled rule in base.css')
     assert.match(disabledRule[1], /cursor\s*:\s*not-allowed/)
     assert.doesNotMatch(disabledRule[1], /cursor\s*:\s*wait/)
+
+    const cartHintRule = /#cart-hint\s*\{([^}]*)\}/.exec(styleCss)
+    assert.ok(cartHintRule, 'Expected #cart-hint rule in style.css')
+    assert.match(cartHintRule[1], /flex-wrap\s*:\s*wrap\b/)
 
     const mediaWidths = Array.from(
       styleCss.matchAll(/@media\s*\(\s*max-width\s*:\s*(\d+)px\s*\)/g),
@@ -752,6 +1188,18 @@ async function runTests() {
 
     assert.match(indexHtml, /<button\b[^>]*\bid="match-next"[^>]*>/)
     assert.match(indexHtml, /\bid="save-plain-note"/)
+    const matchLabel = /<label\b[^>]*\bfor="match"[^>]*>([\s\S]*?)<\/label>/i.exec(indexHtml)
+    assert.ok(matchLabel, 'Expected <label for="match"> in index.html')
+    assert.doesNotMatch(matchLabel[1], /\bid="match-next"/)
+
+    const htmlIds = new Set(Array.from(indexHtml.matchAll(/\bid="([^"]+)"/g), match => match[1]))
+    const referencedIds = Array.from(appSource.matchAll(/\bbyId\(\s*(['"])([^'"]+)\1\s*\)/g), match => match[2])
+    assert.ok(referencedIds.length > 0, 'Expected literal byId(...) references in app.js')
+    for (const id of referencedIds) {
+      assert.ok(htmlIds.has(id), `Expected id="${id}" from byId('${id}') in recorder/index.html`)
+    }
+
+    assert.doesNotMatch(appSource, /^\s*import\b/m)
     assert.doesNotMatch(appSource, /^\s*export\b/m)
   })
 
