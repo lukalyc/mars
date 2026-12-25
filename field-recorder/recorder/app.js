@@ -27,12 +27,14 @@ let elapsedTimer
 let wakeLock
 let cartState = null
 let cartEventCode = ''
-let lastAutoFilledYear = ''
+let eventManuallyEdited = false
+let yearManuallyEdited = false
+let lastAutoFilledYear = localStorage.getItem('recorder-year') === null ? String(new Date().getFullYear()) : ''
 let matchManuallyEdited = false
 let lastAutoFilledMatch = ''
 let lastSavedMatch = localStorage.getItem('recorder-last-match') || ''
 const pendingKey = 'robonauts-pending-recording'
-const BUILTIN_MIC_RE = /microphone|built-?in|internal|realtek|array|headset|airpods|bluetooth|communications|webcam|integrated/i
+const BUILTIN_MIC_RE = /microphone|built-?in|internal|realtek|array|headset|airpods|bluetooth|communications|webcam|integrated|laptop|\bmic\b|dmic|smart\s*sound|hands-?free/i
 const CAPTURE_AUDIO_RE = /hdmi|capture|cam\s*link|elgato|magewell|aver|blackmagic|usb\s*video|macro\s*silicon|ugreen|genki|evga|razer\s*ripsaw|game\s*capture|digital\s*audio\s*interface/i
 
 function findCaptureAudioDevice(videoDevice, audioDevices) {
@@ -41,8 +43,8 @@ function findCaptureAudioDevice(videoDevice, audioDevices) {
     if (!id || !String(id).trim() || id === 'default' || id === 'communications') return false
     return !BUILTIN_MIC_RE.test(device.label || '')
   })
-  if (videoDevice?.groupId) {
-    const sameGroup = candidates.find(device => device.groupId && device.groupId === videoDevice.groupId)
+  if (videoDevice?.groupId && !BUILTIN_MIC_RE.test(videoDevice.label || '')) {
+    const sameGroup = candidates.find(device => device.label?.trim() && device.groupId && device.groupId === videoDevice.groupId)
     if (sameGroup) return sameGroup
   }
   return candidates.find(device => CAPTURE_AUDIO_RE.test(device.label || '')) || null
@@ -58,12 +60,14 @@ function formatMatchLabel(label, seasonYear) {
   return trimmed
 }
 
-function incrementMatchLabel(current, lastSaved) {
+function incrementMatchLabel(current, lastSaved, seasonYear) {
   const base = String(current || '').trim() || String(lastSaved || '').trim()
   if (!base) return 'Q1'
+  if (/^F3$/i.test(base)) return 'F3'
   const match = /(.*?)(\d+)$/.exec(base)
   if (!match) return base
-  return match[1] + String(Number(match[2]) + 1)
+  const next = match[1] + String(Number(match[2]) + 1)
+  return formatMatchLabel(next, seasonYear)
 }
 
 function sayError(message) {
@@ -74,9 +78,14 @@ function sayError(message) {
 async function request(path, options) {
   const response = await fetch(path, options)
   const text = await response.text()
+  const trimmed = text.trim()
   let result = null
-  try { result = text ? JSON.parse(text) : null } catch {}
+  let parseFailed = false
+  if (trimmed) {
+    try { result = JSON.parse(trimmed) } catch { parseFailed = true }
+  }
   if (!response.ok) throw new Error(result?.error || result?.detail || ('Request failed (HTTP ' + response.status + ')'))
+  if (parseFailed) throw new Error('Invalid JSON response (HTTP ' + response.status + ')')
   return result
 }
 
@@ -96,6 +105,8 @@ function updateControls() {
   start.disabled = !connected || Boolean(draft) || busy
   connect.disabled = capturing || busy
   videoInput.disabled = audioInput.disabled = detectAudio.disabled = byId('apply').disabled = capturing || busy || !connected
+  fillFromCartButton.disabled = saving
+  byId('match-next').disabled = saving
   finish.hidden = !draft
   for (const button of finish.querySelectorAll('button')) button.disabled = saving
   byId('save-title').disabled ||= !generated
@@ -132,6 +143,7 @@ async function connectCamera(videoId, audioId) {
   sayError('')
   connecting = true
   updateControls()
+  let attached = false
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('Open the recorder in Edge or Chrome at its local address.')
     stream?.getTracks().forEach(track => track.stop())
@@ -156,24 +168,32 @@ async function connectCamera(videoId, audioId) {
       if (matchedAudio) {
         const upgradeVideo = { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 60, max: 60 } }
         if (settings.deviceId) upgradeVideo.deviceId = { exact: settings.deviceId }
+        let upgraded = null
         try {
-          const upgraded = await navigator.mediaDevices.getUserMedia({
+          upgraded = await navigator.mediaDevices.getUserMedia({
             video: upgradeVideo,
             audio: { deviceId: { exact: matchedAudio.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
           })
+        } catch {
+          // Keep the video-only stream when capture audio is busy, denied, or unsupported.
+          resolvedAudioId = ''
+        }
+        if (upgraded) {
           stream.getTracks().forEach(track => track.stop())
           stream = upgraded
           resolvedAudioId = matchedAudio.deviceId
           settings = stream.getVideoTracks()[0].getSettings()
-          devices = await navigator.mediaDevices.enumerateDevices()
-        } catch {
-          // Keep the video-only stream when capture audio is busy, denied, or unsupported.
-          resolvedAudioId = ''
+          try {
+            devices = await navigator.mediaDevices.enumerateDevices()
+          } catch {
+            // Keep the previously fetched device list so resolvedAudioId stays in sync with the live stream.
+          }
         }
       }
     }
     preview.srcObject = stream
     preview.hidden = false
+    attached = true
     byId('waiting').hidden = true
     const track = stream.getVideoTracks()[0]
     const format = [
@@ -183,16 +203,29 @@ async function connectCamera(videoId, audioId) {
     const label = devices.find(device => device.deviceId === settings.deviceId)?.label || track.label
     byId('signal').textContent = [label, format].filter(Boolean).join(' · ')
     track.addEventListener('ended', () => {
+      if (stream?.getVideoTracks()[0] !== track) return
       byId('signal').textContent = 'Camera disconnected'
       preview.hidden = true
       byId('waiting').hidden = false
-      sayError(active ? 'Camera disconnected — recording stopped. Save captured footage below.' : 'Camera disconnected. Reconnect the capture card and tap Enable camera.')
-      if (active?.recorder.state === 'recording') active.recorder.stop()
+      if (active) {
+        const suffix = active.bytes > 0 ? ' Save captured footage below.' : ''
+        sayError('Camera disconnected — recording stopped.' + suffix)
+        if (active.recorder.state === 'recording') active.recorder.stop()
+      } else {
+        connect.textContent = 'Enable camera'
+        sayError('Camera disconnected. Reconnect the capture card and tap Enable camera.')
+      }
       updateControls()
     })
     for (const audioTrack of stream.getAudioTracks()) {
       audioTrack.addEventListener('ended', () => {
-        status.textContent = active ? 'Capture audio dropped — continuing video-only recording.' : 'Capture audio disconnected — recording will continue video-only.'
+        if (!stream?.getAudioTracks().includes(audioTrack)) return
+        selectedAudio = ''
+        if (!draft) {
+          status.textContent = active
+            ? 'Capture audio dropped — continuing video-only recording.'
+            : 'Capture audio disconnected — recording will use video only.'
+        }
         updateControls()
       })
     }
@@ -213,6 +246,14 @@ async function connectCamera(videoId, audioId) {
       status.textContent = 'Ready to record (with capture audio).'
     }
   } catch (cause) {
+    if (!attached && stream) {
+      stream.getTracks().forEach(track => track.stop())
+      stream = null
+      preview.srcObject = null
+      preview.hidden = true
+      byId('waiting').hidden = false
+      byId('signal').textContent = 'Camera disconnected'
+    }
     sayError(cause.name === 'NotAllowedError' ? 'Allow camera access in Edge and Windows privacy settings.' : cause.message)
   } finally {
     connecting = false
@@ -250,7 +291,10 @@ start.addEventListener('click', async () => {
     const recorderOptions = hasAudio
       ? { mimeType, videoBitsPerSecond, audioBitsPerSecond: 192_000 }
       : { mimeType, videoBitsPerSecond }
-    const recorder = new MediaRecorder(stream, recorderOptions)
+    const recordStream = !hasAudio && stream.getAudioTracks().length > 0
+      ? new MediaStream(stream.getVideoTracks().filter(track => track.readyState === 'live'))
+      : stream
+    const recorder = new MediaRecorder(recordStream, recorderOptions)
     const { id } = await request('/api/start', { method: 'POST' })
     const session = { id, recorder, chain: Promise.resolve(), bytes: 0, started: performance.now() }
     recorder.addEventListener('dataavailable', event => upload(session, event.data))
@@ -452,6 +496,7 @@ function renderCartStatus(state) {
   if (state.syncing) {
     cartStatusEl.dataset.state = 'syncing'
     cartStatusEl.textContent = pending ? 'Syncing ' + pending + '…' : 'Syncing to Cart…'
+    cartStatusEl.title = ''
     cartSyncButton.hidden = false
     cartSyncButton.disabled = true
   } else if (state.lastError && state.lastError !== 'Cart Hub unreachable') {
@@ -482,7 +527,7 @@ function renderCartStatus(state) {
   const hasVisibleError = Boolean(state.lastError && state.lastError !== 'Cart Hub unreachable')
   if (hasVisibleError && !(state.connected && activeParts.length)) {
     cartHintTextEl.textContent = 'Cart error: ' + state.lastError
-    fillFromCartButton.hidden = activeParts.length === 0
+    fillFromCartButton.hidden = true
     cartHintEl.hidden = false
   } else if (state.connected && activeParts.length) {
     cartHintTextEl.textContent = hasVisibleError
@@ -495,19 +540,23 @@ function renderCartStatus(state) {
   }
 
   if (state.connected && !active && !draft && !saving) {
-    if (state.activeEventCode) {
-      const eventInput = byId('event')
-      if (!eventInput.value.trim() || eventInput.value.trim() === cartEventCode) {
-        eventInput.value = state.activeEventCode
-        localStorage.setItem('recorder-event', eventInput.value)
-      }
+    const eventInput = byId('event')
+    const currentEvent = eventInput.value.trim()
+    const eventCanAutoFill = !eventManuallyEdited && (!currentEvent || (cartEventCode && currentEvent.toLowerCase() === cartEventCode.toLowerCase()))
+    let eventSyncedFromCart = false
+    if (state.activeEventCode && eventCanAutoFill) {
+      eventInput.value = state.activeEventCode
+      localStorage.setItem('recorder-event', eventInput.value)
       cartEventCode = state.activeEventCode
+      eventSyncedFromCart = true
+    } else if (!state.activeEventCode && !eventManuallyEdited && !currentEvent) {
+      eventSyncedFromCart = true
     }
-    if (state.activeEventYear) {
+    if (state.activeEventYear && eventSyncedFromCart) {
       const yearInput = byId('year')
       const nextYear = String(state.activeEventYear)
       const currentYear = yearInput.value.trim()
-      if (!currentYear || currentYear === String(new Date().getFullYear()) || currentYear === lastAutoFilledYear) {
+      if (!yearManuallyEdited && (!currentYear || currentYear === lastAutoFilledYear)) {
         yearInput.value = nextYear
         localStorage.setItem('recorder-year', nextYear)
         lastAutoFilledYear = nextYear
@@ -516,7 +565,8 @@ function renderCartStatus(state) {
     if (displayMatch) {
       const matchInput = byId('match')
       const currentMatch = matchInput.value.trim()
-      if (!matchManuallyEdited && (!currentMatch || currentMatch === lastAutoFilledMatch)) {
+      const matchesLastSaved = Boolean(lastSavedMatch && displayMatch.toLowerCase() === lastSavedMatch.toLowerCase())
+      if (!matchesLastSaved && !matchManuallyEdited && (!currentMatch || currentMatch === lastAutoFilledMatch)) {
         matchInput.value = displayMatch
         lastAutoFilledMatch = displayMatch
       }
@@ -544,13 +594,14 @@ cartSyncButton.addEventListener('click', async () => {
 })
 
 fillFromCartButton.addEventListener('click', () => {
-  if (!cartState) return
+  if (!cartState || saving) return
   if (cartState.activeEventCode) {
     const eventInput = byId('event')
     eventInput.value = cartState.activeEventCode
     localStorage.setItem('recorder-event', eventInput.value)
     cartEventCode = cartState.activeEventCode
   }
+  eventManuallyEdited = false
   if (cartState.activeEventYear) {
     const yearInput = byId('year')
     const nextYear = String(cartState.activeEventYear)
@@ -558,6 +609,7 @@ fillFromCartButton.addEventListener('click', () => {
     localStorage.setItem('recorder-year', nextYear)
     lastAutoFilledYear = nextYear
   }
+  yearManuallyEdited = false
   const displayMatch = cartState.activeMatchLabel ? formatMatchLabel(cartState.activeMatchLabel, cartState.activeEventYear) : ''
   if (displayMatch) byId('match').value = displayMatch
   lastAutoFilledMatch = displayMatch
@@ -571,7 +623,8 @@ byId('match').addEventListener('input', () => {
   matchManuallyEdited = true
 })
 byId('match-next').addEventListener('click', () => {
-  byId('match').value = incrementMatchLabel(byId('match').value, lastSavedMatch)
+  if (saving) return
+  byId('match').value = incrementMatchLabel(byId('match').value, lastSavedMatch, byId('year').value)
   matchManuallyEdited = true
   generated = false
   card.hidden = true
@@ -588,8 +641,14 @@ for (const [field, fallback] of [['event', ''], ['year', String(new Date().getFu
   input.value = localStorage.getItem(key) ?? fallback
   input.addEventListener('input', () => {
     localStorage.setItem(key, input.value)
-    if (field === 'event') cartEventCode = ''
-    if (field === 'year') lastAutoFilledYear = ''
+    if (field === 'event') {
+      cartEventCode = ''
+      eventManuallyEdited = true
+    }
+    if (field === 'year') {
+      lastAutoFilledYear = ''
+      yearManuallyEdited = true
+    }
   })
 }
 byId('view').value = localStorage.getItem('recorder-view') || 'Field-side'
