@@ -683,7 +683,7 @@ class CloudUploadWorker:
         found = self.store.get_bundle(bundle_id)
         if found is None:
             return
-        _, manifest = found
+        bdir, manifest = found
         all_done = True
         for entry in manifest.files:
             if not await self.ledger.is_synced(
@@ -692,6 +692,14 @@ class CloudUploadWorker:
                 all_done = False
                 break
         if all_done and manifest.files:
+            manifest_path = bdir / "manifest.json"
+            if manifest_path.is_file():
+                m_hash = await asyncio.to_thread(compute_file_sha256, manifest_path)
+                if not await self.ledger.is_synced(
+                    bundle_id, "manifest.json", "google_drive", m_hash
+                ):
+                    all_done = False
+        if all_done and manifest.files and manifest.sync_state.google_drive != "complete":
             self.store.update_sync_state(bundle_id, google_drive="complete")
 
     async def drain_queue(self) -> int:

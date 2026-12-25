@@ -1173,6 +1173,7 @@ export async function streamDriveFileByPath(
       } catch {
         // ignore body cancel failures
       }
+      pathItemCache.delete(`${driveScopeKey(env)}:${segments.join("/")}`);
       const errHeaders = withSecurityHeaders({ "Accept-Ranges": "bytes" });
       const contentRange = upstream.headers.get("content-range");
       if (contentRange) errHeaders.set("content-range", contentRange);

@@ -334,11 +334,20 @@ export const LiveView = memo(function LiveView({
   const syncingDebriefCount = debriefDevices.filter(
     (d) => d.connected && d.status === "syncing"
   ).length;
-  const debriefSummary = status?.ffmpeg_active_file
-    ? `Converting ${status.ffmpeg_active_file} → .mp4`
-    : connectedDebriefCount === 0
+  const debriefBase =
+    connectedDebriefCount === 0
       ? "No tablets docked"
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
+  const convertingLabel = status?.ffmpeg_active_file
+    ? (status.ffmpeg_pending_count ?? 0) > 0
+      ? `Converting (${(status.ffmpeg_pending_count ?? 0) + 1} queued)`
+      : "Converting video…"
+    : null;
+  const debriefSummary = convertingLabel
+    ? connectedDebriefCount === 0
+      ? convertingLabel
+      : `${debriefBase} · ${convertingLabel}`
+    : debriefBase;
 
   const activeMatchSet = status?.session.mode === "active";
   const matchLabel = activeMatchSet
@@ -792,12 +801,12 @@ export const LiveView = memo(function LiveView({
           aria-label="Debrief tablets"
           className="flex min-h-[340px] flex-1 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
         >
-          <div className="flex items-center justify-between px-3 pt-2 pb-1">
-            <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
+          <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
+            <h2 className="shrink-0 text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
               Debrief tablets
             </h2>
             <span
-              className={`font-mono text-[14px] font-semibold hig-tabular ${
+              className={`min-w-0 truncate font-mono text-[14px] font-semibold hig-tabular ${
                 readyDebriefCount > 0 ? "text-hig-ok-text" : "text-hig-ink-tertiary"
               }`}
             >

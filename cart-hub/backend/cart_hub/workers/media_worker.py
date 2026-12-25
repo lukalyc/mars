@@ -11,7 +11,7 @@ import subprocess
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -575,8 +575,11 @@ class MediaIngestWorker:
         self,
         state: CartRuntimeState,
         adapters: list[MediaIngestAdapter] | None = None,
+        *,
+        on_video_ingested: Callable[[str, BundleFileEntry], Awaitable[Any]] | None = None,
     ) -> None:
         self.state = state
+        self._on_video_ingested = on_video_ingested
         self.adapters = adapters or [
             AndroidAdbAdapter(),
             MassStorageAdapter(),
@@ -1009,6 +1012,8 @@ class MediaIngestWorker:
                 suggested_match_label=decision.suggested_match_label,
                 captured_at=captured_at,
             )
+            if self._on_video_ingested is not None:
+                await self._on_video_ingested(updated_manifest.bundle_id, entry)
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.progress_pct = 100.0
@@ -1021,24 +1026,41 @@ class MediaIngestWorker:
             return None
         bdir, manifest = found
         rel_path = str(row["relative_path"])
+        orig_sha = str(row["sha256"])
+        file_entry = next((f for f in manifest.files if f.relative_path == rel_path), None)
+        transcoded = False
+        if file_entry is None:
+            # Handle pushed field_video replaced with sibling .mp4 by CartTranscodeWorker.
+            mp4_rel = str(Path(rel_path).with_suffix(".mp4")).replace("\\", "/")
+            cand = next((f for f in manifest.files if f.relative_path == mp4_rel), None)
+            if cand is not None and cand.source_device.endswith(":ffmpeg"):
+                file_entry = cand
+                rel_path = mp4_rel
+                transcoded = True
+        if file_entry is None:
+            return None
         try:
             target = safe_join(bdir, rel_path)
         except UnsafePathError:
             return None
         if not target.is_file():
             return None
-        file_entry = next((f for f in manifest.files if f.relative_path == rel_path), None)
-        if file_entry is None:
-            return None
+        if file_entry.sha256.lower() != orig_sha.lower() and file_entry.source_device.endswith(
+            ":ffmpeg"
+        ):
+            transcoded = True
+        # Always echo the original ledger SHA-256 on duplicate ACK so Field Recorder's
+        # ack check converges instead of retrying endlessly after Cart-side transcoding.
         return {
             "status": "duplicate",
             "deduplicated": True,
+            "transcoded": transcoded,
             "bundle_id": manifest.bundle_id,
             "event_dir": manifest.event_dir,
             "display_name": manifest.display_name,
             "relative_path": rel_path,
-            "sha256": file_entry.sha256,
-            "size_bytes": file_entry.size_bytes,
+            "sha256": orig_sha if transcoded else file_entry.sha256,
+            "size_bytes": int(row["size_bytes"]) if transcoded else file_entry.size_bytes,
             "camera_view": file_entry.camera_view,
             "title_card_seconds": file_entry.title_card_seconds,
             "duration_seconds": file_entry.duration_seconds,
@@ -1078,14 +1100,20 @@ class MediaIngestWorker:
                 if ack is not None:
                     return ack
 
+        from frc_match_core.parser import normalize_match_type_and_number
+
         raw_type = str(meta.get("match_type") or "").strip().upper()
         raw_num = meta.get("match_number")
         parsed_num: int | None = None
-        if raw_num is not None and not isinstance(raw_num, bool):
+        if raw_type and raw_num is not None and not isinstance(raw_num, bool):
             try:
-                num_val = int(raw_num)
-                if num_val > 0:
-                    parsed_num = num_val
+                if isinstance(raw_num, float) and not raw_num.is_integer():
+                    raise ValueError("non-integer float")
+                if isinstance(raw_num, str) and not raw_num.strip().isdigit():
+                    raise ValueError("non-integer string")
+                norm_pair = normalize_match_type_and_number(raw_type, int(raw_num))
+                if norm_pair is not None:
+                    raw_type, parsed_num = norm_pair
             except (TypeError, ValueError):
                 parsed_num = None
         if (raw_type not in ("P", "Q", "E") or parsed_num is None) and isinstance(
@@ -1241,6 +1269,8 @@ class MediaIngestWorker:
                 suggested_match_label=decision.suggested_match_label,
                 captured_at=captured_at,
             )
+            if self._on_video_ingested is not None:
+                await self._on_video_ingested(updated_manifest.bundle_id, entry)
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.bytes_total = bytes_written
@@ -1315,6 +1345,8 @@ class MediaIngestWorker:
                 suggested_match_label=decision.suggested_match_label,
                 captured_at=captured_at,
             )
+            if self._on_video_ingested is not None:
+                await self._on_video_ingested(updated_manifest.bundle_id, entry)
         media.files_completed += 1
         media.bytes_done = bytes_written
         media.bytes_total = bytes_written

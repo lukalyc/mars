@@ -166,7 +166,10 @@ class ShuttleMirrorWorker:
                                 if sib != norm_src and sib not in live_rels:
                                     shuttle_store.delete_file(op.src_bundle_id, sib)
 
+                any_pending_transcode = False
+                complete_count = 0
                 for manifest in manifests:
+                    has_pending_transcode = False
                     src_dir = self.state.store.bundle_path(manifest.event_dir, manifest.match_dir)
                     dest_dir = shuttle_store.bundle_path(manifest.event_dir, manifest.match_dir)
                     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +190,12 @@ class ShuttleMirrorWorker:
                                 bundle_dirty = True
 
                     for entry in manifest.files:
+                        if entry.category == "field_video" and self.state.is_file_pending_transcode(
+                            manifest.bundle_id, entry.relative_path
+                        ):
+                            has_pending_transcode = True
+                            any_pending_transcode = True
+                            continue
                         already = await self.state.ledger.is_synced(
                             manifest.bundle_id, entry.relative_path, "shuttle_ssd", entry.sha256
                         )
@@ -228,10 +237,13 @@ class ShuttleMirrorWorker:
 
                     # Ensure Shuttle manifest.json reflects latest Cart bundle metadata even when files unchanged
                     dest_manifest = dest_dir / "manifest.json"
+                    target_shuttle_status = "pending" if has_pending_transcode else "complete"
+                    if not has_pending_transcode:
+                        complete_count += 1
                     updated = manifest.model_copy(
                         update={
                             "sync_state": manifest.sync_state.model_copy(
-                                update={"shuttle_ssd": "complete"}
+                                update={"shuttle_ssd": target_shuttle_status}
                             )
                         }
                     )
@@ -239,21 +251,35 @@ class ShuttleMirrorWorker:
                         await asyncio.to_thread(
                             atomic_write_json, dest_manifest, updated.model_dump(mode="json")
                         )
-                    if manifest.sync_state.shuttle_ssd != "complete":
+                    if (
+                        not has_pending_transcode
+                        and manifest.sync_state.shuttle_ssd != "complete"
+                    ):
                         self.state.store.update_sync_state(
                             manifest.bundle_id, shuttle_ssd="complete"
                         )
 
-                new_detail = f"Mirrored {len(manifests)}/{len(manifests)} match{'es' if len(manifests) != 1 else ''}"
+                if any_pending_transcode:
+                    new_detail = (
+                        f"Mirrored {complete_count}/{len(manifests)} · Waiting on video conversion"
+                    )
+                    new_state = "syncing"
+                    new_dev_status = "transferring"
+                    new_pct = (complete_count / max(1, len(manifests))) * 100.0
+                else:
+                    new_detail = f"Mirrored {len(manifests)}/{len(manifests)} match{'es' if len(manifests) != 1 else ''}"
+                    new_state = "synced"
+                    new_dev_status = "complete"
+                    new_pct = 100.0
                 changed = (
                     copied_files > 0
-                    or self.state.shuttle_state_obj != "synced"
-                    or self.state.shuttle_device.status != "complete"
+                    or self.state.shuttle_state_obj != new_state
+                    or self.state.shuttle_device.status != new_dev_status
                     or self.state.shuttle_device.detail != new_detail
                 )
-                self.state.shuttle_state_obj = "synced"
-                self.state.shuttle_device.status = "complete"
-                self.state.shuttle_device.progress_pct = 100.0
+                self.state.shuttle_state_obj = new_state
+                self.state.shuttle_device.status = new_dev_status
+                self.state.shuttle_device.progress_pct = new_pct
                 self.state.shuttle_device.detail = new_detail
                 if changed:
                     await self.state.notify(force=True)

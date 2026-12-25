@@ -1258,16 +1258,24 @@ export function App() {
                 </div>
               )}
               {selectedBundleDetail.files.map((f) => {
-                // Mirror the backend rule: only Limelight `.avi` clips convert, and the
-                // `.mp4` sibling must be missing.
+                // Mirror the backend rule: Limelight `.avi` (missing `.mp4` sibling) or
+                // unconverted non-`.mp4` `field_video` clips can be converted on demand.
                 const mp4Path = limelightMp4Sibling(f.relative_path);
-                const showConvert =
-                  f.category === "limelight_video" &&
-                  f.original_filename.toLowerCase().endsWith(".avi") &&
-                  mp4Path !== null &&
-                  !selectedBundleDetail.files.some(
-                    (other) => other.relative_path === mp4Path
+                const lowerName = f.original_filename.toLowerCase();
+                const isConvertibleFieldVideo =
+                  f.category === "field_video" &&
+                  !f.source_device.endsWith(":ffmpeg") &&
+                  [".mov", ".m4v", ".mkv", ".avi", ".webm"].some((ext) =>
+                    lowerName.endsWith(ext)
                   );
+                const showConvert =
+                  (f.category === "limelight_video" &&
+                    lowerName.endsWith(".avi") &&
+                    mp4Path !== null &&
+                    !selectedBundleDetail.files.some(
+                      (other) => other.relative_path === mp4Path
+                    )) ||
+                  isConvertibleFieldVideo;
                 const isChecked = selectedDetailPaths.has(f.relative_path);
                 const toggleDetailPath = () => {
                   setSelectedDetailPaths((prev) => {

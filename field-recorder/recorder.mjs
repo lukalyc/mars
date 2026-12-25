@@ -31,6 +31,7 @@ const DEFAULT_CONFIG = {
   autoPushToCart: true,
   pushDeprioritized: false,
   eventCode: '',
+  videoEncoder: 'auto',
   dataDir: '',
   port: 1185
 }
@@ -81,6 +82,8 @@ const command = { windowsHide: true, maxBuffer: 32 * 1024 * 1024 }
 const sessions = new Map()
 let toolsReady = false
 let zscaleTonemapSupported = null
+const hwEncoderProbeCache = new Map()
+const failedEncoders = new Set()
 let syncInFlight = null
 let syncInFlightForce = false
 let syncedBySha = {}
@@ -200,6 +203,11 @@ function normalizeEventCode(raw, year) {
 
 function parseMatchLabel(raw) {
   const text = String(raw || '').trim()
+  const finals = /^F\s*0*([1-3])$/i.exec(text)
+  if (finals) {
+    const fNum = Number(finals[1])
+    return { matchType: 'E', matchNumber: 13 + fNum, matchLabel: `F${fNum}` }
+  }
   const matched = /^([PQE])\s*0*([1-9]\d*)$/i.exec(text)
   if (matched) {
     const matchType = matched[1].toUpperCase()
@@ -299,7 +307,82 @@ function buildGameColorFilter(media, width, height, fps, supportsZscale) {
   return `${fit}${inRange}:out_color_matrix=bt709:out_range=tv,${bt709Tail}`
 }
 
-function buildOutputVuiArgs(media, supportsZscale) {
+function normalizeVideoEncoderMode(raw) {
+  const val = String(raw || 'auto').trim().toLowerCase()
+  if (val === 'auto' || val === 'software' || val === 'qsv' || val === 'mf') return val
+  if (val === 'libx264') return 'software'
+  return 'auto'
+}
+
+function encoderArgs(encoder) {
+  if (encoder === 'h264_qsv') {
+    return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '21']
+  }
+  if (encoder === 'h264_mf') {
+    return ['-c:v', 'h264_mf', '-rate_control', 'quality', '-quality', '77']
+  }
+  return ['-c:v', 'libx264', '-threads:v', '4', '-preset', 'ultrafast', '-crf', '21']
+}
+
+const H273_PRIMARIES = {
+  bt709: 1, bt470m: 4, bt470bg: 5, smpte170m: 6, smpte240m: 7, bt2020: 9, smpte431: 11, smpte432: 12
+}
+const H273_TRANSFERS = { bt709: 1, smpte2084: 16, 'arib-std-b67': 18 }
+const H273_MATRICES = {
+  bt709: 1, fcc: 4, bt470bg: 5, smpte170m: 6, smpte240m: 7, bt2020nc: 9, bt2020c: 10
+}
+
+async function probeHwEncoder(encoder) {
+  if (failedEncoders.has(encoder)) return false
+  if (hwEncoderProbeCache.has(encoder)) return hwEncoderProbeCache.get(encoder)
+  const probeFile = join(pending, `.enc-probe-${encoder}-${randomUUID().slice(0, 8)}.mp4`)
+  const probeOpts = { ...command, timeout: 10000 }
+  try {
+    await exec(ffmpeg, [
+      '-nostdin', '-v', 'error', '-y',
+      '-f', 'lavfi', '-i', 'color=c=black:s=128x128:r=30:d=0.1',
+      '-vf', 'format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv',
+      ...encoderArgs(encoder),
+      '-pix_fmt', 'yuv420p',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+      '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0',
+      '-movflags', '+faststart', '-f', 'mp4', probeFile
+    ], probeOpts)
+    const { stdout } = await exec(ffprobe, [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space,color_range',
+      '-of', 'json', probeFile
+    ], probeOpts)
+    const st = (JSON.parse(stdout).streams || [])[0] || {}
+    const ok = (
+      cleanColorTag(st.codec_name) === 'h264' &&
+      cleanColorTag(st.pix_fmt) === 'yuv420p' &&
+      cleanColorTag(st.color_primaries) === 'bt709' &&
+      cleanColorTag(st.color_transfer) === 'bt709' &&
+      cleanColorTag(st.color_space) === 'bt709' &&
+      cleanColorTag(st.color_range) === 'tv'
+    )
+    hwEncoderProbeCache.set(encoder, ok)
+    return ok
+  } catch {
+    hwEncoderProbeCache.set(encoder, false)
+    return false
+  } finally {
+    await rm(probeFile, { force: true }).catch(() => {})
+  }
+}
+
+async function resolveVideoEncoder() {
+  const mode = normalizeVideoEncoderMode(config.videoEncoder)
+  if (mode === 'software') return 'libx264'
+  const candidates = mode === 'qsv' ? ['h264_qsv'] : mode === 'mf' ? ['h264_mf'] : ['h264_qsv', 'h264_mf']
+  for (const cand of candidates) {
+    if (await probeHwEncoder(cand)) return cand
+  }
+  return 'libx264'
+}
+
+function buildOutputVuiArgs(media, supportsZscale, encoder = 'libx264') {
   const tin = cleanColorTag(media.colorTransfer)
   if (tin && HDR_TRANSFERS.has(tin) && !supportsZscale) {
     const rawPin = cleanColorTag(media.colorPrimaries)
@@ -309,21 +392,34 @@ function buildOutputVuiArgs(media, supportsZscale) {
     const colorRange = cleanColorTag(media.colorRange)
     const pixFmt = cleanColorTag(media.pixFmt) || ''
     const isFullRange = colorRange === 'pc' || pixFmt.startsWith('yuvj')
-    return [
+    const base = [
       '-colorspace', min,
       '-color_primaries', pin,
       '-color_trc', tin,
-      '-color_range', isFullRange ? 'pc' : 'tv',
-      '-x264-params', `colorprim=${pin}:transfer=${tin}:colormatrix=${min}:fullrange=${isFullRange ? 'on' : 'off'}`
+      '-color_range', isFullRange ? 'pc' : 'tv'
     ]
+    if (encoder === 'libx264') {
+      base.push('-x264-params', `colorprim=${pin}:transfer=${tin}:colormatrix=${min}:fullrange=${isFullRange ? 'on' : 'off'}`)
+    } else if (H273_PRIMARIES[pin] && H273_TRANSFERS[tin] && H273_MATRICES[min]) {
+      base.push(
+        '-bsf:v',
+        `h264_metadata=colour_primaries=${H273_PRIMARIES[pin]}:transfer_characteristics=${H273_TRANSFERS[tin]}:matrix_coefficients=${H273_MATRICES[min]}:video_full_range_flag=${isFullRange ? 1 : 0}`
+      )
+    }
+    return base
   }
-  return [
+  const base = [
     '-colorspace', 'bt709',
     '-color_primaries', 'bt709',
     '-color_trc', 'bt709',
-    '-color_range', 'tv',
-    '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off'
+    '-color_range', 'tv'
   ]
+  if (encoder === 'libx264') {
+    base.push('-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off')
+  } else {
+    base.push('-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0')
+  }
+  return base
 }
 
 async function inspect(path) {
@@ -432,33 +528,39 @@ async function publish(session, form) {
   const output = join(session.path, 'export.mp4')
   const hasAudio = media.audio
   const intermediate = join(session.path, 'titled-video.mp4')
-  const args = ['-nostdin', '-v', 'error', '-y', '-filter_threads', '2', '-filter_complex_threads', '2', '-threads', '4', '-i', capture]
+  const baseArgs = ['-nostdin', '-v', 'error', '-y', '-filter_threads', '2', '-filter_complex_threads', '2', '-threads', '4', '-i', capture]
   if (withCard) {
     const card = join(session.path, 'title.png')
     await writeFile(card, Buffer.from(form.card.split(',')[1], 'base64'))
-    args.push('-framerate', String(fps), '-i', card)
+    baseArgs.push('-framerate', String(fps), '-i', card)
     const filters = [
       `[1:v]tpad=stop_mode=clone:stop=${fps - 1},${cardFrame},setpts=PTS-STARTPTS[card]`,
       `[0:v]${gameFrame},setpts=PTS-STARTPTS[game]`,
       '[card][game]concat=n=2:v=1:a=0[video]'
     ]
-    args.push('-filter_complex', filters.join(';'), '-map', '[video]')
+    baseArgs.push('-filter_complex', filters.join(';'), '-map', '[video]')
   } else {
-    args.push('-map', '0:v:0', '-vf', gameFrame)
+    baseArgs.push('-map', '0:v:0', '-vf', gameFrame)
   }
-  args.push(
-    '-c:v', 'libx264',
-    '-threads:v', '4',
-    '-preset', 'ultrafast',
-    '-crf', '21',
+  const buildEncodeArgs = encoder => [
+    ...baseArgs,
+    ...encoderArgs(encoder),
     '-pix_fmt', 'yuv420p',
-    ...buildOutputVuiArgs(media, supportsZscale)
-  )
-  if (hasAudio) args.push(intermediate)
-  else args.push('-movflags', '+faststart', output)
+    ...buildOutputVuiArgs(media, supportsZscale, encoder),
+    ...(hasAudio ? [intermediate] : ['-movflags', '+faststart', output])
+  ]
+  const chosenEncoder = await resolveVideoEncoder()
   const audio = join(session.path, 'titled-audio.m4a')
   try {
-    await exec(ffmpeg, args, command)
+    try {
+      await exec(ffmpeg, buildEncodeArgs(chosenEncoder), command)
+    } catch (encodeError) {
+      if (chosenEncoder === 'libx264') throw encodeError
+      console.warn(`Hardware encoder ${chosenEncoder} failed; demoting and retrying with libx264: ${encodeError.message}`)
+      failedEncoders.add(chosenEncoder)
+      await rm(hasAudio ? intermediate : output, { force: true }).catch(() => {})
+      await exec(ffmpeg, buildEncodeArgs('libx264'), command)
+    }
     if (hasAudio) {
       // Encode separate tracks before muxing to avoid a stall on interleaved capture input.
       const audioFilter = withCard ? 'asetpts=PTS-STARTPTS,adelay=1000:all=1' : 'asetpts=PTS-STARTPTS'

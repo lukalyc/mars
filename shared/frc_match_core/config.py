@@ -42,7 +42,7 @@ def load_yaml_dict(path: Path) -> dict[str, Any]:
     """Load a YAML file as a dictionary, returning {} if absent."""
     if not path.is_file():
         return {}
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     if not isinstance(loaded, dict):
         return {}
     return loaded

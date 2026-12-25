@@ -352,7 +352,7 @@ class RoboRioSftpAdapter(RobotLogAdapter):
                     ),
                     timeout=SFTP_TRANSFER_TIMEOUT_SECONDS,
                 )
-            except Exception:
+            except BaseException:
                 if not owns:
                     await self._close_shared_session()
                 raise
@@ -378,7 +378,7 @@ class RoboRioSftpAdapter(RobotLogAdapter):
 
             sha256 = await asyncio.to_thread(_verify_and_promote)
             return bytes_written, sha256
-        except Exception:
+        except BaseException:
             if part_path.exists():
                 part_path.unlink(missing_ok=True)
             raise
@@ -395,6 +395,7 @@ class RobotLogWorker:
         self._was_connected = False
         self._last_sftp_scan_monotonic = 0.0
         self._idle_rescan_interval = 10.0
+        self._consecutive_error_scans = 0
         self._pulled_this_session: set[str] = set()
         self._cached_remote_logs: list[RemoteLogFile] = []
 
@@ -428,6 +429,7 @@ class RobotLogWorker:
                     logger.info("roboRIO (%s) disconnected", cfg.roborio_host)
                     self._was_connected = False
                     self._last_sftp_scan_monotonic = 0.0
+                    self._consecutive_error_scans = 0
                     self._pulled_this_session.clear()
                     rio.connected = False
                     rio.status = "idle"
@@ -458,16 +460,20 @@ class RobotLogWorker:
                 await self.state.notify(force=True)
             elif (
                 force_manual_paths is None
-                and rio.status in ("complete", "attention")
+                and (
+                    rio.status in ("complete", "attention")
+                    or (rio.status == "error" and self._consecutive_error_scans >= 2)
+                )
                 and (time.monotonic() - self._last_sftp_scan_monotonic) < self._idle_rescan_interval
             ):
-                # Robot is still connected & already synced; avoid opening a fresh SSH/SFTP session every 1.5s
+                # Robot is still connected & already scanned; avoid opening a fresh SSH/SFTP session every 1.5s
                 return 0
 
             batch_entries: list[BundleFileEntry] = []
             errors: list[str] = []
             downloaded_count = 0
             total_in_batch = 0
+            self.state._robot_batch_in_progress = True
             try:
                 async with self.adapter.open_session(cfg):
                     try:
@@ -482,6 +488,8 @@ class RobotLogWorker:
                             )
                     except Exception as exc:
                         logger.warning("Failed to list roboRIO logs: %s", exc)
+                        self._last_sftp_scan_monotonic = time.monotonic()
+                        self._consecutive_error_scans = max(2, self._consecutive_error_scans + 1)
                         rio.status = "error"
                         rio.error = str(exc)
                         rio.detail = "SFTP list failed"
@@ -584,12 +592,27 @@ class RobotLogWorker:
                         batch_entries.append(entry)
                         self._pulled_this_session.add(remote_file.filename)
                         downloaded_count += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Failed connecting to roboRIO SFTP: %s", exc)
+                self._last_sftp_scan_monotonic = time.monotonic()
+                self._consecutive_error_scans = max(2, self._consecutive_error_scans + 1)
+                rio.status = "error"
+                rio.error = str(exc)
+                rio.detail = "SFTP connect failed"
+                await self.state.notify(force=True)
+                return downloaded_count
             finally:
-                if batch_entries:
-                    await self._route_downloaded_batch(batch_entries)
-                    self.state.shuttle_sync_event.set()
+                try:
+                    if batch_entries:
+                        await self._route_downloaded_batch(batch_entries)
+                        self.state.shuttle_sync_event.set()
+                finally:
+                    self.state._robot_batch_in_progress = False
 
             if errors:
+                self._consecutive_error_scans += 1
                 rio.status = "error"
                 rio.error = errors[-1]
                 rio.detail = (
@@ -600,6 +623,7 @@ class RobotLogWorker:
                 await self.state.notify(force=True)
                 return downloaded_count
 
+            self._consecutive_error_scans = 0
             rio.status = "complete"
             rio.progress_pct = 100.0
             rio.eta_seconds = 0.0

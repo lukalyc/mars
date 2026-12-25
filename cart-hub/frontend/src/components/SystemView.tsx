@@ -312,18 +312,22 @@ export function SystemView({
       name: "FFmpeg transcoder",
       sub: status?.ffmpeg_active_file
         ? `Converting ${status.ffmpeg_active_file} → .mp4`
-        : diag?.ffmpeg_path
-          ? diag.ffmpeg_path
-          : ffmpegOk
-            ? "Limelight .avi → .mp4 ready"
-            : "Install FFmpeg for debrief tablet .mp4",
+        : status?.ffmpeg_last_error
+          ? status.ffmpeg_last_error
+          : diag?.ffmpeg_path
+            ? diag.ffmpeg_path
+            : ffmpegOk
+              ? "Limelight & field video → .mp4 ready"
+              : "Install FFmpeg for debrief tablet .mp4",
       icon: Film,
-      ok: ffmpegOk,
+      ok: ffmpegOk && !status?.ffmpeg_last_error,
       status: status?.ffmpeg_active_file
         ? "Converting"
-        : ffmpegOk
-          ? "Ready"
-          : "Missing",
+        : status?.ffmpeg_last_error
+          ? "Warning"
+          : ffmpegOk
+            ? "Ready"
+            : "Missing",
     },
   ];
 
@@ -358,8 +362,8 @@ export function SystemView({
     },
     {
       field: "ffmpeg_enabled",
-      name: "Convert Limelight to MP4",
-      desc: "Transcode .avi rewind clips for debrief tablets",
+      name: "Convert videos to MP4",
+      desc: "Transcode Limelight .avi & HDR/HEVC field clips for debrief tablets",
     },
     {
       field: "auto_pull_media",

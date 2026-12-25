@@ -90,10 +90,14 @@ function formatManifestRows(files: BundleFileEntry[]) {
 
   const fvs = files.filter((f) => f.category === "field_video");
   if (fvs.length > 0) {
+    const rawName = fvs[0].original_filename;
+    const ext = rawName.includes(".")
+      ? rawName.split(".").pop()?.toLowerCase() || "mp4"
+      : "mp4";
     rows.push({
       key: "field_video",
       name: "Field video",
-      kind: "Android capture (.mp4)",
+      kind: fvs.length === 1 ? `Field clip (.${ext})` : `${fvs.length} field clips`,
       sizeBytes: fvs.reduce((s, f) => s + f.size_bytes, 0),
     });
   }
@@ -137,7 +141,17 @@ export function ArchiveView({
     filteredBundles.find((b) => b.bundle_id === selectedBundleId) ?? filteredBundles[0] ?? null;
 
   const manifestRows = selected ? formatManifestRows(selected.files) : [];
-  const unconvertedAvi = selected ? needsLimelightConversion(selected.files) : false;
+  const unconvertedAvi = selected
+    ? needsLimelightConversion(selected.files) ||
+      selected.files.some(
+        (f) =>
+          f.category === "field_video" &&
+          !f.source_device.endsWith(":ffmpeg") &&
+          [".mov", ".m4v", ".mkv", ".avi", ".webm"].some((ext) =>
+            f.original_filename.toLowerCase().endsWith(ext)
+          )
+      )
+    : false;
   const shuttleSynced = selected?.sync_state.shuttle_ssd === "complete";
   const pitSynced = selected?.sync_state.pit_pc === "complete";
   const selectedUnmatched = selected?.event_code === "UNMATCHED";
@@ -458,7 +472,7 @@ export function ArchiveView({
 
               {unconvertedAvi && (
                 <p className="mt-2 shrink-0 text-center text-[13px] text-hig-ink-tertiary">
-                  Contains .avi clips — open the files to convert them to .mp4.
+                  Contains unconverted video clips — open the files to convert them to .mp4.
                 </p>
               )}
             </>

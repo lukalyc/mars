@@ -121,6 +121,16 @@ def verify_cart_response(
     return _digest_equal(mac, compute_cart_response_mac(pairing_token, challenge, status_code, body, headers))
 
 
+def build_cart_response_signed_headers(
+    pending_bundles: str = "",
+    pending_files: str = "",
+) -> str:
+    """Canonicalize Cart response headers covered by the pairing response MAC."""
+    if pending_files:
+        return f"{pending_bundles}\n{pending_files}"
+    return pending_bundles
+
+
 class PairingNonceStore:
     """Stateless single-use nonces for Pit request signatures.
 

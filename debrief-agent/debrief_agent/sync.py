@@ -96,6 +96,7 @@ class DebriefSyncEngine:
         self._applied_edit_ids: set[str] = set(self._applied_edit_order)
         self._evicted_bundle_ids: set[str] = self._load_evicted_ids()
         self.evicted_count: int = len(self._evicted_bundle_ids)
+        self._pending_transcode_files: set[tuple[str, str]] = set()
 
     def _load_applied_edit_ids(self) -> list[str]:
         path = self.config.edits_state_path
@@ -479,7 +480,11 @@ class DebriefSyncEngine:
             await self._emit_catalog_changed()
 
     def _select_bundle_entries(
-        self, rmanifest: MatchManifest, *, pending_transcode: set[str]
+        self,
+        rmanifest: MatchManifest,
+        *,
+        pending_transcode: set[str],
+        pending_transcode_files: set[tuple[str, str]] | None = None,
     ) -> list[BundleFileEntry]:
         mp4_rels = {
             f.relative_path.replace("\\", "/")
@@ -489,6 +494,9 @@ class DebriefSyncEngine:
         is_converting = rmanifest.bundle_id in pending_transcode
         selected: list[BundleFileEntry] = []
         for entry in rmanifest.files:
+            norm_rel = entry.relative_path.replace("\\", "/")
+            if pending_transcode_files and (rmanifest.bundle_id, norm_rel) in pending_transcode_files:
+                continue
             if (
                 entry.category == "limelight_video"
                 and entry.original_filename.lower().endswith(".avi")
@@ -528,7 +536,10 @@ class DebriefSyncEngine:
         return missing
 
     def _reconcile_bundle_stale_files(
-        self, rmanifest: MatchManifest, expected_entries: list[BundleFileEntry]
+        self,
+        rmanifest: MatchManifest,
+        expected_entries: list[BundleFileEntry],
+        pending_transcode_files: set[tuple[str, str]] | None = None,
     ) -> bool:
         bdir = self.store.bundle_path(rmanifest.event_dir, rmanifest.match_dir)
         remote_rels = {f.relative_path.replace("\\", "/") for f in rmanifest.files}
@@ -537,10 +548,14 @@ class DebriefSyncEngine:
         if local_m is None:
             return False
         local_rels = {lf.relative_path.replace("\\", "/") for lf in local_m.files}
+        pending_refs = pending_transcode_files if pending_transcode_files is not None else self._pending_transcode_files
         changed = False
         for lf in list(local_m.files):
             norm_rel = lf.relative_path.replace("\\", "/")
             if norm_rel in expected_rels:
+                continue
+            # Keep already-synced files locally while Cart is transcoding their replacement.
+            if norm_rel in remote_rels and pending_refs and (rmanifest.bundle_id, norm_rel) in pending_refs:
                 continue
             # Keep raw .avi locally until transcoded .mp4 has verified on disk.
             if (
@@ -561,8 +576,16 @@ class DebriefSyncEngine:
                     self._sha256_cache.pop(k, None)
             except UnsafePathError:
                 pass
-            if self.store.delete_file(rmanifest.bundle_id, lf.relative_path):
-                changed = True
+            try:
+                if self.store.delete_file(rmanifest.bundle_id, lf.relative_path):
+                    changed = True
+            except OSError as exc:
+                logger.debug(
+                    "Deferring stale file removal for %s/%s (%s)",
+                    rmanifest.bundle_id,
+                    lf.relative_path,
+                    exc,
+                )
         return changed
 
     async def _sync_single_bundle(
@@ -839,6 +862,18 @@ class DebriefSyncEngine:
             self.cart_active_event = cart_active_event
         pending_hdr = resp.headers.get("x-cart-transcode-pending-bundles", "")
         pending_transcode = {b.strip() for b in pending_hdr.split(",") if b.strip()}
+        pending_files: set[tuple[str, str]] = set()
+        raw_pf = resp.headers.get("x-cart-transcode-pending-files", "")
+        if raw_pf:
+            try:
+                parsed_pf = json.loads(raw_pf)
+                if isinstance(parsed_pf, list):
+                    for pair in parsed_pf:
+                        if isinstance(pair, list) and len(pair) == 2:
+                            pending_files.add((str(pair[0]), str(pair[1]).replace("\\", "/")))
+            except Exception as exc:
+                logger.debug("Ignoring malformed X-Cart-Transcode-Pending-Files header: %s", exc)
+        self._pending_transcode_files = pending_files
 
         manifests = [MatchManifest.model_validate(item) for item in resp.json()]
         manifests = [
@@ -863,7 +898,11 @@ class DebriefSyncEngine:
         for m in manifests:
             if m.bundle_id in self._evicted_bundle_ids:
                 continue
-            entries = self._select_bundle_entries(m, pending_transcode=pending_transcode)
+            entries = self._select_bundle_entries(
+                m,
+                pending_transcode=pending_transcode,
+                pending_transcode_files=self._pending_transcode_files,
+            )
             return (
                 m.bundle_id,
                 m.bundle_id in pending_transcode,
@@ -941,7 +980,11 @@ class DebriefSyncEngine:
                 return 0
 
             latest = targets[0]
-            latest_entries = self._select_bundle_entries(latest, pending_transcode=pending_transcode)
+            latest_entries = self._select_bundle_entries(
+                latest,
+                pending_transcode=pending_transcode,
+                pending_transcode_files=self._pending_transcode_files,
+            )
             protected = {latest.bundle_id}
             if latest.bundle_id in pending_transcode:
                 await self._set_link_state("docked_syncing")
@@ -969,7 +1012,7 @@ class DebriefSyncEngine:
             if latest.bundle_id in pending_transcode:
                 latest_heartbeat["progress_pct"] = 92.0
                 latest_heartbeat["detail"] = (
-                    f"Waiting for {latest.display_name} Limelight -> MP4 conversion..."
+                    f"Waiting for {latest.display_name} video conversion..."
                 )
             elif had_404:
                 latest_heartbeat["progress_pct"] = 90.0
@@ -977,9 +1020,16 @@ class DebriefSyncEngine:
                     f"{latest.display_name} partial sync · waiting for missing file"
                 )
             else:
+                has_pending_field = any(
+                    bid == latest.bundle_id for bid, _ in self._pending_transcode_files
+                )
                 latest_heartbeat["status"] = "ready"
                 latest_heartbeat["progress_pct"] = 100.0
-                latest_heartbeat["detail"] = f"{latest.display_name} synced · Ready to grab"
+                latest_heartbeat["detail"] = (
+                    f"{latest.display_name} synced · Ready (field video converting)"
+                    if has_pending_field
+                    else f"{latest.display_name} synced · Ready to grab"
+                )
                 sig = (
                     f"{latest.bundle_id}:{len(latest_entries)}:"
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"
@@ -1032,7 +1082,11 @@ class DebriefSyncEngine:
             for older in targets[1:]:
                 if older.bundle_id in self._evicted_bundle_ids:
                     continue
-                older_entries = self._select_bundle_entries(older, pending_transcode=pending_transcode)
+                older_entries = self._select_bundle_entries(
+                    older,
+                    pending_transcode=pending_transcode,
+                    pending_transcode_files=self._pending_transcode_files,
+                )
                 p_old, _old_404, stop_backfill = await self._sync_single_bundle(
                     client,
                     older,
