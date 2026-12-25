@@ -44,6 +44,7 @@ SAFE_REMOTE_CART_CONFIG_KEYS: frozenset[str] = frozenset({
     "auto_pull_limelights",
     "auto_pull_media",
     "ffmpeg_enabled",
+    "video_encoder",
     "audio_chimes",
     "fms_log_max_age_days",
     "media_recency_minutes",
@@ -65,6 +66,7 @@ class _CartConfigOverridesModel(BaseModel):
     auto_pull_limelights: StrictBool | None = None
     auto_pull_media: StrictBool | None = None
     ffmpeg_enabled: StrictBool | None = None
+    video_encoder: Literal["auto", "software", "qsv", "mf"] | None = None
     audio_chimes: StrictBool | None = None
     fms_log_max_age_days: StrictInt | None = Field(default=None, ge=1, le=365)
     media_recency_minutes: StrictInt | None = Field(default=None, ge=1, le=1440)

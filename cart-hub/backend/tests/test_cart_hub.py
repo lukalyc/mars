@@ -351,7 +351,7 @@ async def test_cart_transcode_endpoint_converts_bundle_avi(tmp_path: Path) -> No
 
         bad_res = await api.post(url, json={"relative_path": log_rel})
         assert bad_res.status_code == 400
-        assert bad_res.json()["detail"] == "Only Limelight .avi clips can be converted"
+        assert bad_res.json()["detail"] == "Only Limelight .avi or field video clips can be converted"
 
         missing_res = await api.post(url, json={"relative_path": "limelight/nope.avi"})
         assert missing_res.status_code == 404
@@ -424,7 +424,7 @@ async def test_cart_transcode_endpoint_prefers_not_convertible_over_missing_ffmp
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
         res = await api.post(url, json={"relative_path": log_rel})
         assert res.status_code == 400
-        assert res.json()["detail"] == "Only Limelight .avi clips can be converted"
+        assert res.json()["detail"] == "Only Limelight .avi or field video clips can be converted"
         assert ctrl.transcode_worker.pending_bundle_ids() == []
 
 

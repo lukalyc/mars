@@ -318,6 +318,7 @@ class ConfigUpdateRequest(BaseModel):
     auto_pull_media: bool | None = None
     audio_chimes: bool | None = None
     ffmpeg_enabled: bool | None = None
+    video_encoder: Literal["auto", "software", "qsv", "mf"] | None = None
 
     _event_code_ok = field_validator("default_event_code")(_check_event_code)
 
@@ -370,7 +371,11 @@ class CartHubController:
         self.limelight_worker = LimelightWorker(
             self.state, on_video_ingested=self.transcode_worker.enqueue_bundle_entry
         )
-        self.media_worker = MediaIngestWorker(self.state, adapters=media_adapters)
+        self.media_worker = MediaIngestWorker(
+            self.state,
+            adapters=media_adapters,
+            on_video_ingested=self.transcode_worker.enqueue_bundle_entry,
+        )
         self.shuttle_worker = ShuttleMirrorWorker(self.state)
         self.mdns = CartMdnsAdvertiser(
             config.team_number,
@@ -937,9 +942,14 @@ def create_app(
             filtered.append(m)
         payload = [m.model_dump(mode="json") for m in filtered]
         pending = ctrl.transcode_worker.pending_bundle_ids()
+        pending_files = ctrl.transcode_worker.pending_file_refs()
         headers: dict[str, str] = {}
         if pending:
             headers["X-Cart-Transcode-Pending-Bundles"] = ",".join(pending)
+        if pending_files:
+            headers["X-Cart-Transcode-Pending-Files"] = json.dumps(
+                [[b, r] for b, r in pending_files]
+            )
         active_ev = ctrl.state.active_event
         if active_ev and active_ev.event_code:
             headers["X-Cart-Active-Event"] = f"{active_ev.season_year}_{active_ev.event_code}"
@@ -1084,7 +1094,9 @@ def create_app(
         # The worker owns the conversion policy; this route only maps its verdict onto HTTP.
         outcome = ctrl.transcode_worker.classify_entry(bundle_id, entry)
         if outcome == "not_convertible":
-            raise HTTPException(status_code=400, detail="Only Limelight .avi clips can be converted")
+            raise HTTPException(
+                status_code=400, detail="Only Limelight .avi or field video clips can be converted"
+            )
         if outcome == "ffmpeg_unavailable":
             raise HTTPException(status_code=503, detail="FFmpeg is not installed on the Cart.")
         if outcome == "bundle_missing":
@@ -1109,6 +1121,13 @@ def create_app(
             }
 
         if not await ctrl.transcode_worker.enqueue_bundle_entry(bundle_id, entry):
+            if ctrl.transcode_worker.classify_entry(bundle_id, entry) == "already_converted":
+                return {
+                    "queued": False,
+                    "already_converted": True,
+                    "bundle_id": bundle_id,
+                    "relative_path": body.relative_path,
+                }
             raise HTTPException(
                 status_code=409,
                 detail="Could not queue the conversion. Retry from the archive.",
@@ -1752,8 +1771,7 @@ def create_app(
 
         async with ctrl.state.session_lock:
             active_lbl = ctrl.state.active_match_label
-            staged_found = ctrl.store.get_bundle(STAGING_BUNDLE_ID)
-            has_staged = bool(staged_found and staged_found[1].files)
+            has_staged = ctrl.state.has_unresolved_staged_files()
             stage_reason: str | None = None
             if active_lbl is None:
                 stage_reason = "No Active Match set"

@@ -126,6 +126,19 @@ class DebriefSyncClient:
             resp.raise_for_status()
             pending_hdr = resp.headers.get("x-cart-transcode-pending-bundles", "")
             pending_transcode = {b.strip() for b in pending_hdr.split(",") if b.strip()}
+            pending_files: set[tuple[str, str]] = set()
+            raw_pf = resp.headers.get("x-cart-transcode-pending-files", "")
+            if raw_pf:
+                try:
+                    import json as _json
+
+                    parsed_pf = _json.loads(raw_pf)
+                    if isinstance(parsed_pf, list):
+                        for pair in parsed_pf:
+                            if isinstance(pair, list) and len(pair) == 2:
+                                pending_files.add((str(pair[0]), str(pair[1]).replace("\\", "/")))
+                except Exception:
+                    pass
             manifests = [MatchManifest.model_validate(item) for item in resp.json()]
             valid_bundle_ids = {m.bundle_id for m in manifests}
 
@@ -146,7 +159,7 @@ class DebriefSyncClient:
             latest = targets[0]
 
             # Build per-bundle filtered file lists: prefer Cart-converted .mp4 over raw MJPEG .avi
-            # so debrief tablets receive directly playable Limelight video without duplicate .avi bloat.
+            # and skip raw field videos still being normalized on Cart Hub.
             target_entries: list[tuple[MatchManifest, list]] = []
             for rmanifest in targets:
                 mp4_rels = {
@@ -157,12 +170,15 @@ class DebriefSyncClient:
                 is_converting = rmanifest.bundle_id in pending_transcode
                 selected = []
                 for entry in rmanifest.files:
+                    norm_rel = entry.relative_path.replace("\\", "/")
+                    if pending_files and (rmanifest.bundle_id, norm_rel) in pending_files:
+                        continue
                     if (
                         entry.category == "limelight_video"
                         and entry.original_filename.lower().endswith(".avi")
                     ):
                         expected_mp4 = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
-                        if expected_mp4 in mp4_rels or is_converting:
+                        if expected_mp4 in mp4_rels or (is_converting and not pending_files):
                             continue
                     selected.append(entry)
                 target_entries.append((rmanifest, selected))

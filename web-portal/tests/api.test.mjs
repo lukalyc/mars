@@ -1500,6 +1500,15 @@ describe("Web Portal API — Iteration 2 Range parity, error body cancel, manife
     assert.equal(r416.headers.get("content-range"), "bytes */100");
     assert.equal(cancel416Count, 1, "Upstream 416 response body must be cancelled");
 
+    // Verify 416 evicted stale pathItemCache so subsequent requests re-resolve Drive file size
+    drive.stats.resetCounters();
+    injectUpstreamStatus = null;
+    const rePrime = await mediaFileRoute.onRequestHead(
+      makeCtx(new Request(url, { method: "HEAD" }), env, params)
+    );
+    assert.equal(rePrime.status, 200);
+    assert.ok(drive.stats.driveQueries >= 1, "416 must evict stale pathItemCache entry");
+
     // Simulate upstream 404 (file deleted on Drive after pathItemCache prime)
     drive.deleteItem(fileId);
     injectUpstreamStatus = 404;

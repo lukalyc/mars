@@ -42,6 +42,7 @@ class PitConfig(BaseModel):
     # Leave disabled on Pit by default; set true only as an opt-in fallback if Cart has no FFmpeg.
     ffmpeg_enabled: bool = False
     ffmpeg_executable: str = "ffmpeg"
+    video_encoder: str = "auto"
     advantagescope_exe: str | None = None
     doglog_studio_exe: str | None = None
     scan_system_drives: bool = True

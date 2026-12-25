@@ -22,7 +22,7 @@ from frc_match_core.config import LimelightConfig
 from frc_match_core.models import FileCategory, utc_now
 from frc_match_core.storage import UnsafePathError, _unique_dest_path, safe_join, safe_path_segment
 
-from ..state import STAGING_BUNDLE_ID, CartRuntimeState
+from ..state import CartRuntimeState
 
 logger = logging.getLogger(__name__)
 
@@ -380,8 +380,7 @@ class LimelightWorker:
                         continue
                     unsynced_recs.append((rec, video_name, reported_size))
 
-                staged_found = self.state.store.get_bundle(STAGING_BUNDLE_ID)
-                has_staged = bool(staged_found and staged_found[1].files)
+                has_staged = self.state.has_unresolved_staged_files()
                 active_lbl = self.state.active_match_label
                 stage_reason: str | None = None
                 if active_lbl is None:

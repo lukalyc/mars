@@ -187,6 +187,10 @@ class ShuttleMirrorWorker:
                                 bundle_dirty = True
 
                     for entry in manifest.files:
+                        if entry.category == "field_video" and self.state.is_file_pending_transcode(
+                            manifest.bundle_id, entry.relative_path
+                        ):
+                            continue
                         already = await self.state.ledger.is_synced(
                             manifest.bundle_id, entry.relative_path, "shuttle_ssd", entry.sha256
                         )

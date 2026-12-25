@@ -358,8 +358,8 @@ export function SystemView({
     },
     {
       field: "ffmpeg_enabled",
-      name: "Convert Limelight to MP4",
-      desc: "Transcode .avi rewind clips for debrief tablets",
+      name: "Convert videos to MP4",
+      desc: "Transcode Limelight .avi & HDR/HEVC field clips for debrief tablets",
     },
     {
       field: "auto_pull_media",

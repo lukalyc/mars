@@ -4,6 +4,7 @@
   "autoPushToCart": true,
   "pushDeprioritized": false,
   "eventCode": "",
+  "videoEncoder": "auto",
   "dataDir": "C:\\FRC_FieldFootage",
   "port": 1185
 }

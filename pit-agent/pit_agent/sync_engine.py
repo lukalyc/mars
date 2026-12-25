@@ -539,6 +539,17 @@ class PitSyncEngine:
                     verify_response=True,
                 )
                 resp.raise_for_status()
+                pending_files: set[tuple[str, str]] = set()
+                raw_pf = resp.headers.get("x-cart-transcode-pending-files", "")
+                if raw_pf:
+                    try:
+                        parsed_pf = json.loads(raw_pf)
+                        if isinstance(parsed_pf, list):
+                            for pair in parsed_pf:
+                                if isinstance(pair, list) and len(pair) == 2:
+                                    pending_files.add((str(pair[0]), str(pair[1]).replace("\\", "/")))
+                    except Exception:
+                        pass
                 remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
 
                 was_connected = self.status.cart_connected
@@ -564,7 +575,11 @@ class PitSyncEngine:
                         active_remote_files = [
                             e
                             for e in rmanifest.files
-                            if not await self.ledger.is_file_moved_or_deleted(
+                            if (
+                                e.category != "field_video"
+                                or (rmanifest.bundle_id, e.relative_path.replace("\\", "/")) not in pending_files
+                            )
+                            and not await self.ledger.is_file_moved_or_deleted(
                                 rmanifest.bundle_id,
                                 e.relative_path,
                                 e.sha256,

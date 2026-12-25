@@ -292,6 +292,7 @@ class CartRuntimeState:
         self.ffmpeg_active_file: str | None = None
         self.ffmpeg_pending_count: int = 0
         self.ffmpeg_pending_bundles: list[str] = []
+        self.ffmpeg_pending_files: set[tuple[str, str]] = set()
         self.ffmpeg_last_error: str | None = None
 
         self.app_version: str = get_installed_version(config.install_root)
@@ -745,6 +746,22 @@ class CartRuntimeState:
                 )
         return refs
 
+    def has_unresolved_staged_files(self) -> bool:
+        """Return True only when `_STAGING_INBOX` holds files awaiting operator triage.
+
+        Ignores files momentarily parked by `RobotLogWorker` during an active batch download
+        (`sort_reason == "Staging for routing"`).
+        """
+        found = self.store.get_bundle(STAGING_BUNDLE_ID)
+        if found is None or not found[1].files:
+            return False
+        return any(f.sort_reason != "Staging for routing" for f in found[1].files)
+
+    def is_file_pending_transcode(self, bundle_id: str, relative_path: str) -> bool:
+        """Return True if a specific file is currently queued or actively transcoding."""
+        norm_rel = relative_path.replace("\\", "/")
+        return (bundle_id, norm_rel) in self.ffmpeg_pending_files
+
     def list_staged_runs(
         self,
         *,
@@ -958,11 +975,17 @@ class CartRuntimeState:
         if on_limelight_moved is not None and t_kind in ("match", "test"):
             moved_dsts = {dst for _, dst in moved_pairs} | {dst for _, dst in rescued_pairs}
             for entry in target_manifest.files:
-                if (
-                    entry.relative_path in moved_dsts
-                    and entry.category == "limelight_video"
+                if entry.relative_path not in moved_dsts:
+                    continue
+                is_ll_avi = (
+                    entry.category == "limelight_video"
                     and entry.original_filename.lower().endswith(".avi")
-                ):
+                )
+                is_field_vid = (
+                    entry.category == "field_video"
+                    and not entry.source_device.endswith(":ffmpeg")
+                )
+                if is_ll_avi or is_field_vid:
                     await on_limelight_moved(target_manifest.bundle_id, entry)
 
         await self.notify(force=True)

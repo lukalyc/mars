@@ -90,10 +90,11 @@ function formatManifestRows(files: BundleFileEntry[]) {
 
   const fvs = files.filter((f) => f.category === "field_video");
   if (fvs.length > 0) {
+    const ext = fvs[0].original_filename.split(".").pop()?.toLowerCase() || "mp4";
     rows.push({
       key: "field_video",
       name: "Field video",
-      kind: "Android capture (.mp4)",
+      kind: fvs.length === 1 ? `Field clip (.${ext})` : `${fvs.length} field clips`,
       sizeBytes: fvs.reduce((s, f) => s + f.size_bytes, 0),
     });
   }

@@ -27,9 +27,23 @@ _AKIT_DASH_REGEX = re.compile(
 )
 _TBD_TEMP_WPILOG_REGEX = re.compile(r"^FRC_TBD_.*\.wpilog(?:xz)?$", re.IGNORECASE)
 
-_MANUAL_MATCH_REGEX = re.compile(r"^\s*(?P<match_type>[PQE])\s*(?P<match_num>\d+)\s*$", re.IGNORECASE)
+_MANUAL_MATCH_REGEX = re.compile(r"^\s*(?P<match_type>[PQEF])\s*(?P<match_num>\d+)\s*$", re.IGNORECASE)
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
 _VIDEO_FPS_PRACTICE_NUMS: frozenset[int] = frozenset({24, 25, 30, 48, 50, 60, 120})
+
+
+def _normalize_match_type_and_number(raw_type: str, raw_num: int) -> tuple[MatchType, int] | None:
+    """Normalize match type/number, mapping post-2023 Finals F1-F3 to E14-E16."""
+    mtype = raw_type.upper()
+    if raw_num <= 0:
+        return None
+    if mtype == "F":
+        if 1 <= raw_num <= 3:
+            return ("E", 13 + raw_num)
+        return None
+    if mtype in ("P", "Q", "E"):
+        return (mtype, raw_num)  # type: ignore[return-value]
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,29 +151,25 @@ def is_boot_stub(size_bytes: int, min_bytes: int = 50_000) -> bool:
 
 
 def parse_manual_match_label(label: str) -> tuple[MatchType, int] | None:
-    """Parse a manually entered match label such as 'Q42', 'P6', or 'E11'."""
+    """Parse a manually entered match label such as 'Q42', 'P6', 'E11', or 'F1'..'F3'."""
     match = _MANUAL_MATCH_REGEX.match(label)
     if not match:
         return None
-    mtype = match.group("match_type").upper()
-    mnum = int(match.group("match_num"))
-    if mnum <= 0 or mtype not in ("P", "Q", "E"):
-        return None
-    return (mtype, mnum)  # type: ignore[return-value]
+    return _normalize_match_type_and_number(match.group("match_type"), int(match.group("match_num")))
 
 
 _INLINE_EVENT_MATCH_REGEX = re.compile(
-    r"^(?:(?P<year>20\d{2})[_\-])?(?P<event>[A-Za-z]{2,}[A-Za-z0-9]*)[_\-](?P<match_type>[PQE])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    r"^(?:(?P<year>20\d{2})[_\-])?(?P<event>[A-Za-z]{2,}[A-Za-z0-9]*)[_\-](?P<match_type>[PQEF])(?P<match_num>\d+)(?:[_\-\s.]|$)",
     re.IGNORECASE,
 )
 _INLINE_MATCH_ONLY_REGEX = re.compile(
-    r"(?:^|[_\-\s])(?P<match_type>[PQE])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    r"(?:^|[_\-\s])(?P<match_type>[PQEF])(?P<match_num>\d+)(?:[_\-\s.]|$)",
     re.IGNORECASE,
 )
 
 
 _INLINE_TS_EVENT_MATCH_REGEX = re.compile(
-    r"^(?P<date>20\d{6})_(?P<time>\d{6})_(?P<event>[A-Za-z][A-Za-z0-9_-]{1,23})_(?P<match_type>[PQE])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    r"^(?P<date>20\d{6})_(?P<time>\d{6})_(?P<event>[A-Za-z][A-Za-z0-9_-]{1,23})_(?P<match_type>[PQEF])(?P<match_num>\d+)(?:[_\-\s.]|$)",
     re.IGNORECASE,
 )
 
@@ -269,11 +279,16 @@ def parse_video_match_label(
             if isinstance(raw, dict):
                 raw_type = str(raw.get("match_type") or "").strip().upper()
                 raw_num = raw.get("match_number")
-                if (not raw_type or raw_num is None) and isinstance(raw.get("match_label"), str):
-                    parsed_manual = parse_manual_match_label(raw["match_label"])
-                    if parsed_manual is not None:
-                        raw_type, raw_num = parsed_manual
-                if raw_type in ("P", "Q", "E") and raw_num is not None and int(raw_num) > 0:
+                parsed_pair = None
+                if raw_type and raw_num is not None and not isinstance(raw_num, bool):
+                    try:
+                        parsed_pair = _normalize_match_type_and_number(raw_type, int(raw_num))
+                    except (TypeError, ValueError):
+                        parsed_pair = None
+                if parsed_pair is None and isinstance(raw.get("match_label"), str):
+                    parsed_pair = parse_manual_match_label(raw["match_label"])
+                if parsed_pair is not None:
+                    norm_type, norm_num = parsed_pair
                     ev = str(raw.get("event_code") or "").strip().upper() or fallback_ev
                     yr = int(raw["season_year"]) if raw.get("season_year") else None
                     raw_view = raw.get("camera_view") or raw.get("view")
@@ -288,8 +303,8 @@ def parse_video_match_label(
                     )
                     recorded_at = _parse_iso_utc(raw.get("recorded_at_utc"))
                     return ParsedMatchHint(
-                        match_type=raw_type,  # type: ignore[arg-type]
-                        match_number=int(raw_num),
+                        match_type=norm_type,
+                        match_number=norm_num,
                         event_code=ev,
                         season_year=yr,
                         source="sidecar",
@@ -305,39 +320,49 @@ def parse_video_match_label(
     if m:
         ev = m.group("event").upper()
         if ev not in ("VID", "IMG", "MOV", "CLIP", "FIELD", "MATCH", "GOPRO"):
-            yr = int(m.group("year")) if m.group("year") else None
-            return ParsedMatchHint(
-                match_type=m.group("match_type").upper(),  # type: ignore[arg-type]
-                match_number=int(m.group("match_num")),
-                event_code=ev,
-                season_year=yr,
-                source="filename",
-                camera_view=inferred_view,
+            parsed_pair = _normalize_match_type_and_number(
+                m.group("match_type"), int(m.group("match_num"))
             )
+            if parsed_pair is not None:
+                yr = int(m.group("year")) if m.group("year") else None
+                return ParsedMatchHint(
+                    match_type=parsed_pair[0],
+                    match_number=parsed_pair[1],
+                    event_code=ev,
+                    season_year=yr,
+                    source="filename",
+                    camera_view=inferred_view,
+                )
 
     m_ts = _INLINE_TS_EVENT_MATCH_REGEX.search(stem)
     if m_ts:
         ev = m_ts.group("event").upper()
         yr = int(m_ts.group("date")[:4])
         if ev not in ("VID", "IMG", "MOV", "CLIP", "FIELD", "MATCH", "GOPRO"):
-            return ParsedMatchHint(
-                match_type=m_ts.group("match_type").upper(),  # type: ignore[arg-type]
-                match_number=int(m_ts.group("match_num")),
-                event_code=ev,
-                season_year=yr,
-                source="filename",
-                camera_view=inferred_view,
+            parsed_pair = _normalize_match_type_and_number(
+                m_ts.group("match_type"), int(m_ts.group("match_num"))
             )
+            if parsed_pair is not None:
+                return ParsedMatchHint(
+                    match_type=parsed_pair[0],
+                    match_number=parsed_pair[1],
+                    event_code=ev,
+                    season_year=yr,
+                    source="filename",
+                    camera_view=inferred_view,
+                )
 
     for m2 in _INLINE_MATCH_ONLY_REGEX.finditer(stem):
-        mtype = m2.group("match_type").upper()
-        mnum = int(m2.group("match_num"))
-        if mnum <= 0:
+        parsed_pair = _normalize_match_type_and_number(
+            m2.group("match_type"), int(m2.group("match_num"))
+        )
+        if parsed_pair is None:
             continue
+        mtype, mnum = parsed_pair
         if mtype == "P" and mnum in _VIDEO_FPS_PRACTICE_NUMS:
             continue
         return ParsedMatchHint(
-            match_type=mtype,  # type: ignore[arg-type]
+            match_type=mtype,
             match_number=mnum,
             event_code=fallback_ev,
             source="filename",

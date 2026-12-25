@@ -20,7 +20,9 @@ from frc_match_core.storage import UnsafePathError, _replace_with_retry, safe_jo
 from frc_match_core.video_transcode import (
     build_mp4_transcode_args,
     ffmpeg_supports_zscale_tonemap,
+    mark_encoder_failed,
     probe_video_color,
+    resolve_video_encoder,
 )
 
 from .config import PitConfig
@@ -112,7 +114,6 @@ class PostProcessWorker:
         in_flight_key = (bundle_id, entry.relative_path)
         self._in_flight_keys.add(in_flight_key)
         part_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
-        proc: asyncio.subprocess.Process | None = None
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if part_dest.exists():
@@ -126,48 +127,68 @@ class PostProcessWorker:
             supports_zscale = (
                 await ffmpeg_supports_zscale_tonemap(ffmpeg_bin) if color.is_hdr else False
             )
-            cmd = build_mp4_transcode_args(
-                ffmpeg_bin,
-                src,
-                part_dest,
-                color,
-                supports_zscale=supports_zscale,
-                preset="veryfast",
-                crf=23,
-            )
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                _, err_b = await asyncio.wait_for(
-                    proc.communicate(), timeout=self._ffmpeg_timeout_seconds
-                )
-            except asyncio.TimeoutError:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
-                part_dest.unlink(missing_ok=True)
-                logger.warning(
-                    "Pit FFmpeg transcode timed out for %s after %ss",
-                    src.name,
-                    int(self._ffmpeg_timeout_seconds),
-                )
-                return None
-            except asyncio.CancelledError:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
-                part_dest.unlink(missing_ok=True)
-                raise
+            encoder = await resolve_video_encoder(ffmpeg_bin, self.config.video_encoder)
 
-            if proc.returncode != 0 or not part_dest.is_file():
+            async def _run_encode(enc: str) -> tuple[int, bytes, bool]:
+                cmd = build_mp4_transcode_args(
+                    ffmpeg_bin,
+                    src,
+                    part_dest,
+                    color,
+                    supports_zscale=supports_zscale,
+                    preset="veryfast",
+                    crf=23,
+                    encoder=enc,
+                )
+                sub = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    _, err_bytes = await asyncio.wait_for(
+                        sub.communicate(), timeout=self._ffmpeg_timeout_seconds
+                    )
+                    return int(sub.returncode or 0), err_bytes, False
+                except asyncio.TimeoutError:
+                    try:
+                        sub.kill()
+                        await sub.wait()
+                    except Exception:
+                        pass
+                    part_dest.unlink(missing_ok=True)
+                    logger.warning(
+                        "Pit FFmpeg transcode timed out for %s after %ss",
+                        src.name,
+                        int(self._ffmpeg_timeout_seconds),
+                    )
+                    return -1, b"", True
+                except asyncio.CancelledError:
+                    try:
+                        sub.kill()
+                        await sub.wait()
+                    except Exception:
+                        pass
+                    part_dest.unlink(missing_ok=True)
+                    raise
+
+            rc, err_b, timed_out = await _run_encode(encoder)
+            if timed_out:
+                return None
+            if (rc != 0 or not part_dest.is_file()) and encoder != "libx264":
+                logger.warning(
+                    "Pit hardware encoder %s failed for %s; demoting and retrying with libx264",
+                    encoder,
+                    src.name,
+                )
+                mark_encoder_failed(ffmpeg_bin, encoder)
+                part_dest.unlink(missing_ok=True)
+                rc, err_b, timed_out = await _run_encode("libx264")
+                if timed_out:
+                    return None
+
+            if rc != 0 or not part_dest.is_file():
                 part_dest.unlink(missing_ok=True)
                 logger.warning(
                     "FFmpeg transcode failed for %s: %s",

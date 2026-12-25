@@ -334,11 +334,15 @@ export const LiveView = memo(function LiveView({
   const syncingDebriefCount = debriefDevices.filter(
     (d) => d.connected && d.status === "syncing"
   ).length;
-  const debriefSummary = status?.ffmpeg_active_file
-    ? `Converting ${status.ffmpeg_active_file} → .mp4`
-    : connectedDebriefCount === 0
+  const debriefBase =
+    connectedDebriefCount === 0
       ? "No tablets docked"
       : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
+  const debriefSummary = status?.ffmpeg_active_file
+    ? connectedDebriefCount === 0
+      ? `Converting ${status.ffmpeg_active_file} → .mp4`
+      : `${debriefBase} · Converting ${status.ffmpeg_active_file} → .mp4`
+    : debriefBase;
 
   const activeMatchSet = status?.session.mode === "active";
   const matchLabel = activeMatchSet

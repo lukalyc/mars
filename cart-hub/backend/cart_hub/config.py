@@ -64,6 +64,7 @@ class CartConfig(BaseModel):
     ffmpeg_enabled: bool = True
     ffmpeg_executable: str = "ffmpeg"
     ffmpeg_timeout_seconds: float = 300.0
+    video_encoder: str = "auto"
 
     min_log_size_bytes: int = 50_000
     fms_log_max_age_days: int = 3
