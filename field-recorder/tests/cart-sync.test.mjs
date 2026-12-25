@@ -1,7 +1,7 @@
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -528,7 +528,184 @@ try {
   assert.ok(appJs.includes('if (session.failure) return'))
   assert.ok(appJs.includes('!/pending/i.test('))
 
-  console.log('Passed: field-recorder security, SHA-256 ACK verification, duplicate ACK, offline resilience, disk 507 guards, FFmpeg ENOSPC, and draft recovery.')
+  // Pairing auth: paired Cart mock, rogue Cart mock, pairing_required warning, 403 rejection, and token non-disclosure.
+  const pairingToken = 'test-pair-token-118-secret-value'
+  const hmacSha256Hex = (token, message) =>
+    createHmac('sha256', Buffer.from(token, 'utf8')).update(message, 'utf8').digest('hex')
+
+  const issuedNonces = new Set()
+  const spentNonces = new Set()
+  let pairedHealthChallenges = 0
+  let pairedNonceRequests = 0
+  let pairedPushCount = 0
+  const pairedCart = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1')
+    if (req.method === 'GET' && reqUrl.pathname === '/api/health') {
+      const challenge = reqUrl.searchParams.get('challenge') || ''
+      const payload = {
+        status: 'ok',
+        active_event_code: 'TXHOU',
+        active_event_year: 2026,
+        active_match_label: 'Q21',
+        media_push_supported: true,
+        pairing_required: true
+      }
+      if (/^[0-9a-f]{32,128}$/.test(challenge)) {
+        pairedHealthChallenges++
+        payload.pairing_proof = hmacSha256Hex(pairingToken, `team118-cart-proof-v2\n${challenge}`)
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload))
+      return
+    }
+    if (req.method === 'GET' && reqUrl.pathname === '/api/pairing/nonce') {
+      pairedNonceRequests++
+      const nonce = randomBytes(32).toString('hex')
+      issuedNonces.add(nonce)
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ nonce }))
+      return
+    }
+    if (req.method === 'POST' && reqUrl.pathname === '/api/media/push') {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const raw = Buffer.concat(chunks)
+      const nonce = String(req.headers['x-team118-pair-nonce'] || '')
+      const challenge = String(req.headers['x-team118-pair-challenge'] || '')
+      const signature = String(req.headers['x-team118-pair-signature'] || '')
+      const bodySha = sha256Hex(raw)
+      const expectedSig = hmacSha256Hex(
+        pairingToken,
+        `team118-pit-request-v2\n${nonce}\nPOST\n${decodeURIComponent(reqUrl.pathname)}\n${reqUrl.search.replace(/^\?/, '')}\n${bodySha}\n${challenge}`
+      )
+      if (!issuedNonces.has(nonce) || spentNonces.has(nonce) || !/^[0-9a-f]{32,128}$/.test(challenge) || signature !== expectedSig) {
+        res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ detail: 'Invalid pairing signature' }))
+        return
+      }
+      spentNonces.add(nonce)
+      pairedPushCount++
+      const parts = parseMultipart(req.headers['content-type'], raw)
+      const actualSha = sha256Hex(parts.file.data)
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        status: 'ingested',
+        deduplicated: false,
+        sha256: actualSha,
+        bundle_id: '2026_TXHOU_Q21',
+        display_name: 'Q21',
+        relative_path: `video/${parts.file.filename}`
+      }))
+      return
+    }
+    res.writeHead(404).end('not found')
+  })
+
+  let roguePushCount = 0
+  let rogueHealthCount = 0
+  const rogueCart = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1')
+    if (req.method === 'GET' && reqUrl.pathname === '/api/health') {
+      rogueHealthCount++
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        status: 'ok',
+        active_event_code: 'ROGUE',
+        active_event_year: 2099,
+        active_match_label: 'Q99',
+        pairing_required: true,
+        pairing_proof: 'f'.repeat(64)
+      }))
+      return
+    }
+    if (req.method === 'POST' && reqUrl.pathname === '/api/media/push') {
+      roguePushCount++
+    }
+    res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ detail: 'Forbidden' }))
+  })
+
+  let pairedRecorder = null
+  let rogueRecorder = null
+  let unpairedRecorder = null
+  try {
+    await new Promise(resolve => pairedCart.listen(0, '127.0.0.1', resolve))
+    await new Promise(resolve => rogueCart.listen(0, '127.0.0.1', resolve))
+    const pairedUrl = `http://127.0.0.1:${pairedCart.address().port}`
+    const rogueUrl = `http://127.0.0.1:${rogueCart.address().port}`
+
+    const pairedDir = join(tempRoot, 'paired')
+    await writeClip(pairedDir, '2026_TXHOU', '20260404_153000_TXHOU_Q21_field-side_44444444.mp4', 'paired-mp4-clip-bytes', {
+      match_label: 'Q21',
+      match_number: 21
+    })
+    pairedRecorder = await startRecorder(pairedDir, {
+      RECORDER_CART_URL: pairedUrl,
+      RECORDER_PAIRING_TOKEN: `  ${pairingToken}  `
+    })
+    const pairedSync = await (await fetch(`${pairedRecorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: pairedRecorder.url }
+    })).json()
+    assert.equal(pairedSync.connected, true)
+    assert.equal(pairedSync.activeEventCode, 'TXHOU')
+    assert.equal(pairedSync.activeEventYear, 2026)
+    assert.equal(pairedSync.activeMatchLabel, 'Q21')
+    assert.equal(pairedSync.lastError, null)
+    assert.equal(pairedSync.pendingCount, 0)
+    assert.equal(pairedSync.syncedCount, 1)
+    assert.ok(pairedHealthChallenges >= 1, 'Expected /api/health?challenge=... call')
+    assert.ok(pairedNonceRequests >= 1, 'Expected /api/pairing/nonce call')
+    assert.equal(pairedPushCount, 1)
+
+    const pairedHealthText = await (await fetch(`${pairedRecorder.url}/api/health`)).text()
+    const pairedStatusText = await (await fetch(`${pairedRecorder.url}/api/cart/status`)).text()
+    assert.ok(!pairedHealthText.includes(pairingToken), 'pairingToken leaked in /api/health')
+    assert.ok(!pairedHealthText.includes('pairingToken'), 'pairingToken key leaked in /api/health')
+    assert.ok(!pairedStatusText.includes(pairingToken), 'pairingToken leaked in /api/cart/status')
+    assert.ok(!pairedStatusText.includes('pairingToken'), 'pairingToken key leaked in /api/cart/status')
+
+    const rogueDir = join(tempRoot, 'rogue')
+    await writeClip(rogueDir, '2026_TXHOU', '20260404_154000_TXHOU_Q22_field-side_55555555.mp4', 'rogue-mp4-clip-bytes', {
+      match_label: 'Q22',
+      match_number: 22
+    })
+    rogueRecorder = await startRecorder(rogueDir, {
+      RECORDER_CART_URL: rogueUrl,
+      RECORDER_PAIRING_TOKEN: pairingToken
+    })
+    const rogueSync = await (await fetch(`${rogueRecorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: rogueRecorder.url }
+    })).json()
+    assert.ok(rogueHealthCount >= 1, 'Expected rogue /api/health probe')
+    assert.equal(rogueSync.connected, false)
+    assert.equal(rogueSync.activeEventCode, null)
+    assert.equal(rogueSync.activeEventYear, null)
+    assert.equal(rogueSync.activeMatchLabel, null)
+    assert.equal(rogueSync.pendingCount, 1)
+    assert.equal(rogueSync.syncedCount, 0)
+    assert.equal(rogueSync.lastError, 'Cart Hub pairing verification failed (check pairingToken)')
+    assert.equal(roguePushCount, 0, 'Rogue Cart must receive ZERO pushed clips')
+
+    const rogueHealthText = await (await fetch(`${rogueRecorder.url}/api/health`)).text()
+    const rogueStatusText = await (await fetch(`${rogueRecorder.url}/api/cart/status`)).text()
+    assert.ok(!rogueHealthText.includes(pairingToken), 'pairingToken leaked in rogue /api/health')
+    assert.ok(!rogueStatusText.includes(pairingToken), 'pairingToken leaked in rogue /api/cart/status')
+
+    const unpairedDir = join(tempRoot, 'unpaired')
+    unpairedRecorder = await startRecorder(unpairedDir, {
+      RECORDER_CART_URL: pairedUrl
+    })
+    const unpairedSync = await (await fetch(`${unpairedRecorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: unpairedRecorder.url }
+    })).json()
+    assert.equal(unpairedSync.connected, true)
+    assert.equal(unpairedSync.lastError, 'Cart Hub requires pairingToken in Field Recorder config')
+  } finally {
+    await stopProcess(pairedRecorder?.child)
+    await stopProcess(rogueRecorder?.child)
+    await stopProcess(unpairedRecorder?.child)
+    await new Promise(resolve => pairedCart.close(resolve))
+    await new Promise(resolve => rogueCart.close(resolve))
+  }
+
+  console.log('Passed: field-recorder security, pairing auth, SHA-256 ACK verification, duplicate ACK, offline resilience, disk 507 guards, FFmpeg ENOSPC, and draft recovery.')
 } finally {
   await stopProcess(recorder?.child)
   await stopProcess(offlineRecorder?.child)

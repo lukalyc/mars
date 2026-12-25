@@ -12,16 +12,67 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import time
+import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 from frc_match_core import atomic_write_json, is_ds_log
+from frc_match_core.http_security import signed_cart_headers, verify_cart_pairing
 
 logger = logging.getLogger(__name__)
 DEFAULT_DS_LOG_DIR = Path(r"C:\Users\Public\Documents\FRC\Log Files")
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def _hash_multipart_file(path: Path, header: bytes, footer: bytes) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    digest.update(header)
+    file_size = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(_UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+            file_size += len(chunk)
+    digest.update(footer)
+    return digest.hexdigest(), file_size
+
+
+class _MultipartFileStream(httpx.AsyncByteStream):
+    """Streams multipart header, bounded file chunks, and footer with O(1) RAM."""
+
+    def __init__(
+        self,
+        path: Path,
+        header: bytes,
+        footer: bytes,
+        file_size: int,
+        chunk_size: int = _UPLOAD_CHUNK_SIZE,
+    ) -> None:
+        self._path = path
+        self._header = header
+        self._footer = footer
+        self._file_size = file_size
+        self._chunk_size = chunk_size
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._header
+        remaining = self._file_size
+        with open(self._path, "rb") as fh:
+            while remaining > 0:
+                chunk = await asyncio.to_thread(fh.read, min(self._chunk_size, remaining))
+                if not chunk:
+                    raise OSError(f"DS log file truncated during upload: {self._path.name}")
+                remaining -= len(chunk)
+                yield chunk
+        yield self._footer
 
 
 class DsLogPusher:
@@ -35,11 +86,13 @@ class DsLogPusher:
         max_age_hours: float = 24.0,
         poll_interval: float = 3.0,
         state_path: Path | None = None,
+        pairing_token: str = "",
     ) -> None:
         self.cart_url = cart_url.rstrip("/")
         self.log_dir = log_dir
         self.max_age_hours = max_age_hours
         self.poll_interval = poll_interval
+        self.pairing_token = pairing_token
         self._explicit_state_path = state_path is not None
         self.state_path: Path = state_path or (self.log_dir / ".mars_ds_pusher_state.json")
         self._pushed_keys: set[tuple[str, int]] = set()
@@ -122,19 +175,78 @@ class DsLogPusher:
         own_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(3.0, read=60.0))
         pushed = 0
+        paired = bool(self.pairing_token.strip())
         try:
+            if paired:
+                try:
+                    await verify_cart_pairing(client, self.cart_url, self.pairing_token)
+                except PermissionError as exc:
+                    logger.warning("DS log pusher pairing verification failed: %s", exc)
+                    return pushed
+                except (httpx.ConnectError, httpx.TimeoutException):
+                    return pushed
+                except httpx.HTTPStatusError as exc:
+                    logger.warning(
+                        "DS log pusher pairing check rejected: HTTP %s",
+                        exc.response.status_code,
+                    )
+                    return pushed
             for path in candidates:
                 try:
-                    size = path.stat().st_size
-                    with open(path, "rb") as fh:
+                    if paired:
+                        boundary = f"----Team118MarsDs{uuid.uuid4().hex}"
+                        safe_name = path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+                        header = (
+                            f"--{boundary}\r\n"
+                            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+                            f"Content-Type: application/octet-stream\r\n\r\n"
+                        ).encode("utf-8")
+                        footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+                        body_sha256, size = await asyncio.to_thread(
+                            _hash_multipart_file, path, header, footer
+                        )
+                        try:
+                            headers, _ = await signed_cart_headers(
+                                client,
+                                self.cart_url,
+                                self.pairing_token,
+                                "POST",
+                                f"{self.cart_url}/api/ds/upload",
+                                body_sha256=body_sha256,
+                            )
+                        except PermissionError as exc:
+                            logger.warning(
+                                "DS log pusher pairing failed while signing %s: %s",
+                                path.name,
+                                exc,
+                            )
+                            return pushed
+                        total_len = len(header) + size + len(footer)
+                        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+                        headers["Content-Length"] = str(total_len)
+                        stream = _MultipartFileStream(path, header, footer, size)
                         resp = await client.post(
                             f"{self.cart_url}/api/ds/upload",
-                            files={"file": (path.name, fh, "application/octet-stream")},
+                            content=stream,
+                            headers=headers,
                         )
+                    else:
+                        size = path.stat().st_size
+                        with open(path, "rb") as fh:
+                            resp = await client.post(
+                                f"{self.cart_url}/api/ds/upload",
+                                files={"file": (path.name, fh, "application/octet-stream")},
+                            )
                     resp.raise_for_status()
                 except (httpx.ConnectError, httpx.TimeoutException):
                     return pushed
                 except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 403:
+                        logger.warning(
+                            "DS log upload pairing rejected (HTTP 403) for %s; stopping batch",
+                            path.name,
+                        )
+                        break
                     logger.warning(
                         "DS log upload rejected for %s: HTTP %s",
                         path.name,
@@ -177,6 +289,7 @@ def main() -> None:
     parser.add_argument("--max-age-hours", type=float, default=24.0)
     parser.add_argument("--poll-interval", type=float, default=3.0)
     parser.add_argument("--state-file", type=Path, default=None)
+    parser.add_argument("--pairing-token", default=os.environ.get("MARS_PAIRING_TOKEN", ""))
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -186,6 +299,7 @@ def main() -> None:
         max_age_hours=args.max_age_hours,
         poll_interval=args.poll_interval,
         state_path=args.state_file,
+        pairing_token=args.pairing_token,
     )
     asyncio.run(pusher.run())
 

@@ -29,6 +29,11 @@ from frc_match_core import (
     cleanup_part_files,
     compute_file_sha256,
 )
+from frc_match_core.http_security import (
+    send_signed_cart_request,
+    signed_cart_headers,
+    verify_cart_pairing,
+)
 from frc_match_core.storage import UnsafePathError, safe_join
 
 logger = logging.getLogger(__name__)
@@ -46,6 +51,7 @@ class DebriefSyncClient:
         archive_root: Path = Path(r"C:\FRC_DebriefData"),
         max_recent_bundles: int = 3,
         poll_interval: float = 2.0,
+        pairing_token: str = "",
     ) -> None:
         self.device_id = device_id
         self.label = label
@@ -53,6 +59,7 @@ class DebriefSyncClient:
         self.store = BundleStore(archive_root)
         self.max_recent_bundles = max_recent_bundles
         self.poll_interval = poll_interval
+        self.pairing_token = pairing_token
         self._stop_event = asyncio.Event()
         self._last_acked_signature: str | None = None
         self._sha256_cache: dict[tuple[str, int, int], str] = {}
@@ -98,7 +105,11 @@ class DebriefSyncClient:
         detail: str = "",
     ) -> None:
         try:
-            await client.post(
+            await send_signed_cart_request(
+                client,
+                self.cart_url,
+                self.pairing_token,
+                "POST",
                 f"{self.cart_url}/api/debrief/heartbeat",
                 json={
                     "device_id": self.device_id,
@@ -122,7 +133,17 @@ class DebriefSyncClient:
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(4.0, read=120.0))
         pulled = 0
         try:
-            resp = await client.get(f"{self.cart_url}/api/bundles", params={"role": "debrief"})
+            if self.pairing_token.strip():
+                await verify_cart_pairing(client, self.cart_url, self.pairing_token)
+            resp = await send_signed_cart_request(
+                client,
+                self.cart_url,
+                self.pairing_token,
+                "GET",
+                f"{self.cart_url}/api/bundles",
+                params={"role": "debrief"},
+                verify_response=bool(self.pairing_token.strip()),
+            )
             resp.raise_for_status()
             pending_hdr = resp.headers.get("x-cart-transcode-pending-bundles", "")
             pending_transcode = {b.strip() for b in pending_hdr.split(",") if b.strip()}
@@ -229,8 +250,19 @@ class DebriefSyncClient:
                     file_url = (
                         f"{self.cart_url}/api/bundles/{quote(rmanifest.bundle_id, safe='')}/files/{encoded_rel}"
                     )
+                    dl_params = {"role": "debrief"}
                     try:
-                        async with client.stream("GET", file_url, params={"role": "debrief"}) as sresp:
+                        dl_headers, _ = await signed_cart_headers(
+                            client,
+                            self.cart_url,
+                            self.pairing_token,
+                            "GET",
+                            file_url,
+                            params=dl_params,
+                        )
+                        async with client.stream(
+                            "GET", file_url, params=dl_params, headers=dl_headers
+                        ) as sresp:
                             sresp.raise_for_status()
                             writer = StreamingAtomicWriter(
                                 dest, expected_size=entry.size_bytes, expected_sha256=entry.sha256
@@ -342,7 +374,11 @@ class DebriefSyncClient:
 
             sig = f"{latest.bundle_id}:{len(latest_entries)}:{','.join(f.sha256[:8] for f in latest_entries)}"
             if pulled > 0 or sig != self._last_acked_signature:
-                await client.post(
+                await send_signed_cart_request(
+                    client,
+                    self.cart_url,
+                    self.pairing_token,
+                    "POST",
                     f"{self.cart_url}/api/debrief/ack",
                     json={
                         "device_id": self.device_id,
@@ -367,6 +403,9 @@ class DebriefSyncClient:
                     files_synced=len(latest_entries),
                     detail=f"{latest.display_name} synced · Ready to grab",
                 )
+            return pulled
+        except PermissionError as exc:
+            logger.warning("Debrief pairing verification failed: %s", exc)
             return pulled
         except (httpx.ConnectError, httpx.TimeoutException, OSError):
             return pulled
@@ -398,6 +437,7 @@ def main() -> None:
     parser.add_argument("--archive-root", type=Path, default=Path(r"C:\FRC_DebriefData"))
     parser.add_argument("--max-recent", type=int, default=3)
     parser.add_argument("--poll-interval", type=float, default=2.0)
+    parser.add_argument("--pairing-token", default=os.environ.get("MARS_PAIRING_TOKEN", ""))
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -408,6 +448,7 @@ def main() -> None:
         archive_root=args.archive_root,
         max_recent_bundles=args.max_recent,
         poll_interval=args.poll_interval,
+        pairing_token=args.pairing_token,
     )
     asyncio.run(client.run())
 

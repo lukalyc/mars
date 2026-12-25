@@ -1,6 +1,6 @@
 import http from 'node:http'
 import https from 'node:https'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import {
   appendFile,
@@ -32,6 +32,7 @@ const DEFAULT_CONFIG = {
   autoPushToCart: true,
   pushDeprioritized: false,
   eventCode: '',
+  pairingToken: '',
   videoEncoder: 'auto',
   dataDir: '',
   port: 1185
@@ -55,7 +56,11 @@ if (Object.hasOwn(process.env, 'RECORDER_CART_URL')) {
 if (Object.hasOwn(process.env, 'RECORDER_DEVICE_ID')) {
   config.deviceId = String(process.env.RECORDER_DEVICE_ID || '').trim() || DEFAULT_CONFIG.deviceId
 }
+if (Object.hasOwn(process.env, 'RECORDER_PAIRING_TOKEN')) {
+  config.pairingToken = String(process.env.RECORDER_PAIRING_TOKEN || '').trim()
+}
 config.cartUrl = String(config.cartUrl || '').trim().replace(/\/+$/, '')
+config.pairingToken = String(config.pairingToken || '').trim()
 
 const configuredDataDir = typeof config.dataDir === 'string' ? config.dataDir.trim() : ''
 const storage = resolve(process.env.RECORDER_DATA || configuredDataDir || join(root, 'data', 'recorder'))
@@ -726,46 +731,138 @@ function httpGetJson(urlString, timeoutMs = 1500) {
   })
 }
 
-function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fields }) {
-  return new Promise((resolveReq, rejectReq) => {
-    const parsed = new URL(targetUrl)
-    const client = parsed.protocol === 'https:' ? https : http
-    const boundary = `----Team118MarsBoundary${randomUUID().replace(/-/g, '')}`
-    const fieldParts = []
-    for (const [key, value] of Object.entries(fields)) {
-      if (value === undefined || value === null) continue
-      fieldParts.push(
-        Buffer.from(
-          `--${boundary}\r\n` +
-            `Content-Disposition: form-data; name="${key}"\r\n\r\n` +
-            `${String(value)}\r\n`,
-          'utf8'
-        )
-      )
-    }
-    const safeFileName = basename(fileName).replace(/"/g, '_')
-    const fileHeader = Buffer.from(
-      `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
-        'Content-Type: video/mp4\r\n\r\n',
-      'utf8'
-    )
-    const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
-    const totalLength =
-      fieldParts.reduce((sum, buf) => sum + buf.length, 0) +
-      fileHeader.length +
-      fileSize +
-      footer.length
+const PAIRING_NONCE_HEADER = 'X-Team118-Pair-Nonce'
+const PAIRING_CHALLENGE_HEADER = 'X-Team118-Pair-Challenge'
+const PAIRING_SIGNATURE_HEADER = 'X-Team118-Pair-Signature'
+const CART_PROOF_CONTEXT = 'team118-cart-proof-v2'
+const PIT_REQUEST_CONTEXT = 'team118-pit-request-v2'
+const PAIRING_HEX_RE = /^[0-9a-f]{32,128}$/
+const PAIRING_VERIFY_ERROR = 'Cart Hub pairing verification failed (check pairingToken)'
+const PAIRING_REQUIRED_ERROR = 'Cart Hub requires pairingToken in Field Recorder config'
 
+function isValidPairingHex(value) {
+  return typeof value === 'string' && PAIRING_HEX_RE.test(value)
+}
+
+function hmacHex(token, message) {
+  return createHmac('sha256', Buffer.from(token, 'utf8'))
+    .update(message, 'utf8')
+    .digest('hex')
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const left = a.trim().toLowerCase()
+  const right = b.trim().toLowerCase()
+  if (!left || !right || left.length !== right.length) return false
+  if (!/^[0-9a-f]+$/.test(left) || !/^[0-9a-f]+$/.test(right)) return false
+  return timingSafeEqual(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+function computeCartProof(token, challenge) {
+  const cleanToken = String(token || '').trim()
+  if (!cleanToken || !isValidPairingHex(challenge)) return ''
+  return hmacHex(cleanToken, `${CART_PROOF_CONTEXT}\n${challenge}`)
+}
+
+function computeRequestSig(token, nonce, method, decodedPath, rawQuery, bodySha256, challenge) {
+  const cleanToken = String(token || '').trim()
+  if (!cleanToken || !isValidPairingHex(nonce)) return ''
+  const message = `${PIT_REQUEST_CONTEXT}\n${nonce}\n${String(method || '').toUpperCase()}\n${decodedPath}\n${rawQuery}\n${bodySha256}\n${challenge}`
+  return hmacHex(cleanToken, message)
+}
+
+async function hashMultipartBody(fieldParts, fileHeader, filePath, expectedFileSize, footer) {
+  const hash = createHash('sha256')
+  for (const buf of fieldParts) hash.update(buf)
+  hash.update(fileHeader)
+  let streamedBytes = 0
+  await new Promise((resolveHash, rejectHash) => {
+    const stream = createReadStream(filePath)
+    stream.on('data', chunk => {
+      streamedBytes += chunk.length
+      hash.update(chunk)
+    })
+    stream.on('error', rejectHash)
+    stream.on('end', resolveHash)
+  })
+  if (streamedBytes !== expectedFileSize) {
+    throw new Error(`File size changed while hashing ${basename(filePath)} (${streamedBytes} !== ${expectedFileSize})`)
+  }
+  hash.update(footer)
+  return hash.digest('hex')
+}
+
+async function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fields, pairingToken = '' }) {
+  const parsed = new URL(targetUrl)
+  const client = parsed.protocol === 'https:' ? https : http
+  const boundary = `----Team118MarsBoundary${randomUUID().replace(/-/g, '')}`
+  const fieldParts = []
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || value === null) continue
+    fieldParts.push(
+      Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="${key}"\r\n\r\n` +
+          `${String(value)}\r\n`,
+        'utf8'
+      )
+    )
+  }
+  const safeFileName = basename(fileName).replace(/"/g, '_')
+  const fileHeader = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
+      'Content-Type: video/mp4\r\n\r\n',
+    'utf8'
+  )
+  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
+  const totalLength =
+    fieldParts.reduce((sum, buf) => sum + buf.length, 0) +
+    fileHeader.length +
+    fileSize +
+    footer.length
+
+  const headers = {
+    'Content-Type': `multipart/form-data; boundary=${boundary}`,
+    'Content-Length': String(totalLength),
+    Accept: 'application/json'
+  }
+
+  const cleanPairingToken = String(pairingToken || '').trim()
+  if (cleanPairingToken) {
+    // Pass 1: compute SHA-256 over the exact multipart bytes in O(1) RAM.
+    const bodySha256 = await hashMultipartBody(fieldParts, fileHeader, filePath, fileSize, footer)
+    const noncePayload = await httpGetJson(new URL('/api/pairing/nonce', parsed).toString(), 3000)
+    const nonce = typeof noncePayload?.nonce === 'string' ? noncePayload.nonce.trim() : ''
+    if (!isValidPairingHex(nonce)) {
+      throw new Error('Cart Hub returned an invalid pairing nonce')
+    }
+    const challenge = randomBytes(16).toString('hex')
+    const signature = computeRequestSig(
+      cleanPairingToken,
+      nonce,
+      'POST',
+      decodeURIComponent(parsed.pathname),
+      parsed.search.replace(/^\?/, ''),
+      bodySha256,
+      challenge
+    )
+    if (!signature) {
+      throw new Error('Unable to sign request for Cart Hub pairing')
+    }
+    headers[PAIRING_NONCE_HEADER] = nonce
+    headers[PAIRING_CHALLENGE_HEADER] = challenge
+    headers[PAIRING_SIGNATURE_HEADER] = signature
+  }
+
+  // Pass 2: stream the identical multipart body over HTTP.
+  return new Promise((resolveReq, rejectReq) => {
     const req = client.request(
       parsed,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': String(totalLength),
-          Accept: 'application/json'
-        }
+        headers
       },
       res => {
         const chunks = []
@@ -809,12 +906,37 @@ async function probeCartHealth() {
   }
   cartStatus.configured = true
   try {
-    const data = await httpGetJson(`${config.cartUrl}/api/health`, 1500)
+    const challenge = config.pairingToken ? randomBytes(16).toString('hex') : ''
+    const healthUrl = challenge
+      ? `${config.cartUrl}/api/health?challenge=${challenge}`
+      : `${config.cartUrl}/api/health`
+    const data = await httpGetJson(healthUrl, 1500)
+    if (config.pairingToken) {
+      const expectedProof = computeCartProof(config.pairingToken, challenge)
+      if (!timingSafeHexEqual(data?.pairing_proof, expectedProof)) {
+        cartStatus.connected = false
+        cartStatus.activeEventCode = null
+        cartStatus.activeEventYear = null
+        cartStatus.activeMatchLabel = null
+        cartStatus.lastError = PAIRING_VERIFY_ERROR
+        return false
+      }
+    }
     cartStatus.connected = data?.status === 'ok'
     cartStatus.activeEventCode = typeof data?.active_event_code === 'string' ? data.active_event_code : null
     cartStatus.activeEventYear = Number.isInteger(data?.active_event_year) ? data.active_event_year : null
     cartStatus.activeMatchLabel = typeof data?.active_match_label === 'string' ? data.active_match_label : null
-    if (cartStatus.connected && !cartStatus.syncing && cartStatus.lastError === 'Cart Hub unreachable') {
+    if (!config.pairingToken && data?.pairing_required === true) {
+      cartStatus.lastError = PAIRING_REQUIRED_ERROR
+    } else if (
+      cartStatus.connected &&
+      !cartStatus.syncing &&
+      (
+        cartStatus.lastError === 'Cart Hub unreachable' ||
+        cartStatus.lastError === PAIRING_VERIFY_ERROR ||
+        cartStatus.lastError === PAIRING_REQUIRED_ERROR
+      )
+    ) {
       cartStatus.lastError = null
     }
     return cartStatus.connected
@@ -823,6 +945,9 @@ async function probeCartHealth() {
     cartStatus.activeEventCode = null
     cartStatus.activeEventYear = null
     cartStatus.activeMatchLabel = null
+    if (cartStatus.lastError === PAIRING_VERIFY_ERROR || cartStatus.lastError === PAIRING_REQUIRED_ERROR) {
+      cartStatus.lastError = null
+    }
     return false
   }
 }
@@ -850,7 +975,9 @@ async function runCartSyncPass({ force = false } = {}) {
   const clips = await listExportedClips()
   cartStatus.pendingCount = await countPendingClips(clips)
   if (!online) {
-    if (force) cartStatus.lastError = 'Cart Hub unreachable'
+    if (force && cartStatus.lastError !== PAIRING_VERIFY_ERROR) {
+      cartStatus.lastError = 'Cart Hub unreachable'
+    }
     return getCartStatus()
   }
 
@@ -890,6 +1017,7 @@ async function runCartSyncPass({ force = false } = {}) {
         filePath: clip.filePath,
         fileName: clip.name,
         fileSize: digestInfo.size_bytes,
+        pairingToken: config.pairingToken,
         fields: {
           device_id: config.deviceId,
           expected_sha256: digestInfo.sha256,
@@ -897,6 +1025,10 @@ async function runCartSyncPass({ force = false } = {}) {
         }
       })
 
+      if (resp.statusCode === 403) {
+        const detail = resp.json?.detail || 'HTTP 403'
+        throw new Error(`Cart Hub pairing rejected for ${clip.name}: ${detail}`)
+      }
       if (resp.statusCode !== 200 || !resp.json) {
         const detail = resp.json?.detail || `HTTP ${resp.statusCode}`
         throw new Error(`Push rejected for ${clip.name}: ${detail}`)
