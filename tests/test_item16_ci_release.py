@@ -33,11 +33,16 @@ def test_ci_workflow_gates_and_matrix() -> None:
     bash_steps = [s for s in py_steps if "bash -n cart-hub/system/install-ubuntu.sh" in s.get("run", "")]
     assert len(bash_steps) == 1
     assert bash_steps[0].get("if") == "matrix.os == 'ubuntu-latest'"
+    py_ffmpeg_steps = [
+        s for s in py_steps if "ffmpeg" in s.get("run", "") and s.get("if") == "matrix.os == 'ubuntu-latest'"
+    ]
+    assert py_ffmpeg_steps
 
     fe_job = jobs["frontend-builds"]
     fe_runs = "\n".join(s.get("run", "") for s in fe_job["steps"])
     assert "cmp -s cart-hub/frontend/src/index.css pit-agent/dashboard/src/index.css" in fe_runs
     assert "cmp -s cart-hub/frontend/src/sky.ts pit-agent/dashboard/src/sky.ts" in fe_runs
+    assert any("ffmpeg" in s.get("run", "") for s in fe_job["steps"])
     debrief_fe_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "debrief-agent/player"]
     assert len(debrief_fe_steps) == 1
     assert "npm ci" in debrief_fe_steps[0]["run"]
@@ -46,6 +51,9 @@ def test_ci_workflow_gates_and_matrix() -> None:
     assert len(web_steps) == 1
     for cmd in ("npm ci", "npm run test:api", "npm run build"):
         assert cmd in web_steps[0]["run"]
+    field_recorder_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "field-recorder"]
+    assert len(field_recorder_steps) == 1
+    assert "npm run check && npm test && npm run test:smoke" in field_recorder_steps[0]["run"]
 
     ps_job = jobs["powershell-syntax"]
     ps_runs = "\n".join(s.get("run", "") for s in ps_job["steps"])
@@ -55,11 +63,14 @@ def test_ci_workflow_gates_and_matrix() -> None:
 
     e2e_job = jobs["playwright-e2e"]
     assert e2e_job["runs-on"] == "ubuntu-latest"
+    assert any("ffmpeg" in s.get("run", "") for s in e2e_job["steps"])
     e2e_runs = "\n".join(s.get("run", "") for s in e2e_job["steps"])
     assert "-e ./debrief-agent" in e2e_runs
     assert "npm --prefix cart-hub/frontend run build" in e2e_runs
     assert "npm --prefix pit-agent/dashboard run build" in e2e_runs
     assert "npm --prefix debrief-agent/player run build" in e2e_runs
+    assert "npm --prefix web-portal ci" in e2e_runs
+    assert "npm --prefix web-portal run build" in e2e_runs
     assert "npx playwright install --with-deps chromium" in e2e_runs
     test_steps = [s for s in e2e_job["steps"] if s.get("working-directory") == "e2e" and s.get("run") == "npm test"]
     assert len(test_steps) == 1
@@ -84,6 +95,10 @@ def test_release_workflow_verify_and_package_assertions() -> None:
     assert len(web_steps) == 1
     for cmd in ("npm ci", "npm run test:api", "npm run build"):
         assert cmd in web_steps[0]["run"]
+    field_recorder_steps = [s for s in verify["steps"] if s.get("working-directory") == "field-recorder"]
+    assert len(field_recorder_steps) == 1
+    for cmd in ("npm run check", "npm test"):
+        assert cmd in field_recorder_steps[0]["run"]
 
     build_pub = jobs["build-and-publish"]
     uses_list = [s.get("uses", "") for s in build_pub["steps"]]
@@ -126,6 +141,8 @@ def test_release_workflow_verify_and_package_assertions() -> None:
         assert required_entry in build_runs
     assert "-Role Debrief" in build_runs
     assert "http://127.0.0.1:18095/api/health" in build_runs
+    assert "-Role FieldRecorder" in build_runs
+    assert "http://127.0.0.1:11855/api/health" in build_runs
 
 
 def test_build_release_and_cut_release_structure() -> None:
@@ -161,6 +178,9 @@ def test_build_release_and_cut_release_structure() -> None:
     for token in (
         "npm run test:api",
         "npm run build",
+        "field-recorder",
+        "run check",
+        "test",
         r"web-portal\package.json",
         r"cart-hub\backend\cart_hub\__init__.py",
         r"pit-agent\pit_agent\__init__.py",

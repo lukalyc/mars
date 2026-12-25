@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/lukalyc/mars)](https://github.com/lukalyc/mars/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Python%203.12-0a0a0a)
 
-**Status:** Actively maintained (`v1.2+`). **License:** [BSD 3-Clause](LICENSE).
+**Status:** Actively maintained. **License:** [BSD 3-Clause](LICENSE).
 
 ## Why MARS?
 
@@ -32,7 +32,7 @@ $p = "$env:TEMP\mars-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue;
 For a 100% offline USB install using a downloaded release zip:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-<version>.zip
 ```
 
 The interactive wizard requires the `.sha256` and 64-byte `.sig` release assets (verifying the SHA-256 checksum and `.sig` encoding on fresh online installs, plus full cryptographic Ed25519 verification via Python when `C:\Team118\current\venv\Scripts\python.exe` is already present on updates), prompts for **Pit Station**, **Cart Hub**, **Debrief Laptop**, or **Field Recorder** role and wired NIC (`10.1.18.240/24`, `10.1.18.250/24`, `.245`–`.247`, or optional `.248/24`), sets up `rclone` / `ffmpeg` if desired, applies competition power/OS settings, installs the isolated runtime under `C:\Team118\current` (bundling `node.exe`, `ffmpeg.exe`, and `ffprobe.exe` for `FieldRecorder`), registers the WinSW background service (`Team118-PitAgent`, `Team118-CartHub`, `Team118-DebriefAgent`, or `Team118-FieldRecorder`), and creates Desktop and Start Menu shortcuts (including **Update to Latest Release** and **Uninstall**).
@@ -139,12 +139,13 @@ cd cart-hub/frontend; npm ci; npm run build
 cd ../../pit-agent/dashboard; npm ci; npm run build
 cd ../../debrief-agent/player; npm ci; npm run build
 cd ../../web-portal; npm ci; npm run test:api; npm run build
+cd ../field-recorder; npm run check; npm test; npm run test:smoke
 cd ../e2e; npm ci; npx playwright test
 ```
 
 Cut and tag an official GitHub Release (runs checks, bumps versions, tags `vX.Y.Z`, and optionally pushes to trigger `.github/workflows/release.yml`), or build a release zip locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.2.0
-powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.2.0 -DownloadTools
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version X.Y.Z
+powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version X.Y.Z -DownloadTools
 ```
