@@ -44,6 +44,10 @@ const MIME_TYPES: Record<string, string> = {
   ".wasm": "application/wasm",
 };
 
+const STUB_MP4_BYTES = Buffer.from(
+  "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAN3bW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAMgAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAqF0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAMgAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAEAAAAAkAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAADIAAAEAAABAAAAAAIZbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAyAAAACgBVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABxG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAYRzdGJsAAAAwHN0c2QAAAAAAAAAAQAAALBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAJABIAAAASAAAAAAAAAABFUxhdmM2MC4zMS4xMDIgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAANmF2Y0MBZAAK/+EAGWdkAAqs2UR/nwEQAAADABAAAAMDIPEiWWABAAZo6+PLIsD9+PgAAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAAeKAAAHigAAAAGHN0dHMAAAAAAAAAAQAAAAUAAAIAAAAAFHN0c3MAAAAAAAAAAQAAAAEAAAA4Y3R0cwAAAAAAAAAFAAAAAQAABAAAAAABAAAKAAAAAAEAAAQAAAAAAQAAAAAAAAABAAACAAAAABxzdHNjAAAAAAAAAAEAAAABAAAABQAAAAEAAAAoc3RzegAAAAAAAAAAAAAABQAAAtMAAAANAAAADAAAAAwAAAAMAAAAFHN0Y28AAAAAAAAAAQAAA6cAAABidWR0YQAAAFptZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAAC1pbHN0AAAAJal0b28AAAAdZGF0YQAAAAEAAAAATGF2ZjYwLjE2LjEwMAAAAAhmcmVlAAADDG1kYXQAAAKuBgX//6rcRem95tlIt5Ys2CDZI+7veDI2NCAtIGNvcmUgMTY0IHIzMTA4IDMxZTE5ZjkgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDIzIC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MSByZWY9MyBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MHgzOjB4MTEzIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTEgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0xIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9MSBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTMgYl9weXJhbWlkPTIgYl9hZGFwdD0xIGJfYmlhcz0wIGRpcmVjdD0xIHdlaWdodGI9MSBvcGVuX2dvcD0wIHdlaWdodHA9MiBrZXlpbnQ9MjUwIGtleWludF9taW49MjUgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAAdZYiEADP//vbsvgU2FMhQlxEsxaZ+/eRA2RUgkmEAAAAJQZokbEK//jpSAAAACEGeQniF/xExAAAACAGeYXRCvxSwAAAACAGeY2pCvxSx",
+  "base64"
+);
 const STUB_MEDIA_BYTES = Buffer.from("MARS_MOCK_MEDIA_PAYLOAD_0123456789abcdef");
 const STUB_LOG_BYTES = Buffer.from("MARS_MOCK_WPILOG_PAYLOAD");
 
@@ -182,12 +186,17 @@ function serveMediaWithRanges(
   res: http.ServerResponse,
   pathname: string
 ): void {
-  const total = STUB_MEDIA_BYTES.length;
+  const payload =
+    path.extname(pathname).toLowerCase() === ".mp4" ? STUB_MP4_BYTES : STUB_MEDIA_BYTES;
+  const total = payload.length;
   const contentType = mediaContentType(pathname);
   const rangeHeader = req.headers.range;
 
-  if (typeof rangeHeader === "string" && rangeHeader.trim() !== "") {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  const trimmedRange = typeof rangeHeader === "string" ? rangeHeader.trim() : "";
+  const isMultiRange = /^bytes=/i.test(trimmedRange) && trimmedRange.includes(",");
+
+  if (trimmedRange !== "" && !isMultiRange) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmedRange);
     if (!match || (match[1] === "" && match[2] === "")) {
       res.writeHead(416, {
         "Accept-Ranges": "bytes",
@@ -234,7 +243,7 @@ function serveMediaWithRanges(
       return;
     }
 
-    const slice = STUB_MEDIA_BYTES.subarray(start, end + 1);
+    const slice = payload.subarray(start, end + 1);
     res.writeHead(206, {
       "Content-Type": contentType,
       "Accept-Ranges": "bytes",
@@ -250,7 +259,7 @@ function serveMediaWithRanges(
     "Accept-Ranges": "bytes",
     "Content-Length": total,
   });
-  res.end(STUB_MEDIA_BYTES);
+  res.end(payload);
 }
 
 function serveStaticAsset(res: http.ServerResponse, decodedPathname: string): void {
@@ -295,18 +304,24 @@ function serveStaticAsset(res: http.ServerResponse, decodedPathname: string): vo
 }
 
 async function mockExternalOrigins(page: Page): Promise<void> {
-  await page.route(/^https?:\/\/(?!127\.0\.0\.1|localhost)/, (route) => {
-    if (route.request().resourceType() === "stylesheet") {
+  await page.route(/^https?:\/\/(?!127\.0\.0\.1(?::|\/|$)|localhost(?::|\/|$))/, (route) => {
+    const resourceType = route.request().resourceType();
+    if (resourceType === "stylesheet") {
       return route.fulfill({
         status: 200,
         contentType: "text/css",
         body: "",
       });
     }
+    if (resourceType === "document") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: "<!doctype html><html><body>Mock Studio</body></html>",
+      });
+    }
     return route.fulfill({
-      status: 200,
-      contentType: "text/html",
-      body: "<!doctype html><html><body>Mock Studio</body></html>",
+      status: 204,
     });
   });
 }
@@ -357,13 +372,13 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
               state.authorized = true;
               sendJson(res, 200, { authorized: true });
             } else {
-              sendJson(res, 401, { error: "Invalid team access code" });
+              sendJson(res, 401, { authorized: false, error: "Invalid access code" });
             }
             return;
           }
           if (method === "DELETE") {
             state.authorized = false;
-            sendJson(res, 200, { ok: true });
+            sendJson(res, 200, { authorized: false, authRequired: state.authRequired });
             return;
           }
         }
@@ -478,7 +493,7 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
     const codeInput = page.locator('input[type="password"]');
     await codeInput.fill("wrong");
     await page.getByRole("button", { name: "Unlock portal" }).click();
-    await expect(page.getByText("Invalid team access code")).toBeVisible();
+    await expect(page.getByText("Invalid access code")).toBeVisible();
 
     await codeInput.fill("team118");
     await page.getByRole("button", { name: "Unlock portal" }).click();
@@ -515,6 +530,10 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
     await expect(f1Card).toBeVisible();
     await expect(q42Card).toBeHidden();
 
+    await searchInput.fill("E14");
+    await expect(f1Card).toBeVisible();
+    await expect(q42Card).toBeHidden();
+
     await searchInput.fill("");
     await expect(f1Card).toBeVisible();
     await expect(q42Card).toBeVisible();
@@ -528,7 +547,17 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
 
     await page.getByRole("button", { name: "Limelight (2)" }).click();
     await expect(page.locator("main").getByText("limelight/ll1/q42.mp4")).toBeVisible();
+    const limelightVideo = page.locator("main video");
+    await expect(limelightVideo).toBeVisible();
+    await expect(limelightVideo).toHaveAttribute("src", /limelight\/ll1\/q42\.mp4/);
     await expect(page.locator("main").getByText("limelight/ll1/q42.avi")).toBeVisible();
+    await expect(
+      page
+        .locator("main")
+        .getByText(
+          "Raw MJPEG `.avi` clip — download to view locally, or wait for Cart Hub FFmpeg `.mp4` transcode."
+        )
+    ).toBeVisible();
 
     await page.getByRole("button", { name: "Files (6)" }).click();
     await expect(page.locator('main a[download="q42.wpilog"]')).toBeVisible();
@@ -546,6 +575,8 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
     await splitViewBtn.click();
     await expect(splitViewBtn).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByRole("heading", { name: "Field & Limelight Video" })).toBeVisible();
+    await expect(page.locator("main video").first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sync video ↔ telemetry" })).toBeVisible();
     await expect(telemetryIframe).toBeVisible();
 
     await splitViewBtn.click();
@@ -569,7 +600,7 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
     await expect(page.getByRole("alert")).toContainText("Failed to load events (HTTP 500).");
 
     state.eventsStatus = 200;
-    await page.getByRole("button", { name: "Retry" }).first().click();
+    await page.locator("aside").getByRole("button", { name: "Retry" }).click();
 
     await expect(page.getByLabel("Select FRC event")).toHaveValue("2026_TXHOU");
     await expect(page.locator("aside").getByRole("button", { name: /\bQ42\b/ })).toBeVisible();

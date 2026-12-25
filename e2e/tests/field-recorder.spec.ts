@@ -6,7 +6,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 
 const RECORDER_ENTRY = path.resolve(__dirname, "../../field-recorder/recorder.mjs");
-const READY_RE = /Robonauts Camera Recorder (http:\/\/127\.0\.0\.1:\d+)/;
+const READY_RE = /Robonauts Camera Recorder (http:\/\/127\.0\.0\.1:\d+)\r?\n/;
 const STARTUP_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 5_000;
 
@@ -51,7 +51,10 @@ async function startMockCartHub(): Promise<MockCartHub> {
       req.on("data", () => {});
       req.on("end", () => {
         if (!res.headersSent) {
-          res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+          // Placeholder ACK; return the uploaded clip's real SHA-256 if tests push media later.
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ sha256: "" }));
         }
       });
       req.on("error", () => {
@@ -93,35 +96,46 @@ async function startMockCartHub(): Promise<MockCartHub> {
 }
 
 async function startRecorder(cartUrl: string): Promise<RecorderInstance> {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mars_e2e_fr_"));
-  const dataDir = path.join(tempDir, "data");
-  const configPath = path.join(tempDir, "config.json");
-  fs.writeFileSync(
-    configPath,
-    JSON.stringify(
-      {
-        cartUrl,
-        deviceId: "field-recorder-e2e",
-        autoPushToCart: false,
-        dataDir,
-        port: 0,
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
+  let tempDir = "";
+  let child: ReturnType<typeof spawn>;
+  try {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mars_e2e_fr_"));
+    const dataDir = path.join(tempDir, "data");
+    const configPath = path.join(tempDir, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          cartUrl,
+          deviceId: "field-recorder-e2e",
+          autoPushToCart: false,
+          dataDir,
+          port: 0,
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
 
-  const child = spawn(process.execPath, [RECORDER_ENTRY], {
-    env: {
-      ...process.env,
-      RECORDER_CONFIG: configPath,
-      RECORDER_DATA: dataDir,
-      RECORDER_CART_URL: cartUrl,
-      RECORDER_PORT: "0",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+    child = spawn(process.execPath, [RECORDER_ENTRY], {
+      env: {
+        ...process.env,
+        RECORDER_CONFIG: configPath,
+        RECORDER_DATA: dataDir,
+        RECORDER_CART_URL: cartUrl,
+        RECORDER_DEVICE_ID: "field-recorder-e2e",
+        RECORDER_PAIRING_TOKEN: "",
+        RECORDER_PORT: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    throw err;
+  }
 
   let stdoutBuf = "";
   let stderrBuf = "";
@@ -220,12 +234,25 @@ async function startRecorder(cartUrl: string): Promise<RecorderInstance> {
         );
       };
 
-      child.stdout?.on("data", (chunk) => {
+      let pendingLine = "";
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
         stdoutBuf = appendLog(stdoutBuf, chunk);
         if (!settled) {
-          const match = READY_RE.exec(stdoutBuf);
-          if (match) {
-            finishResolve(match[1]);
+          pendingLine += chunk;
+          let nlIndex = pendingLine.indexOf("\n");
+          while (nlIndex !== -1) {
+            const completeLine = pendingLine.slice(0, nlIndex + 1);
+            pendingLine = pendingLine.slice(nlIndex + 1);
+            const match = READY_RE.exec(completeLine);
+            if (match) {
+              finishResolve(match[1]);
+              break;
+            }
+            nlIndex = pendingLine.indexOf("\n");
+          }
+          if (pendingLine.length > 16_384) {
+            pendingLine = pendingLine.slice(-16_384);
           }
         }
       });
@@ -325,6 +352,12 @@ test.describe("Field Recorder", () => {
       cartSyncBtn.click(),
     ]);
     expect(syncResp.status()).toBe(200);
+    const syncBody = await syncResp.json();
+    expect(syncBody.connected).toBe(true);
+    expect(syncBody.lastError).toBeNull();
+    await expect(page.locator("#cart-status")).toHaveAttribute("data-state", "connected");
+    await expect(page.locator("#cart-status")).toHaveText("Cart online");
+    await expect(cartSyncBtn).toBeEnabled();
     await expect(page.locator("#error")).toBeHidden();
 
     const healthResp = await request.get(`${recorder!.url}/api/health`);
@@ -346,7 +379,7 @@ test.describe("Field Recorder", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("standalone offline mode resilience", async ({ page }) => {
+  test("standalone offline mode resilience", async ({ page, request }) => {
     const offline = await startRecorder("");
     try {
       const pageErrors = trackPageErrors(page);
@@ -357,7 +390,13 @@ test.describe("Field Recorder", () => {
         "disabled"
       );
       await expect(page.locator("#cart-status")).toHaveText("Cart sync off");
+      await expect(page.locator("#cart-sync")).toBeHidden();
       await expect(page.locator("#cart-hint")).toBeHidden();
+
+      const offlineHealthResp = await request.get(`${offline.url}/api/health`);
+      expect(offlineHealthResp.status()).toBe(200);
+      const offlineHealth = await offlineHealthResp.json();
+      expect(offlineHealth.cart?.configured).toBe(false);
 
       await page.locator("#event").fill("TXMAN");
       await page.locator("#year").fill("2026");
