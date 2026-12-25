@@ -236,7 +236,10 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $rioIp = "10.$teamHigh.$teamLow.2"
     $ll1Ip = "10.$teamHigh.$teamLow.11"
     $ll2Ip = "10.$teamHigh.$teamLow.12"
-    $pairingYamlVal = if ($PairingToken) { "`"$PairingToken`"" } else { '""' }
+    if ($PairingToken -match '[\r\n\x00]') {
+        throw "PairingToken contains invalid newline or NUL control characters."
+    }
+    $pairingYamlVal = if ($PairingToken) { "`"$($PairingToken -replace '\\', '\\' -replace '"', '\"')`"" } else { '""' }
     $ffmpegExeVal = if ($FFmpegExe) { $FFmpegExe } else { "ffmpeg" }
     $defaultYaml = @"
 team_number: $TeamNumber
@@ -254,6 +257,7 @@ roborio_log_paths:
   - /media/sda1/logs
   - /home/lvuser/logs
   - /U/ctre-logs
+  - /media/sda1/ctre-logs
   - /home/lvuser/ctre-logs
 limelights:
   - name: limelight-front
@@ -284,7 +288,7 @@ else {
     # keeps looking for a bare "ffmpeg" that is not on the LocalSystem PATH.
     if ($FFmpegExe) {
         Invoke-Step "Update ffmpeg_executable in $ConfigPath" {
-            $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+            $cfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
             if ($cfgText -match '(?m)^ffmpeg_executable\s*:') {
                 $patched = [regex]::Replace($cfgText, '(?m)^ffmpeg_executable\s*:.*$', { param($m) "ffmpeg_executable: $FFmpegExe" })
             }
@@ -298,8 +302,8 @@ else {
 
 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
     Invoke-Step "Apply Pit-prepped Cart config overrides from $ConfigOverridesJson" {
-        $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
-        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        $overrides = ([System.IO.File]::ReadAllText($ConfigOverridesJson, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
         foreach ($prop in $overrides.PSObject.Properties) {
             $k = $prop.Name
             if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {

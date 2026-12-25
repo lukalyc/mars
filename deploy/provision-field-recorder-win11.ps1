@@ -15,6 +15,7 @@ param(
     [string]$AdapterName = "",
     [switch]$ConfigureStaticIp,
     [string]$CartUrl = "",
+    [string]$PairingToken = "",
     [string]$DeviceId = "field-recorder-1",
     [string]$EventCode = "",
     [string]$ArchiveRoot = "C:\FRC_FieldFootage",
@@ -264,6 +265,7 @@ Invoke-Step "Create $InstallRoot, $ProgramDataRoot, $LogsDir, $ArchiveRoot" {
 if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $defaultObj = [ordered]@{
         cartUrl           = $CartUrl
+        pairingToken      = $PairingToken
         deviceId          = $DeviceId
         autoPushToCart    = $true
         pushDeprioritized = $false

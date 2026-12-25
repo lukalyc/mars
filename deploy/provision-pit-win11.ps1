@@ -273,7 +273,10 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $cartHubYamlVal = if ($CartHubUrl) { "`"$CartHubUrl`"" } else { "null" }
     $ascopeYamlVal = if ($AdvantageScopeExe) { "`"$($AdvantageScopeExe -replace '\\', '\\')`"" } else { "null" }
     $rcloneEnabledStr = if ($EnableRclone) { "true" } else { "false" }
-    $pairingYamlVal = if ($PairingToken) { "`"$PairingToken`"" } else { '""' }
+    if ($PairingToken -match '[\r\n\x00]') {
+        throw "PairingToken contains invalid newline or NUL control characters."
+    }
+    $pairingYamlVal = if ($PairingToken) { "`"$($PairingToken -replace '\\', '\\' -replace '"', '\"')`"" } else { '""' }
     $allowedCartsYaml = if ($AllowedCartHosts.Count -gt 0) {
         "`n" + (($AllowedCartHosts | ForEach-Object { "  - $_" }) -join "`n")
     } else {
@@ -355,7 +358,7 @@ else {
 
 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
     Invoke-Step "Apply config overrides from $ConfigOverridesJson" {
-        $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
+        $overrides = ([System.IO.File]::ReadAllText($ConfigOverridesJson, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF) | ConvertFrom-Json
         $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
         foreach ($prop in $overrides.PSObject.Properties) {
             $k = $prop.Name

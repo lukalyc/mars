@@ -21,6 +21,7 @@ param(
     [string]$ArchiveRoot = "C:\FRC_MatchData",
     [string]$Package = "",
     [string]$GitHubToken = "",
+    [string]$PairingToken = "",
     [switch]$UpdateOnly,
     [switch]$NonInteractive,
     [switch]$ForceConfig,
@@ -729,6 +730,7 @@ else {
             if ($PSBoundParameters.ContainsKey("ArchiveRoot") -and $ArchiveRoot) { $argList += @("-ArchiveRoot", "`"$ArchiveRoot`"") }
             if ($Package) { $argList += @("-Package", "`"$Package`"") }
             if ($GitHubToken) { $argList += @("-GitHubToken", "`"$GitHubToken`"") }
+            if ($PairingToken) { $argList += @("-PairingToken", "`"$($PairingToken -replace '"', '\"')`"") }
             if ($UpdateOnly) { $argList += "-UpdateOnly" }
             if ($NonInteractive) { $argList += "-NonInteractive" }
             if ($ForceConfig) { $argList += "-ForceConfig" }
@@ -1028,6 +1030,9 @@ try {
                 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
                     $provArgs["ConfigOverridesJson"] = $ConfigOverridesJson
                 }
+                if ($PairingToken) {
+                    $provArgs["PairingToken"] = $PairingToken
+                }
                 if ($Role -eq "Pit") {
                     $provArgs["SkipFirewall"] = $true
                     $provArgs["SkipSsh"] = $true
@@ -1167,6 +1172,7 @@ try {
         WarnMissingNic = $true
     }
     if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
+    if ($PairingToken) { $ProvisionArgs["PairingToken"] = $PairingToken }
 
     $ServiceName = switch ($Role) {
         "Cart" { "Team118-CartHub" }

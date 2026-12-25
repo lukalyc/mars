@@ -19,6 +19,7 @@ param(
     [string]$DataRoot = "C:\ProgramData\Team118",
     [int]$PlayerPort = 8095,
     [string]$DebriefNicName = "",
+    [string]$PairingToken = "",
     [switch]$ReplaceAddress,
     [switch]$ForceConfig,
     [switch]$SkipPower,
@@ -215,12 +216,17 @@ Invoke-Step "Create $InstallRoot, $DataRoot, $LogsDir, $DebriefDataDir, $Archive
 }
 
 if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
+    if ($PairingToken -match '[\r\n\x00]') {
+        throw "PairingToken contains invalid newline or NUL control characters."
+    }
+    $pairingYamlVal = if ($PairingToken) { "`"$($PairingToken -replace '\\', '\\' -replace '"', '\"')`"" } else { '""' }
     $defaultYaml = @"
 team_number: $TeamNumber
 unit_number: $UnitNumber
 device_id: "debrief-$UnitNumber"
 label: "Debrief $UnitNumber"
 cart_url: "$CartUrl"
+pairing_token: $pairingYamlVal
 debrief_ip: "$DebriefIp"
 archive_root: "$($ArchiveRoot -replace '\\', '\\')"
 data_dir: "$($DebriefDataDir -replace '\\', '\\')"
@@ -250,7 +256,7 @@ else {
 
 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
     Invoke-Step "Apply config overrides from $ConfigOverridesJson" {
-        $overrides = Get-Content -Path $ConfigOverridesJson -Raw | ConvertFrom-Json
+        $overrides = ([System.IO.File]::ReadAllText($ConfigOverridesJson, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF) | ConvertFrom-Json
         $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
         foreach ($prop in $overrides.PSObject.Properties) {
             $k = $prop.Name
