@@ -238,6 +238,7 @@ class CartRuntimeState:
         self.limelight_probe_event = asyncio.Event()
         self.robot_connect_gen: int = 0
         self.limelight_probed_gen: dict[str, int] = {}
+        self._robot_batch_in_progress: bool = False
 
         self.roborio_state = DeviceTransferState(
             id="roborio",
@@ -746,16 +747,40 @@ class CartRuntimeState:
                 )
         return refs
 
-    def has_unresolved_staged_files(self) -> bool:
-        """Return True only when `_STAGING_INBOX` holds files awaiting operator triage.
+    def recover_interrupted_staging_files(self) -> int:
+        """Rewrite orphaned 'Staging for routing' entries left by a crash/restart."""
+        found = self.store.get_bundle(STAGING_BUNDLE_ID)
+        if found is None or not found[1].files:
+            return 0
+        bdir, manifest = found
+        updated_files: list[BundleFileEntry] = []
+        recovered = 0
+        for entry in manifest.files:
+            if entry.sort_reason == "Staging for routing":
+                updated_files.append(
+                    entry.model_copy(update={"sort_reason": "Interrupted batch — review match"})
+                )
+                recovered += 1
+            else:
+                updated_files.append(entry)
+        if recovered:
+            manifest.files = updated_files
+            manifest.updated_at = utc_now()
+            self.store.save_manifest(bdir, manifest)
+        return recovered
 
-        Ignores files momentarily parked by `RobotLogWorker` during an active batch download
-        (`sort_reason == "Staging for routing"`).
+    def has_unresolved_staged_files(self) -> bool:
+        """Return True when `_STAGING_INBOX` holds files awaiting operator triage.
+
+        Ignores files momentarily parked by `RobotLogWorker` ONLY while an in-memory
+        batch download is actively running (`_robot_batch_in_progress`).
         """
         found = self.store.get_bundle(STAGING_BUNDLE_ID)
         if found is None or not found[1].files:
             return False
-        return any(f.sort_reason != "Staging for routing" for f in found[1].files)
+        if getattr(self, "_robot_batch_in_progress", False):
+            return any(f.sort_reason != "Staging for routing" for f in found[1].files)
+        return True
 
     def is_file_pending_transcode(self, bundle_id: str, relative_path: str) -> bool:
         """Return True if a specific file is currently queued or actively transcoding."""

@@ -699,7 +699,7 @@ class CloudUploadWorker:
                     bundle_id, "manifest.json", "google_drive", m_hash
                 ):
                     all_done = False
-        if all_done and manifest.files:
+        if all_done and manifest.files and manifest.sync_state.google_drive != "complete":
             self.store.update_sync_state(bundle_id, google_drive="complete")
 
     async def drain_queue(self) -> int:

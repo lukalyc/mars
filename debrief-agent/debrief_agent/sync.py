@@ -536,7 +536,10 @@ class DebriefSyncEngine:
         return missing
 
     def _reconcile_bundle_stale_files(
-        self, rmanifest: MatchManifest, expected_entries: list[BundleFileEntry]
+        self,
+        rmanifest: MatchManifest,
+        expected_entries: list[BundleFileEntry],
+        pending_transcode_files: set[tuple[str, str]] | None = None,
     ) -> bool:
         bdir = self.store.bundle_path(rmanifest.event_dir, rmanifest.match_dir)
         remote_rels = {f.relative_path.replace("\\", "/") for f in rmanifest.files}
@@ -545,10 +548,14 @@ class DebriefSyncEngine:
         if local_m is None:
             return False
         local_rels = {lf.relative_path.replace("\\", "/") for lf in local_m.files}
+        pending_refs = pending_transcode_files if pending_transcode_files is not None else self._pending_transcode_files
         changed = False
         for lf in list(local_m.files):
             norm_rel = lf.relative_path.replace("\\", "/")
             if norm_rel in expected_rels:
+                continue
+            # Keep already-synced files locally while Cart is transcoding their replacement.
+            if norm_rel in remote_rels and pending_refs and (rmanifest.bundle_id, norm_rel) in pending_refs:
                 continue
             # Keep raw .avi locally until transcoded .mp4 has verified on disk.
             if (
@@ -864,8 +871,8 @@ class DebriefSyncEngine:
                     for pair in parsed_pf:
                         if isinstance(pair, list) and len(pair) == 2:
                             pending_files.add((str(pair[0]), str(pair[1]).replace("\\", "/")))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignoring malformed X-Cart-Transcode-Pending-Files header: %s", exc)
         self._pending_transcode_files = pending_files
 
         manifests = [MatchManifest.model_validate(item) for item in resp.json()]
@@ -1013,9 +1020,16 @@ class DebriefSyncEngine:
                     f"{latest.display_name} partial sync · waiting for missing file"
                 )
             else:
+                has_pending_field = any(
+                    bid == latest.bundle_id for bid, _ in self._pending_transcode_files
+                )
                 latest_heartbeat["status"] = "ready"
                 latest_heartbeat["progress_pct"] = 100.0
-                latest_heartbeat["detail"] = f"{latest.display_name} synced · Ready to grab"
+                latest_heartbeat["detail"] = (
+                    f"{latest.display_name} synced · Ready (field video converting)"
+                    if has_pending_field
+                    else f"{latest.display_name} synced · Ready to grab"
+                )
                 sig = (
                     f"{latest.bundle_id}:{len(latest_entries)}:"
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"

@@ -1162,12 +1162,12 @@ def create_app(
             return ev, yr, None, None, disp, "test", ev_dir, m_dir
         if not match_label:
             raise HTTPException(
-                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+                status_code=400, detail="Match label must be P, Q, E, or F1-F3 (e.g. Q42, F1)"
             )
         parsed = parse_manual_match_label(match_label)
         if parsed is None:
             raise HTTPException(
-                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+                status_code=400, detail="Match label must be P, Q, E, or F1-F3 (e.g. Q42, F1)"
             )
         mtype, mnum = parsed
         ev = _resolve_non_special_event()

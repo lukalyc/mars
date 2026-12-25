@@ -32,7 +32,7 @@ _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
 _VIDEO_FPS_PRACTICE_NUMS: frozenset[int] = frozenset({24, 25, 30, 48, 50, 60, 120})
 
 
-def _normalize_match_type_and_number(raw_type: str, raw_num: int) -> tuple[MatchType, int] | None:
+def normalize_match_type_and_number(raw_type: str, raw_num: int) -> tuple[MatchType, int] | None:
     """Normalize match type/number, mapping post-2023 Finals F1-F3 to E14-E16."""
     mtype = raw_type.upper()
     if raw_num <= 0:
@@ -44,6 +44,9 @@ def _normalize_match_type_and_number(raw_type: str, raw_num: int) -> tuple[Match
     if mtype in ("P", "Q", "E"):
         return (mtype, raw_num)  # type: ignore[return-value]
     return None
+
+
+_normalize_match_type_and_number = normalize_match_type_and_number
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,17 +162,17 @@ def parse_manual_match_label(label: str) -> tuple[MatchType, int] | None:
 
 
 _INLINE_EVENT_MATCH_REGEX = re.compile(
-    r"^(?:(?P<year>20\d{2})[_\-])?(?P<event>[A-Za-z]{2,}[A-Za-z0-9]*)[_\-](?P<match_type>[PQEF])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    r"^(?:(?P<year>20\d{2})[_\-])?(?P<event>[A-Za-z]{2,}[A-Za-z0-9]*)[_\-](?P<match_type>[PQEF])(?P<match_num>\d+)(?!\.\d)(?:[_\-\s.]|$)",
     re.IGNORECASE,
 )
 _INLINE_MATCH_ONLY_REGEX = re.compile(
-    r"(?:^|[_\-\s])(?P<match_type>[PQEF])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    r"(?:^|[_\-\s])(?P<match_type>[PQEF])(?P<match_num>\d+)(?!\.\d)(?:[_\-\s.]|$)",
     re.IGNORECASE,
 )
 
 
 _INLINE_TS_EVENT_MATCH_REGEX = re.compile(
-    r"^(?P<date>20\d{6})_(?P<time>\d{6})_(?P<event>[A-Za-z][A-Za-z0-9_-]{1,23})_(?P<match_type>[PQEF])(?P<match_num>\d+)(?:[_\-\s.]|$)",
+    r"^(?P<date>20\d{6})_(?P<time>\d{6})_(?P<event>[A-Za-z][A-Za-z0-9_-]{1,23})_(?P<match_type>[PQEF])(?P<match_num>\d+)(?!\.\d)(?:[_\-\s.]|$)",
     re.IGNORECASE,
 )
 
@@ -282,6 +285,10 @@ def parse_video_match_label(
                 parsed_pair = None
                 if raw_type and raw_num is not None and not isinstance(raw_num, bool):
                     try:
+                        if isinstance(raw_num, float) and not raw_num.is_integer():
+                            raise ValueError("non-integer float")
+                        if isinstance(raw_num, str) and not raw_num.strip().isdigit():
+                            raise ValueError("non-integer string")
                         parsed_pair = _normalize_match_type_and_number(raw_type, int(raw_num))
                     except (TypeError, ValueError):
                         parsed_pair = None

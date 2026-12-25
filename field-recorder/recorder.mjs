@@ -324,10 +324,19 @@ function encoderArgs(encoder) {
   return ['-c:v', 'libx264', '-threads:v', '4', '-preset', 'ultrafast', '-crf', '21']
 }
 
+const H273_PRIMARIES = {
+  bt709: 1, bt470m: 4, bt470bg: 5, smpte170m: 6, smpte240m: 7, bt2020: 9, smpte431: 11, smpte432: 12
+}
+const H273_TRANSFERS = { bt709: 1, smpte2084: 16, 'arib-std-b67': 18 }
+const H273_MATRICES = {
+  bt709: 1, fcc: 4, bt470bg: 5, smpte170m: 6, smpte240m: 7, bt2020nc: 9, bt2020c: 10
+}
+
 async function probeHwEncoder(encoder) {
   if (failedEncoders.has(encoder)) return false
   if (hwEncoderProbeCache.has(encoder)) return hwEncoderProbeCache.get(encoder)
   const probeFile = join(pending, `.enc-probe-${encoder}-${randomUUID().slice(0, 8)}.mp4`)
+  const probeOpts = { ...command, timeout: 10000 }
   try {
     await exec(ffmpeg, [
       '-nostdin', '-v', 'error', '-y',
@@ -338,19 +347,20 @@ async function probeHwEncoder(encoder) {
       '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
       '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0',
       '-movflags', '+faststart', '-f', 'mp4', probeFile
-    ], command)
+    ], probeOpts)
     const { stdout } = await exec(ffprobe, [
       '-v', 'error', '-select_streams', 'v:0',
-      '-show_entries', 'stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space',
+      '-show_entries', 'stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space,color_range',
       '-of', 'json', probeFile
-    ], command)
+    ], probeOpts)
     const st = (JSON.parse(stdout).streams || [])[0] || {}
     const ok = (
       cleanColorTag(st.codec_name) === 'h264' &&
       cleanColorTag(st.pix_fmt) === 'yuv420p' &&
       cleanColorTag(st.color_primaries) === 'bt709' &&
       cleanColorTag(st.color_transfer) === 'bt709' &&
-      cleanColorTag(st.color_space) === 'bt709'
+      cleanColorTag(st.color_space) === 'bt709' &&
+      cleanColorTag(st.color_range) === 'tv'
     )
     hwEncoderProbeCache.set(encoder, ok)
     return ok
@@ -390,6 +400,11 @@ function buildOutputVuiArgs(media, supportsZscale, encoder = 'libx264') {
     ]
     if (encoder === 'libx264') {
       base.push('-x264-params', `colorprim=${pin}:transfer=${tin}:colormatrix=${min}:fullrange=${isFullRange ? 'on' : 'off'}`)
+    } else if (H273_PRIMARIES[pin] && H273_TRANSFERS[tin] && H273_MATRICES[min]) {
+      base.push(
+        '-bsf:v',
+        `h264_metadata=colour_primaries=${H273_PRIMARIES[pin]}:transfer_characteristics=${H273_TRANSFERS[tin]}:matrix_coefficients=${H273_MATRICES[min]}:video_full_range_flag=${isFullRange ? 1 : 0}`
+      )
     }
     return base
   }

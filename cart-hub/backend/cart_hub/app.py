@@ -75,6 +75,7 @@ from frc_match_core.http_security import (
     PairingBodyDigestMiddleware,
     PairingNonceStore,
     RequestGuardMiddleware,
+    build_cart_response_signed_headers,
     compute_cart_challenge_proof,
     compute_cart_response_mac,
     is_loopback_client,
@@ -389,6 +390,7 @@ class CartHubController:
             return
         cleanup_part_files(self.config.archive_dir)
         self.store.prune_empty_bundles()
+        self.state.recover_interrupted_staging_files()
         await self.ledger.init()
         self._initialized = True
 
@@ -941,15 +943,34 @@ def create_app(
                     continue
             filtered.append(m)
         payload = [m.model_dump(mode="json") for m in filtered]
-        pending = ctrl.transcode_worker.pending_bundle_ids()
-        pending_files = ctrl.transcode_worker.pending_file_refs()
+        pending_ll = ctrl.transcode_worker.pending_limelight_bundle_ids()
+        pending_field_files = ctrl.transcode_worker.pending_field_file_refs()
         headers: dict[str, str] = {}
-        if pending:
-            headers["X-Cart-Transcode-Pending-Bundles"] = ",".join(pending)
-        if pending_files:
-            headers["X-Cart-Transcode-Pending-Files"] = json.dumps(
-                [[b, r] for b, r in pending_files]
+        if pending_ll:
+            headers["X-Cart-Transcode-Pending-Bundles"] = ",".join(pending_ll)
+        if pending_field_files:
+            active_bid = ctrl.state.session.bundle_id
+            filtered_order = {m.bundle_id: idx for idx, m in enumerate(filtered)}
+            ordered_refs = sorted(
+                pending_field_files,
+                key=lambda pair: (
+                    0 if active_bid and pair[0] == active_bid else 1,
+                    filtered_order.get(pair[0], len(filtered_order)),
+                    pair[0],
+                    pair[1],
+                ),
             )
+            max_header_bytes = 4096
+            selected_pairs: list[list[str]] = []
+            for bid, rel in ordered_refs:
+                candidate = selected_pairs + [[bid, rel]]
+                if len(json.dumps(candidate, separators=(",", ":")).encode("utf-8")) > max_header_bytes:
+                    break
+                selected_pairs.append([bid, rel])
+            if selected_pairs:
+                headers["X-Cart-Transcode-Pending-Files"] = json.dumps(
+                    selected_pairs, separators=(",", ":")
+                )
         active_ev = ctrl.state.active_event
         if active_ev and active_ev.event_code:
             headers["X-Cart-Active-Event"] = f"{active_ev.season_year}_{active_ev.event_code}"
@@ -960,7 +981,10 @@ def create_app(
                 request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
                 response.status_code,
                 bytes(response.body),
-                headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+                build_cart_response_signed_headers(
+                    headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+                    headers.get("X-Cart-Transcode-Pending-Files", ""),
+                ),
             )
         return response
 
@@ -1139,7 +1163,7 @@ def create_app(
         parsed = parse_manual_match_label(body.match_label)
         if parsed is None:
             raise HTTPException(
-                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+                status_code=400, detail="Match label must be P, Q, E, or F1-F3 (e.g. Q42, F1)"
             )
         mtype, mnum = parsed
         _, manifest = await ctrl.state.set_manual_match(
@@ -1262,12 +1286,12 @@ def create_app(
             return ev, yr, None, None, disp, "test", ev_dir, m_dir
         if not match_label:
             raise HTTPException(
-                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+                status_code=400, detail="Match label must be P, Q, E, or F1-F3 (e.g. Q42, F1)"
             )
         parsed = parse_manual_match_label(match_label)
         if parsed is None:
             raise HTTPException(
-                status_code=400, detail="Match label must be P, Q, or E followed by a number (e.g. Q42)"
+                status_code=400, detail="Match label must be P, Q, E, or F1-F3 (e.g. Q42, F1)"
             )
         mtype, mnum = parsed
         ev = _resolve_non_special_event()
@@ -1983,7 +2007,13 @@ def create_app(
         ctrl.state.rebuild_limelight_states()
         ctrl.state.ffmpeg_available = ctrl.transcode_worker.is_ffmpeg_available()
         if updates.get("ffmpeg_enabled") is True:
-            await ctrl.transcode_worker.enqueue_existing_pending()
+            ctrl._tasks = [t for t in ctrl._tasks if not t.done()]
+            ctrl._tasks.append(
+                asyncio.create_task(
+                    ctrl.transcode_worker.enqueue_existing_pending(),
+                    name="transcode_enqueue_scan",
+                )
+            )
         if ctrl.config_path:
             save_cart_config(ctrl.config_path, ctrl.config)
         await ctrl.state.notify(force=True)

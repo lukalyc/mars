@@ -137,8 +137,8 @@ class DebriefSyncClient:
                         for pair in parsed_pf:
                             if isinstance(pair, list) and len(pair) == 2:
                                 pending_files.add((str(pair[0]), str(pair[1]).replace("\\", "/")))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Ignoring malformed X-Cart-Transcode-Pending-Files header: %s", exc)
             manifests = [MatchManifest.model_validate(item) for item in resp.json()]
             valid_bundle_ids = {m.bundle_id for m in manifests}
 
@@ -280,6 +280,12 @@ class DebriefSyncClient:
                         if norm_rel in expected_rels:
                             continue
                         if (
+                            norm_rel in remote_rels
+                            and pending_files
+                            and (rmanifest.bundle_id, norm_rel) in pending_files
+                        ):
+                            continue
+                        if (
                             lf.category == "limelight_video"
                             and lf.original_filename.lower().endswith(".avi")
                             and norm_rel in remote_rels
@@ -299,7 +305,15 @@ class DebriefSyncClient:
                                 self._sha256_cache.pop(k, None)
                         except UnsafePathError:
                             pass
-                        self.store.delete_file(rmanifest.bundle_id, s_rel)
+                        try:
+                            self.store.delete_file(rmanifest.bundle_id, s_rel)
+                        except OSError as exc:
+                            logger.debug(
+                                "Deferring stale file removal for %s/%s (%s)",
+                                rmanifest.bundle_id,
+                                s_rel,
+                                exc,
+                            )
 
             latest_entries = target_entries[0][1]
             if latest.bundle_id in pending_transcode:

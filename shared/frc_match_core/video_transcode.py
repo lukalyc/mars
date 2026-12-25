@@ -55,6 +55,26 @@ _KNOWN_ZSCALE_PRIMARIES = frozenset(
 _KNOWN_ZSCALE_MATRICES = frozenset(
     {"bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "bt2020nc", "bt2020c"}
 )
+_H273_PRIMARIES = {
+    "bt709": 1,
+    "bt470m": 4,
+    "bt470bg": 5,
+    "smpte170m": 6,
+    "smpte240m": 7,
+    "bt2020": 9,
+    "smpte431": 11,
+    "smpte432": 12,
+}
+_H273_TRANSFERS = {"bt709": 1, "smpte2084": 16, "arib-std-b67": 18}
+_H273_MATRICES = {
+    "bt709": 1,
+    "fcc": 4,
+    "bt470bg": 5,
+    "smpte170m": 6,
+    "smpte240m": 7,
+    "bt2020nc": 9,
+    "bt2020c": 10,
+}
 
 _zscale_support_cache: dict[str, bool] = {}
 _hw_encoder_probe_cache: dict[tuple[str, str], bool] = {}
@@ -73,6 +93,8 @@ class VideoColorInfo:
     codec_name: str | None = None
     has_audio: bool = False
     audio_codec: str | None = None
+    probe_failed: bool = False
+    probe_timed_out: bool = False
 
     @property
     def is_hdr(self) -> bool:
@@ -140,6 +162,8 @@ def needs_field_video_transcode(src: Path, info: VideoColorInfo) -> bool:
     """
     if src.suffix.lower() != ".mp4":
         return True
+    if info.probe_timed_out:
+        return True
     codec = (info.codec_name or "").strip().lower()
     pix_fmt = (info.pix_fmt or "").strip().lower()
     if not codec and not pix_fmt and not info.color_transfer:
@@ -186,7 +210,7 @@ async def probe_video_color(
                 await proc.wait()
             except Exception:
                 pass
-            return VideoColorInfo()
+            return VideoColorInfo(probe_failed=True, probe_timed_out=True)
         except asyncio.CancelledError:
             try:
                 proc.kill()
@@ -195,17 +219,15 @@ async def probe_video_color(
                 pass
             raise
         if proc.returncode != 0 or not out_b:
-            return VideoColorInfo()
+            return VideoColorInfo(probe_failed=True)
         payload = json.loads(out_b.decode(errors="replace"))
         streams = payload.get("streams") or []
         if not isinstance(streams, list):
-            return VideoColorInfo()
+            return VideoColorInfo(probe_failed=True)
         video_st = next(
             (s for s in streams if isinstance(s, dict) and s.get("codec_type", "video") == "video"),
             None,
         )
-        if video_st is None and streams and isinstance(streams[0], dict):
-            video_st = streams[0]
         if video_st is None:
             return VideoColorInfo()
         audio_st = next(
@@ -226,7 +248,7 @@ async def probe_video_color(
         raise
     except Exception as exc:
         logger.debug("ffprobe color metadata probe failed for %s: %s", src.name, exc)
-        return VideoColorInfo()
+        return VideoColorInfo(probe_failed=True)
 
 
 async def ffmpeg_supports_zscale_tonemap(
@@ -340,14 +362,20 @@ async def probe_hw_encoder(
             )
             try:
                 await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except asyncio.TimeoutError:
                 try:
                     proc.kill()
                     await proc.wait()
                 except Exception:
                     pass
-                if not sample.is_file():
-                    _hw_encoder_probe_cache[key] = False
+                _hw_encoder_probe_cache[key] = False
+                return False
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
                 raise
             if proc.returncode != 0 or not sample.is_file():
                 _hw_encoder_probe_cache[key] = False
@@ -359,17 +387,19 @@ async def probe_hw_encoder(
                 and info.color_primaries == "bt709"
                 and info.color_transfer == "bt709"
                 and info.color_space == "bt709"
+                and info.color_range == "tv"
             )
             _hw_encoder_probe_cache[key] = ok
             if not ok:
                 logger.info(
-                    "Hardware encoder %s failed VUI/format self-test (codec=%s pix=%s pri=%s trc=%s cs=%s); falling back",
+                    "Hardware encoder %s failed VUI/format self-test (codec=%s pix=%s pri=%s trc=%s cs=%s rng=%s); falling back",
                     encoder,
                     info.codec_name,
                     info.pix_fmt,
                     info.color_primaries,
                     info.color_transfer,
                     info.color_space,
+                    info.color_range,
                 )
             return ok
     except asyncio.CancelledError:
@@ -473,6 +503,16 @@ def _build_output_vui_args(
                 *base,
                 "-x264-params",
                 f"colorprim={pin}:transfer={tin}:colormatrix={min_mat}:fullrange={fullrange}",
+            )
+        p_code = _H273_PRIMARIES.get(pin)
+        t_code = _H273_TRANSFERS.get(tin)
+        m_code = _H273_MATRICES.get(min_mat)
+        if p_code is not None and t_code is not None and m_code is not None:
+            fr_flag = 1 if color.is_full_range else 0
+            return (
+                *base,
+                "-bsf:v",
+                f"h264_metadata=colour_primaries={p_code}:transfer_characteristics={t_code}:matrix_coefficients={m_code}:video_full_range_flag={fr_flag}",
             )
         return base
     if encoder == "libx264":

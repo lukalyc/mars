@@ -36,6 +36,7 @@ from frc_match_core.http_security import (
     PAIRING_NONCE_HEADER,
     PAIRING_RESPONSE_HEADER,
     PAIRING_SIGNATURE_HEADER,
+    build_cart_response_signed_headers,
     compute_cart_challenge_proof,
     compute_pit_request_signature,
     new_pairing_challenge,
@@ -150,7 +151,10 @@ async def send_signed_cart_request(
             challenge,
             response.status_code,
             response.content,
-            response.headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+            build_cart_response_signed_headers(
+                response.headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+                response.headers.get("X-Cart-Transcode-Pending-Files", ""),
+            ),
             response.headers.get(PAIRING_RESPONSE_HEADER),
         )
         if not ok:
@@ -548,8 +552,8 @@ class PitSyncEngine:
                             for pair in parsed_pf:
                                 if isinstance(pair, list) and len(pair) == 2:
                                     pending_files.add((str(pair[0]), str(pair[1]).replace("\\", "/")))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Ignoring malformed X-Cart-Transcode-Pending-Files header: %s", exc)
                 remote_manifests = [MatchManifest.model_validate(item) for item in resp.json()]
 
                 was_connected = self.status.cart_connected
@@ -572,6 +576,12 @@ class PitSyncEngine:
                             rmanifest.bundle_id, bundle_updated_at=rmanifest.updated_at
                         ):
                             continue
+                        has_pending_field_video = any(
+                            e.category == "field_video"
+                            and (rmanifest.bundle_id, e.relative_path.replace("\\", "/"))
+                            in pending_files
+                            for e in rmanifest.files
+                        )
                         active_remote_files = [
                             e
                             for e in rmanifest.files
@@ -743,8 +753,10 @@ class PitSyncEngine:
                             rmanifest,
                             bundle_had_error=bundle_had_error,
                         )
-                        if not bundle_had_error and (
-                            newly_added or local_manifest.sync_state.pit_pc != "complete"
+                        if (
+                            not bundle_had_error
+                            and not has_pending_field_video
+                            and (newly_added or local_manifest.sync_state.pit_pc != "complete")
                         ):
                             updated = self.store.update_sync_state(
                                 local_manifest.bundle_id, pit_pc="complete"
@@ -755,8 +767,10 @@ class PitSyncEngine:
                         if (newly_added or became_uploadable) and self._on_files_ingested is not None:
                             await self._on_files_ingested(bdir, local_manifest, newly_added)
 
-                        ack_needed = not bundle_had_error and bool(
-                            newly_added or rmanifest.sync_state.pit_pc != "complete"
+                        ack_needed = (
+                            not bundle_had_error
+                            and not has_pending_field_video
+                            and bool(newly_added or rmanifest.sync_state.pit_pc != "complete")
                         )
 
                     # Only acknowledge Pit sync back to Cart Hub when no errors occurred and Cart is pending

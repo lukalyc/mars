@@ -71,11 +71,13 @@ class CartTranscodeWorker:
         )
         self._seq = itertools.count()
         self._queued_keys: set[tuple[str, str]] = set()
+        self._queued_categories: dict[tuple[str, str], str] = {}
         self._in_flight_keys: set[tuple[str, str]] = set()
         self._clean_field_keys: set[tuple[str, str, str]] = set()
         self._queued_bundle_ids: list[str] = []
         self._active_bundle_id: str | None = None
         self._active_rel_path: str | None = None
+        self._active_category: str | None = None
         self._stop_event = asyncio.Event()
         self._sync_status_fields()
 
@@ -142,6 +144,27 @@ class CartTranscodeWorker:
                 ids.append(bid)
         return ids
 
+    def pending_limelight_bundle_ids(self) -> list[str]:
+        ids: list[str] = []
+        if self._active_bundle_id and self._active_category == "limelight_video":
+            ids.append(self._active_bundle_id)
+        for (bid, _rel), cat in sorted(self._queued_categories.items()):
+            if cat == "limelight_video" and bid not in ids:
+                ids.append(bid)
+        return ids
+
+    def pending_field_file_refs(self) -> list[tuple[str, str]]:
+        refs: set[tuple[str, str]] = set()
+        for key, cat in self._queued_categories.items():
+            if cat == "field_video":
+                refs.add((key[0], key[1].replace("\\", "/")))
+        if self._active_category == "field_video":
+            for bid, rel in self._in_flight_keys:
+                refs.add((bid, rel.replace("\\", "/")))
+            if self._active_bundle_id and self._active_rel_path:
+                refs.add((self._active_bundle_id, self._active_rel_path.replace("\\", "/")))
+        return sorted(refs)
+
     def pending_file_refs(self) -> list[tuple[str, str]]:
         refs: set[tuple[str, str]] = set()
         for bid, rel in self._queued_keys:
@@ -176,7 +199,7 @@ class CartTranscodeWorker:
 
         if self._is_limelight_avi(entry):
             mp4_rel = self._mp4_relative_path(entry)
-            if any(f.relative_path == mp4_rel for f in manifest.files):
+            if any(f.relative_path.replace("\\", "/") == mp4_rel for f in manifest.files):
                 return "already_converted", resolved
         elif self._is_field_video(entry):
             norm_rel = entry.relative_path.replace("\\", "/")
@@ -185,7 +208,8 @@ class CartTranscodeWorker:
                 return "already_converted", resolved
             mp4_rel = self._mp4_relative_path(entry)
             if mp4_rel != norm_rel and any(
-                f.relative_path == mp4_rel and f.source_device.endswith(":ffmpeg")
+                f.relative_path.replace("\\", "/") == mp4_rel
+                and f.source_device.endswith(":ffmpeg")
                 for f in manifest.files
             ):
                 return "already_converted", resolved
@@ -223,9 +247,10 @@ class CartTranscodeWorker:
                 return False
             if not src.is_file():
                 return False
-            info = await probe_video_color(src, ffmpeg_bin=ffmpeg_bin)
+            info = await probe_video_color(src, ffmpeg_bin=ffmpeg_bin, timeout_seconds=3.0)
             if not needs_field_video_transcode(src, info):
-                self._clean_field_keys.add((manifest.bundle_id, norm_rel, entry.sha256))
+                if not info.probe_failed:
+                    self._clean_field_keys.add((manifest.bundle_id, norm_rel, entry.sha256))
                 return False
 
         key = (manifest.bundle_id, norm_rel)
@@ -233,6 +258,7 @@ class CartTranscodeWorker:
             return False
 
         self._queued_keys.add(key)
+        self._queued_categories[key] = entry.category
         self._queued_bundle_ids.append(manifest.bundle_id)
         await self._queue.put(
             (self._priority_for_entry(entry), next(self._seq), manifest.bundle_id, entry)
@@ -387,85 +413,185 @@ class CartTranscodeWorker:
             ingested_at=utc_now(),
         )
 
-    async def process_one(self, bundle_id: str, entry: BundleFileEntry) -> BundleFileEntry | None:
-        if not self.is_ffmpeg_available():
-            self._sync_status_fields()
-            return None
+    @staticmethod
+    def _sha256_and_size_with_retry(
+        path: Path, *, attempts: int = 12, delay_s: float = 0.1
+    ) -> tuple[str, int]:
+        import time as _time
 
-        resolved = self._resolve_bundle(bundle_id, entry)
-        if resolved is None:
-            return None
-        bundle_dir, manifest = resolved
-        if (
-            manifest.bundle_id != bundle_id
-            and manifest.bundle_kind in ("staged", "unsorted")
-        ):
-            return None
+        last_exc: Exception | None = None
+        for idx in range(max(1, attempts)):
+            try:
+                digest = compute_file_sha256(path)
+                size = path.stat().st_size
+                return digest, size
+            except PermissionError as exc:
+                last_exc = exc
+                if idx + 1 >= attempts:
+                    raise
+                _time.sleep(delay_s)
+        raise last_exc or PermissionError(f"Could not read {path}")
 
-        is_field = self._is_field_video(entry)
+    def _delete_file_with_retry(
+        self, bundle_id: str, relative_path: str, *, attempts: int = 8, delay_s: float = 0.1
+    ) -> bool:
+        import time as _time
+
+        for idx in range(max(1, attempts)):
+            try:
+                return self.state.store.delete_file(bundle_id, relative_path)
+            except PermissionError as exc:
+                if idx + 1 >= attempts:
+                    logger.warning(
+                        "Could not remove replaced raw clip %s/%s (file locked): %s",
+                        bundle_id,
+                        relative_path,
+                        exc,
+                    )
+                    return False
+                _time.sleep(delay_s)
+        return False
+
+    def _claim_in_flight(self, bundle_id: str, entry: BundleFileEntry) -> tuple[str, str]:
+        """Atomically move a queued key into in-flight before discarding queued state."""
+        norm_rel = entry.relative_path.replace("\\", "/")
+        key = (bundle_id, norm_rel)
+        self._in_flight_keys.add(key)
+        self._active_bundle_id = bundle_id
+        self._active_rel_path = norm_rel
+        self._active_category = entry.category
+        self._queued_keys.discard(key)
+        self._queued_categories.pop(key, None)
+        if bundle_id in self._queued_bundle_ids:
+            self._queued_bundle_ids.remove(bundle_id)
+        return key
+
+    async def process_one(
+        self,
+        bundle_id: str,
+        entry: BundleFileEntry,
+        *,
+        already_claimed: bool = False,
+    ) -> BundleFileEntry | None:
         norm_src_rel = entry.relative_path.replace("\\", "/")
-        matched_pre = next(
-            (
-                f
-                for f in manifest.files
-                if f.relative_path.replace("\\", "/") == norm_src_rel
-                and (not entry.sha256 or f.sha256 == entry.sha256)
-            ),
-            None,
-        )
-        if matched_pre is None and manifest.bundle_id != bundle_id:
+        in_flight_keys: set[tuple[str, str]] = set()
+        if already_claimed:
+            in_flight_keys.add((bundle_id, norm_src_rel))
+        else:
+            initial_key = (bundle_id, norm_src_rel)
+            in_flight_keys.add(initial_key)
+            self._in_flight_keys.add(initial_key)
+            self._active_bundle_id = bundle_id
+            self._active_rel_path = norm_src_rel
+            self._active_category = entry.category
+            self._sync_status_fields()
+
+        part_dest: Path | None = None
+        try:
+            if not self.is_ffmpeg_available():
+                self._sync_status_fields()
+                return None
+
+            resolved = self._resolve_bundle(bundle_id, entry)
+            if resolved is None:
+                return None
+            bundle_dir, manifest = resolved
+            if (
+                manifest.bundle_id != bundle_id
+                and manifest.bundle_kind in ("staged", "unsorted")
+            ):
+                return None
+
+            is_field = self._is_field_video(entry)
             matched_pre = next(
                 (
                     f
                     for f in manifest.files
-                    if f.sha256 == entry.sha256
-                    and f.original_filename == entry.original_filename
+                    if f.relative_path.replace("\\", "/") == norm_src_rel
+                    and (not entry.sha256 or f.sha256 == entry.sha256)
                 ),
                 None,
             )
-        if matched_pre is None:
-            return None
-
-        effective_pre_rel = matched_pre.relative_path.replace("\\", "/")
-        dest_rel = str(Path(effective_pre_rel).with_suffix(".mp4")).replace("\\", "/")
-        if not is_field and any(f.relative_path == dest_rel for f in manifest.files):
-            return None
-        if is_field and matched_pre.source_device.endswith(":ffmpeg"):
-            return None
-
-        try:
-            src = safe_join(bundle_dir, effective_pre_rel)
-            dest = safe_join(bundle_dir, dest_rel)
-        except UnsafePathError:
-            return None
-        if not src.is_file():
-            return None
-
-        probed_color: VideoColorInfo | None = None
-        if is_field and self._transcode_executor is None:
-            ffmpeg_bin = shutil.which(self.state.config.ffmpeg_executable)
-            if ffmpeg_bin is None:
-                return None
-            probed_color = await probe_video_color(src, ffmpeg_bin=ffmpeg_bin)
-            if not needs_field_video_transcode(src, probed_color):
-                self._clean_field_keys.add((manifest.bundle_id, effective_pre_rel, matched_pre.sha256))
+            if matched_pre is None and manifest.bundle_id != bundle_id:
+                matched_pre = next(
+                    (
+                        f
+                        for f in manifest.files
+                        if f.sha256 == entry.sha256
+                        and f.original_filename == entry.original_filename
+                    ),
+                    None,
+                )
+            if matched_pre is None:
                 return None
 
-        in_flight_key = (manifest.bundle_id, norm_src_rel)
-        self._in_flight_keys.add(in_flight_key)
-        part_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if part_dest.exists():
-            part_dest.unlink(missing_ok=True)
+            effective_pre_rel = matched_pre.relative_path.replace("\\", "/")
+            for extra_key in (
+                (manifest.bundle_id, norm_src_rel),
+                (manifest.bundle_id, effective_pre_rel),
+            ):
+                in_flight_keys.add(extra_key)
+                self._in_flight_keys.add(extra_key)
+            self._active_bundle_id = manifest.bundle_id
+            self._active_rel_path = effective_pre_rel
+            self._active_category = matched_pre.category
+            self._sync_status_fields()
 
-        self._active_bundle_id = manifest.bundle_id
-        self._active_rel_path = effective_pre_rel
-        self.state.ffmpeg_active_file = src.name
-        self.state.ffmpeg_last_error = None
-        self._sync_status_fields()
-        await self.state.notify(force=True)
+            dest_rel = str(Path(effective_pre_rel).with_suffix(".mp4")).replace("\\", "/")
+            if not is_field and any(
+                f.relative_path.replace("\\", "/") == dest_rel for f in manifest.files
+            ):
+                return None
+            if is_field and matched_pre.source_device.endswith(":ffmpeg"):
+                return None
+            if (
+                is_field
+                and dest_rel != effective_pre_rel
+                and any(f.relative_path.replace("\\", "/") == dest_rel for f in manifest.files)
+            ):
+                logger.info(
+                    "Skipping field video transcode for %s/%s: sibling %s already exists",
+                    manifest.bundle_id,
+                    effective_pre_rel,
+                    dest_rel,
+                )
+                return None
 
-        try:
+            try:
+                src = safe_join(bundle_dir, effective_pre_rel)
+                dest = safe_join(bundle_dir, dest_rel)
+            except UnsafePathError:
+                return None
+            if not src.is_file():
+                return None
+
+            probed_color: VideoColorInfo | None = None
+            if is_field and self._transcode_executor is None:
+                ffmpeg_bin = shutil.which(self.state.config.ffmpeg_executable)
+                if ffmpeg_bin is None:
+                    return None
+                probed_color = await probe_video_color(src, ffmpeg_bin=ffmpeg_bin)
+                if probed_color.probe_timed_out:
+                    self.state.ffmpeg_last_error = f"ffprobe timed out on {src.name}; retry later"
+                    logger.warning("ffprobe timed out for %s; skipping without caching clean", src.name)
+                    return None
+                if not needs_field_video_transcode(src, probed_color):
+                    if not probed_color.probe_failed:
+                        self._clean_field_keys.add(
+                            (manifest.bundle_id, effective_pre_rel, matched_pre.sha256)
+                        )
+                    return None
+
+            part_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if part_dest.exists():
+                part_dest.unlink(missing_ok=True)
+
+            self.state.ffmpeg_active_file = src.name
+            self.state.ffmpeg_last_error = None
+            self._sync_status_fields()
+            await self.state.notify(force=True)
+
             if self._transcode_executor is not None:
                 ok = await self._transcode_executor(src, part_dest)
             else:
@@ -520,7 +646,10 @@ class CartTranscodeWorker:
             same_path_replace = is_field and effective_dest_rel == effective_src_rel
             if (
                 not same_path_replace
-                and any(f.relative_path.replace("\\", "/") == effective_dest_rel for f in final_manifest.files)
+                and any(
+                    f.relative_path.replace("\\", "/") == effective_dest_rel
+                    for f in final_manifest.files
+                )
             ):
                 part_dest.unlink(missing_ok=True)
                 return None
@@ -535,6 +664,8 @@ class CartTranscodeWorker:
                 return None
             final_dest.parent.mkdir(parents=True, exist_ok=True)
 
+            # Isolate replace PermissionError from post-replace hashing so a transient AV lock
+            # after os.replace never leaves manifest.json with the stale pre-transcode SHA-256.
             try:
                 await asyncio.to_thread(
                     _replace_with_retry,
@@ -543,8 +674,6 @@ class CartTranscodeWorker:
                     attempts=12 if same_path_replace else 5,
                     delay_s=0.1 if same_path_replace else 0.05,
                 )
-                sha256 = await asyncio.to_thread(compute_file_sha256, final_dest)
-                file_size = final_dest.stat().st_size
             except PermissionError as exc:
                 self.state.ffmpeg_last_error = (
                     f"Output locked replacing {final_dest.name}; retry later"
@@ -554,6 +683,17 @@ class CartTranscodeWorker:
                 return None
             except FileNotFoundError:
                 part_dest.unlink(missing_ok=True)
+                return None
+
+            try:
+                sha256, file_size = await asyncio.to_thread(
+                    self._sha256_and_size_with_retry, final_dest
+                )
+            except (PermissionError, FileNotFoundError) as exc:
+                self.state.ffmpeg_last_error = (
+                    f"Transcoded {final_dest.name} but could not verify hash ({exc})"
+                )
+                logger.warning("Post-replace hash read failed for %s: %s", final_dest, exc)
                 return None
 
             pre_commit = self.state.store.get_bundle(final_manifest.bundle_id)
@@ -581,7 +721,10 @@ class CartTranscodeWorker:
                 return None
             if (
                 not same_path_replace
-                and any(f.relative_path.replace("\\", "/") == effective_dest_rel for f in commit_manifest.files)
+                and any(
+                    f.relative_path.replace("\\", "/") == effective_dest_rel
+                    for f in commit_manifest.files
+                )
             ):
                 return None
 
@@ -602,17 +745,20 @@ class CartTranscodeWorker:
 
             # Only field_video replaces raw input; Limelight .avi stays additive.
             if is_field and not same_path_replace:
-                self.state.store.delete_file(commit_manifest.bundle_id, effective_src_rel)
-                await self.state.ledger.record_edit(
-                    BundleEditOp(
-                        op_id=uuid.uuid4().hex,
-                        origin="cart",
-                        op_type="delete_file",
-                        src_bundle_id=commit_manifest.bundle_id,
-                        src_relative_path=effective_src_rel,
-                        file_sha256=old_sha,
-                    )
+                deleted = await asyncio.to_thread(
+                    self._delete_file_with_retry, commit_manifest.bundle_id, effective_src_rel
                 )
+                if deleted:
+                    await self.state.ledger.record_edit(
+                        BundleEditOp(
+                            op_id=uuid.uuid4().hex,
+                            origin="cart",
+                            op_type="delete_file",
+                            src_bundle_id=commit_manifest.bundle_id,
+                            src_relative_path=effective_src_rel,
+                            file_sha256=old_sha,
+                        )
+                    )
 
             self.state.shuttle_sync_event.set()
             logger.info(
@@ -625,10 +771,13 @@ class CartTranscodeWorker:
             )
             return mp4_entry
         finally:
-            self._in_flight_keys.discard(in_flight_key)
-            part_dest.unlink(missing_ok=True)
+            for k in in_flight_keys:
+                self._in_flight_keys.discard(k)
+            if part_dest is not None:
+                part_dest.unlink(missing_ok=True)
             self._active_bundle_id = None
             self._active_rel_path = None
+            self._active_category = None
             self.state.ffmpeg_active_file = None
             self._sync_status_fields()
             try:
@@ -641,11 +790,9 @@ class CartTranscodeWorker:
         converted = 0
         while not self._queue.empty():
             _prio, _seq, bundle_id, entry = self._queue.get_nowait()
-            self._queued_keys.discard((bundle_id, entry.relative_path.replace("\\", "/")))
-            if bundle_id in self._queued_bundle_ids:
-                self._queued_bundle_ids.remove(bundle_id)
+            self._claim_in_flight(bundle_id, entry)
             try:
-                res = await self.process_one(bundle_id, entry)
+                res = await self.process_one(bundle_id, entry, already_claimed=True)
                 if res is not None:
                     converted += 1
             finally:
@@ -662,11 +809,9 @@ class CartTranscodeWorker:
                 )
             except asyncio.TimeoutError:
                 continue
-            self._queued_keys.discard((bundle_id, entry.relative_path.replace("\\", "/")))
-            if bundle_id in self._queued_bundle_ids:
-                self._queued_bundle_ids.remove(bundle_id)
+            self._claim_in_flight(bundle_id, entry)
             try:
-                await self.process_one(bundle_id, entry)
+                await self.process_one(bundle_id, entry, already_claimed=True)
             except Exception as exc:
                 self.state.ffmpeg_last_error = str(exc)
                 logger.exception("CartTranscodeWorker failure: %s", exc)

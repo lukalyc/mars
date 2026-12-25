@@ -1100,14 +1100,20 @@ class MediaIngestWorker:
                 if ack is not None:
                     return ack
 
+        from frc_match_core.parser import normalize_match_type_and_number
+
         raw_type = str(meta.get("match_type") or "").strip().upper()
         raw_num = meta.get("match_number")
         parsed_num: int | None = None
-        if raw_num is not None and not isinstance(raw_num, bool):
+        if raw_type and raw_num is not None and not isinstance(raw_num, bool):
             try:
-                num_val = int(raw_num)
-                if num_val > 0:
-                    parsed_num = num_val
+                if isinstance(raw_num, float) and not raw_num.is_integer():
+                    raise ValueError("non-integer float")
+                if isinstance(raw_num, str) and not raw_num.strip().isdigit():
+                    raise ValueError("non-integer string")
+                norm_pair = normalize_match_type_and_number(raw_type, int(raw_num))
+                if norm_pair is not None:
+                    raw_type, parsed_num = norm_pair
             except (TypeError, ValueError):
                 parsed_num = None
         if (raw_type not in ("P", "Q", "E") or parsed_num is None) and isinstance(
