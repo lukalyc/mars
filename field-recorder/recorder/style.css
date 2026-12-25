@@ -27,12 +27,11 @@ input, select { min-height: 48px; width: 100%; font: inherit; border: 1px solid 
 #finish { display: grid; gap: 9px; }
 #title-card { width: 100%; display: block; border: 1px solid var(--line); border-radius: 6px; }
 #status { margin: 0; padding: 0 16px 16px; line-height: 1.45; }
-@media (max-width: 720px) { .recorder-layout { grid-template-columns: 1fr; } .recorder-layout .screen { max-height: none; } }
-@media (max-width: 520px) { .recorder-status { flex-direction: column; align-items: end; gap: 2px; } .recorder-status .network { padding: 3px 6px; font-size: 12px; } }
-
+.match-input-row { display: flex; gap: 8px; align-items: stretch; }
+.match-input-row input { flex: 1 1 auto; min-width: 0; }
+#match-next { flex: 0 0 auto; min-width: 52px; padding-inline: 12px; }
+.field-note { color: var(--muted); font-size: 12px; line-height: 1.4; }
 #settings-panel { margin: 4vh auto; max-width: 550px; padding: 24px; }
-@media (max-width: 950px) { .brand h1 { font-size: 18px; } .recorder-status { gap: 7px; } }
-@media (max-width: 720px) { .bar { flex-wrap: wrap; padding-block: 6px; } .recorder-status { flex-direction: row; align-items: center; flex-wrap: wrap; } }
 
 #x3-status[data-state="connected"]::before { background: #64d889; }
 #x3-status[data-state="disconnected"]::before { background: #ff6973; }
@@ -40,7 +39,6 @@ input, select { min-height: 48px; width: 100%; font: inherit; border: 1px solid 
 #x3-settings { border-top: 1px solid var(--line); padding-top: 16px; }
 #x3-settings p { color: var(--muted); line-height: 1.45; }
 #x3-message { color: var(--gold); margin: 0 0 10px; }
-@media (max-width: 1100px) { .bar { flex-wrap: wrap; } .brand h1 { font-size: 17px; } .recorder-status { flex-wrap: wrap; gap: 6px; } }
 
 #settings-tab[aria-expanded="true"] { background: var(--gold); color: #090909; }
 
@@ -52,3 +50,8 @@ input, select { min-height: 48px; width: 100%; font: inherit; border: 1px solid 
 #cart-sync { min-height: 40px; padding: 6px 12px; font-size: 14px; white-space: nowrap; }
 #cart-hint { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); background: #151515; font-size: 13px; color: var(--muted); }
 #cart-hint button { min-height: 36px; padding: 6px 10px; font-size: 13px; white-space: nowrap; }
+
+@media (max-width: 1100px) { .bar { flex-wrap: wrap; } .brand h1 { font-size: 18px; } .recorder-status { flex-wrap: wrap; gap: 7px; } }
+@media (max-width: 950px) { .brand h1 { font-size: 17px; } .recorder-status { gap: 6px; } }
+@media (max-width: 720px) { .recorder-layout { grid-template-columns: 1fr; } .recorder-layout .screen { max-height: none; } .bar { flex-wrap: wrap; padding-block: 6px; } .recorder-status { flex-direction: row; align-items: center; flex-wrap: wrap; } }
+@media (max-width: 520px) { .recorder-status { flex-direction: column; align-items: end; gap: 2px; } .recorder-status .network { padding: 3px 6px; font-size: 12px; } }
