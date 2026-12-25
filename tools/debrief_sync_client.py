@@ -39,6 +39,18 @@ from frc_match_core.storage import UnsafePathError, safe_join
 logger = logging.getLogger(__name__)
 
 
+def _extract_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+    except Exception:
+        return f"HTTP {resp.status_code}"
+    if isinstance(payload, dict):
+        detail = str(payload.get("detail") or "").strip()
+        if detail:
+            return detail
+    return f"HTTP {resp.status_code}"
+
+
 class DebriefSyncClient:
     """Pulls latest match bundles from Cart Hub onto a docked flight crew debrief tablet."""
 
@@ -374,7 +386,7 @@ class DebriefSyncClient:
 
             sig = f"{latest.bundle_id}:{len(latest_entries)}:{','.join(f.sha256[:8] for f in latest_entries)}"
             if pulled > 0 or sig != self._last_acked_signature:
-                await send_signed_cart_request(
+                ack_resp = await send_signed_cart_request(
                     client,
                     self.cart_url,
                     self.pairing_token,
@@ -387,6 +399,7 @@ class DebriefSyncClient:
                         "files_synced": len(latest_entries),
                     },
                 )
+                ack_resp.raise_for_status()
                 self._last_acked_signature = sig
                 logger.info(
                     "Debrief tablet '%s' ready for %s (%d files)",
@@ -407,6 +420,27 @@ class DebriefSyncClient:
         except PermissionError as exc:
             logger.warning("Debrief pairing verification failed: %s", exc)
             return pulled
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 403:
+                try:
+                    await exc.response.aread()
+                except Exception:
+                    pass
+                detail = _extract_error_detail(exc.response)
+                if not self.pairing_token.strip():
+                    logger.warning(
+                        "Cart Hub requires a pairing token (%s) — "
+                        "pass --pairing-token or set MARS_PAIRING_TOKEN.",
+                        detail,
+                    )
+                else:
+                    logger.warning(
+                        "Cart Hub rejected pairing (%s) — "
+                        "check --pairing-token / MARS_PAIRING_TOKEN.",
+                        detail,
+                    )
+                return pulled
+            raise
         except (httpx.ConnectError, httpx.TimeoutException, OSError):
             return pulled
         finally:

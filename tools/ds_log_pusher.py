@@ -30,11 +30,24 @@ DEFAULT_DS_LOG_DIR = Path(r"C:\Users\Public\Documents\FRC\Log Files")
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 
-def _hash_multipart_file(path: Path, header: bytes, footer: bytes) -> tuple[str, int]:
+def _extract_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+    except Exception:
+        return f"HTTP {resp.status_code}"
+    if isinstance(payload, dict):
+        detail = str(payload.get("detail") or "").strip()
+        if detail:
+            return detail
+    return f"HTTP {resp.status_code}"
+
+
+def _hash_multipart_file(path: Path, header: bytes, footer: bytes) -> tuple[str, int, int]:
     digest = hashlib.sha256()
     digest.update(header)
     file_size = 0
     with open(path, "rb") as fh:
+        mtime_ns = os.fstat(fh.fileno()).st_mtime_ns
         while True:
             chunk = fh.read(_UPLOAD_CHUNK_SIZE)
             if not chunk:
@@ -42,7 +55,7 @@ def _hash_multipart_file(path: Path, header: bytes, footer: bytes) -> tuple[str,
             digest.update(chunk)
             file_size += len(chunk)
     digest.update(footer)
-    return digest.hexdigest(), file_size
+    return digest.hexdigest(), file_size, mtime_ns
 
 
 class _MultipartFileStream(httpx.AsyncByteStream):
@@ -183,7 +196,12 @@ class DsLogPusher:
                 except PermissionError as exc:
                     logger.warning("DS log pusher pairing verification failed: %s", exc)
                     return pushed
-                except (httpx.ConnectError, httpx.TimeoutException):
+                except (
+                    httpx.ConnectError,
+                    httpx.TimeoutException,
+                    httpx.WriteError,
+                    httpx.RemoteProtocolError,
+                ):
                     return pushed
                 except httpx.HTTPStatusError as exc:
                     logger.warning(
@@ -192,6 +210,7 @@ class DsLogPusher:
                     )
                     return pushed
             for path in candidates:
+                hashed_mtime_ns = 0
                 try:
                     if paired:
                         boundary = f"----Team118MarsDs{uuid.uuid4().hex}"
@@ -202,7 +221,7 @@ class DsLogPusher:
                             f"Content-Type: application/octet-stream\r\n\r\n"
                         ).encode("utf-8")
                         footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
-                        body_sha256, size = await asyncio.to_thread(
+                        body_sha256, size, hashed_mtime_ns = await asyncio.to_thread(
                             _hash_multipart_file, path, header, footer
                         )
                         try:
@@ -238,12 +257,36 @@ class DsLogPusher:
                                 files={"file": (path.name, fh, "application/octet-stream")},
                             )
                     resp.raise_for_status()
-                except (httpx.ConnectError, httpx.TimeoutException):
+                except (
+                    httpx.ConnectError,
+                    httpx.TimeoutException,
+                    httpx.WriteError,
+                    httpx.RemoteProtocolError,
+                ):
                     return pushed
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code == 403:
+                        if not paired:
+                            logger.warning(
+                                "DS log upload rejected (HTTP 403 — Cart Hub requires a pairing token; "
+                                "pass --pairing-token or set MARS_PAIRING_TOKEN); stopping batch"
+                            )
+                            break
+                        try:
+                            st = path.stat()
+                            changed = (st.st_size, st.st_mtime_ns) != (size, hashed_mtime_ns)
+                        except OSError:
+                            changed = False
+                        if changed:
+                            logger.warning(
+                                "DS log %s changed during upload; will retry next pass",
+                                path.name,
+                            )
+                            continue
+                        detail = _extract_error_detail(exc.response)
                         logger.warning(
-                            "DS log upload pairing rejected (HTTP 403) for %s; stopping batch",
+                            "DS log upload pairing rejected (%s) for %s; stopping batch",
+                            detail,
                             path.name,
                         )
                         break

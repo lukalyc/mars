@@ -2,7 +2,7 @@ import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -538,6 +538,10 @@ try {
   let pairedHealthChallenges = 0
   let pairedNonceRequests = 0
   let pairedPushCount = 0
+  let pairedMode = 'ok'
+  let pairedPushAttempts = 0
+  const pairedBodyShaHeaders = []
+  let truncateTarget = null
   const pairedCart = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url, 'http://127.0.0.1')
     if (req.method === 'GET' && reqUrl.pathname === '/api/health') {
@@ -559,24 +563,47 @@ try {
     }
     if (req.method === 'GET' && reqUrl.pathname === '/api/pairing/nonce') {
       pairedNonceRequests++
+      if (pairedMode === 'truncate_on_nonce' && truncateTarget) {
+        await truncate(truncateTarget.path, truncateTarget.size - 2)
+        truncateTarget = null
+      }
       const nonce = randomBytes(32).toString('hex')
       issuedNonces.add(nonce)
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ nonce }))
       return
     }
     if (req.method === 'POST' && reqUrl.pathname === '/api/media/push') {
+      pairedPushAttempts++
+      if (pairedMode === 'reject_403_early') {
+        req.on('error', () => {})
+        res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ detail: 'Nonce rejected' }))
+        req.resume()
+        return
+      }
       const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
+      try {
+        for await (const chunk of req) chunks.push(chunk)
+      } catch {
+        return
+      }
       const raw = Buffer.concat(chunks)
       const nonce = String(req.headers['x-team118-pair-nonce'] || '')
       const challenge = String(req.headers['x-team118-pair-challenge'] || '')
+      const bodyShaHeader = String(req.headers['x-team118-pair-body-sha256'] || '')
       const signature = String(req.headers['x-team118-pair-signature'] || '')
       const bodySha = sha256Hex(raw)
+      pairedBodyShaHeaders.push({ header: bodyShaHeader, actual: bodySha })
       const expectedSig = hmacSha256Hex(
         pairingToken,
         `team118-pit-request-v2\n${nonce}\nPOST\n${decodeURIComponent(reqUrl.pathname)}\n${reqUrl.search.replace(/^\?/, '')}\n${bodySha}\n${challenge}`
       )
-      if (!issuedNonces.has(nonce) || spentNonces.has(nonce) || !/^[0-9a-f]{32,128}$/.test(challenge) || signature !== expectedSig) {
+      if (
+        !issuedNonces.has(nonce) ||
+        spentNonces.has(nonce) ||
+        !/^[0-9a-f]{32,128}$/.test(challenge) ||
+        bodyShaHeader !== bodySha ||
+        signature !== expectedSig
+      ) {
         res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ detail: 'Invalid pairing signature' }))
         return
       }
@@ -622,6 +649,8 @@ try {
   let pairedRecorder = null
   let rogueRecorder = null
   let unpairedRecorder = null
+  let rejectRecorder = null
+  let truncRecorder = null
   try {
     await new Promise(resolve => pairedCart.listen(0, '127.0.0.1', resolve))
     await new Promise(resolve => rogueCart.listen(0, '127.0.0.1', resolve))
@@ -642,6 +671,7 @@ try {
       headers: { Origin: pairedRecorder.url }
     })).json()
     assert.equal(pairedSync.connected, true)
+    assert.equal(pairedSync.pairingRequired, true)
     assert.equal(pairedSync.activeEventCode, 'TXHOU')
     assert.equal(pairedSync.activeEventYear, 2026)
     assert.equal(pairedSync.activeMatchLabel, 'Q21')
@@ -651,6 +681,8 @@ try {
     assert.ok(pairedHealthChallenges >= 1, 'Expected /api/health?challenge=... call')
     assert.ok(pairedNonceRequests >= 1, 'Expected /api/pairing/nonce call')
     assert.equal(pairedPushCount, 1)
+    assert.equal(pairedBodyShaHeaders.length, 1)
+    assert.equal(pairedBodyShaHeaders[0].header, pairedBodyShaHeaders[0].actual)
 
     const pairedHealthText = await (await fetch(`${pairedRecorder.url}/api/health`)).text()
     const pairedStatusText = await (await fetch(`${pairedRecorder.url}/api/cart/status`)).text()
@@ -688,6 +720,11 @@ try {
     assert.ok(!rogueStatusText.includes(pairingToken), 'pairingToken leaked in rogue /api/cart/status')
 
     const unpairedDir = join(tempRoot, 'unpaired')
+    await writeClip(unpairedDir, '2026_TXHOU', '20260404_155000_TXHOU_Q23_field-side_66666666.mp4', 'unpaired-mp4-clip-bytes', {
+      match_label: 'Q23',
+      match_number: 23
+    })
+    const attemptsBeforeUnpaired = pairedPushAttempts
     unpairedRecorder = await startRecorder(unpairedDir, {
       RECORDER_CART_URL: pairedUrl
     })
@@ -696,11 +733,65 @@ try {
       headers: { Origin: unpairedRecorder.url }
     })).json()
     assert.equal(unpairedSync.connected, true)
+    assert.equal(unpairedSync.pairingRequired, true)
+    assert.equal(unpairedSync.pendingCount, 1)
+    assert.equal(unpairedSync.syncedCount, 0)
+    assert.match(String(unpairedSync.lastError || ''), /pairingToken/)
     assert.equal(unpairedSync.lastError, 'Cart Hub requires pairingToken in Field Recorder config')
+    assert.equal(pairedPushAttempts, attemptsBeforeUnpaired, 'Unpaired recorder must send 0 POST /api/media/push requests to paired Cart')
+
+    // Pass 2 early HTTP 403 rejection should resolve cleanly without hanging.
+    pairedMode = 'reject_403_early'
+    const rejectDir = join(tempRoot, 'reject403')
+    await writeClip(rejectDir, '2026_TXHOU', '20260404_160000_TXHOU_Q24_field-side_77777777.mp4', Buffer.alloc(256 * 1024, 0x42), {
+      match_label: 'Q24',
+      match_number: 24
+    })
+    rejectRecorder = await startRecorder(rejectDir, {
+      RECORDER_CART_URL: pairedUrl,
+      RECORDER_PAIRING_TOKEN: pairingToken
+    })
+    const rejectSync = await (await fetch(`${rejectRecorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: rejectRecorder.url }
+    })).json()
+    assert.equal(rejectSync.connected, true)
+    assert.equal(rejectSync.pendingCount, 1)
+    assert.equal(rejectSync.syncedCount, 0)
+    assert.match(String(rejectSync.lastError || ''), /Cart Hub pairing rejected.*Nonce rejected/)
+
+    // Pass 2 file truncation between Pass 1 hash/nonce and Pass 2 stream must trigger size guard.
+    pairedMode = 'truncate_on_nonce'
+    const truncDir = join(tempRoot, 'truncated')
+    const truncClip = await writeClip(truncDir, '2026_TXHOU', '20260404_161000_TXHOU_Q25_field-side_88888888.mp4', 'truncate-me-clip-bytes', {
+      match_label: 'Q25',
+      match_number: 25
+    })
+    truncateTarget = { path: truncClip.filePath, size: truncClip.size }
+    const truncConfigPath = join(tempRoot, 'trunc-recorder.config.json')
+    await writeFile(truncConfigPath, JSON.stringify({ autoPushToCart: false }), 'utf8')
+    truncRecorder = await startRecorder(truncDir, {
+      RECORDER_CONFIG: truncConfigPath,
+      RECORDER_CART_URL: pairedUrl,
+      RECORDER_PAIRING_TOKEN: pairingToken
+    })
+    const truncSync = await (await fetch(`${truncRecorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: truncRecorder.url }
+    })).json()
+    assert.equal(truncSync.connected, true)
+    assert.equal(truncSync.pendingCount, 1)
+    assert.equal(truncSync.syncedCount, 0)
+    assert.match(String(truncSync.lastError || ''), /File truncated during upload/)
+    assert.equal((await stat(truncClip.filePath)).size, truncClip.size - 2)
+    pairedMode = 'ok'
+    truncateTarget = null
   } finally {
     await stopProcess(pairedRecorder?.child)
     await stopProcess(rogueRecorder?.child)
     await stopProcess(unpairedRecorder?.child)
+    await stopProcess(rejectRecorder?.child)
+    await stopProcess(truncRecorder?.child)
     await new Promise(resolve => pairedCart.close(resolve))
     await new Promise(resolve => rogueCart.close(resolve))
   }

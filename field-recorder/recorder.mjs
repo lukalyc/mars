@@ -20,6 +20,7 @@ import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Transform } from 'node:stream'
 
 const exec = promisify(execFile)
 const root = fileURLToPath(new URL('.', import.meta.url))
@@ -97,6 +98,7 @@ let syncedBySha = {}
 const cartStatus = {
   configured: Boolean(config.cartUrl),
   connected: false,
+  pairingRequired: false,
   cartUrl: config.cartUrl || null,
   activeEventCode: null,
   activeEventYear: null,
@@ -733,6 +735,7 @@ function httpGetJson(urlString, timeoutMs = 1500) {
 
 const PAIRING_NONCE_HEADER = 'X-Team118-Pair-Nonce'
 const PAIRING_CHALLENGE_HEADER = 'X-Team118-Pair-Challenge'
+const PAIRING_BODY_SHA256_HEADER = 'X-Team118-Pair-Body-Sha256'
 const PAIRING_SIGNATURE_HEADER = 'X-Team118-Pair-Signature'
 const CART_PROOF_CONTEXT = 'team118-cart-proof-v2'
 const PIT_REQUEST_CONTEXT = 'team118-pit-request-v2'
@@ -809,7 +812,7 @@ async function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fi
       )
     )
   }
-  const safeFileName = basename(fileName).replace(/"/g, '_')
+  const safeFileName = basename(fileName).replace(/["\r\n]/g, '_')
   const fileHeader = Buffer.from(
     `--${boundary}\r\n` +
       `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
@@ -853,11 +856,46 @@ async function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fi
     }
     headers[PAIRING_NONCE_HEADER] = nonce
     headers[PAIRING_CHALLENGE_HEADER] = challenge
+    headers[PAIRING_BODY_SHA256_HEADER] = bodySha256
     headers[PAIRING_SIGNATURE_HEADER] = signature
   }
 
   // Pass 2: stream the identical multipart body over HTTP.
+  const rawTimeout = Number(process.env.RECORDER_UPLOAD_TIMEOUT_MS)
+  const uploadTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 120_000
   return new Promise((resolveReq, rejectReq) => {
+    let settled = false
+    let responseRejected = false
+    let fileStream = null
+    let sizeGuard = null
+
+    const cleanupStreams = () => {
+      if (fileStream) {
+        fileStream.unpipe()
+        fileStream.destroy()
+        fileStream = null
+      }
+      if (sizeGuard) {
+        sizeGuard.unpipe()
+        sizeGuard.destroy()
+        sizeGuard = null
+      }
+    }
+
+    const finishResolve = val => {
+      if (settled) return
+      settled = true
+      cleanupStreams()
+      resolveReq(val)
+    }
+
+    const finishReject = err => {
+      if (settled) return
+      settled = true
+      cleanupStreams()
+      rejectReq(err)
+    }
+
     const req = client.request(
       parsed,
       {
@@ -865,6 +903,11 @@ async function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fi
         headers
       },
       res => {
+        if ((res.statusCode || 0) >= 400) {
+          responseRejected = true
+          cleanupStreams()
+        }
+        res.on('error', finishReject)
         const chunks = []
         res.on('data', chunk => chunks.push(chunk))
         res.on('end', () => {
@@ -875,23 +918,63 @@ async function streamMultipartPush(targetUrl, { filePath, fileName, fileSize, fi
           } catch {
             json = null
           }
-          resolveReq({ statusCode: res.statusCode || 0, json, text })
+          finishResolve({ statusCode: res.statusCode || 0, json, text })
+          if (responseRejected) req.destroy()
         })
       }
     )
 
-    req.on('error', rejectReq)
+    req.on('error', finishReject)
+    req.setTimeout(uploadTimeoutMs, () => {
+      const err = new Error('Upload timed out')
+      fileStream?.destroy()
+      sizeGuard?.destroy()
+      req.destroy(err)
+      finishReject(err)
+    })
+
+    let streamedBytes = 0
+    sizeGuard = new Transform({
+      transform(chunk, _enc, cb) {
+        if (streamedBytes + chunk.length > fileSize) {
+          cb(new Error(`File grew during upload: ${basename(filePath)}`))
+          return
+        }
+        streamedBytes += chunk.length
+        cb(null, chunk)
+      },
+      flush(cb) {
+        if (streamedBytes !== fileSize) {
+          cb(new Error(`File truncated during upload: ${basename(filePath)} (${streamedBytes} !== ${fileSize})`))
+          return
+        }
+        cb()
+      }
+    })
+    sizeGuard.on('error', err => {
+      if (settled || responseRejected) return
+      req.destroy(err)
+      finishReject(err)
+    })
+    sizeGuard.on('end', () => {
+      if (!settled && !responseRejected) {
+        req.write(footer)
+        req.end()
+      }
+    })
+
+    fileStream = createReadStream(filePath)
+    fileStream.on('error', err => {
+      if (settled || responseRejected) return
+      req.destroy(err)
+      finishReject(err)
+    })
+
     for (const buf of fieldParts) {
       req.write(buf)
     }
     req.write(fileHeader)
-    const fileStream = createReadStream(filePath)
-    fileStream.on('error', err => req.destroy(err))
-    fileStream.on('end', () => {
-      req.write(footer)
-      req.end()
-    })
-    fileStream.pipe(req, { end: false })
+    fileStream.pipe(sizeGuard).pipe(req, { end: false })
   })
 }
 
@@ -899,6 +982,7 @@ async function probeCartHealth() {
   if (!config.cartUrl) {
     cartStatus.configured = false
     cartStatus.connected = false
+    cartStatus.pairingRequired = false
     cartStatus.activeEventCode = null
     cartStatus.activeEventYear = null
     cartStatus.activeMatchLabel = null
@@ -923,6 +1007,7 @@ async function probeCartHealth() {
       }
     }
     cartStatus.connected = data?.status === 'ok'
+    cartStatus.pairingRequired = data?.pairing_required === true
     cartStatus.activeEventCode = typeof data?.active_event_code === 'string' ? data.active_event_code : null
     cartStatus.activeEventYear = Number.isInteger(data?.active_event_year) ? data.active_event_year : null
     cartStatus.activeMatchLabel = typeof data?.active_match_label === 'string' ? data.active_match_label : null
@@ -942,6 +1027,7 @@ async function probeCartHealth() {
     return cartStatus.connected
   } catch {
     cartStatus.connected = false
+    cartStatus.pairingRequired = false
     cartStatus.activeEventCode = null
     cartStatus.activeEventYear = null
     cartStatus.activeMatchLabel = null
@@ -978,6 +1064,10 @@ async function runCartSyncPass({ force = false } = {}) {
     if (force && cartStatus.lastError !== PAIRING_VERIFY_ERROR) {
       cartStatus.lastError = 'Cart Hub unreachable'
     }
+    return getCartStatus()
+  }
+  if (!config.pairingToken && cartStatus.pairingRequired) {
+    cartStatus.lastError = PAIRING_REQUIRED_ERROR
     return getCartStatus()
   }
 
