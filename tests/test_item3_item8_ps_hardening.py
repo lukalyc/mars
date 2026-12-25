@@ -81,7 +81,7 @@ def test_deploy_provisioners_and_lifecycle_scripts_hardened() -> None:
     assert r"platform-tools" in cart_prov
     assert "(?m)^ffmpeg_executable\\s*:.*$" in cart_prov
     assert '{ param($m) "ffmpeg_executable: $FFmpegExe" }' in cart_prov
-    assert re.search(r"\[\\r\\n\\x00\]", cart_prov)
+    assert re.search(r"\[\\x00-\\x1f\\x7f\]", cart_prov)
     assert "(?m)^\" + [regex]::Escape($k)" in cart_prov
     # Overrides must run at top level OUTSIDE the Keep-existing else branch so fresh configs get them too
     assert re.search(r"(?m)^if \(\$ConfigOverridesJson -and \(Test-Path \$ConfigOverridesJson\)\)", cart_prov)
@@ -90,7 +90,7 @@ def test_deploy_provisioners_and_lifecycle_scripts_hardened() -> None:
     assert "(?m)^rclone_executable" in pit_prov
     assert "(?m)^advantagescope_exe" in pit_prov
     assert "(?m)^\" + [regex]::Escape($k)" in pit_prov
-    assert re.search(r"\[\\r\\n\\x00\]", pit_prov)
+    assert re.search(r"\[\\x00-\\x1f\\x7f\]", pit_prov)
     assert re.search(r"(?m)^if \(\$ConfigOverridesJson -and \(Test-Path \$ConfigOverridesJson\)\)", pit_prov)
 
     update_ps1 = _read("deploy/update.ps1")

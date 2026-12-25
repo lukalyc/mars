@@ -817,7 +817,7 @@ async def test_bundles_headers_mac_cap_and_debrief_preserves_existing_field_vide
             challenge,
             resp.status_code,
             resp.content,
-            build_cart_response_signed_headers("", pf_hdr),
+            build_cart_response_signed_headers("", pf_hdr, resp.headers.get("x-cart-active-event", "")),
             resp.headers.get(PAIRING_RESPONSE_HEADER),
         )
         # Tampering with pending-files header fails pairing verification.
@@ -826,7 +826,7 @@ async def test_bundles_headers_mac_cap_and_debrief_preserves_existing_field_vide
             challenge,
             resp.status_code,
             resp.content,
-            build_cart_response_signed_headers("", "[]"),
+            build_cart_response_signed_headers("", "[]", resp.headers.get("x-cart-active-event", "")),
             resp.headers.get(PAIRING_RESPONSE_HEADER),
         )
 
