@@ -410,12 +410,19 @@ class PitSyncEngine:
                 if self._on_edit_op is not None:
                     try:
                         edits_resp = await self.send_to_cart(
-                            client, base, "GET", f"{base}/api/edits", params={"role": "pit"}
+                            client,
+                            base,
+                            "GET",
+                            f"{base}/api/edits",
+                            params={"role": "pit"},
+                            verify_response=bool(self.config.pairing_token.strip()),
                         )
                         if edits_resp.status_code == 200:
                             for raw_op in edits_resp.json():
                                 op = BundleEditOp.model_validate(raw_op)
                                 await self._on_edit_op(op)
+                    except PermissionError:
+                        raise
                     except Exception as exc:
                         logger.debug("Pulling Cart edits skipped: %s", exc)
 

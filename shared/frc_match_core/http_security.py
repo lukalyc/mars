@@ -50,6 +50,7 @@ PAIRING_NONCE_HEADER = "X-Team118-Pair-Nonce"
 PAIRING_CHALLENGE_HEADER = "X-Team118-Pair-Challenge"
 PAIRING_SIGNATURE_HEADER = "X-Team118-Pair-Signature"
 PAIRING_RESPONSE_HEADER = "X-Team118-Pair-Response"
+PAIRING_BODY_SHA256_HEADER = "X-Team118-Pair-Body-Sha256"
 _CART_PROOF_CONTEXT = "team118-cart-proof-v2"
 _PIT_REQUEST_CONTEXT = "team118-pit-request-v2"
 _CART_RESPONSE_CONTEXT = "team118-cart-response-v2"
@@ -73,6 +74,10 @@ def new_pairing_challenge() -> str:
 
 def is_valid_pairing_challenge(value: str | None) -> bool:
     return bool(value) and bool(_HEX_VALUE_RE.match(value or ""))
+
+
+def is_valid_sha256_hex(value: str | None) -> bool:
+    return bool(value) and bool(re.fullmatch(r"[0-9a-f]{64}", value.strip().lower()))
 
 
 def compute_cart_challenge_proof(pairing_token: str, challenge: str) -> str:
@@ -125,8 +130,11 @@ def verify_cart_response(
 def build_cart_response_signed_headers(
     pending_bundles: str = "",
     pending_files: str = "",
+    active_event: str = "",
 ) -> str:
     """Canonicalize Cart response headers covered by the pairing response MAC."""
+    if active_event:
+        return f"{pending_bundles}\n{pending_files}\n{active_event}"
     if pending_files:
         return f"{pending_bundles}\n{pending_files}"
     return pending_bundles
@@ -275,6 +283,7 @@ async def signed_cart_headers(
             PAIRING_NONCE_HEADER: nonce,
             PAIRING_SIGNATURE_HEADER: signature,
             PAIRING_CHALLENGE_HEADER: challenge,
+            PAIRING_BODY_SHA256_HEADER: body_sha256,
         },
         challenge,
     )
@@ -307,6 +316,7 @@ async def send_signed_cart_request(
     nonce_resp.raise_for_status()
     nonce = str(nonce_resp.json().get("nonce") or "")
     body = request.read()
+    body_sha256 = hashlib.sha256(body).hexdigest()
     challenge = new_pairing_challenge()
     signature = compute_pit_request_signature(
         token,
@@ -314,7 +324,7 @@ async def send_signed_cart_request(
         method,
         request.url.path,
         request.url.query.decode("latin-1"),
-        hashlib.sha256(body).hexdigest(),
+        body_sha256,
         challenge,
     )
     if not signature:
@@ -322,6 +332,7 @@ async def send_signed_cart_request(
     request.headers[PAIRING_NONCE_HEADER] = nonce
     request.headers[PAIRING_SIGNATURE_HEADER] = signature
     request.headers[PAIRING_CHALLENGE_HEADER] = challenge
+    request.headers[PAIRING_BODY_SHA256_HEADER] = body_sha256
     response = await client.send(request)
     if verify_response and response.status_code < 400:
         ok = verify_cart_response(
@@ -332,6 +343,7 @@ async def send_signed_cart_request(
             build_cart_response_signed_headers(
                 response.headers.get("X-Cart-Transcode-Pending-Bundles", ""),
                 response.headers.get("X-Cart-Transcode-Pending-Files", ""),
+                response.headers.get("X-Cart-Active-Event", ""),
             ),
             response.headers.get(PAIRING_RESPONSE_HEADER),
         )
