@@ -441,16 +441,23 @@ jobs:
               port     = 11855
           } | ConvertTo-Json | Set-Content -Path $frCfg -Encoding utf8NoBOM
 
-          $env:RECORDER_CONFIG = $frCfg
-          $env:RECORDER_PORT = "11855"
-          $env:RECORDER_DATA = $smokeFrArchive
-          $env:RECORDER_FFMPEG = $frFfmpegExe
-          $env:RECORDER_FFPROBE = $frFfprobeExe
-          $frProc = Start-Process -FilePath $frNodeExe -ArgumentList "`"$frEntry`"" -PassThru -NoNewWindow
+          $frProc = $null
           try {
+              & $frFfmpegExe -version
+              if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg.exe failed to run (exit $LASTEXITCODE)." }
+              & $frFfprobeExe -version
+              if ($LASTEXITCODE -ne 0) { throw "Bundled ffprobe.exe failed to run (exit $LASTEXITCODE)." }
+
+              $env:RECORDER_CONFIG = $frCfg
+              $env:RECORDER_PORT = "11855"
+              $env:RECORDER_DATA = $smokeFrArchive
+              $env:RECORDER_FFMPEG = $frFfmpegExe
+              $env:RECORDER_FFPROBE = $frFfprobeExe
+              $frProc = Start-Process -FilePath $frNodeExe -ArgumentList "`"$frEntry`"" -PassThru -NoNewWindow
               $ok = $false
               $healthJson = $null
               for ($i = 0; $i -lt 25; $i++) {
+                  if ($frProc.HasExited) { throw "Field Recorder exited early during smoke test (exit $($frProc.ExitCode))." }
                   try {
                       $h = Invoke-WebRequest -Uri "http://127.0.0.1:11855/api/health" -UseBasicParsing -TimeoutSec 2
                       if ($h.StatusCode -eq 200) {
@@ -477,7 +484,7 @@ jobs:
               Write-Host "[PASS] Field Recorder smoke test succeeded." -ForegroundColor Green
           }
           finally {
-              if ($frProc -and -not $frProc.HasExited) { Stop-Process -Id $frProc.Id -Force -ErrorAction SilentlyContinue }
+              if ($null -ne $frProc -and -not $frProc.HasExited) { Stop-Process -Id $frProc.Id -Force -ErrorAction SilentlyContinue }
               Remove-Item Env:RECORDER_CONFIG, Env:RECORDER_PORT, Env:RECORDER_DATA, Env:RECORDER_FFMPEG, Env:RECORDER_FFPROBE -ErrorAction SilentlyContinue
           }
 

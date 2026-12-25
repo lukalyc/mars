@@ -35,7 +35,7 @@ Key test suites covering competition failure modes, operator routing, and scale:
   - End-to-end pipeline verification (mock roboRIO + Limelight + Media → Cart → Shuttle → Pit → Cloud queue), operator-driven routing & `StagedTriageModal` grouping, Competition-in-a-Box drills, and Ed25519-signed Pit-to-Cart OTA handshakes.
 
 ### 1.2 Frontend Builds, Web Portal Patch & API Tests, PowerShell AST & Playwright E2E
-Build all four TypeScript/React frontends and run the Web Portal verification suites (matching `.github/workflows/ci.yml`):
+Build the four TypeScript/React frontends and run the Web Portal and Field Recorder verification suites (matching `.github/workflows/ci.yml`):
 
 ```powershell
 # Cart Hub, Pit Agent & Debrief Agent frontends
@@ -51,7 +51,8 @@ Push-Location field-recorder; npm run check; npm test; npm run test:smoke; Pop-L
 ```
 
 - **`web-portal` (`npm run test:api && npm run build`):** `scripts/test-api.mjs` verifies Cloudflare Functions auth, range streaming, `.wpilogxz` listing/download, `public/_headers` CSP, and Google Drive API behavior before TypeScript compilation and Vite bundling of the `@team581/doglog-studio-embed` portal.
-- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite across Cart Kiosk (`cart-kiosk.spec.ts`), Pit Dashboard (`pit-dashboard.spec.ts`), Debrief Video Browser (`debrief-player.spec.ts`), Web Portal (`web-portal.spec.ts`), and Field Recorder (`field-recorder.spec.ts`):
+- **`field-recorder` (`npm run check; npm test; npm run test:smoke`):** Requires `ffmpeg` and `ffprobe` (with `libx264`) on `PATH` for `npm run test:smoke`.
+- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite across Cart Kiosk (`cart-kiosk.spec.ts`), Pit Dashboard (`pit-dashboard.spec.ts`), Debrief Video Browser (`debrief-player.spec.ts`), Web Portal (`web-portal.spec.ts`), and Field Recorder (`field-recorder.spec.ts`). Note that `web-portal` must be built (`npm run build` in `web-portal/`) before running `e2e/` standalone:
   ```powershell
   Push-Location e2e; npm ci; npx playwright test; Pop-Location
   ```

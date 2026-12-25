@@ -132,7 +132,7 @@ ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e
 pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v
 ```
 
-Build the React frontends (`Node 20+`) and run Playwright browser E2E tests:
+Build the frontends, verify Field Recorder (`Node.js 20+`), and run Playwright browser E2E tests:
 
 ```powershell
 cd cart-hub/frontend; npm ci; npm run build
@@ -142,6 +142,9 @@ cd ../../web-portal; npm ci; npm run test:api; npm run build
 cd ../field-recorder; npm run check; npm test; npm run test:smoke
 cd ../e2e; npm ci; npx playwright test
 ```
+
+> [!NOTE]
+> `field-recorder`'s `npm run test:smoke` requires `ffmpeg` and `ffprobe` (with `libx264`) on `PATH`.
 
 Cut and tag an official GitHub Release (runs checks, bumps versions, tags `vX.Y.Z`, and optionally pushes to trigger `.github/workflows/release.yml`), or build a release zip locally:
 

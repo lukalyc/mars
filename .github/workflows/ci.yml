@@ -98,7 +98,7 @@ jobs:
       - name: Install ffmpeg (Ubuntu)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Verify Field Recorder syntax & sync tests
+      - name: Verify Field Recorder syntax, sync & smoke tests
         working-directory: field-recorder
         run: npm run check && npm test && npm run test:smoke
 
@@ -175,10 +175,7 @@ jobs:
           python -m pip install --upgrade pip --no-input --disable-pip-version-check
           python -m pip install --no-input --disable-pip-version-check -e ./shared -e ./cart-hub/backend -e ./pit-agent -e ./debrief-agent
 
-      - name: Install ffmpeg (Ubuntu)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
-      - name: Build Cart Hub, Pit Agent & Debrief Agent frontends
+      - name: Build Cart Hub, Pit Agent, Debrief Agent & Web Portal frontends
         run: |
           npm --prefix cart-hub/frontend ci
           npm --prefix cart-hub/frontend run build

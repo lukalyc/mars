@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tomllib
@@ -39,21 +40,24 @@ def test_ci_workflow_gates_and_matrix() -> None:
     assert py_ffmpeg_steps
 
     fe_job = jobs["frontend-builds"]
-    fe_runs = "\n".join(s.get("run", "") for s in fe_job["steps"])
+    fe_steps = fe_job["steps"]
+    fe_runs = "\n".join(s.get("run", "") for s in fe_steps)
     assert "cmp -s cart-hub/frontend/src/index.css pit-agent/dashboard/src/index.css" in fe_runs
     assert "cmp -s cart-hub/frontend/src/sky.ts pit-agent/dashboard/src/sky.ts" in fe_runs
-    assert any("ffmpeg" in s.get("run", "") for s in fe_job["steps"])
-    debrief_fe_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "debrief-agent/player"]
+    ffmpeg_idx = next(i for i, s in enumerate(fe_steps) if "ffmpeg" in s.get("run", ""))
+    debrief_fe_steps = [s for s in fe_steps if s.get("working-directory") == "debrief-agent/player"]
     assert len(debrief_fe_steps) == 1
     assert "npm ci" in debrief_fe_steps[0]["run"]
     assert "npm run build" in debrief_fe_steps[0]["run"]
-    web_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "web-portal"]
+    web_steps = [s for s in fe_steps if s.get("working-directory") == "web-portal"]
     assert len(web_steps) == 1
     for cmd in ("npm ci", "npm run test:api", "npm run build"):
         assert cmd in web_steps[0]["run"]
-    field_recorder_steps = [s for s in fe_job["steps"] if s.get("working-directory") == "field-recorder"]
+    field_recorder_steps = [s for s in fe_steps if s.get("working-directory") == "field-recorder"]
     assert len(field_recorder_steps) == 1
     assert "npm run check && npm test && npm run test:smoke" in field_recorder_steps[0]["run"]
+    fr_idx = next(i for i, s in enumerate(fe_steps) if s.get("working-directory") == "field-recorder")
+    assert ffmpeg_idx < fr_idx
 
     ps_job = jobs["powershell-syntax"]
     ps_runs = "\n".join(s.get("run", "") for s in ps_job["steps"])
@@ -63,8 +67,8 @@ def test_ci_workflow_gates_and_matrix() -> None:
 
     e2e_job = jobs["playwright-e2e"]
     assert e2e_job["runs-on"] == "ubuntu-latest"
-    assert any("ffmpeg" in s.get("run", "") for s in e2e_job["steps"])
-    e2e_runs = "\n".join(s.get("run", "") for s in e2e_job["steps"])
+    e2e_steps = e2e_job["steps"]
+    e2e_runs = "\n".join(s.get("run", "") for s in e2e_steps)
     assert "-e ./debrief-agent" in e2e_runs
     assert "npm --prefix cart-hub/frontend run build" in e2e_runs
     assert "npm --prefix pit-agent/dashboard run build" in e2e_runs
@@ -72,7 +76,12 @@ def test_ci_workflow_gates_and_matrix() -> None:
     assert "npm --prefix web-portal ci" in e2e_runs
     assert "npm --prefix web-portal run build" in e2e_runs
     assert "npx playwright install --with-deps chromium" in e2e_runs
-    test_steps = [s for s in e2e_job["steps"] if s.get("working-directory") == "e2e" and s.get("run") == "npm test"]
+    build_idx = next(i for i, s in enumerate(e2e_steps) if "npm --prefix web-portal run build" in s.get("run", ""))
+    test_idx = next(
+        i for i, s in enumerate(e2e_steps) if s.get("working-directory") == "e2e" and s.get("run") == "npm test"
+    )
+    assert build_idx < test_idx
+    test_steps = [s for s in e2e_steps if s.get("working-directory") == "e2e" and s.get("run") == "npm test"]
     assert len(test_steps) == 1
     assert "MARS_PYTHON" in test_steps[0].get("env", {})
     upload_steps = [s for s in e2e_job["steps"] if "actions/upload-artifact" in s.get("uses", "")]
@@ -144,6 +153,15 @@ def test_release_workflow_verify_and_package_assertions() -> None:
     assert "-Role FieldRecorder" in build_runs
     assert "http://127.0.0.1:11855/api/health" in build_runs
 
+    smoke_step = next(s["run"] for s in build_pub["steps"] if "-Role FieldRecorder" in s.get("run", ""))
+    fr_section = smoke_step[smoke_step.index("-Role FieldRecorder") :]
+    assert re.search(r'verify-node\.ps1"\)\s*`\s*-Role FieldRecorder -Port 11855', fr_section)
+    assert "http://127.0.0.1:11855/api/library" in fr_section
+    assert '"ROBONAUTS MATCH RECORDER"' in fr_section
+    assert "finally {" in fr_section
+    fr_finally = fr_section.split("finally {", 1)[1]
+    assert "Remove-Item Env:RECORDER_CONFIG" in fr_finally
+
 
 def test_build_release_and_cut_release_structure() -> None:
     expected_version = tomllib.loads((REPO_ROOT / "shared" / "pyproject.toml").read_text(encoding="utf-8"))[
@@ -178,9 +196,6 @@ def test_build_release_and_cut_release_structure() -> None:
     for token in (
         "npm run test:api",
         "npm run build",
-        "field-recorder",
-        "run check",
-        "test",
         r"web-portal\package.json",
         r"cart-hub\backend\cart_hub\__init__.py",
         r"pit-agent\pit_agent\__init__.py",
@@ -189,6 +204,20 @@ def test_build_release_and_cut_release_structure() -> None:
         r"deploy\build-release.ps1",
     ):
         assert token in cut_ps1
+
+    fr_match = re.search(
+        r"\$fieldRecorderDir\s*=.*?Push-Location\s+\$fieldRecorderDir\s*(.*?)Pop-Location",
+        cut_ps1,
+        flags=re.DOTALL,
+    )
+    assert fr_match is not None, "Expected field-recorder Push-Location ... Pop-Location block in tools/cut-release.ps1"
+    fr_block = fr_match.group(1)
+    assert "& $npmCmd.Source run check" in fr_block
+    assert "& $npmCmd.Source test" in fr_block
+    check_idx = fr_block.index("& $npmCmd.Source run check")
+    test_idx = fr_block.index("& $npmCmd.Source test")
+    assert "$LASTEXITCODE" in fr_block[check_idx:test_idx], "Missing $LASTEXITCODE guard after field-recorder run check"
+    assert "$LASTEXITCODE" in fr_block[test_idx:], "Missing $LASTEXITCODE guard after field-recorder test"
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
