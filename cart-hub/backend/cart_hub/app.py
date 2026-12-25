@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import hmac
 import json
 import logging
 import mimetypes
@@ -69,6 +70,7 @@ from frc_match_core import (
     verify_release_signature,
 )
 from frc_match_core.http_security import (
+    PAIRING_BODY_SHA256_HEADER,
     PAIRING_CHALLENGE_HEADER,
     PAIRING_NONCE_HEADER,
     PAIRING_RESPONSE_HEADER,
@@ -80,6 +82,7 @@ from frc_match_core.http_security import (
     compute_cart_challenge_proof,
     compute_cart_response_mac,
     is_loopback_client,
+    is_valid_sha256_hex,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.storage import (
@@ -112,8 +115,31 @@ MAX_DS_LOG_BYTES = 128 * 1024 * 1024
 MAX_MEDIA_PUSH_BYTES = 8 * 1024 * 1024 * 1024
 
 
+PAIRING_PREFLIGHT_BODY_SHA256_SCOPE_KEY = "team118.pairing_preflight_body_sha256"
+_STREAMING_UPLOAD_PATHS = frozenset({"/api/ds/upload", "/api/media/push", "/api/update/apply"})
+
+
+class _UploadBodyTooLarge(Exception):
+    pass
+
+
+async def _send_json_error(send: Any, status: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
 class DsUploadSizeLimitMiddleware:
-    """Fast-reject oversized POST /api/ds/upload and /api/media/push via Content-Length."""
+    """Enforce upload size limits for POST /api/ds/upload, /api/media/push, and /api/update/apply."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -129,28 +155,117 @@ class DsUploadSizeLimitMiddleware:
             elif path == "/api/media/push":
                 limit = MAX_MEDIA_PUSH_BYTES + 1_048_576
                 label = f"Field video exceeds maximum allowed size ({MAX_MEDIA_PUSH_BYTES // (1024 * 1024 * 1024)} GB)."
+            elif path == "/api/update/apply":
+                limit = MAX_OTA_PACKAGE_BYTES + 1_048_576
+                label = f"Release package exceeds maximum allowed size ({MAX_OTA_PACKAGE_BYTES // (1024 * 1024)} MB)."
             if limit is not None:
+                parsed_lengths: list[int] = []
                 for key, val in scope.get("headers", []):
-                    if key == b"content-length":
-                        try:
-                            content_length = int(val.decode("latin-1"))
-                        except ValueError:
-                            content_length = None
-                        if content_length is not None and content_length > limit:
-                            body = json.dumps({"detail": label}).encode("utf-8")
-                            await send(
-                                {
-                                    "type": "http.response.start",
-                                    "status": 413,
-                                    "headers": [
-                                        (b"content-type", b"application/json"),
-                                        (b"content-length", str(len(body)).encode("ascii")),
-                                    ],
-                                }
-                            )
-                            await send({"type": "http.response.body", "body": body})
+                    if key.lower() == b"content-length":
+                        raw_text = val.decode("latin-1").strip()
+                        if not raw_text or not raw_text.isascii() or not raw_text.isdigit():
+                            await _send_json_error(send, 400, "Invalid Content-Length header.")
                             return
-                        break
+                        content_length = int(raw_text)
+                        if content_length < 0:
+                            await _send_json_error(send, 400, "Invalid Content-Length header.")
+                            return
+                        parsed_lengths.append(content_length)
+                if len(set(parsed_lengths)) > 1:
+                    await _send_json_error(send, 400, "Conflicting Content-Length headers.")
+                    return
+                if any(length > limit for length in parsed_lengths):
+                    await _send_json_error(send, 413, label)
+                    return
+
+                received_bytes = 0
+                body_too_large_msg: str | None = None
+                response_started = False
+                sent_too_large = False
+
+                async def limited_receive() -> Any:
+                    nonlocal received_bytes, body_too_large_msg
+                    message = await receive()
+                    if message.get("type") == "http.request":
+                        received_bytes += len(message.get("body", b""))
+                        if received_bytes > limit:
+                            body_too_large_msg = label
+                            raise _UploadBodyTooLarge(label)
+                    return message
+
+                async def tracked_send(message: Any) -> None:
+                    nonlocal response_started, sent_too_large
+                    if body_too_large_msg is not None:
+                        if not response_started and not sent_too_large:
+                            sent_too_large = True
+                            response_started = True
+                            await _send_json_error(send, 413, body_too_large_msg)
+                        return
+                    if message.get("type") == "http.response.start":
+                        response_started = True
+                    await send(message)
+
+                try:
+                    await self.app(scope, limited_receive, tracked_send)
+                except _UploadBodyTooLarge as exc:
+                    if not response_started and not sent_too_large:
+                        sent_too_large = True
+                        response_started = True
+                        await _send_json_error(send, 413, str(exc))
+                        return
+                    if not sent_too_large:
+                        raise
+                return
+        await self.app(scope, receive, send)
+
+
+class StreamingPairingPreflightMiddleware:
+    """Verify pairing signature and burn the nonce before streaming upload bodies are read."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        get_pairing_token: Callable[[], str],
+        pairing_nonces: PairingNonceStore,
+    ) -> None:
+        self.app = app
+        self._get_pairing_token = get_pairing_token
+        self._pairing_nonces = pairing_nonces
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method", "").upper() != "POST"
+            or scope.get("path") not in _STREAMING_UPLOAD_PATHS
+        ):
+            await self.app(scope, receive, send)
+            return
+        token = (self._get_pairing_token() or "").strip()
+        if not token:
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        nonce = headers.get(PAIRING_NONCE_HEADER.lower())
+        signature = headers.get(PAIRING_SIGNATURE_HEADER.lower())
+        challenge = headers.get(PAIRING_CHALLENGE_HEADER.lower(), "")
+        declared_sha = (headers.get(PAIRING_BODY_SHA256_HEADER.lower()) or "").strip().lower()
+        method = scope.get("method", "POST")
+        path = scope.get("path", "")
+        query = scope.get("query_string", b"").decode("latin-1")
+        if not is_valid_sha256_hex(declared_sha) or not self._pairing_nonces.verify_request(
+            token,
+            nonce,
+            signature,
+            method,
+            path,
+            query,
+            body_sha256=declared_sha,
+            challenge=challenge,
+        ):
+            await _send_json_error(send, 403, "Pairing signature required")
+            return
+        scope[PAIRING_PREFLIGHT_BODY_SHA256_SCOPE_KEY] = declared_sha
         await self.app(scope, receive, send)
 
 
@@ -537,9 +652,19 @@ def create_app(
         logger.warning("Rejected unsafe path: %s", exc)
         return JSONResponse({"detail": "Invalid name or path"}, status_code=400)
 
+    pairing_nonces = PairingNonceStore()
+    app.state.pairing_nonces = pairing_nonces
+
     # No CORS: the touchscreen UI and DS page are same-origin. Block cross-site browser requests
     # and DNS-rebinding hosts; Pit/DS/tablet clients send no Origin and are unaffected.
+    # Starlette runs middleware in LIFO order: RequestGuard -> DsUploadSizeLimit ->
+    # StreamingPairingPreflight -> PairingBodyDigest -> router.
     app.add_middleware(PairingBodyDigestMiddleware)
+    app.add_middleware(
+        StreamingPairingPreflightMiddleware,
+        get_pairing_token=lambda: ctrl.config.pairing_token,
+        pairing_nonces=pairing_nonces,
+    )
     app.add_middleware(DsUploadSizeLimitMiddleware)
     app.add_middleware(RequestGuardMiddleware, allowed_hosts=ctrl.config.allowed_hosts)
 
@@ -549,17 +674,14 @@ def create_app(
         if not is_loopback_client(client, ctrl.config.control_allowed_ips):
             raise HTTPException(status_code=403, detail="Only available on the Cart touchscreen")
 
-    pairing_nonces = PairingNonceStore()
-    app.state.pairing_nonces = pairing_nonces
-
     async def require_paired_pit(request: Request) -> None:
-        """When pairing_token is configured, require a Pit signature over a single-use Cart nonce
+        """When pairing_token is configured, require a client signature over a single-use Cart nonce
         covering the method, path, query and body."""
         if not ctrl.config.pairing_token.strip():
             return
         digest = request.scope.get(PairingBodyDigestMiddleware.SCOPE_KEY)
         if digest is None:
-            raise HTTPException(status_code=403, detail="Pit pairing signature required")
+            raise HTTPException(status_code=403, detail="Pairing signature required")
         if not digest.complete:
             await request.body()  # endpoints without body params haven't read it yet
         if not pairing_nonces.verify_request(
@@ -572,7 +694,37 @@ def create_app(
             digest.hexdigest(),
             request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
         ):
-            raise HTTPException(status_code=403, detail="Pit pairing signature required")
+            raise HTTPException(status_code=403, detail="Pairing signature required")
+
+    require_paired_client = require_paired_pit
+
+    async def require_pairing_preflight(request: Request) -> None:
+        """Fail closed unless StreamingPairingPreflightMiddleware verified the request and digest tracking is active.
+
+        Does not read the request body; the endpoint must call
+        ``await require_paired_client_after_body(request)`` after FastAPI finishes parsing/draining it.
+        """
+        if not ctrl.config.pairing_token.strip():
+            return
+        if (
+            not request.scope.get(PAIRING_PREFLIGHT_BODY_SHA256_SCOPE_KEY)
+            or request.scope.get(PairingBodyDigestMiddleware.SCOPE_KEY) is None
+        ):
+            raise HTTPException(status_code=403, detail="Pairing signature required")
+
+    async def require_paired_client_after_body(request: Request) -> None:
+        """Verify the streamed body SHA-256 matches the preflight-verified declared digest."""
+        if not ctrl.config.pairing_token.strip():
+            return
+        declared_sha = request.scope.get(PAIRING_PREFLIGHT_BODY_SHA256_SCOPE_KEY)
+        digest = request.scope.get(PairingBodyDigestMiddleware.SCOPE_KEY)
+        if not declared_sha or digest is None:
+            raise HTTPException(status_code=403, detail="Pairing signature required")
+        if not digest.complete:
+            async for _ in request.stream():
+                pass
+        if not hmac.compare_digest(digest.hexdigest(), declared_sha):
+            raise HTTPException(status_code=403, detail="Pairing signature required")
 
     async def require_kiosk_or_paired_pit(request: Request) -> None:
         """Allow the Cart touchscreen (loopback / control_allowed_ips) or a cryptographically paired Pit PC."""
@@ -589,6 +741,8 @@ def create_app(
 
     kiosk_only = [Depends(require_kiosk)]
     paired_pit_only = [Depends(require_paired_pit)]
+    paired_client_only = [Depends(require_paired_client)]
+    pairing_preflight_only = [Depends(require_pairing_preflight)]
 
     @app.get("/api/health")
     async def health(challenge: str | None = None) -> dict[str, Any]:
@@ -710,7 +864,7 @@ def create_app(
         await ctrl.state.notify(force=True)
         return {"status": "dismissed", "version": ctrl.state.update_dismissed_version}
 
-    @app.post("/api/update/apply", status_code=202, dependencies=paired_pit_only)
+    @app.post("/api/update/apply", status_code=202, dependencies=pairing_preflight_only)
     async def apply_update_package(
         request: Request,
         package: UploadFile = File(...),
@@ -727,6 +881,7 @@ def create_app(
            bound to the offering Pit IP (and optional shared `pairing_token`).
         3. Server-generated archive path (client filename is never used on disk).
         """
+        await require_paired_client_after_body(request)
         clean_ver = normalize_version(version)
         expected = sha256.strip().split()[0].lower() if sha256.strip() else ""
         if parse_semver(clean_ver) is None or not re.fullmatch(r"[0-9a-f]{64}", expected):
@@ -950,6 +1105,7 @@ def create_app(
                 await ctrl.state.notify(force=True)
             can_see_unsorted = False
         elif client_role == "debrief":
+            await require_paired_client(request)
             debrief_device_id = (
                 request.headers.get("x-debrief-device-id") or request.query_params.get("device_id") or ""
             ).strip()
@@ -1011,8 +1167,8 @@ def create_app(
         if active_ev and active_ev.event_code:
             headers["X-Cart-Active-Event"] = f"{active_ev.season_year}_{active_ev.event_code}"
         response = JSONResponse(content=payload, headers=headers)
-        if client_role == "pit" and ctrl.config.pairing_token.strip():
-            response.headers[PAIRING_RESPONSE_HEADER] = compute_cart_response_mac(
+        if client_role in ("pit", "debrief") and ctrl.config.pairing_token.strip():
+            mac = compute_cart_response_mac(
                 ctrl.config.pairing_token,
                 request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
                 response.status_code,
@@ -1020,8 +1176,11 @@ def create_app(
                 build_cart_response_signed_headers(
                     headers.get("X-Cart-Transcode-Pending-Bundles", ""),
                     headers.get("X-Cart-Transcode-Pending-Files", ""),
+                    headers.get("X-Cart-Active-Event", ""),
                 ),
             )
+            if mac:
+                response.headers[PAIRING_RESPONSE_HEADER] = mac
         return response
 
     @app.get("/api/bundles/{bundle_id}")
@@ -1044,7 +1203,7 @@ def create_app(
 
     @app.get("/api/bundles/{bundle_id}/files/{file_path:path}")
     async def download_bundle_file(bundle_id: str, file_path: str, request: Request) -> Response:
-        client_role = request.headers.get("x-client-role") or request.query_params.get("role")
+        client_role = request.query_params.get("role") or request.headers.get("x-client-role")
         debrief_device_id = (
             request.headers.get("x-debrief-device-id") or request.query_params.get("device_id") or ""
         ).strip()
@@ -1059,8 +1218,11 @@ def create_app(
         elif client_role == "ds":
             host = request.client.host if request.client else "10.1.18.5"
             ctrl.state.mark_ds_seen(host)
-        elif client_role == "debrief" and debrief_device_id:
-            ctrl.state.touch_debrief_seen(debrief_device_id)
+        elif client_role == "debrief":
+            if pairing_configured:
+                await require_paired_client(request)
+            if debrief_device_id:
+                ctrl.state.touch_debrief_seen(debrief_device_id)
 
         found = ctrl.store.get_bundle(bundle_id)
         if found is None:
@@ -1594,11 +1756,12 @@ def create_app(
         role: str | None = None,
         since: str | None = None,
         limit: int | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> Response:
         client_role = role or request.headers.get("x-client-role")
         if client_role == "pit":
             await require_kiosk_or_paired_pit(request)
         elif client_role == "debrief":
+            await require_paired_client(request)
             debrief_device_id = (
                 request.headers.get("x-debrief-device-id") or request.query_params.get("device_id") or ""
             ).strip()
@@ -1639,7 +1802,18 @@ def create_app(
             ]
         if limit is not None:
             ops = [] if limit <= 0 else ops[-limit:]
-        return [op.model_dump(mode="json") for op in ops]
+        response = JSONResponse(content=[op.model_dump(mode="json") for op in ops])
+        if client_role in ("pit", "debrief") and ctrl.config.pairing_token.strip():
+            mac = compute_cart_response_mac(
+                ctrl.config.pairing_token,
+                request.headers.get(PAIRING_CHALLENGE_HEADER, ""),
+                response.status_code,
+                bytes(response.body),
+                build_cart_response_signed_headers(),
+            )
+            if mac:
+                response.headers[PAIRING_RESPONSE_HEADER] = mac
+        return response
 
     @app.post("/api/edits", dependencies=paired_pit_only)
     async def post_edits(ops: list[BundleEditOp]) -> dict[str, int]:
@@ -1729,7 +1903,7 @@ def create_app(
             raise
         return entry.model_dump(mode="json")
 
-    @app.post("/api/media/push")
+    @app.post("/api/media/push", dependencies=pairing_preflight_only)
     async def push_media_clip(
         request: Request,
         file: UploadFile = File(...),
@@ -1738,6 +1912,7 @@ def create_app(
         device_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
         """LAN field-recorder ingest endpoint with SHA-256 verification and structured ACK."""
+        await require_paired_client_after_body(request)
         safe_name = safe_path_segment(
             Path((file.filename or "field_upload.mp4").replace("\\", "/")).name
         )
@@ -1789,9 +1964,10 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/ds/upload")
+    @app.post("/api/ds/upload", dependencies=pairing_preflight_only)
     async def upload_ds_log(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
         """Ingest a Driver Station log (.dslog / .dsevents) into the active bundle."""
+        await require_paired_client_after_body(request)
 
         class _DsUploadTooLarge(Exception):
             pass
@@ -2002,7 +2178,7 @@ def create_app(
             "file": entry.model_dump(mode="json"),
         }
 
-    @app.post("/api/debrief/heartbeat")
+    @app.post("/api/debrief/heartbeat", dependencies=paired_client_only)
     async def debrief_heartbeat(request: Request, body: DebriefHeartbeatRequest) -> dict[str, Any]:
         """Receive live sync status from a cart-docked flight crew debrief tablet."""
         client_ip = request.client.host if request.client else None
@@ -2030,7 +2206,7 @@ def create_app(
         await ctrl.state.notify(force=(not was_online or prev_status != dev.status))
         return dev.model_dump(mode="json")
 
-    @app.post("/api/debrief/ack")
+    @app.post("/api/debrief/ack", dependencies=paired_client_only)
     async def debrief_ack(request: Request, body: DebriefAckRequest) -> dict[str, Any]:
         """Mark a debrief tablet ready to unplug once it finishes pulling a match bundle."""
         client_ip = request.client.host if request.client else None

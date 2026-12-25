@@ -26,6 +26,11 @@ from frc_match_core import (
     cleanup_part_files,
     compute_file_sha256,
 )
+from frc_match_core.http_security import (
+    send_signed_cart_request,
+    signed_cart_headers,
+    verify_cart_pairing,
+)
 from frc_match_core.storage import UnsafePathError, safe_join
 
 from . import __version__
@@ -47,6 +52,35 @@ def _default_disk_usage(path: Path) -> tuple[int, int, int]:
         probe = probe.parent
     usage = shutil.disk_usage(probe)
     return int(usage.total), int(usage.used), int(usage.free)
+
+
+def _extract_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+    except Exception:
+        return f"HTTP {resp.status_code}"
+    if isinstance(payload, dict):
+        detail = str(payload.get("detail") or "").strip()
+        if detail:
+            return detail
+    return f"HTTP {resp.status_code}"
+
+
+async def _pairing_http_error_msg(resp: httpx.Response, pairing_token: str) -> str:
+    try:
+        await resp.aread()
+    except Exception:
+        pass
+    detail = _extract_error_detail(resp)
+    if not pairing_token.strip():
+        return (
+            f"Cart Hub requires a pairing token ({detail}) — "
+            "set pairing_token in debrief-config.yaml."
+        )
+    return (
+        f"Cart Hub rejected pairing ({detail}) — "
+        "check pairing_token in debrief-config.yaml."
+    )
 
 
 class DebriefSyncEngine:
@@ -399,7 +433,11 @@ class DebriefSyncEngine:
         if free_bytes is None or total_bytes is None:
             free_bytes, total_bytes = await asyncio.to_thread(self.disk_metrics)
         try:
-            await client.post(
+            await send_signed_cart_request(
+                client,
+                self.cart_url,
+                self.config.pairing_token,
+                "POST",
                 f"{self.cart_url}/api/debrief/heartbeat",
                 json={
                     "device_id": self.config.device_id,
@@ -417,6 +455,8 @@ class DebriefSyncEngine:
                 },
                 timeout=httpx.Timeout(connect=2.0, read=3.0, write=3.0, pool=2.0),
             )
+        except PermissionError:
+            raise
         except (httpx.TransportError, OSError):
             if raise_on_transport_error:
                 raise
@@ -426,13 +466,20 @@ class DebriefSyncEngine:
     async def _reconcile_cart_edits(self, client: httpx.AsyncClient) -> None:
         """Apply Cart-originated deletes/moves out of matches without wiping past events."""
         try:
-            resp = await client.get(
+            resp = await send_signed_cart_request(
+                client,
+                self.cart_url,
+                self.config.pairing_token,
+                "GET",
                 f"{self.cart_url}/api/edits",
                 params={"role": "debrief", "device_id": self.config.device_id, "limit": 500},
+                verify_response=bool(self.config.pairing_token.strip()),
             )
             if resp.status_code != 200:
                 return
             ops = [BundleEditOp.model_validate(item) for item in resp.json()]
+        except PermissionError:
+            raise
         except Exception:
             return
 
@@ -730,11 +777,26 @@ class DebriefSyncEngine:
             last_hb_mono = self._monotonic_fn()
             encoded_rel = quote_rel_path(entry.relative_path)
             file_url = f"{self.cart_url}/api/bundles/{quote_seg(rmanifest.bundle_id)}/files/{encoded_rel}"
+            dl_params = {"role": "debrief", "device_id": self.config.device_id}
+            pairing_error = False
             try:
+                try:
+                    dl_headers, _ = await signed_cart_headers(
+                        client,
+                        self.cart_url,
+                        self.config.pairing_token,
+                        "GET",
+                        file_url,
+                        params=dl_params,
+                    )
+                except PermissionError:
+                    pairing_error = True
+                    raise
                 async with client.stream(
                     "GET",
                     file_url,
-                    params={"role": "debrief", "device_id": self.config.device_id},
+                    params=dl_params,
+                    headers=dl_headers,
                 ) as sresp:
                     sresp.raise_for_status()
                     writer = StreamingAtomicWriter(
@@ -747,12 +809,16 @@ class DebriefSyncEngine:
                             now_hb = self._monotonic_fn()
                             if (now_hb - last_hb_mono) >= 2.5:
                                 last_hb_mono = now_hb
-                                await _report_progress(
-                                    entry.original_filename,
-                                    done_bytes + writer.bytes_written,
-                                    done_files,
-                                    raise_on_transport_error=True,
-                                )
+                                try:
+                                    await _report_progress(
+                                        entry.original_filename,
+                                        done_bytes + writer.bytes_written,
+                                        done_files,
+                                        raise_on_transport_error=True,
+                                    )
+                                except PermissionError:
+                                    pairing_error = True
+                                    raise
                         await asyncio.to_thread(writer.commit)
                     except BaseException:
                         await asyncio.to_thread(writer.abort)
@@ -766,7 +832,10 @@ class DebriefSyncEngine:
                     )
                     had_missing = True
                     continue
-                msg = f"Cart HTTP {exc.response.status_code} on {entry.original_filename}"
+                if exc.response.status_code == 403:
+                    msg = await _pairing_http_error_msg(exc.response, self.config.pairing_token)
+                else:
+                    msg = f"Cart HTTP {exc.response.status_code} on {entry.original_filename}"
                 logger.warning(msg)
                 if is_latest_phase:
                     await self._set_link_state("error", error=msg)
@@ -784,6 +853,8 @@ class DebriefSyncEngine:
                     await self._set_link_state(self.link_state, error=msg)
                 return pulled, True, True
             except OSError as exc:
+                if pairing_error and isinstance(exc, PermissionError):
+                    raise
                 msg = f"Disk write error on {rmanifest.display_name}: {exc}"
                 logger.warning(msg)
                 if is_latest_phase:
@@ -854,7 +925,15 @@ class DebriefSyncEngine:
         params: dict[str, str] = {"role": "debrief", "device_id": self.config.device_id}
         if self.config.include_test_runs:
             params["include_test_runs"] = "1"
-        resp = await client.get(f"{self.cart_url}/api/bundles", params=params)
+        resp = await send_signed_cart_request(
+            client,
+            self.cart_url,
+            self.config.pairing_token,
+            "GET",
+            f"{self.cart_url}/api/bundles",
+            params=params,
+            verify_response=bool(self.config.pairing_token.strip()),
+        )
         resp.raise_for_status()
 
         cart_active_event = resp.headers.get("x-cart-active-event") or None
@@ -921,6 +1000,8 @@ class DebriefSyncEngine:
         )
         pulled = 0
         try:
+            if self.config.pairing_token.strip():
+                await verify_cart_pairing(client, self.cart_url, self.config.pairing_token)
             manifests, pending_transcode = await self._fetch_cart_bundles(client)
 
             now = self._monotonic_fn()
@@ -1035,7 +1116,11 @@ class DebriefSyncEngine:
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"
                 )
                 if p1 > 0 or sig != self._last_acked_signature:
-                    ack_resp = await client.post(
+                    ack_resp = await send_signed_cart_request(
+                        client,
+                        self.cart_url,
+                        self.config.pairing_token,
+                        "POST",
                         f"{self.cart_url}/api/debrief/ack",
                         json={
                             "device_id": self.config.device_id,
@@ -1103,11 +1188,18 @@ class DebriefSyncEngine:
 
             await self._enforce_max_retained_events(self.cart_active_event)
             return pulled
+        except PermissionError as exc:
+            logger.warning("Debrief pairing verification failed: %s", exc)
+            await self._set_link_state("error", error=str(exc))
+            return pulled
         except (httpx.TransportError, OSError):
             await self._handle_disconnect()
             return pulled
         except httpx.HTTPStatusError as exc:
-            msg = f"Cart HTTP {exc.response.status_code}: {exc.request.url.path}"
+            if exc.response.status_code == 403:
+                msg = await _pairing_http_error_msg(exc.response, self.config.pairing_token)
+            else:
+                msg = f"Cart HTTP {exc.response.status_code}: {exc.request.url.path}"
             logger.warning("Debrief sync HTTP error: %s", msg)
             await self._set_link_state("error", error=msg)
             return pulled

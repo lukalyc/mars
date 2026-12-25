@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
-import hmac
 import json
 import logging
 import shutil
@@ -35,16 +34,10 @@ from frc_match_core import (
 )
 from frc_match_core.http_security import (
     EMPTY_BODY_SHA256,
-    PAIRING_CHALLENGE_HEADER,
-    PAIRING_NONCE_HEADER,
-    PAIRING_RESPONSE_HEADER,
-    PAIRING_SIGNATURE_HEADER,
-    build_cart_response_signed_headers,
-    compute_cart_challenge_proof,
-    compute_pit_request_signature,
-    new_pairing_challenge,
+    send_signed_cart_request,
+    signed_cart_headers,
     split_host,
-    verify_cart_response,
+    verify_cart_pairing,
 )
 from frc_match_core.storage import (
     MIN_FREE_LOG_BYTES,
@@ -61,117 +54,6 @@ from pydantic import BaseModel
 from .config import PitConfig
 
 logger = logging.getLogger(__name__)
-
-
-async def verify_cart_pairing(client: httpx.AsyncClient, base_url: str, pairing_token: str) -> None:
-    """Challenge the Cart to prove it holds the pairing token, without sending the token."""
-    token = (pairing_token or "").strip()
-    if not token:
-        return
-    base = base_url.rstrip("/")
-    challenge = new_pairing_challenge()
-    resp = await client.get(f"{base}/api/health", params={"challenge": challenge}, timeout=2.5)
-    resp.raise_for_status()
-    actual = str(resp.json().get("pairing_proof") or "").strip().lower()
-    expected = compute_cart_challenge_proof(token, challenge)
-    if not actual or not actual.isascii() or not hmac.compare_digest(actual, expected):
-        raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
-
-
-async def signed_cart_headers(
-    client: httpx.AsyncClient,
-    base_url: str,
-    pairing_token: str,
-    method: str,
-    url: str,
-    *,
-    body_sha256: str = EMPTY_BODY_SHA256,
-    params: Any = None,
-) -> tuple[dict[str, str], str]:
-    """Fetch a fresh Cart nonce and sign a request without buffering its body."""
-    token = (pairing_token or "").strip()
-    if not token:
-        return {}, ""
-    req = client.build_request(method, url, params=params)
-    nonce_resp = await client.get(f"{base_url.rstrip('/')}/api/pairing/nonce")
-    nonce_resp.raise_for_status()
-    nonce = str(nonce_resp.json().get("nonce") or "")
-    challenge = new_pairing_challenge()
-    signature = compute_pit_request_signature(
-        token,
-        nonce,
-        method,
-        req.url.path,
-        req.url.query.decode("latin-1"),
-        body_sha256,
-        challenge,
-    )
-    if not signature:
-        raise PermissionError("Cart Hub returned an invalid pairing nonce.")
-    return (
-        {
-            PAIRING_NONCE_HEADER: nonce,
-            PAIRING_SIGNATURE_HEADER: signature,
-            PAIRING_CHALLENGE_HEADER: challenge,
-        },
-        challenge,
-    )
-
-
-async def send_signed_cart_request(
-    client: httpx.AsyncClient,
-    base_url: str,
-    pairing_token: str,
-    method: str,
-    url: str,
-    *,
-    verify_response: bool = False,
-    **kwargs: Any,
-) -> httpx.Response:
-    """Send one Pit request to the Cart, signed over a fresh Cart nonce (method, path, query, body).
-
-    With ``verify_response`` the Cart's MAC over the response is checked against a challenge the Pit
-    generated for this request, so a device relaying traffic can't alter or replay what the Pit receives.
-    """
-    request = client.build_request(method, url, **kwargs)
-    token = (pairing_token or "").strip()
-    if not token:
-        return await client.send(request)
-    nonce_resp = await client.get(f"{base_url.rstrip('/')}/api/pairing/nonce")
-    nonce_resp.raise_for_status()
-    nonce = str(nonce_resp.json().get("nonce") or "")
-    body = request.read()
-    challenge = new_pairing_challenge()
-    signature = compute_pit_request_signature(
-        token,
-        nonce,
-        method,
-        request.url.path,
-        request.url.query.decode("latin-1"),
-        hashlib.sha256(body).hexdigest(),
-        challenge,
-    )
-    if not signature:
-        raise PermissionError("Cart Hub returned an invalid pairing nonce.")
-    request.headers[PAIRING_NONCE_HEADER] = nonce
-    request.headers[PAIRING_SIGNATURE_HEADER] = signature
-    request.headers[PAIRING_CHALLENGE_HEADER] = challenge
-    response = await client.send(request)
-    if verify_response and response.status_code < 400:
-        ok = verify_cart_response(
-            token,
-            challenge,
-            response.status_code,
-            response.content,
-            build_cart_response_signed_headers(
-                response.headers.get("X-Cart-Transcode-Pending-Bundles", ""),
-                response.headers.get("X-Cart-Transcode-Pending-Files", ""),
-            ),
-            response.headers.get(PAIRING_RESPONSE_HEADER),
-        )
-        if not ok:
-            raise PermissionError(f"Cart Hub at {base_url} sent a response that failed pairing verification.")
-    return response
 
 
 async def send_signed_multipart_file_upload(
@@ -528,12 +410,19 @@ class PitSyncEngine:
                 if self._on_edit_op is not None:
                     try:
                         edits_resp = await self.send_to_cart(
-                            client, base, "GET", f"{base}/api/edits", params={"role": "pit"}
+                            client,
+                            base,
+                            "GET",
+                            f"{base}/api/edits",
+                            params={"role": "pit"},
+                            verify_response=bool(self.config.pairing_token.strip()),
                         )
                         if edits_resp.status_code == 200:
                             for raw_op in edits_resp.json():
                                 op = BundleEditOp.model_validate(raw_op)
                                 await self._on_edit_op(op)
+                    except PermissionError:
+                        raise
                     except Exception as exc:
                         logger.debug("Pulling Cart edits skipped: %s", exc)
 

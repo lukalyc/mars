@@ -995,26 +995,63 @@ async def test_cart_staging_unsorted_event_and_media_push_security(tmp_path: Pat
             resp = await attacker.request(method, path, json=body)
             assert resp.status_code == 403, (method, path, resp.status_code)
 
-        # media/push rejects non-video extension, malformed metadata, bad sha256, and sha256 mismatch
-        bad_ext = await attacker.post(
-            "/api/media/push",
+        # Unsigned media/push is rejected by pairing preflight before body validation
+        unsigned_cases = [
+            {"files": {"file": ("payload.ps1", b"Write-Host x", "application/octet-stream")}},
+            {
+                "data": {"metadata": "{not-json"},
+                "files": {"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+            },
+            {
+                "data": {"expected_sha256": "xyz"},
+                "files": {"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+            },
+            {
+                "data": {"expected_sha256": "0" * 64},
+                "files": {"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+            },
+        ]
+        for case in unsigned_cases:
+            resp = await attacker.post("/api/media/push", **case)
+            assert resp.status_code == 403, (case, resp.status_code)
+
+        # Properly signed media/push reaches validation and rejects bad extension, metadata, and sha256
+        base = "http://10.1.18.250:8080"
+        bad_ext = await send_signed_cart_request(
+            attacker,
+            base,
+            PAIR_TOKEN,
+            "POST",
+            f"{base}/api/media/push",
             files={"file": ("payload.ps1", b"Write-Host x", "application/octet-stream")},
         )
         assert bad_ext.status_code == 400
-        bad_meta = await attacker.post(
-            "/api/media/push",
+        bad_meta = await send_signed_cart_request(
+            attacker,
+            base,
+            PAIR_TOKEN,
+            "POST",
+            f"{base}/api/media/push",
             data={"metadata": "{not-json"},
             files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
         )
         assert bad_meta.status_code == 400
-        bad_sha_fmt = await attacker.post(
-            "/api/media/push",
+        bad_sha_fmt = await send_signed_cart_request(
+            attacker,
+            base,
+            PAIR_TOKEN,
+            "POST",
+            f"{base}/api/media/push",
             data={"expected_sha256": "xyz"},
             files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
         )
         assert bad_sha_fmt.status_code == 400
-        bad_sha_val = await attacker.post(
-            "/api/media/push",
+        bad_sha_val = await send_signed_cart_request(
+            attacker,
+            base,
+            PAIR_TOKEN,
+            "POST",
+            f"{base}/api/media/push",
             data={"expected_sha256": "0" * 64},
             files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
         )

@@ -21,6 +21,7 @@ param(
     [string]$ArchiveRoot = "C:\FRC_MatchData",
     [string]$Package = "",
     [string]$GitHubToken = "",
+    [string]$PairingToken = "",
     [switch]$UpdateOnly,
     [switch]$NonInteractive,
     [switch]$ForceConfig,
@@ -706,10 +707,22 @@ function Start-And-WaitService {
     return $false
 }
 
+function Format-Win32Arg {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
+}
+
 # ==============================================================================
 # MAIN WIZARD FLOW
 # ==============================================================================
 Write-Banner
+
+if ($PairingToken -and ($PairingToken -match '[\x00-\x1f\x7f]')) {
+    throw "PairingToken contains invalid control characters."
+}
 
 $IsAdmin = Test-IsAdmin
 if ($IsAdmin) {
@@ -728,7 +741,8 @@ else {
             if ($PSBoundParameters.ContainsKey("DataRoot") -and $DataRoot) { $argList += @("-DataRoot", "`"$DataRoot`"") }
             if ($PSBoundParameters.ContainsKey("ArchiveRoot") -and $ArchiveRoot) { $argList += @("-ArchiveRoot", "`"$ArchiveRoot`"") }
             if ($Package) { $argList += @("-Package", "`"$Package`"") }
-            if ($GitHubToken) { $argList += @("-GitHubToken", "`"$GitHubToken`"") }
+            if ($GitHubToken) { $argList += @("-GitHubToken", (Format-Win32Arg $GitHubToken)) }
+            if ($PairingToken) { $argList += @("-PairingToken", (Format-Win32Arg $PairingToken)) }
             if ($UpdateOnly) { $argList += "-UpdateOnly" }
             if ($NonInteractive) { $argList += "-NonInteractive" }
             if ($ForceConfig) { $argList += "-ForceConfig" }
@@ -1028,6 +1042,9 @@ try {
                 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
                     $provArgs["ConfigOverridesJson"] = $ConfigOverridesJson
                 }
+                if ($PairingToken) {
+                    $provArgs["PairingToken"] = $PairingToken
+                }
                 if ($Role -eq "Pit") {
                     $provArgs["SkipFirewall"] = $true
                     $provArgs["SkipSsh"] = $true
@@ -1167,6 +1184,7 @@ try {
         WarnMissingNic = $true
     }
     if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
+    if ($PairingToken) { $ProvisionArgs["PairingToken"] = $PairingToken }
 
     $ServiceName = switch ($Role) {
         "Cart" { "Team118-CartHub" }

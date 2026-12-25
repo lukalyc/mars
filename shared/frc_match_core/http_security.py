@@ -25,7 +25,8 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-if TYPE_CHECKING:  # starlette ships with the FastAPI apps; frc_match_core itself doesn't depend on it
+if TYPE_CHECKING:  # starlette and httpx ship with the apps/clients; frc_match_core itself doesn't depend on them
+    import httpx
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -49,6 +50,7 @@ PAIRING_NONCE_HEADER = "X-Team118-Pair-Nonce"
 PAIRING_CHALLENGE_HEADER = "X-Team118-Pair-Challenge"
 PAIRING_SIGNATURE_HEADER = "X-Team118-Pair-Signature"
 PAIRING_RESPONSE_HEADER = "X-Team118-Pair-Response"
+PAIRING_BODY_SHA256_HEADER = "X-Team118-Pair-Body-Sha256"
 _CART_PROOF_CONTEXT = "team118-cart-proof-v2"
 _PIT_REQUEST_CONTEXT = "team118-pit-request-v2"
 _CART_RESPONSE_CONTEXT = "team118-cart-response-v2"
@@ -72,6 +74,10 @@ def new_pairing_challenge() -> str:
 
 def is_valid_pairing_challenge(value: str | None) -> bool:
     return bool(value) and bool(_HEX_VALUE_RE.match(value or ""))
+
+
+def is_valid_sha256_hex(value: str | None) -> bool:
+    return bool(value) and bool(re.fullmatch(r"[0-9a-f]{64}", value.strip().lower()))
 
 
 def compute_cart_challenge_proof(pairing_token: str, challenge: str) -> str:
@@ -124,8 +130,11 @@ def verify_cart_response(
 def build_cart_response_signed_headers(
     pending_bundles: str = "",
     pending_files: str = "",
+    active_event: str = "",
 ) -> str:
     """Canonicalize Cart response headers covered by the pairing response MAC."""
+    if active_event:
+        return f"{pending_bundles}\n{pending_files}\n{active_event}"
     if pending_files:
         return f"{pending_bundles}\n{pending_files}"
     return pending_bundles
@@ -173,6 +182,14 @@ class PairingNonceStore:
         expires = int(value[self._RAND_LEN :], 16) / 1000
         return expires if expires > self._clock() else None
 
+    def is_live_unspent(self, nonce: str | None) -> bool:
+        """True when ``nonce`` was issued by this Cart, is unexpired, and has not been spent."""
+        now = self._clock()
+        self._spent = {n: e for n, e in self._spent.items() if e > now}
+        if not nonce or self._expiry(nonce) is None:
+            return False
+        return nonce not in self._spent
+
     def verify_request(
         self,
         pairing_token: str,
@@ -203,6 +220,136 @@ class PairingNonceStore:
             return False
         self._spent[nonce] = expires
         return True
+
+
+async def verify_cart_pairing(
+    client: httpx.AsyncClient,
+    base_url: str,
+    pairing_token: str,
+    *,
+    timeout: float = 2.5,
+) -> None:
+    """Challenge the Cart to prove it holds the pairing token, without sending the token."""
+    token = (pairing_token or "").strip()
+    if not token:
+        return
+    base = base_url.rstrip("/")
+    challenge = new_pairing_challenge()
+    resp = await client.get(f"{base}/api/health", params={"challenge": challenge}, timeout=timeout)
+    resp.raise_for_status()
+    actual = str(resp.json().get("pairing_proof") or "").strip().lower()
+    expected = compute_cart_challenge_proof(token, challenge)
+    if not actual or not actual.isascii() or not hmac.compare_digest(actual, expected):
+        raise PermissionError(f"Cart Hub at {base} failed pairing verification.")
+
+
+async def signed_cart_headers(
+    client: httpx.AsyncClient,
+    base_url: str,
+    pairing_token: str,
+    method: str,
+    url: str,
+    *,
+    body_sha256: str = EMPTY_BODY_SHA256,
+    params: Any = None,
+    timeout: float | None = None,
+) -> tuple[dict[str, str], str]:
+    """Fetch a fresh Cart nonce and sign a request without buffering its body."""
+    token = (pairing_token or "").strip()
+    if not token:
+        return {}, ""
+    req = client.build_request(method, url, params=params)
+    nonce_url = f"{base_url.rstrip('/')}/api/pairing/nonce"
+    if timeout is not None:
+        nonce_resp = await client.get(nonce_url, timeout=timeout)
+    else:
+        nonce_resp = await client.get(nonce_url)
+    nonce_resp.raise_for_status()
+    nonce = str(nonce_resp.json().get("nonce") or "")
+    challenge = new_pairing_challenge()
+    signature = compute_pit_request_signature(
+        token,
+        nonce,
+        method,
+        req.url.path,
+        req.url.query.decode("latin-1"),
+        body_sha256,
+        challenge,
+    )
+    if not signature:
+        raise PermissionError("Cart Hub returned an invalid pairing nonce.")
+    return (
+        {
+            PAIRING_NONCE_HEADER: nonce,
+            PAIRING_SIGNATURE_HEADER: signature,
+            PAIRING_CHALLENGE_HEADER: challenge,
+            PAIRING_BODY_SHA256_HEADER: body_sha256,
+        },
+        challenge,
+    )
+
+
+async def send_signed_cart_request(
+    client: httpx.AsyncClient,
+    base_url: str,
+    pairing_token: str,
+    method: str,
+    url: str,
+    *,
+    verify_response: bool = False,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Send one Pit request to the Cart, signed over a fresh Cart nonce (method, path, query, body).
+
+    With ``verify_response`` the Cart's MAC over the response is checked against a challenge the Pit
+    generated for this request, so a device relaying traffic can't alter or replay what the Pit receives.
+    """
+    request = client.build_request(method, url, **kwargs)
+    token = (pairing_token or "").strip()
+    if not token:
+        return await client.send(request)
+    nonce_url = f"{base_url.rstrip('/')}/api/pairing/nonce"
+    if "timeout" in kwargs:
+        nonce_resp = await client.get(nonce_url, timeout=kwargs["timeout"])
+    else:
+        nonce_resp = await client.get(nonce_url)
+    nonce_resp.raise_for_status()
+    nonce = str(nonce_resp.json().get("nonce") or "")
+    body = request.read()
+    body_sha256 = hashlib.sha256(body).hexdigest()
+    challenge = new_pairing_challenge()
+    signature = compute_pit_request_signature(
+        token,
+        nonce,
+        method,
+        request.url.path,
+        request.url.query.decode("latin-1"),
+        body_sha256,
+        challenge,
+    )
+    if not signature:
+        raise PermissionError("Cart Hub returned an invalid pairing nonce.")
+    request.headers[PAIRING_NONCE_HEADER] = nonce
+    request.headers[PAIRING_SIGNATURE_HEADER] = signature
+    request.headers[PAIRING_CHALLENGE_HEADER] = challenge
+    request.headers[PAIRING_BODY_SHA256_HEADER] = body_sha256
+    response = await client.send(request)
+    if verify_response and response.status_code < 400:
+        ok = verify_cart_response(
+            token,
+            challenge,
+            response.status_code,
+            response.content,
+            build_cart_response_signed_headers(
+                response.headers.get("X-Cart-Transcode-Pending-Bundles", ""),
+                response.headers.get("X-Cart-Transcode-Pending-Files", ""),
+                response.headers.get("X-Cart-Active-Event", ""),
+            ),
+            response.headers.get(PAIRING_RESPONSE_HEADER),
+        )
+        if not ok:
+            raise PermissionError(f"Cart Hub at {base_url} sent a response that failed pairing verification.")
+    return response
 
 
 class _BodyDigest:

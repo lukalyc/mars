@@ -15,6 +15,7 @@ param(
     [string]$AdapterName = "",
     [switch]$ConfigureStaticIp,
     [string]$CartUrl = "",
+    [string]$PairingToken = "",
     [string]$DeviceId = "field-recorder-1",
     [string]$EventCode = "",
     [string]$ArchiveRoot = "C:\FRC_FieldFootage",
@@ -261,9 +262,14 @@ Invoke-Step "Create $InstallRoot, $ProgramDataRoot, $LogsDir, $ArchiveRoot" {
     }
 }
 
+if ($PairingToken -and ($PairingToken -match '[\x00-\x1f\x7f]')) {
+    throw "PairingToken contains invalid control characters."
+}
+
 if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
     $defaultObj = [ordered]@{
         cartUrl           = $CartUrl
+        pairingToken      = $PairingToken
         deviceId          = $DeviceId
         autoPushToCart    = $true
         pushDeprioritized = $false
@@ -278,6 +284,20 @@ if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
 }
 else {
     Write-Host "[KEEP] Preserving existing $ConfigPath (pass -ForceConfig to overwrite)" -ForegroundColor DarkGray
+    if ($PairingToken) {
+        Invoke-Step "Update pairingToken in $ConfigPath" {
+            $existingText = ([System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF)
+            $existingObj = $existingText | ConvertFrom-Json
+            if ($existingObj.PSObject.Properties.Name -contains "pairingToken") {
+                $existingObj.pairingToken = $PairingToken
+            }
+            else {
+                $existingObj | Add-Member -NotePropertyName "pairingToken" -NotePropertyValue $PairingToken -Force
+            }
+            $updatedJson = $existingObj | ConvertTo-Json -Depth 6
+            Write-Utf8NoBom -Path $ConfigPath -Content $updatedJson
+        }
+    }
 }
 
 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {

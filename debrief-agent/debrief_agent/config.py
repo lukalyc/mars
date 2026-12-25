@@ -42,6 +42,7 @@ class DebriefConfig(BaseModel):
 
     auto_configure_usb_nic: bool = True
     browser_executable: str | None = None
+    pairing_token: str = ""
 
     @model_validator(mode="after")
     def _derive_unit_defaults(self) -> "DebriefConfig":
@@ -74,7 +75,10 @@ class DebriefConfig(BaseModel):
         return Path(self.data_dir) / "applied_edits.json"
 
     def to_public_dict(self) -> dict[str, Any]:
-        return self.model_dump()
+        payload = self.model_dump()
+        payload.pop("pairing_token", None)
+        payload["pairing_configured"] = bool(self.pairing_token.strip())
+        return payload
 
 
 def load_debrief_config(path: Path | None = None) -> DebriefConfig:

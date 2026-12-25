@@ -1,7 +1,52 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, CheckCircle2, Download, Search, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  Search,
+  Upload,
+  X,
+} from "lucide-react";
 import type { CartLiveStatus, MatchManifest } from "../types";
+import {
+  PAIRING_BODY_SHA256_HEADER,
+  PAIRING_CHALLENGE_HEADER,
+  PAIRING_NONCE_HEADER,
+  PAIRING_SIGNATURE_HEADER,
+  buildSingleFileMultipart,
+  computeCartChallengeProof,
+  computeRequestSignature,
+  isValidPairingHex,
+  newPairingChallenge,
+  timingSafeEqualHex,
+} from "../pairingCrypto";
 import { formatBytes, formatMatchDisplayLabel, formatTime, readErrorDetail } from "../utils";
+
+const PAIRING_TOKEN_STORAGE_KEY = "team118_ds_pairing_token";
+const MAX_DS_LOG_BYTES = 128 * 1024 * 1024;
+
+function loadStoredPairingToken(): string {
+  try {
+    return window.sessionStorage.getItem(PAIRING_TOKEN_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveStoredPairingToken(token: string): void {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(PAIRING_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(PAIRING_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // sessionStorage may be unavailable in restricted browser contexts
+  }
+}
 
 function formatLogLabel(category: string): string {
   switch (category) {
@@ -39,17 +84,79 @@ export function DriverStationView() {
   const [uploading, setUploading] = useState(false);
   const [uploadSummary, setUploadSummary] = useState<UploadSummary | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [pairingRequired, setPairingRequired] = useState(false);
+  const [pairingToken, setPairingToken] = useState<string>(loadStoredPairingToken);
+  const [showPairingToken, setShowPairingToken] = useState(false);
+  const [pairingVerified, setPairingVerified] = useState(false);
+  const [verifyingPairing, setVerifyingPairing] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pairingInputRef = useRef<HTMLInputElement>(null);
+  const verifySeqRef = useRef(0);
+  const pairingTokenRef = useRef<string>(pairingToken);
 
   const lastRawRef = useRef<string>("");
   const showKioskLink =
     typeof window !== "undefined" && isLoopbackHost(window.location.hostname);
 
+  const handlePairingTokenChange = (nextValue: string) => {
+    verifySeqRef.current += 1;
+    setVerifyingPairing(false);
+    pairingTokenRef.current = nextValue;
+    setPairingToken(nextValue);
+    saveStoredPairingToken(nextValue);
+    setPairingVerified(false);
+    setPairingError(null);
+  };
+
+  const verifyPairingToken = async (candidate: string): Promise<boolean> => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    try {
+      const challenge = newPairingChallenge();
+      const resp = await fetch(`/api/health?challenge=${encodeURIComponent(challenge)}`, {
+        cache: "no-store",
+      });
+      if (!resp.ok) return false;
+      const data: { pairing_proof?: string | null } = await resp.json();
+      const expected = computeCartChallengeProof(trimmed, challenge);
+      return timingSafeEqualHex(data.pairing_proof, expected);
+    } catch {
+      return false;
+    }
+  };
+
+  const handleVerifyPairing = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const candidate = pairingToken.trim();
+    if (!candidate) {
+      setPairingVerified(false);
+      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      return;
+    }
+    const seq = ++verifySeqRef.current;
+    setVerifyingPairing(true);
+    setPairingError(null);
+    try {
+      const ok = await verifyPairingToken(candidate);
+      if (verifySeqRef.current !== seq || pairingTokenRef.current.trim() !== candidate) return;
+      setPairingVerified(ok);
+      if (!ok) {
+        setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
+      }
+    } finally {
+      if (verifySeqRef.current === seq) {
+        setVerifyingPairing(false);
+      }
+    }
+  };
+
   const load = async () => {
     try {
-      const [bundlesResp, statusResp] = await Promise.all([
+      const [bundlesResp, statusResp, healthResp] = await Promise.all([
         fetch("/api/bundles?role=ds"),
         fetch("/api/status"),
+        fetch("/api/health"),
       ]);
       if (!bundlesResp.ok) {
         const detail = await readErrorDetail(bundlesResp);
@@ -64,6 +171,15 @@ export function DriverStationView() {
       }
       if (statusResp.ok) {
         setStatus(await statusResp.json());
+      }
+      if (healthResp.ok) {
+        const health: { pairing_required?: boolean } = await healthResp.json();
+        const required = Boolean(health.pairing_required);
+        setPairingRequired(required);
+        if (!required) {
+          setPairingVerified(false);
+          setPairingError(null);
+        }
       }
       setOfflineError(null);
     } catch {
@@ -88,8 +204,30 @@ export function DriverStationView() {
     };
   }, []);
 
+  const handleUploadClick = () => {
+    if (pairingRequired && !pairingToken.trim()) {
+      setPairingVerified(false);
+      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      pairingInputRef.current?.focus();
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
   const handleUploadDsLogs = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    const token = pairingToken.trim();
+    if (pairingRequired && !token) {
+      setPairingVerified(false);
+      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      setUploadSummary({
+        successMessage: null,
+        errors: ["Pairing token required to upload Driver Station logs."],
+      });
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
     setUploading(true);
     setUploadSummary(null);
     let activeCount = 0;
@@ -99,11 +237,100 @@ export function DriverStationView() {
     const errors: string[] = [];
 
     try {
+      if (pairingRequired) {
+        const verified = await verifyPairingToken(token);
+        if (!verified) {
+          if (pairingTokenRef.current.trim() === token) {
+            setPairingVerified(false);
+            setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
+          }
+          setUploadSummary({
+            successMessage: null,
+            errors: ["Cart Hub pairing verification failed — upload aborted."],
+          });
+          return;
+        }
+        if (pairingTokenRef.current.trim() === token) {
+          setPairingVerified(true);
+          setPairingError(null);
+        }
+      }
+
       for (const file of Array.from(files)) {
+        if (file.size > MAX_DS_LOG_BYTES) {
+          errors.push(`${file.name}: exceeds maximum allowed size (128 MB)`);
+          continue;
+        }
+        let phase: "local" | "network" = "local";
         try {
-          const form = new FormData();
-          form.append("file", file, file.name);
-          const resp = await fetch("/api/ds/upload", { method: "POST", body: form });
+          let resp: Response;
+          if (pairingRequired) {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const { boundary, body, bodySha256 } = buildSingleFileMultipart(
+              "file",
+              file.name,
+              bytes,
+              "application/octet-stream"
+            );
+            phase = "network";
+            const nonceResp = await fetch("/api/pairing/nonce", { cache: "no-store" });
+            if (!nonceResp.ok) {
+              const detail = await readErrorDetail(nonceResp);
+              errors.push(
+                `${file.name}: ${detail ?? `failed to get pairing nonce (HTTP ${nonceResp.status})`}`
+              );
+              continue;
+            }
+            const nonceData: { nonce?: string } = await nonceResp.json().catch(() => ({}));
+            const nonce = typeof nonceData.nonce === "string" ? nonceData.nonce : "";
+            if (!isValidPairingHex(nonce)) {
+              errors.push(`${file.name}: Cart Hub returned an invalid pairing nonce`);
+              continue;
+            }
+            phase = "local";
+            const challenge = newPairingChallenge();
+            const signature = computeRequestSignature(
+              token,
+              nonce,
+              "POST",
+              "/api/ds/upload",
+              "",
+              bodySha256,
+              challenge
+            );
+            if (!signature) {
+              errors.push(`${file.name}: could not sign upload request`);
+              break;
+            }
+            phase = "network";
+            resp = await fetch("/api/ds/upload", {
+              method: "POST",
+              headers: {
+                "Content-Type": `multipart/form-data; boundary=${boundary}`,
+                [PAIRING_BODY_SHA256_HEADER]: bodySha256,
+                [PAIRING_NONCE_HEADER]: nonce,
+                [PAIRING_CHALLENGE_HEADER]: challenge,
+                [PAIRING_SIGNATURE_HEADER]: signature,
+              },
+              body,
+            });
+            if (resp.status === 403) {
+              const detail = await readErrorDetail(resp);
+              if (pairingTokenRef.current.trim() === token) {
+                setPairingVerified(false);
+                setPairingError("Pairing token was rejected by Cart Hub.");
+              }
+              errors.push(
+                `${file.name}: pairing rejected (${detail ?? "HTTP 403"}) — check the pairing token and try again.`
+              );
+              break;
+            }
+          } else {
+            const form = new FormData();
+            form.append("file", file, file.name);
+            phase = "network";
+            resp = await fetch("/api/ds/upload", { method: "POST", body: form });
+          }
           if (!resp.ok) {
             const detail = await readErrorDetail(resp);
             errors.push(`${file.name}: ${detail ?? `HTTP ${resp.status}`}`);
@@ -127,8 +354,14 @@ export function DriverStationView() {
               activeTargets.add(data.bundle_id);
             }
           }
-        } catch {
-          errors.push(`${file.name}: could not reach Cart Hub`);
+        } catch (err) {
+          if (phase === "local") {
+            errors.push(
+              `${file.name}: ${err instanceof Error ? err.message : "could not read or sign file"}`
+            );
+          } else {
+            errors.push(`${file.name}: could not reach Cart Hub`);
+          }
         }
       }
 
@@ -200,78 +433,143 @@ export function DriverStationView() {
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-hig-card border border-hig-sep-hairline hig-glass p-4">
-          <div className="min-w-0 flex-1">
-            <h1 className="text-2xl font-bold text-ink-primary">
-              Driver Station Hub
-            </h1>
-            <p className="mt-1 text-sm text-ink-muted">
-              Download cached match logs (.wpilog, .hoot) and video, or push .dslog / .dsevents files to the Cart Hub.
-            </p>
-            <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
-              <span className="rounded-full border border-hig-sep-subtle bg-hig-inset px-3 py-1 font-mono font-semibold text-hig-ink-secondary">
-                Event: {activeEventDisplay ?? "—"}
-              </span>
-              <span
-                className={`rounded-full border px-3 py-1 font-mono font-semibold ${
-                  activeMatchDisplay
-                    ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                    : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
-                }`}
-              >
-                Active Match: {activeMatchDisplay ?? "Unset (uploads go to Staging Inbox)"}
-              </span>
-            </div>
-            {uploadSummary?.successMessage && (
-              <p className="mt-2 text-xs font-bold text-hig-ok-text">
-                {uploadSummary.successMessage}
+        <div className="rounded-hig-card border border-hig-sep-hairline hig-glass p-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-2xl font-bold text-ink-primary">
+                Driver Station Hub
+              </h1>
+              <p className="mt-1 text-sm text-ink-muted">
+                Download cached match logs (.wpilog, .hoot) and video, or push .dslog / .dsevents files to the Cart Hub.
               </p>
-            )}
-            {uploadSummary && uploadSummary.errors.length > 0 && (
-              <div
-                role="alert"
-                className="mt-2 rounded-hig-sm border border-hig-err-border bg-hig-err-surface px-3 py-2 text-xs text-hig-err-text"
-              >
-                <div className="font-bold">
-                  {uploadSummary.errors.length} upload error
-                  {uploadSummary.errors.length === 1 ? "" : "s"}:
-                </div>
-                <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                  {uploadSummary.errors.map((err, idx) => (
-                    <li key={`${idx}-${err}`}>{err}</li>
-                  ))}
-                </ul>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <span className="rounded-full border border-hig-sep-subtle bg-hig-inset px-3 py-1 font-mono font-semibold text-hig-ink-secondary">
+                  Event: {activeEventDisplay ?? "—"}
+                </span>
+                <span
+                  className={`rounded-full border px-3 py-1 font-mono font-semibold ${
+                    activeMatchDisplay
+                      ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                      : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                  }`}
+                >
+                  Active Match: {activeMatchDisplay ?? "Unset (uploads go to Staging Inbox)"}
+                </span>
               </div>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept=".dslog,.dsevents"
-              onChange={(e) => handleUploadDsLogs(e.target.files)}
-              className="hidden"
-            />
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-primary px-4 text-sm"
-            >
-              <Upload className="h-4 w-4" />
-              {uploading ? "Uploading..." : "Upload DS logs"}
-            </button>
-            {showKioskLink && (
-              <a
-                href="/"
-                className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-4"
+              {uploadSummary?.successMessage && (
+                <p className="mt-2 text-xs font-bold text-hig-ok-text">
+                  {uploadSummary.successMessage}
+                </p>
+              )}
+              {uploadSummary && uploadSummary.errors.length > 0 && (
+                <div
+                  role="alert"
+                  className="mt-2 rounded-hig-sm border border-hig-err-border bg-hig-err-surface px-3 py-2 text-xs text-hig-err-text"
+                >
+                  <div className="font-bold">
+                    {uploadSummary.errors.length} upload error
+                    {uploadSummary.errors.length === 1 ? "" : "s"}:
+                  </div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                    {uploadSummary.errors.map((err, idx) => (
+                      <li key={`${idx}-${err}`}>{err}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".dslog,.dsevents"
+                onChange={(e) => handleUploadDsLogs(e.target.files)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={handleUploadClick}
+                className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-primary px-4 text-sm"
               >
-                <ArrowLeft className="h-5 w-5" />
-                Back to kiosk
-              </a>
-            )}
+                <Upload className="h-4 w-4" />
+                {uploading ? "Uploading..." : "Upload DS logs"}
+              </button>
+              {showKioskLink && (
+                <a
+                  href="/"
+                  className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-4"
+                >
+                  <ArrowLeft className="h-5 w-5" />
+                  Back to kiosk
+                </a>
+              )}
+            </div>
           </div>
+
+          {pairingRequired && (
+            <form
+              onSubmit={handleVerifyPairing}
+              className="mt-3 border-t border-border-subtle pt-3"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="ds-pairing-token"
+                  className="text-xs font-semibold text-hig-ink-secondary"
+                >
+                  Pairing Token
+                </label>
+                <div className="flex h-10 min-w-[200px] max-w-xs flex-1 items-center rounded-hig-sm border border-hig-sep-subtle bg-hig-inset pl-3 pr-1 focus-within:border-hig-sep-strong">
+                  <input
+                    ref={pairingInputRef}
+                    id="ds-pairing-token"
+                    type={showPairingToken ? "text" : "password"}
+                    value={pairingToken}
+                    onChange={(e) => handlePairingTokenChange(e.target.value)}
+                    placeholder="Enter pairing token"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPairingToken((prev) => !prev)}
+                    aria-label={showPairingToken ? "Hide pairing token" : "Show pairing token"}
+                    aria-pressed={showPairingToken}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-hig-sm text-hig-ink-secondary hig-hover-surface hig-pressable"
+                  >
+                    {showPairingToken ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  disabled={verifyingPairing || !pairingToken.trim()}
+                  className="flex h-10 items-center rounded-hig-control hig-btn-tertiary hig-hover-surface hig-pressable px-3 text-xs disabled:opacity-50"
+                >
+                  {verifyingPairing ? "Verifying..." : "Verify"}
+                </button>
+                <span
+                  className={`rounded-full border px-3 py-1 font-mono text-xs font-semibold ${
+                    pairingVerified
+                      ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                      : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                  }`}
+                >
+                  {pairingVerified ? "Paired" : "Pairing required to upload"}
+                </span>
+              </div>
+              {pairingError && (
+                <p role="alert" className="mt-1.5 text-xs text-hig-err-text">
+                  {pairingError}
+                </p>
+              )}
+            </form>
+          )}
         </div>
 
         {/* Search / Filter Input */}
