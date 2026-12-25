@@ -502,7 +502,7 @@ class DebriefSyncEngine:
                 and entry.original_filename.lower().endswith(".avi")
             ):
                 expected_mp4 = str(Path(entry.relative_path).with_suffix(".mp4")).replace("\\", "/")
-                if expected_mp4 in mp4_rels or (is_converting and not pending_transcode_files):
+                if expected_mp4 in mp4_rels or is_converting:
                     continue
             selected.append(entry)
         return selected

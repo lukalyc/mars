@@ -631,13 +631,13 @@ async def test_transcode_priority_queue_and_probe_pending_window(
     monkeypatch.setattr(
         "cart_hub.workers.transcode_worker.shutil.which", lambda _exe: "ffmpeg"
     )
-    fv2_path = bdir / "video" / "field2.mov"
-    fv2_path.write_bytes(b"mov2")
+    fv2_path = bdir / "video" / "field2.mp4"
+    fv2_path.write_bytes(b"mp42")
     fv2_entry = BundleFileEntry(
-        relative_path="video/field2.mov",
+        relative_path="video/field2.mp4",
         category="field_video",
         source_device="field-recorder-1",
-        original_filename="field2.mov",
+        original_filename="field2.mp4",
         size_bytes=4,
         sha256="3" * 64,
     )
@@ -650,7 +650,7 @@ async def test_transcode_priority_queue_and_probe_pending_window(
 
     monkeypatch.setattr("cart_hub.workers.transcode_worker.probe_video_color", slow_probe)
     await ctrl.transcode_worker.process_one(manifest.bundle_id, fv2_entry)
-    assert seen_pending_during_probe and (manifest.bundle_id, "video/field2.mov") in seen_pending_during_probe[0]
+    assert seen_pending_during_probe and (manifest.bundle_id, "video/field2.mp4") in seen_pending_during_probe[0]
     assert ctrl.transcode_worker.pending_file_refs() == []
     await ctrl.ledger.close()
 
@@ -1066,5 +1066,68 @@ async def test_media_worker_finals_dict_hint_and_same_path_duplicate_ack(tmp_pat
     assert ack["sha256"] == orig_sha
     assert ack["transcoded"] is True
     await ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_debrief_defers_both_limelight_avi_and_field_video_simultaneously(
+    tmp_path: Path,
+) -> None:
+    from frc_match_core import BundleStore
+
+    store = BundleStore(tmp_path / "cart_archive")
+    bdir, manifest = store.ensure_bundle(
+        event_code="TXMAN",
+        season_year=2026,
+        match_type="Q",
+        match_number=21,
+        display_name="Q21",
+    )
+    entries = [
+        BundleFileEntry(
+            relative_path="robot/q21.wpilog",
+            category="robot_log",
+            source_device="rio",
+            original_filename="q21.wpilog",
+            size_bytes=4,
+            sha256="a" * 64,
+        ),
+        BundleFileEntry(
+            relative_path="limelight/ll-front/q21.avi",
+            category="limelight_video",
+            source_device="limelight:ll-front",
+            original_filename="q21.avi",
+            size_bytes=10,
+            sha256="b" * 64,
+        ),
+        BundleFileEntry(
+            relative_path="video/q21.mov",
+            category="field_video",
+            source_device="field-recorder-1",
+            original_filename="q21.mov",
+            size_bytes=12,
+            sha256="c" * 64,
+        ),
+    ]
+    for e in entries:
+        manifest = store.record_file(bdir, e)
+
+    d_engine = DebriefSyncEngine(
+        DebriefConfig(data_dir=str(tmp_path / "d"), archive_root=str(tmp_path / "da"))
+    )
+    selected_same = d_engine._select_bundle_entries(
+        manifest,
+        pending_transcode={manifest.bundle_id},
+        pending_transcode_files={(manifest.bundle_id, "video/q21.mov")},
+    )
+    assert [e.relative_path for e in selected_same] == ["robot/q21.wpilog"]
+
+    # Even when the pending field_video belongs to a DIFFERENT bundle, the Limelight .avi stays deferred.
+    selected_other = d_engine._select_bundle_entries(
+        manifest,
+        pending_transcode={manifest.bundle_id},
+        pending_transcode_files={("2026_TXMAN_Q99", "video/other.mov")},
+    )
+    assert [e.relative_path for e in selected_other] == ["robot/q21.wpilog", "video/q21.mov"]
+
 
 

@@ -383,6 +383,7 @@ class CartHubController:
             config.http_port,
         )
         self._tasks: list[asyncio.Task[Any]] = []
+        self._ad_hoc_tasks: set[asyncio.Task[Any]] = set()
         self._initialized = False
 
     async def initialize(self) -> None:
@@ -458,9 +459,14 @@ class CartHubController:
         self.transcode_worker.stop()
         for task in self._tasks:
             task.cancel()
+        for task in list(self._ad_hoc_tasks):
+            task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
+        if self._ad_hoc_tasks:
+            await asyncio.gather(*list(self._ad_hoc_tasks), return_exceptions=True)
+            self._ad_hoc_tasks.clear()
         await self.mdns.stop()
 
 
@@ -2007,13 +2013,12 @@ def create_app(
         ctrl.state.rebuild_limelight_states()
         ctrl.state.ffmpeg_available = ctrl.transcode_worker.is_ffmpeg_available()
         if updates.get("ffmpeg_enabled") is True:
-            ctrl._tasks = [t for t in ctrl._tasks if not t.done()]
-            ctrl._tasks.append(
-                asyncio.create_task(
-                    ctrl.transcode_worker.enqueue_existing_pending(),
-                    name="transcode_enqueue_scan",
-                )
+            scan_task = asyncio.create_task(
+                ctrl.transcode_worker.enqueue_existing_pending(),
+                name="transcode_enqueue_scan",
             )
+            ctrl._ad_hoc_tasks.add(scan_task)
+            scan_task.add_done_callback(ctrl._ad_hoc_tasks.discard)
         if ctrl.config_path:
             save_cart_config(ctrl.config_path, ctrl.config)
         await ctrl.state.notify(force=True)
