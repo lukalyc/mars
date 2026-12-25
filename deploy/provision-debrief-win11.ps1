@@ -215,11 +215,12 @@ Invoke-Step "Create $InstallRoot, $DataRoot, $LogsDir, $DebriefDataDir, $Archive
     }
 }
 
+if ($PairingToken -and ($PairingToken -match '[\x00-\x1f\x7f]')) {
+    throw "PairingToken contains invalid control characters."
+}
+$pairingYamlVal = if ($PairingToken) { "`"$($PairingToken -replace '\\', '\\' -replace '"', '\"')`"" } else { '""' }
+
 if ($ForceConfig -or -not (Test-Path $ConfigPath)) {
-    if ($PairingToken -match '[\r\n\x00]') {
-        throw "PairingToken contains invalid newline or NUL control characters."
-    }
-    $pairingYamlVal = if ($PairingToken) { "`"$($PairingToken -replace '\\', '\\' -replace '"', '\"')`"" } else { '""' }
     $defaultYaml = @"
 team_number: $TeamNumber
 unit_number: $UnitNumber
@@ -252,12 +253,24 @@ browser_executable: null
 }
 else {
     Write-Host "[KEEP] Preserving existing $ConfigPath (pass -ForceConfig to overwrite)" -ForegroundColor DarkGray
+    if ($PairingToken) {
+        Invoke-Step "Update pairing_token in $ConfigPath" {
+            $cfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+            if ($cfgText -match '(?m)^pairing_token\s*:') {
+                $patched = [regex]::Replace($cfgText, '(?m)^pairing_token\s*:.*$', { param($m) "pairing_token: $pairingYamlVal" })
+            }
+            else {
+                $patched = $cfgText.TrimEnd() + "`npairing_token: $pairingYamlVal`n"
+            }
+            [System.IO.File]::WriteAllText($ConfigPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
 }
 
 if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
     Invoke-Step "Apply config overrides from $ConfigOverridesJson" {
         $overrides = ([System.IO.File]::ReadAllText($ConfigOverridesJson, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF) | ConvertFrom-Json
-        $cfgText = [System.IO.File]::ReadAllText($ConfigPath)
+        $cfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
         foreach ($prop in $overrides.PSObject.Properties) {
             $k = $prop.Name
             if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
@@ -268,8 +281,8 @@ if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
             elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { $yamlVal = "$v" }
             else {
                 $s = [string]$v
-                if ($s -match '[\r\n\x00]') {
-                    throw "Config override '$k' contains invalid newline or NUL control characters."
+                if ($s -match '[\x00-\x1f\x7f]') {
+                    throw "Config override '$k' contains invalid control characters."
                 }
                 $yamlVal = "`"$($s -replace '\\', '\\' -replace '"', '\"')`""
             }
