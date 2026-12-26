@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cart-hub"
-version = "1.4.0"
+version = "1.5.0"
 license = { text = "BSD-3-Clause" }
 description = "Team 118 Robot Cart computing hub daemon, workers, and touchscreen API"
 requires-python = ">=3.12"
