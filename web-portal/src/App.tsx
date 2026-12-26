@@ -66,6 +66,14 @@ const DOGLOG_EMBED_OPTIONS: EmbedOptions = {
 };
 const DOGLOG_EMBED_URL = (import.meta.env.VITE_DOGLOG_EMBED_URL ?? "").trim() || undefined;
 
+function safeReplaceUrl(url: string): void {
+  try {
+    window.history.replaceState(null, "", url);
+  } catch {
+    // Ignore History API rate-limit or sandbox errors.
+  }
+}
+
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
@@ -89,7 +97,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("telemetry");
   const [splitView, setSplitView] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   const [loadedLog, setLoadedLog] = useState<LoadedLogState | null>(null);
   const [logLoading, setLogLoading] = useState(false);
@@ -116,20 +124,28 @@ export function App() {
   const studioRef = useRef<StudioEmbed | undefined>(undefined);
   const syncVideoElRef = useRef<HTMLVideoElement | null>(null);
   const primarySyncVideoRef = useRef<boolean>(false);
+  const authAbortRef = useRef<AbortController | null>(null);
   const eventsAbortRef = useRef<AbortController | null>(null);
   const matchesAbortRef = useRef<AbortController | null>(null);
   const logAbortRef = useRef<AbortController | null>(null);
   const selectedEventRef = useRef<string>("");
   const selectedMatchRef = useRef<PortalMatchSummary | null>(null);
   const selectedLogPathRef = useRef<string>("");
+  const splitViewRef = useRef(splitView);
+  const activeTabRef = useRef<ActiveTab>(activeTab);
   const pendingRefreshEventRef = useRef<string | null>(null);
   const syncEnabledRef = useRef(true);
   const offsetsByVideoRef = useRef<Record<string, number>>({});
   const videoOffsetRef = useRef(0);
   const timeRangeRef = useRef<{ start: number; end: number } | null>(null);
+  const lastStudioPlaybackRef = useRef<PlaybackState | null>(null);
+  const pendingStudioSyncVideoTimeRef = useRef<number | null>(null);
+  const pendingCameraSyncRef = useRef(false);
   const lastSyncOriginRef = useRef<{ source: "video" | "studio"; at: number } | null>(null);
   const lastVideoPushAtRef = useRef(0);
   const copyTimeoutRef = useRef<number | null>(null);
+  const sessionEpochRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   const currentLogs = useMemo(() => getWpilogFiles(selectedMatch), [selectedMatch]);
   const currentFieldVideos = useMemo(
@@ -170,6 +186,14 @@ export function App() {
   }, [selectedLogPath]);
 
   useEffect(() => {
+    splitViewRef.current = splitView;
+  }, [splitView]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
     syncEnabledRef.current = syncEnabled;
   }, [syncEnabled]);
 
@@ -189,6 +213,24 @@ export function App() {
     timeRangeRef.current = timeRange;
   }, [timeRange]);
 
+  const applyPendingCameraSync = useCallback((video: HTMLVideoElement | null) => {
+    if (!pendingCameraSyncRef.current) return;
+    if (!syncEnabledRef.current || !timeRangeRef.current || !lastStudioPlaybackRef.current) {
+      pendingCameraSyncRef.current = false;
+      return;
+    }
+    if (!video || video.readyState === 0) return;
+    const rawVideoTime =
+      lastStudioPlaybackRef.current.time - timeRangeRef.current.start + videoOffsetRef.current;
+    const target =
+      Number.isFinite(video.duration) && video.duration > 0
+        ? Math.min(Math.max(0, rawVideoTime), video.duration)
+        : Math.max(0, rawVideoTime);
+    video.currentTime = target;
+    lastSyncOriginRef.current = { source: "studio", at: performance.now() };
+    pendingCameraSyncRef.current = false;
+  }, []);
+
   useEffect(() => {
     const resolved =
       syncVideoKey && Object.hasOwn(offsetsByVideoRef.current, syncVideoKey)
@@ -199,6 +241,14 @@ export function App() {
     lastSyncOriginRef.current = null;
     lastVideoPushAtRef.current = 0;
   }, [syncVideoKey, defaultVideoOffset]);
+
+  useEffect(() => {
+    if (!syncVideoKey) {
+      pendingCameraSyncRef.current = false;
+      return;
+    }
+    applyPendingCameraSync(syncVideoElRef.current);
+  }, [syncVideoKey, applyPendingCameraSync]);
 
   useEffect(() => {
     return () => {
@@ -218,6 +268,9 @@ export function App() {
     setStudioUpdateAvailable(false);
     setTimeRange(null);
     timeRangeRef.current = null;
+    lastStudioPlaybackRef.current = null;
+    pendingStudioSyncVideoTimeRef.current = null;
+    pendingCameraSyncRef.current = false;
     lastSyncOriginRef.current = null;
     lastVideoPushAtRef.current = 0;
   }, []);
@@ -280,16 +333,21 @@ export function App() {
           if (options?.refresh && resolvedEvent) {
             pendingRefreshEventRef.current = resolvedEvent;
           }
+          selectedEventRef.current = resolvedEvent;
           setSelectedEvent(resolvedEvent);
         }
         if (!resolvedEvent) {
           matchesAbortRef.current?.abort();
           setLoadingMatches(false);
           setMatches([]);
+          selectedMatchRef.current = null;
           setSelectedMatch(null);
+          selectedLogPathRef.current = "";
           setSelectedLogPath("");
           setSyncedCameraPath(null);
           primarySyncVideoRef.current = false;
+          pendingStudioSyncVideoTimeRef.current = null;
+          pendingCameraSyncRef.current = false;
         }
         return resolvedEvent;
       } catch (err) {
@@ -347,6 +405,7 @@ export function App() {
               ? (nextMatches.find((m) => m.bundle_id === prevMatch.bundle_id) ?? null)
               : null;
           const nextMatch = deepLinkedMatch ?? preserved ?? nextMatches[0];
+          selectedMatchRef.current = nextMatch;
           setSelectedMatch(nextMatch);
 
           if (isInitialMatchLoad) {
@@ -354,12 +413,17 @@ export function App() {
             const matchedRequested = !requestedMatch || Boolean(deepLinkedMatch);
             if (matchedRequested) {
               if (initialParams.tab) {
+                activeTabRef.current = initialParams.tab;
                 setActiveTab(initialParams.tab);
               }
               if (initialParams.split !== undefined) {
+                splitViewRef.current = initialParams.split;
                 setSplitView(initialParams.split);
               }
               const resolvedCam = resolveSyncedCamera(nextMatch, initialParams.cam);
+              const matchedCam =
+                Boolean(resolvedCam) &&
+                (!initialParams.cam || resolvedCam!.relative_path === initialParams.cam);
               primarySyncVideoRef.current = Boolean(resolvedCam);
               if (
                 initialParams.cam &&
@@ -368,7 +432,7 @@ export function App() {
               ) {
                 setSyncedCameraPath(resolvedCam.relative_path);
               }
-              if (initialParams.offset !== undefined && resolvedCam) {
+              if (initialParams.offset !== undefined && resolvedCam && matchedCam) {
                 const roundedOffset = roundOffsetSec(initialParams.offset);
                 const key = `${nextMatch.bundle_id}:${resolvedCam.relative_path}`;
                 const nextOffsets = { ...offsetsByVideoRef.current, [key]: roundedOffset };
@@ -379,6 +443,7 @@ export function App() {
               }
             } else {
               pendingSeekTimeRef.current = null;
+              pendingStudioSyncVideoTimeRef.current = null;
               primarySyncVideoRef.current = Boolean(resolveSyncedCamera(nextMatch, null));
             }
           }
@@ -395,12 +460,17 @@ export function App() {
             : logs[0]
               ? `${nextMatch.event_dir}/${nextMatch.match_dir}/${logs[0].relative_path}`
               : "";
+          selectedLogPathRef.current = nextLogPath;
           setSelectedLogPath(nextLogPath);
         } else {
+          selectedMatchRef.current = null;
           setSelectedMatch(null);
+          selectedLogPathRef.current = "";
           setSelectedLogPath("");
           setSyncedCameraPath(null);
           primarySyncVideoRef.current = false;
+          pendingStudioSyncVideoTimeRef.current = null;
+          pendingCameraSyncRef.current = false;
         }
       } catch (err) {
         if (isAbortError(err)) return;
@@ -414,35 +484,75 @@ export function App() {
     [redirectToLogin]
   );
 
-  const checkAuthAndLoad = useCallback(async () => {
-    setAuthChecked(false);
-    setEventsError(null);
-    try {
-      const resp = await fetch("/api/auth");
-      if (!resp.ok) {
-        setAuthRequired(true);
-        setAuthorized(false);
-        setAuthChecked(true);
-        return;
-      }
-      const data = (await resp.json()) as { authRequired: boolean; authorized: boolean };
-      setAuthRequired(Boolean(data.authRequired));
-      setAuthorized(Boolean(data.authorized));
-      setAuthChecked(true);
-      if (!data.authorized) return;
-    } catch {
-      setAuthChecked(true);
-      setAuthorized(false);
-      setEventsError("Unable to reach the Match Portal server.");
-      return;
-    }
+  const checkAuthAndLoad = useCallback(
+    async (options?: { signal?: AbortSignal; isCancelled?: () => boolean }) => {
+      const epoch = sessionEpochRef.current;
+      let localController: AbortController | null = null;
+      const signal =
+        options?.signal ??
+        (() => {
+          authAbortRef.current?.abort();
+          localController = new AbortController();
+          authAbortRef.current = localController;
+          return localController.signal;
+        })();
+      const isStale = () =>
+        Boolean(options?.isCancelled?.()) ||
+        signal.aborted ||
+        !isMountedRef.current ||
+        sessionEpochRef.current !== epoch;
 
-    await loadEvents();
-  }, [loadEvents]);
+      setAuthChecked(false);
+      setEventsError(null);
+      try {
+        const resp = await fetch("/api/auth", { signal });
+        if (isStale()) return;
+        if (!resp.ok) {
+          setAuthRequired(true);
+          setAuthorized(false);
+          setAuthChecked(true);
+          return;
+        }
+        const data = (await resp.json()) as { authRequired: boolean; authorized: boolean };
+        if (isStale()) return;
+        setAuthRequired(Boolean(data.authRequired));
+        setAuthorized(Boolean(data.authorized));
+        setAuthChecked(true);
+        if (!data.authorized) return;
+      } catch (err) {
+        if (isAbortError(err) || isStale()) return;
+        setAuthChecked(true);
+        setAuthorized(false);
+        setEventsError("Unable to reach the Match Portal server.");
+        return;
+      } finally {
+        if (localController && authAbortRef.current === localController) {
+          authAbortRef.current = null;
+        }
+      }
+
+      if (isStale()) return;
+      await loadEvents();
+    },
+    [loadEvents]
+  );
 
   useEffect(() => {
-    void checkAuthAndLoad();
+    isMountedRef.current = true;
+    let cancelled = false;
+    const controller = new AbortController();
+    authAbortRef.current = controller;
+    void checkAuthAndLoad({
+      signal: controller.signal,
+      isCancelled: () => cancelled,
+    });
     return () => {
+      cancelled = true;
+      isMountedRef.current = false;
+      controller.abort();
+      if (authAbortRef.current === controller) {
+        authAbortRef.current = null;
+      }
       eventsAbortRef.current?.abort();
       matchesAbortRef.current?.abort();
       logAbortRef.current?.abort();
@@ -522,22 +632,37 @@ export function App() {
   useEffect(() => {
     if (!authorized || !appliedInitialMatchRef.current) return;
     if (typeof window === "undefined") return;
-    const shareCam =
-      primarySyncVideo && primarySyncVideo.relative_path !== defaultSyncCamPath
-        ? primarySyncVideo.relative_path
-        : undefined;
-    const nextUrl = buildPortalShareUrl(window.location.pathname, {
-      event: selectedEvent || undefined,
-      match: selectedMatch?.bundle_id,
-      tab: activeTab,
-      split: splitView,
-      cam: shareCam,
-      offset: videoOffsetSec,
-    });
-    const currentRelative = `${window.location.pathname}${window.location.search}`;
-    if (nextUrl !== currentRelative) {
-      window.history.replaceState(null, "", nextUrl);
-    }
+    const timer = window.setTimeout(() => {
+      const hasMatchingSelectedMatch =
+        Boolean(selectedMatch) && selectedMatch!.event_dir === selectedEvent;
+      const shareCam =
+        hasMatchingSelectedMatch &&
+        primarySyncVideo &&
+        primarySyncVideo.relative_path !== defaultSyncCamPath
+          ? primarySyncVideo.relative_path
+          : undefined;
+      const nextUrl =
+        buildPortalShareUrl(
+          window.location.pathname,
+          {
+            event: selectedEvent || undefined,
+            match: hasMatchingSelectedMatch ? selectedMatch!.bundle_id : undefined,
+            tab: activeTab,
+            split: splitView,
+            cam: hasMatchingSelectedMatch ? shareCam : undefined,
+            t: pendingSeekTimeRef.current ?? undefined,
+            offset: hasMatchingSelectedMatch ? videoOffsetSec : undefined,
+          },
+          hasMatchingSelectedMatch ? defaultVideoOffset : 0
+        ) + window.location.hash;
+      const currentRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextUrl !== currentRelative) {
+        safeReplaceUrl(nextUrl);
+      }
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [
     authorized,
     selectedEvent,
@@ -547,6 +672,7 @@ export function App() {
     primarySyncVideo,
     defaultSyncCamPath,
     videoOffsetSec,
+    defaultVideoOffset,
   ]);
 
   const embedSources = useMemo<EmbedSource[]>(() => {
@@ -587,19 +713,46 @@ export function App() {
   const handleSyncedVideoLoadedMetadata = useCallback(
     (video: HTMLVideoElement) => {
       const pendingT = pendingSeekTimeRef.current;
-      if (pendingT === null) return;
-      pendingSeekTimeRef.current = null;
-      const clamped =
-        Number.isFinite(video.duration) && video.duration > 0
-          ? Math.min(Math.max(0, pendingT), video.duration)
-          : Math.max(0, pendingT);
-      video.currentTime = clamped;
-      pushVideoStateToStudio(video, { bypassThrottle: true, bypassCooldown: true });
+      if (pendingT !== null) {
+        const clamped =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? Math.min(Math.max(0, pendingT), video.duration)
+            : Math.max(0, pendingT);
+        video.currentTime = clamped;
+        pendingSeekTimeRef.current = null;
+        if (splitViewRef.current && syncEnabledRef.current) {
+          if (timeRangeRef.current && studioRef.current) {
+            pushVideoStateToStudio(video, { bypassThrottle: true, bypassCooldown: true });
+          } else {
+            pendingStudioSyncVideoTimeRef.current = clamped;
+          }
+        }
+        return;
+      }
+      if (pendingCameraSyncRef.current) {
+        applyPendingCameraSync(video);
+      }
     },
-    [pushVideoStateToStudio]
+    [pushVideoStateToStudio, applyPendingCameraSync]
   );
 
+  const handleSyncedVideoError = useCallback(() => {
+    pendingCameraSyncRef.current = false;
+    if (pendingSeekTimeRef.current !== null) {
+      const pendingT = pendingSeekTimeRef.current;
+      pendingSeekTimeRef.current = null;
+      if (splitViewRef.current && timeRangeRef.current && studioRef.current) {
+        const studioTime = Math.min(
+          timeRangeRef.current.end,
+          timeRangeRef.current.start + pendingT
+        );
+        void studioRef.current.setPlayback({ time: studioTime, playing: false, rate: 1 });
+      }
+    }
+  }, []);
+
   const handleStudioPlaybackChange = useCallback((pb: PlaybackState) => {
+    lastStudioPlaybackRef.current = pb;
     if (!syncEnabledRef.current) return;
     const video = syncVideoElRef.current;
     const range = timeRangeRef.current;
@@ -639,11 +792,35 @@ export function App() {
   const handleStudioTimeRangeChange = useCallback((range: EmbedEvents["timerange"]) => {
     setTimeRange(range);
     timeRangeRef.current = range;
+    if (!range || !studioRef.current) return;
+    if (pendingStudioSyncVideoTimeRef.current !== null) {
+      const vTime = pendingStudioSyncVideoTimeRef.current;
+      pendingStudioSyncVideoTimeRef.current = null;
+      if (syncEnabledRef.current) {
+        const now = performance.now();
+        lastSyncOriginRef.current = { source: "video", at: now };
+        lastVideoPushAtRef.current = now;
+        const video = syncVideoElRef.current;
+        void studioRef.current.setPlayback({
+          time: range.start + (vTime - videoOffsetRef.current),
+          playing: video ? !video.paused && !video.ended : false,
+          rate: video?.playbackRate || 1,
+        });
+      }
+      return;
+    }
     const pendingT = pendingSeekTimeRef.current;
-    if (range && pendingT !== null && !primarySyncVideoRef.current && studioRef.current) {
-      pendingSeekTimeRef.current = null;
-      const studioTime = Math.min(range.end, range.start + pendingT);
-      void studioRef.current.setPlayback({ time: studioTime, playing: false, rate: 1 });
+    if (pendingT !== null) {
+      const hasMountedPlayableVideo =
+        primarySyncVideoRef.current &&
+        (splitViewRef.current ||
+          activeTabRef.current === "field_video" ||
+          activeTabRef.current === "limelight");
+      if (!hasMountedPlayableVideo) {
+        pendingSeekTimeRef.current = null;
+        const studioTime = Math.min(range.end, range.start + pendingT);
+        void studioRef.current.setPlayback({ time: studioTime, playing: false, rate: 1 });
+      }
     }
   }, []);
 
@@ -677,6 +854,9 @@ export function App() {
   }, []);
 
   const handleSelectSyncCamera = useCallback((relPath: string) => {
+    pendingSeekTimeRef.current = null;
+    pendingStudioSyncVideoTimeRef.current = null;
+    pendingCameraSyncRef.current = true;
     setSyncedCameraPath(relPath);
     lastSyncOriginRef.current = null;
     lastVideoPushAtRef.current = 0;
@@ -740,14 +920,21 @@ export function App() {
     appliedInitialEventRef.current = true;
     appliedInitialMatchRef.current = true;
     pendingSeekTimeRef.current = null;
+    pendingStudioSyncVideoTimeRef.current = null;
+    pendingCameraSyncRef.current = false;
     setSearch("");
     setSyncedCameraPath(null);
+    selectedEventRef.current = eventDir;
     setSelectedEvent(eventDir);
   };
 
   const handleSelectMatch = (match: PortalMatchSummary) => {
     appliedInitialMatchRef.current = true;
     pendingSeekTimeRef.current = null;
+    pendingStudioSyncVideoTimeRef.current = null;
+    pendingCameraSyncRef.current = false;
+    lastStudioPlaybackRef.current = null;
+    selectedMatchRef.current = match;
     setSelectedMatch(match);
     setSyncedCameraPath(null);
     setDrawerOpen(false);
@@ -756,15 +943,19 @@ export function App() {
     const logRel = firstLog
       ? `${match.event_dir}/${match.match_dir}/${firstLog.relative_path}`
       : "";
+    selectedLogPathRef.current = logRel;
     setSelectedLogPath(logRel);
   };
 
   const handleSelectLogFile = (logPath: string) => {
+    lastStudioPlaybackRef.current = null;
+    selectedLogPathRef.current = logPath;
     setSelectedLogPath(logPath);
   };
 
   const handleCopyLink = useCallback(async () => {
     if (!selectedMatch || typeof window === "undefined") return;
+    const epoch = sessionEpochRef.current;
     const currentTime =
       syncVideoElRef.current && syncVideoElRef.current.currentTime > 0
         ? Math.round(syncVideoElRef.current.currentTime * 10) / 10
@@ -773,15 +964,19 @@ export function App() {
       primarySyncVideo && primarySyncVideo.relative_path !== defaultSyncCamPath
         ? primarySyncVideo.relative_path
         : undefined;
-    const url = buildPortalShareUrl(`${window.location.origin}${window.location.pathname}`, {
-      event: selectedEvent || undefined,
-      match: selectedMatch.bundle_id,
-      tab: activeTab,
-      split: splitView,
-      cam: shareCam,
-      t: currentTime,
-      offset: videoOffsetSec,
-    });
+    const url = buildPortalShareUrl(
+      `${window.location.origin}${window.location.pathname}`,
+      {
+        event: selectedEvent || undefined,
+        match: selectedMatch.bundle_id,
+        tab: activeTab,
+        split: splitView,
+        cam: shareCam,
+        t: currentTime,
+        offset: videoOffsetSec,
+      },
+      defaultVideoOffset
+    );
 
     let copied = false;
     if (navigator.clipboard?.writeText) {
@@ -792,6 +987,7 @@ export function App() {
         copied = false;
       }
     }
+    if (!isMountedRef.current || sessionEpochRef.current !== epoch) return;
     if (!copied && typeof document !== "undefined") {
       const textarea = document.createElement("textarea");
       textarea.value = url;
@@ -810,16 +1006,15 @@ export function App() {
       }
     }
 
-    if (copied) {
-      setCopiedLink(true);
-      if (copyTimeoutRef.current !== null) {
-        window.clearTimeout(copyTimeoutRef.current);
-      }
-      copyTimeoutRef.current = window.setTimeout(() => {
-        setCopiedLink(false);
-        copyTimeoutRef.current = null;
-      }, 2000);
+    if (!isMountedRef.current || sessionEpochRef.current !== epoch) return;
+    setCopyStatus(copied ? "copied" : "failed");
+    if (copyTimeoutRef.current !== null) {
+      window.clearTimeout(copyTimeoutRef.current);
     }
+    copyTimeoutRef.current = window.setTimeout(() => {
+      setCopyStatus("idle");
+      copyTimeoutRef.current = null;
+    }, 2000);
   }, [
     selectedMatch,
     selectedEvent,
@@ -828,6 +1023,7 @@ export function App() {
     primarySyncVideo,
     defaultSyncCamPath,
     videoOffsetSec,
+    defaultVideoOffset,
   ]);
 
   const submitAccessCode = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -856,6 +1052,12 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    sessionEpochRef.current += 1;
+    if (copyTimeoutRef.current !== null) {
+      window.clearTimeout(copyTimeoutRef.current);
+      copyTimeoutRef.current = null;
+    }
+    authAbortRef.current?.abort();
     eventsAbortRef.current?.abort();
     matchesAbortRef.current?.abort();
     clearTelemetryState();
@@ -864,19 +1066,34 @@ export function App() {
     } catch {
       // Clear local UI state even if the network request fails.
     }
-    if (copyTimeoutRef.current !== null) {
-      window.clearTimeout(copyTimeoutRef.current);
-      copyTimeoutRef.current = null;
-    }
+    authAbortRef.current?.abort();
+    eventsAbortRef.current?.abort();
+    matchesAbortRef.current?.abort();
+    logAbortRef.current?.abort();
+
     initialUrlParamsRef.current = {};
     appliedInitialEventRef.current = true;
     appliedInitialMatchRef.current = true;
     pendingSeekTimeRef.current = null;
+    pendingStudioSyncVideoTimeRef.current = null;
+    pendingCameraSyncRef.current = false;
+    pendingRefreshEventRef.current = null;
+    lastStudioPlaybackRef.current = null;
     primarySyncVideoRef.current = false;
     offsetsByVideoRef.current = {};
     videoOffsetRef.current = 0;
+    syncEnabledRef.current = true;
+    selectedEventRef.current = "";
+    selectedMatchRef.current = null;
+    selectedLogPathRef.current = "";
+    activeTabRef.current = "telemetry";
+    splitViewRef.current = false;
 
-    setCopiedLink(false);
+    setCopyStatus("idle");
+    setSyncEnabled(true);
+    setLoadingEvents(false);
+    setLoadingMatches(false);
+    setSubmittingAuth(false);
     setAuthorized(false);
     setAuthRequired(true);
     setAccessCode("");
@@ -896,7 +1113,7 @@ export function App() {
     setOffsetsByVideo({});
     setOffsetDraft("0");
     if (typeof window !== "undefined") {
-      window.history.replaceState(null, "", window.location.pathname);
+      safeReplaceUrl(window.location.pathname);
     }
   };
 
@@ -999,23 +1216,58 @@ export function App() {
           </PressableButton>
 
           {selectedMatch && (
-            <PressableButton
-              onClick={() => void handleCopyLink()}
-              aria-label={copiedLink ? "Link copied" : "Copy link"}
-              title={copiedLink ? "Copied link to clipboard" : "Copy shareable link"}
-              className="inline-flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[14px] font-semibold text-hig-ink-secondary shadow-hig-control hig-hover-surface"
-            >
-              {copiedLink ? (
-                <Check className="h-4 w-4 text-hig-ok-text" />
-              ) : (
-                <Link2 className="h-4 w-4" />
-              )}
-              <span className="hidden sm:inline">{copiedLink ? "Copied" : "Copy link"}</span>
-            </PressableButton>
+            <>
+              <PressableButton
+                onClick={() => void handleCopyLink()}
+                aria-label={
+                  copyStatus === "copied"
+                    ? "Link copied"
+                    : copyStatus === "failed"
+                      ? "Copy link failed"
+                      : "Copy link"
+                }
+                title={
+                  copyStatus === "copied"
+                    ? "Copied link to clipboard"
+                    : copyStatus === "failed"
+                      ? "Failed to copy link"
+                      : "Copy shareable link"
+                }
+                className="inline-flex h-11 items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3.5 text-[14px] font-semibold text-hig-ink-secondary shadow-hig-control hig-hover-surface"
+              >
+                {copyStatus === "copied" ? (
+                  <Check className="h-4 w-4 text-hig-ok-text" />
+                ) : copyStatus === "failed" ? (
+                  <AlertCircle className="h-4 w-4 text-hig-err-text" />
+                ) : (
+                  <Link2 className="h-4 w-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {copyStatus === "copied"
+                    ? "Copied"
+                    : copyStatus === "failed"
+                      ? "Copy failed"
+                      : "Copy link"}
+                </span>
+              </PressableButton>
+              <span className="sr-only" aria-live="polite">
+                {copyStatus === "copied"
+                  ? "Link copied to clipboard."
+                  : copyStatus === "failed"
+                    ? "Failed to copy link to clipboard."
+                    : ""}
+              </span>
+            </>
           )}
 
           <PressableButton
-            onClick={() => setSplitView((v) => !v)}
+            onClick={() =>
+              setSplitView((v) => {
+                const next = !v;
+                splitViewRef.current = next;
+                return next;
+              })
+            }
             aria-pressed={splitView}
             className={`${splitView ? "inline-flex" : "hidden lg:inline-flex"} h-11 items-center gap-2 rounded-hig-control border px-4 text-[14px] font-semibold shadow-hig-control ${
               splitView
@@ -1078,8 +1330,11 @@ export function App() {
                 <PressableButton
                   key={key}
                   pressedScale={0.975}
+                  aria-pressed={activeTab === key && !splitView}
                   onClick={() => {
+                    splitViewRef.current = false;
                     setSplitView(false);
+                    activeTabRef.current = key;
                     setActiveTab(key);
                   }}
                   className={`inline-flex h-11 shrink-0 items-center gap-2 rounded-hig-control px-4 text-[14px] font-semibold hig-tabular ${
@@ -1127,7 +1382,7 @@ export function App() {
                 className={
                   showTelemetryPane
                     ? splitView
-                      ? "relative flex h-full min-h-[420px] flex-col border-r border-hig-sep-hairline"
+                      ? "relative flex h-full min-h-[420px] flex-col border-b border-hig-sep-hairline lg:border-b-0 lg:border-r"
                       : "relative flex h-full min-h-[480px] flex-col"
                     : "hidden"
                 }
@@ -1236,7 +1491,10 @@ export function App() {
               {!selectedMatch ? (
                 <div className="flex h-full items-center justify-center p-8 text-center text-[15px] text-hig-ink-tertiary">
                   {matchesError || eventsError ? (
-                    <div className="max-w-md rounded-hig-card border border-hig-err-border bg-hig-surface p-6 text-hig-ink-secondary shadow-hig-card">
+                    <div
+                      role="alert"
+                      className="max-w-md rounded-hig-card border border-hig-err-border bg-hig-surface p-6 text-hig-ink-secondary shadow-hig-card"
+                    >
                       <AlertCircle className="mx-auto mb-3 h-6 w-6 text-hig-err-text" />
                       <p className="font-semibold text-hig-err-text">
                         {matchesError || eventsError}
@@ -1262,7 +1520,13 @@ export function App() {
                   playableVideos={playableVideos.all}
                   primarySyncVideo={primarySyncVideo}
                   syncEnabled={syncEnabled}
-                  onToggleSync={() => setSyncEnabled((v) => !v)}
+                  onToggleSync={() =>
+                    setSyncEnabled((v) => {
+                      const next = !v;
+                      syncEnabledRef.current = next;
+                      return next;
+                    })
+                  }
                   onSelectSyncCamera={handleSelectSyncCamera}
                   offsetDraft={offsetDraft}
                   onOffsetDraftChange={handleOffsetDraftChange}
@@ -1274,6 +1538,7 @@ export function App() {
                   syncVideoElRef={syncVideoElRef}
                   onPushVideoState={pushVideoStateToStudio}
                   onSyncedVideoLoadedMetadata={handleSyncedVideoLoadedMetadata}
+                  onSyncedVideoError={handleSyncedVideoError}
                 />
               ) : (
                 <MatchMediaTabs
@@ -1281,6 +1546,10 @@ export function App() {
                   selectedMatch={selectedMatch}
                   fieldVideos={currentFieldVideos}
                   limelightVideos={currentLimelights}
+                  primarySyncVideo={primarySyncVideo}
+                  syncVideoElRef={syncVideoElRef}
+                  onSyncedVideoLoadedMetadata={handleSyncedVideoLoadedMetadata}
+                  onSyncedVideoError={handleSyncedVideoError}
                 />
               )}
             </div>

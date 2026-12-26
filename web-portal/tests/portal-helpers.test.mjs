@@ -10,6 +10,9 @@ if (!BUILD_DIR) {
 
 const {
   buildPortalShareUrl,
+  encodeLogDownloadPathUrl,
+  encodeLogPathUrl,
+  encodeMediaPathUrl,
   findMatchByParam,
   formatBytes,
   formatMatchDisplayLabel,
@@ -233,6 +236,16 @@ describe("Web Portal helpers", () => {
       );
       assert.deepEqual(parsePortalUrlParams("?t=NaN&offset=Infinity"), {});
     });
+
+    it("normalizes -0 to +0 and rejects hex/binary literals", () => {
+      const zeroRes = parsePortalUrlParams("?t=-0&offset=-0");
+      assert.equal(Object.is(zeroRes.t, 0), true);
+      assert.equal(Object.is(zeroRes.offset, 0), true);
+
+      const nonDecRes = parsePortalUrlParams("?t=0x10&offset=0b10");
+      assert.equal(nonDecRes.t, undefined);
+      assert.equal(nonDecRes.offset, undefined);
+    });
   });
 
   describe("buildPortalShareUrl", () => {
@@ -273,6 +286,40 @@ describe("Web Portal helpers", () => {
         t: 14.3,
         offset: -1.35,
       });
+    });
+
+    it("honors non-zero defaultOffset and encodes special characters in params", () => {
+      const withExplicitZero = buildPortalShareUrl(
+        "/portal",
+        {
+          event: "2026_TX #1?a&b",
+          match: "match & #1?",
+          cam: "limelight/cam #1?a&b.mp4",
+          offset: 0,
+        },
+        2.0
+      );
+      const zeroUrl = new URL(`https://mars.example${withExplicitZero}`);
+      assert.equal(zeroUrl.searchParams.get("offset"), "0");
+      assert.equal(zeroUrl.searchParams.get("event"), "2026_TX #1?a&b");
+      assert.equal(zeroUrl.searchParams.get("match"), "match & #1?");
+      assert.equal(zeroUrl.searchParams.get("cam"), "limelight/cam #1?a&b.mp4");
+      assert.deepEqual(parsePortalUrlParams(zeroUrl.search), {
+        event: "2026_TX #1?a&b",
+        match: "match & #1?",
+        cam: "limelight/cam #1?a&b.mp4",
+        offset: 0,
+      });
+
+      const withDefaultOffset = buildPortalShareUrl(
+        "/portal",
+        {
+          event: "2026_TXHOU",
+          offset: 2.0,
+        },
+        2.0
+      );
+      assert.equal(withDefaultOffset, "/portal?event=2026_TXHOU");
     });
   });
 
@@ -320,11 +367,36 @@ describe("Web Portal helpers", () => {
     it("formats byte sizes", () => {
       assert.equal(formatBytes(0), "0 B");
       assert.equal(formatBytes(-5), "0 B");
+      assert.equal(formatBytes(Infinity), "0 B");
+      assert.equal(formatBytes(NaN), "0 B");
       assert.equal(formatBytes(512), "512 B");
       assert.equal(formatBytes(1536), "1.5 KB");
       assert.equal(formatBytes(150 * 1024), "150 KB");
       assert.equal(formatBytes(2.5 * 1024 * 1024), "2.5 MB");
       assert.equal(formatBytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    });
+
+    it("encodes log and media URL path segments safely", () => {
+      assert.equal(
+        encodeLogPathUrl("2026_TXHOU/042 Q42/logs/run 100% #1?a.wpilog"),
+        "/api/logs/2026_TXHOU/042%20Q42/logs/run%20100%25%20%231%3Fa.wpilog"
+      );
+
+      const match = makeMatch({
+        event_dir: "2026 TX#1?",
+        match_dir: "042 Q42%2",
+      });
+      assert.equal(
+        encodeMediaPathUrl(match, "limelight/front cam #1?50%.mp4"),
+        "/api/media/2026%20TX%231%3F/042%20Q42%252/limelight/front%20cam%20%231%3F50%25.mp4"
+      );
+      assert.equal(encodeMediaPathUrl(null, "limelight/front.mp4"), "");
+
+      assert.equal(
+        encodeLogDownloadPathUrl(match, "logs/sub dir/robot #1?50%.wpilog"),
+        "/api/logs/2026%20TX%231%3F/042%20Q42%252/logs/sub%20dir/robot%20%231%3F50%25.wpilog"
+      );
+      assert.equal(encodeLogDownloadPathUrl(null, "logs/robot.wpilog"), "");
     });
 
     it("detects .wpilog and .wpilogxz files", () => {

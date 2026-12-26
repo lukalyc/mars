@@ -5,7 +5,10 @@ import { PressableButton } from "../motion/spring";
 export function AuthCheckingView() {
   return (
     <div className="flex min-h-dvh items-center justify-center bg-hig-canvas p-6 text-hig-ink-secondary">
-      <div className="flex items-center gap-3 rounded-hig-card border border-hig-sep-subtle bg-hig-surface px-5 py-4 shadow-hig-card">
+      <div
+        role="status"
+        className="flex items-center gap-3 rounded-hig-card border border-hig-sep-subtle bg-hig-surface px-5 py-4 shadow-hig-card"
+      >
         <RefreshCw className="h-4 w-4 animate-spin text-hig-active-text" />
         <span className="text-[14px] font-semibold text-hig-ink-primary">
           Checking portal session…
@@ -104,7 +107,10 @@ export interface AuthErrorViewProps {
 export function AuthErrorView({ message, onRetry }: AuthErrorViewProps) {
   return (
     <div className="flex min-h-dvh items-center justify-center bg-hig-canvas p-6">
-      <div className="w-full max-w-sm rounded-hig-card border border-hig-err-border bg-hig-surface p-6 text-center shadow-hig-overlay">
+      <div
+        role="alert"
+        className="w-full max-w-sm rounded-hig-card border border-hig-err-border bg-hig-surface p-6 text-center shadow-hig-overlay"
+      >
         <AlertCircle className="mx-auto mb-3 h-7 w-7 text-hig-err-text" />
         <h1 className="text-[18px] font-bold text-hig-ink-primary">Connection error</h1>
         <p className="mt-2 text-[14px] text-hig-ink-secondary">

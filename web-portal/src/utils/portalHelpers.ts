@@ -11,6 +11,8 @@ const VALID_TABS: ReadonlySet<string> = new Set<ActiveTab>([
   "files",
 ]);
 
+const DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
 export interface PortalUrlParams {
   event?: string;
   match?: string;
@@ -22,7 +24,7 @@ export interface PortalUrlParams {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
   let v = bytes;
   let i = 0;
@@ -165,25 +167,29 @@ export function parsePortalUrlParams(search: string): PortalUrlParams {
   if (cam) out.cam = cam;
 
   const tRaw = sp.get("t")?.trim();
-  if (tRaw) {
+  if (tRaw && DECIMAL_RE.test(tRaw)) {
     const tVal = Number(tRaw);
     if (Number.isFinite(tVal) && tVal >= 0) {
-      out.t = tVal;
+      out.t = Object.is(tVal, -0) ? 0 : tVal;
     }
   }
 
   const offsetRaw = sp.get("offset")?.trim();
-  if (offsetRaw) {
+  if (offsetRaw && DECIMAL_RE.test(offsetRaw)) {
     const offsetVal = Number(offsetRaw);
     if (Number.isFinite(offsetVal)) {
-      out.offset = offsetVal;
+      out.offset = Object.is(offsetVal, -0) ? 0 : offsetVal;
     }
   }
 
   return out;
 }
 
-export function buildPortalShareUrl(originAndPath: string, params: PortalUrlParams): string {
+export function buildPortalShareUrl(
+  originAndPath: string,
+  params: PortalUrlParams,
+  defaultOffset = 0
+): string {
   const sp = new URLSearchParams();
 
   const event = params.event?.trim();
@@ -210,9 +216,10 @@ export function buildPortalShareUrl(originAndPath: string, params: PortalUrlPara
     }
   }
 
-  if (typeof params.offset === "number" && Number.isFinite(params.offset)) {
+  if (params.offset !== undefined && Number.isFinite(params.offset)) {
     const offsetRounded = roundOffsetSec(params.offset);
-    if (offsetRounded !== 0) {
+    const defaultRounded = Number.isFinite(defaultOffset) ? roundOffsetSec(defaultOffset) : 0;
+    if (offsetRounded !== defaultRounded) {
       sp.set("offset", String(offsetRounded));
     }
   }

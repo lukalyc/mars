@@ -130,6 +130,7 @@ export function MatchSidebar({
               <PressableButton
                 key={m.bundle_id}
                 pressedScale={0.985}
+                aria-pressed={isSelected}
                 onClick={() => onSelectMatch(m)}
                 className={`flex w-full items-center gap-3 rounded-hig-tile border p-3.5 text-left ${
                   isSelected
@@ -195,7 +196,7 @@ export function MatchSidebar({
           )}
         </div>
       </div>
-      <div className="flex-1 lg:hidden" onClick={onCloseDrawer} />
+      <div aria-hidden="true" className="flex-1 lg:hidden" onClick={onCloseDrawer} />
     </aside>
   );
 }

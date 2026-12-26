@@ -32,6 +32,7 @@ export interface SplitVideoPaneProps {
     options?: { bypassThrottle?: boolean; bypassCooldown?: boolean }
   ) => void;
   onSyncedVideoLoadedMetadata: (video: HTMLVideoElement) => void;
+  onSyncedVideoError?: () => void;
 }
 
 export function SplitVideoPane({
@@ -54,11 +55,71 @@ export function SplitVideoPane({
   syncVideoElRef,
   onPushVideoState,
   onSyncedVideoLoadedMetadata,
+  onSyncedVideoError,
 }: SplitVideoPaneProps) {
   const playableFieldVideos = fieldVideos.filter(isPlayableVideoFile);
   const playableLimelightVideos = limelightVideos.filter(isPlayableVideoFile);
   const hasPlayableVideos =
     playableFieldVideos.length > 0 || playableLimelightVideos.length > 0;
+
+  const renderVideoCard = (
+    v: PortalFileEntry,
+    title: string,
+    titleClassName: string
+  ) => {
+    const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
+    const mediaUrl = encodeMediaPathUrl(selectedMatch, v.relative_path);
+    const isSyncTarget = primarySyncVideo?.relative_path === v.relative_path;
+    return (
+      <PortalVideoCard
+        key={videoKey}
+        compact
+        src={mediaUrl}
+        title={title}
+        titleClassName={titleClassName}
+        downloadHref={mediaUrl}
+        downloadFilename={v.original_filename}
+        downloadLabel={formatBytes(v.size_bytes)}
+        isSyncTarget={isSyncTarget}
+        syncEnabled={syncEnabled && Boolean(selectedLogPath)}
+        onSelectSyncCamera={
+          selectedLogPath && !isSyncTarget
+            ? () => onSelectSyncCamera(v.relative_path)
+            : undefined
+        }
+        videoRef={isSyncTarget ? syncVideoElRef : undefined}
+        onPlay={
+          isSyncTarget
+            ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
+            : undefined
+        }
+        onPause={
+          isSyncTarget
+            ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
+            : undefined
+        }
+        onSeeked={
+          isSyncTarget
+            ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
+            : undefined
+        }
+        onRateChange={
+          isSyncTarget
+            ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
+            : undefined
+        }
+        onTimeUpdate={
+          isSyncTarget ? (e) => onPushVideoState(e.currentTarget) : undefined
+        }
+        onLoadedMetadata={
+          isSyncTarget
+            ? (e) => onSyncedVideoLoadedMetadata(e.currentTarget)
+            : undefined
+        }
+        onPlaybackError={isSyncTarget ? onSyncedVideoError : undefined}
+      />
+    );
+  };
 
   return (
     <div className="space-y-4 overflow-y-auto p-6">
@@ -132,112 +193,21 @@ export function SplitVideoPane({
 
       {!hasPlayableVideos ? (
         <div className="rounded-hig-card border border-hig-sep-hairline bg-hig-surface p-8 text-center text-[15px] text-hig-ink-tertiary">
-          No browser-playable video clips in this match yet.
+          <p>No browser-playable video clips in this match yet.</p>
+          {limelightVideos.length > 0 && (
+            <p className="mt-2 text-[13px] text-hig-ink-secondary">
+              Raw .avi Limelight clips are available for download in the Limelight tab.
+            </p>
+          )}
         </div>
       ) : (
         <>
-          {playableFieldVideos.map((v) => {
-            const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
-            const mediaUrl = encodeMediaPathUrl(selectedMatch, v.relative_path);
-            const isSyncTarget = primarySyncVideo?.relative_path === v.relative_path;
-            return (
-              <PortalVideoCard
-                key={videoKey}
-                compact
-                src={mediaUrl}
-                title={v.original_filename}
-                titleClassName="text-hig-ink-secondary"
-                downloadHref={mediaUrl}
-                downloadFilename={v.original_filename}
-                downloadLabel={formatBytes(v.size_bytes)}
-                isSyncTarget={isSyncTarget}
-                syncEnabled={syncEnabled}
-                onSelectSyncCamera={
-                  !isSyncTarget ? () => onSelectSyncCamera(v.relative_path) : undefined
-                }
-                videoRef={isSyncTarget ? syncVideoElRef : undefined}
-                onPlay={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onPause={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onSeeked={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onRateChange={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onTimeUpdate={
-                  isSyncTarget ? (e) => onPushVideoState(e.currentTarget) : undefined
-                }
-                onLoadedMetadata={
-                  isSyncTarget
-                    ? (e) => onSyncedVideoLoadedMetadata(e.currentTarget)
-                    : undefined
-                }
-              />
-            );
-          })}
-          {playableLimelightVideos.map((v) => {
-            const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
-            const mediaUrl = encodeMediaPathUrl(selectedMatch, v.relative_path);
-            const isSyncTarget = primarySyncVideo?.relative_path === v.relative_path;
-            return (
-              <PortalVideoCard
-                key={videoKey}
-                compact
-                src={mediaUrl}
-                title={v.relative_path}
-                titleClassName="text-hig-active-text"
-                downloadHref={mediaUrl}
-                downloadFilename={v.original_filename}
-                downloadLabel={formatBytes(v.size_bytes)}
-                isSyncTarget={isSyncTarget}
-                syncEnabled={syncEnabled}
-                onSelectSyncCamera={
-                  !isSyncTarget ? () => onSelectSyncCamera(v.relative_path) : undefined
-                }
-                videoRef={isSyncTarget ? syncVideoElRef : undefined}
-                onPlay={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onPause={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onSeeked={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onRateChange={
-                  isSyncTarget
-                    ? (e) => onPushVideoState(e.currentTarget, { bypassThrottle: true })
-                    : undefined
-                }
-                onTimeUpdate={
-                  isSyncTarget ? (e) => onPushVideoState(e.currentTarget) : undefined
-                }
-                onLoadedMetadata={
-                  isSyncTarget
-                    ? (e) => onSyncedVideoLoadedMetadata(e.currentTarget)
-                    : undefined
-                }
-              />
-            );
-          })}
+          {playableFieldVideos.map((v) =>
+            renderVideoCard(v, v.original_filename, "text-hig-ink-secondary")
+          )}
+          {playableLimelightVideos.map((v) =>
+            renderVideoCard(v, v.relative_path, "text-hig-active-text")
+          )}
         </>
       )}
     </div>

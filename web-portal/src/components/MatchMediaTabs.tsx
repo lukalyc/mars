@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { Download } from "lucide-react";
 import type { PortalFileEntry, PortalMatchSummary } from "../types";
 import {
@@ -15,6 +16,10 @@ export interface MatchMediaTabsProps {
   selectedMatch: PortalMatchSummary;
   fieldVideos: PortalFileEntry[];
   limelightVideos: PortalFileEntry[];
+  primarySyncVideo?: PortalFileEntry | null;
+  syncVideoElRef?: Ref<HTMLVideoElement>;
+  onSyncedVideoLoadedMetadata?: (video: HTMLVideoElement) => void;
+  onSyncedVideoError?: () => void;
 }
 
 export function MatchMediaTabs({
@@ -22,8 +27,19 @@ export function MatchMediaTabs({
   selectedMatch,
   fieldVideos,
   limelightVideos,
+  primarySyncVideo,
+  syncVideoElRef,
+  onSyncedVideoLoadedMetadata,
+  onSyncedVideoError,
 }: MatchMediaTabsProps) {
   if (activeTab === "field_video") {
+    const playableFieldVideos = fieldVideos.filter(isPlayableVideoFile);
+    const fieldSyncTarget =
+      playableFieldVideos.find(
+        (v) => v.relative_path === primarySyncVideo?.relative_path
+      ) ??
+      playableFieldVideos[0] ??
+      null;
     return (
       <div className="space-y-5 p-6">
         {fieldVideos.length === 0 ? (
@@ -35,6 +51,7 @@ export function MatchMediaTabs({
             const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
             const mediaUrl = encodeMediaPathUrl(selectedMatch, v.relative_path);
             if (isPlayableVideoFile(v)) {
+              const isSyncTarget = fieldSyncTarget?.relative_path === v.relative_path;
               return (
                 <PortalVideoCard
                   key={videoKey}
@@ -44,6 +61,13 @@ export function MatchMediaTabs({
                   downloadHref={mediaUrl}
                   downloadFilename={v.original_filename}
                   downloadLabel={formatBytes(v.size_bytes)}
+                  videoRef={isSyncTarget ? syncVideoElRef : undefined}
+                  onLoadedMetadata={
+                    isSyncTarget && onSyncedVideoLoadedMetadata
+                      ? (e) => onSyncedVideoLoadedMetadata(e.currentTarget)
+                      : undefined
+                  }
+                  onPlaybackError={isSyncTarget ? onSyncedVideoError : undefined}
                   className="mx-auto max-w-4xl"
                 />
               );
@@ -78,6 +102,13 @@ export function MatchMediaTabs({
   }
 
   if (activeTab === "limelight") {
+    const playableLimelightVideos = limelightVideos.filter(isPlayableVideoFile);
+    const limelightSyncTarget =
+      playableLimelightVideos.find(
+        (v) => v.relative_path === primarySyncVideo?.relative_path
+      ) ??
+      playableLimelightVideos[0] ??
+      null;
     return (
       <div className="space-y-5 p-6">
         {limelightVideos.length === 0 ? (
@@ -89,6 +120,8 @@ export function MatchMediaTabs({
             const videoKey = `${selectedMatch.bundle_id}:${v.relative_path}`;
             const mediaUrl = encodeMediaPathUrl(selectedMatch, v.relative_path);
             if (isPlayableVideoFile(v)) {
+              const isSyncTarget =
+                limelightSyncTarget?.relative_path === v.relative_path;
               return (
                 <PortalVideoCard
                   key={videoKey}
@@ -98,6 +131,13 @@ export function MatchMediaTabs({
                   downloadHref={mediaUrl}
                   downloadFilename={v.original_filename}
                   downloadLabel={`Download (${formatBytes(v.size_bytes)})`}
+                  videoRef={isSyncTarget ? syncVideoElRef : undefined}
+                  onLoadedMetadata={
+                    isSyncTarget && onSyncedVideoLoadedMetadata
+                      ? (e) => onSyncedVideoLoadedMetadata(e.currentTarget)
+                      : undefined
+                  }
+                  onPlaybackError={isSyncTarget ? onSyncedVideoError : undefined}
                   className="mx-auto max-w-4xl"
                 />
               );
@@ -162,6 +202,7 @@ export function MatchMediaTabs({
                 <a
                   href={href}
                   download={f.original_filename}
+                  aria-label={`Download ${f.original_filename}`}
                   className="hig-pressable inline-flex h-11 shrink-0 items-center gap-2 rounded-hig-control bg-hig-brand px-4 text-[14px] font-bold text-hig-ink-inverse shadow-hig-control"
                 >
                   <Download className="h-4 w-4" />

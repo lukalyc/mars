@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactEventHandler, type Ref } from "react";
+import { useState, type ReactEventHandler, type Ref } from "react";
 import { AlertCircle, Download, Link2, RefreshCw } from "lucide-react";
 
 export interface PortalVideoCardProps {
@@ -18,6 +18,7 @@ export interface PortalVideoCardProps {
   onRateChange?: ReactEventHandler<HTMLVideoElement>;
   onTimeUpdate?: ReactEventHandler<HTMLVideoElement>;
   onLoadedMetadata?: ReactEventHandler<HTMLVideoElement>;
+  onPlaybackError?: () => void;
   compact?: boolean;
   className?: string;
 }
@@ -39,18 +40,16 @@ export function PortalVideoCard({
   onRateChange,
   onTimeUpdate,
   onLoadedMetadata,
+  onPlaybackError,
   compact = false,
   className = "",
 }: PortalVideoCardProps) {
-  const [playbackError, setPlaybackError] = useState(false);
+  const [errorSrc, setErrorSrc] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-
-  useEffect(() => {
-    setPlaybackError(false);
-  }, [src]);
+  const hasError = errorSrc === src;
 
   const handleRetry = () => {
-    setPlaybackError(false);
+    setErrorSrc(null);
     setReloadKey((k) => k + 1);
   };
 
@@ -74,16 +73,18 @@ export function PortalVideoCard({
             <button
               type="button"
               onClick={onSelectSyncCamera}
+              aria-label={`Sync ${title}`}
               className="hig-pressable hig-hover-surface inline-flex h-8 shrink-0 items-center gap-1.5 rounded-hig-sm border border-hig-sep-subtle bg-hig-inset px-2.5 text-[11px] font-semibold text-hig-ink-secondary hover:text-hig-ink-primary"
             >
               <Link2 className="h-3.5 w-3.5" />
               <span>Sync this camera</span>
             </button>
           )}
-          {downloadHref && (
+          {downloadHref && !hasError && (
             <a
               href={downloadHref}
               download={downloadFilename}
+              aria-label={`Download ${title}`}
               className={`hig-pressable hig-hover-surface inline-flex shrink-0 items-center gap-2 border border-hig-sep-subtle bg-hig-surface-raised font-mono font-semibold text-hig-ink-primary hig-tabular ${
                 compact
                   ? "h-8 rounded-hig-sm px-2.5 text-[11px]"
@@ -103,7 +104,7 @@ export function PortalVideoCard({
         </div>
       </div>
 
-      {playbackError ? (
+      {hasError ? (
         <div
           role="alert"
           className="rounded-hig-tile border border-hig-err-border bg-hig-err-surface p-4 text-[13px] text-hig-err-text"
@@ -127,6 +128,7 @@ export function PortalVideoCard({
                   <a
                     href={downloadHref}
                     download={downloadFilename}
+                    aria-label={`Download ${title}`}
                     className="hig-pressable inline-flex h-9 items-center gap-1.5 rounded-hig-sm bg-hig-brand px-3 font-mono text-[12px] font-bold text-hig-ink-inverse"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -145,7 +147,10 @@ export function PortalVideoCard({
           playsInline
           preload="metadata"
           src={src}
-          onError={() => setPlaybackError(true)}
+          onError={() => {
+            setErrorSrc(src);
+            onPlaybackError?.();
+          }}
           onPlay={onPlay}
           onPause={onPause}
           onSeeked={onSeeked}
