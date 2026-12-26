@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Activity,
   AlertCircle,
@@ -74,6 +74,22 @@ function safeReplaceUrl(url: string): void {
   }
 }
 
+// Matches Tailwind v4 `--breakpoint-lg: 64rem` used by MatchSidebar (`hidden lg:flex`).
+const DESKTOP_SIDEBAR_MQ =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(min-width: 64rem)")
+    : null;
+
+function subscribeDesktopSidebar(callback: () => void): () => void {
+  if (!DESKTOP_SIDEBAR_MQ) return () => {};
+  DESKTOP_SIDEBAR_MQ.addEventListener("change", callback);
+  return () => DESKTOP_SIDEBAR_MQ.removeEventListener("change", callback);
+}
+
+function getDesktopSidebarSnapshot(): boolean {
+  return DESKTOP_SIDEBAR_MQ ? DESKTOP_SIDEBAR_MQ.matches : false;
+}
+
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
@@ -97,6 +113,11 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("telemetry");
   const [splitView, setSplitView] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const isDesktopSidebar = useSyncExternalStore(
+    subscribeDesktopSidebar,
+    getDesktopSidebarSnapshot,
+    () => false
+  );
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   const [loadedLog, setLoadedLog] = useState<LoadedLogState | null>(null);
@@ -801,8 +822,12 @@ export function App() {
         lastSyncOriginRef.current = { source: "video", at: now };
         lastVideoPushAtRef.current = now;
         const video = syncVideoElRef.current;
+        const liveVideoTime =
+          video && video.readyState >= 1 && Number.isFinite(video.currentTime)
+            ? video.currentTime
+            : vTime;
         void studioRef.current.setPlayback({
-          time: range.start + (vTime - videoOffsetRef.current),
+          time: range.start + (liveVideoTime - videoOffsetRef.current),
           playing: video ? !video.paused && !video.ended : false,
           rate: video?.playbackRate || 1,
         });
@@ -1492,7 +1517,7 @@ export function App() {
                 <div className="flex h-full items-center justify-center p-8 text-center text-[15px] text-hig-ink-tertiary">
                   {matchesError || eventsError ? (
                     <div
-                      role="alert"
+                      role={!isDesktopSidebar && !drawerOpen ? "alert" : undefined}
                       className="max-w-md rounded-hig-card border border-hig-err-border bg-hig-surface p-6 text-hig-ink-secondary shadow-hig-card"
                     >
                       <AlertCircle className="mx-auto mb-3 h-6 w-6 text-hig-err-text" />
