@@ -9,35 +9,17 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import {
+  MAX_FRAME_SECONDS,
+  SPRING_PRESETS,
+  getReducedMotionSnapshot,
+  stepSpringFrame,
+  subscribeReducedMotion,
+  type SpringConfig,
+} from "../../../../shared-ui/springCore";
 
-export interface SpringConfig {
-  dampingRatio?: number;
-  response?: number;
-  precision?: number;
-}
-
-export const SPRING_PRESETS = {
-  press: { dampingRatio: 0.88, response: 0.22, precision: 0.001 } satisfies SpringConfig,
-  segment: { dampingRatio: 1.0, response: 0.28, precision: 0.05 } satisfies SpringConfig,
-  view: { dampingRatio: 1.0, response: 0.28, precision: 0.002 } satisfies SpringConfig,
-  toggle: { dampingRatio: 0.86, response: 0.24, precision: 0.05 } satisfies SpringConfig,
-  meter: { dampingRatio: 1.0, response: 0.32, precision: 0.05 } satisfies SpringConfig,
-} as const;
-
-const reducedMotionMq =
-  typeof window !== "undefined" && window.matchMedia
-    ? window.matchMedia("(prefers-reduced-motion: reduce)")
-    : null;
-
-function subscribeReducedMotion(callback: () => void): () => void {
-  if (!reducedMotionMq) return () => {};
-  reducedMotionMq.addEventListener("change", callback);
-  return () => reducedMotionMq.removeEventListener("change", callback);
-}
-
-function getReducedMotionSnapshot(): boolean {
-  return reducedMotionMq ? reducedMotionMq.matches : false;
-}
+export { SPRING_PRESETS };
+export type { SpringConfig };
 
 export function useReducedMotion(): boolean {
   return useSyncExternalStore(subscribeReducedMotion, getReducedMotionSnapshot, () => false);
@@ -78,19 +60,6 @@ export function useSpringValue(
       return;
     }
 
-    const omega = (2 * Math.PI) / response;
-    const stiffness = omega * omega;
-    const damping = 2 * dampingRatio * omega;
-
-    // Explicit Euler only stays stable below a step-size threshold, and that threshold
-    // depends on the spring's frequency: for the 0.22s/0.88 press preset it is ~30ms.
-    // Clamping a long frame to one large step therefore made the spring diverge (the
-    // value grew ~30x per frame, alternating sign), so a pressed button visibly shook and
-    // grew instead of settling. Sub-stepping keeps the integration stable for any frame
-    // time: slow frames take more, smaller steps rather than one unstable one.
-    const MAX_STEP_SECONDS = 0.004;
-    const MAX_FRAME_SECONDS = 0.25;
-
     const step = (now: number) => {
       if (lastTimeRef.current === null) lastTimeRef.current = now;
       const frameDt = Math.min(
@@ -99,42 +68,21 @@ export function useSpringValue(
       );
       lastTimeRef.current = now;
 
-      let remaining = frameDt;
-      while (remaining > 1e-9) {
-        const h = Math.min(MAX_STEP_SECONDS, remaining);
-        remaining -= h;
-        const accel = -stiffness * (posRef.current - targetRef.current) - damping * velRef.current;
-        velRef.current += accel * h;
-        posRef.current += velRef.current * h;
-      }
+      const next = stepSpringFrame({
+        pos: posRef.current,
+        vel: velRef.current,
+        start: startRef.current,
+        target: targetRef.current,
+        frameDt,
+        dampingRatio,
+        response,
+        precision,
+      });
+      posRef.current = next.pos;
+      velRef.current = next.vel;
 
-      if (!Number.isFinite(posRef.current) || !Number.isFinite(velRef.current)) {
-        posRef.current = targetRef.current;
-        velRef.current = 0;
-      }
-
-      // Dynamic relative safety net: bounds any future integrator regression around the
-      // active [start, target] range so both unit scales (0.965 <-> 1) and pixel ranges
-      // (0 <-> 28px toggles) animate smoothly without snapping or exploding.
-      const span = Math.max(1, Math.abs(targetRef.current - startRef.current));
-      const margin = span * 0.05;
-      const low = Math.min(startRef.current, targetRef.current) - margin;
-      const high = Math.max(startRef.current, targetRef.current) + margin;
-      if (posRef.current < low) {
-        posRef.current = low;
-        velRef.current = 0;
-      } else if (posRef.current > high) {
-        posRef.current = high;
-        velRef.current = 0;
-      }
-
-      if (
-        Math.abs(targetRef.current - posRef.current) < precision &&
-        Math.abs(velRef.current) < precision * 4
-      ) {
-        posRef.current = targetRef.current;
+      if (next.settled) {
         startRef.current = targetRef.current;
-        velRef.current = 0;
         lastTimeRef.current = null;
         rafRef.current = null;
         setValue(targetRef.current);

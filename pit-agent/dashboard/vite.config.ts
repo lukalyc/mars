@@ -6,6 +6,9 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5174,
+    fs: {
+      allow: ["..", "../../shared-ui"]
+    },
     proxy: {
       "/api": "http://127.0.0.1:8090",
       "/ws": {
