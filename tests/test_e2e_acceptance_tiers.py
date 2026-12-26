@@ -1081,17 +1081,15 @@ class TestTier1FeatureCoverage:
     def test_item15_theme_parity_web_portal_spring_and_pit_status_fields(
         self, tmp_path: Path
     ) -> None:
-        # Shared theme byte-identity (regression invariant)
+        # Shared theme shim byte-identity (regression invariant)
         for fname in ("index.css", "sky.ts"):
             cart_bytes = (REPO_ROOT / "cart-hub" / "frontend" / "src" / fname).read_bytes()
             pit_bytes = (REPO_ROOT / "pit-agent" / "dashboard" / "src" / fname).read_bytes()
             assert cart_bytes == pit_bytes, f"{fname} must remain byte-identical across Cart and Pit"
 
         # M6 sky.ts pauses timer loops when hidden/detached
-        cart_sky = (REPO_ROOT / "cart-hub" / "frontend" / "src" / "sky.ts").read_text(
-            encoding="utf-8"
-        )
-        every_fn = cart_sky.split("function every", 1)[1].split("export function startSkyEvents", 1)[0]
+        shared_sky = (REPO_ROOT / "shared-ui" / "sky.ts").read_text(encoding="utf-8")
+        every_fn = shared_sky.split("function every", 1)[1].split("export function startSkyEvents", 1)[0]
         assert "clearTimeout" in every_fn
 
         # Web Portal spring 4 ms sub-stepping + dynamic relative clamping (no bare "4" or "Math.max(")

@@ -44,6 +44,16 @@ def test_ci_workflow_gates_and_matrix() -> None:
     fe_runs = "\n".join(s.get("run", "") for s in fe_steps)
     assert "cmp -s cart-hub/frontend/src/index.css pit-agent/dashboard/src/index.css" in fe_runs
     assert "cmp -s cart-hub/frontend/src/sky.ts pit-agent/dashboard/src/sky.ts" in fe_runs
+    for shared_ui_file in (
+        "shared-ui/theme.css",
+        "shared-ui/sky.ts",
+        "shared-ui/matchLabel.ts",
+        "shared-ui/springCore.ts",
+        "shared-ui/assets/team-118-mark.svg",
+    ):
+        assert f"test -f {shared_ui_file}" in fe_runs
+    assert "stars-far.svg" in fe_runs
+    assert "stars-near.svg" in fe_runs
     ffmpeg_idx = next(i for i, s in enumerate(fe_steps) if "ffmpeg" in s.get("run", ""))
     debrief_fe_steps = [s for s in fe_steps if s.get("working-directory") == "debrief-agent/player"]
     assert len(debrief_fe_steps) == 1
@@ -202,6 +212,11 @@ def test_build_release_and_cut_release_structure() -> None:
         r"debrief-agent\debrief_agent\__init__.py",
         r"debrief-agent\player\package.json",
         r"deploy\build-release.ps1",
+        r"shared-ui\theme.css",
+        r"shared-ui\sky.ts",
+        r"shared-ui\matchLabel.ts",
+        r"shared-ui\springCore.ts",
+        r"shared-ui\assets\team-118-mark.svg",
     ):
         assert token in cut_ps1
 

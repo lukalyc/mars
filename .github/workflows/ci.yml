@@ -69,6 +69,17 @@ jobs:
         run: |
           cmp -s cart-hub/frontend/src/index.css pit-agent/dashboard/src/index.css
           cmp -s cart-hub/frontend/src/sky.ts pit-agent/dashboard/src/sky.ts
+          test -f shared-ui/theme.css
+          test -f shared-ui/sky.ts
+          test -f shared-ui/matchLabel.ts
+          test -f shared-ui/springCore.ts
+          test -f shared-ui/assets/team-118-mark.svg
+          legacy_svgs="$(find shared-ui cart-hub/frontend pit-agent/dashboard \( -name 'stars-far.svg' -o -name 'stars-near.svg' \))"
+          if [ -n "$legacy_svgs" ]; then
+            echo "Legacy starfield SVG(s) found (must remain removed):" >&2
+            echo "$legacy_svgs" >&2
+            exit 1
+          fi
 
       - name: Build Cart Hub frontend
         working-directory: cart-hub/frontend
