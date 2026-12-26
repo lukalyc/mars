@@ -52,8 +52,18 @@ def test_ci_workflow_gates_and_matrix() -> None:
         "shared-ui/assets/team-118-mark.svg",
     ):
         assert f"test -f {shared_ui_file}" in fe_runs
-    assert "stars-far.svg" in fe_runs
-    assert "stars-near.svg" in fe_runs
+    parity_steps = [s for s in fe_steps if s.get("name") == "Verify shared UI theme parity"]
+    assert len(parity_steps) == 1
+    parity_run = parity_steps[0]["run"]
+    assert re.search(
+        r"""legacy_svgs="\$\(find\s+shared-ui\s+cart-hub/frontend\s+pit-agent/dashboard\s+"""
+        r"""-path\s+'\*/node_modules'\s+-prune\s+-o\s+-type\s+f\s+"""
+        r"""\\\(\s+-name\s+'stars-far\.svg'\s+-o\s+-name\s+'stars-near\.svg'\s+\\\)\s+-print\)"\s*""",
+        parity_run,
+    )
+    guard_match = re.search(r'if \[ -n "\$legacy_svgs" \]; then\s+(.*?)\nfi\b', parity_run, re.DOTALL)
+    assert guard_match is not None
+    assert "exit 1" in guard_match.group(1)
     ffmpeg_idx = next(i for i, s in enumerate(fe_steps) if "ffmpeg" in s.get("run", ""))
     debrief_fe_steps = [s for s in fe_steps if s.get("working-directory") == "debrief-agent/player"]
     assert len(debrief_fe_steps) == 1

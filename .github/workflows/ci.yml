@@ -74,7 +74,7 @@ jobs:
           test -f shared-ui/matchLabel.ts
           test -f shared-ui/springCore.ts
           test -f shared-ui/assets/team-118-mark.svg
-          legacy_svgs="$(find shared-ui cart-hub/frontend pit-agent/dashboard \( -name 'stars-far.svg' -o -name 'stars-near.svg' \))"
+          legacy_svgs="$(find shared-ui cart-hub/frontend pit-agent/dashboard -path '*/node_modules' -prune -o -type f \( -name 'stars-far.svg' -o -name 'stars-near.svg' \) -print)"
           if [ -n "$legacy_svgs" ]; then
             echo "Legacy starfield SVG(s) found (must remain removed):" >&2
             echo "$legacy_svgs" >&2

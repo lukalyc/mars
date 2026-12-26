@@ -167,7 +167,7 @@ def test_css_avoids_firefox_compositor_traps(css_rel: str) -> None:
     """Shared theme CSS must not use backdrop-filter blur cascades or permanent will-change on .hig-pressable."""
     text = (REPO_ROOT / css_rel).read_text(encoding="utf-8")
     assert "backdrop-filter: blur" not in text
-    if css_rel == "shared-ui/theme.css":
+    if css_rel == "shared-ui/theme.css" or ".hig-pressable {" in text:
         pressable_block = text.split(".hig-pressable {", 1)[1].split("}", 1)[0]
         assert "will-change" not in pressable_block
 

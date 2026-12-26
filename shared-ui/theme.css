@@ -252,7 +252,7 @@
   background-color: var(--ink);
 }
 
-/* Single viewport-sized canvas rendered by src/sky.ts (avoids Firefox animated-SVG CPU burn) */
+/* Single viewport-sized canvas rendered by shared-ui/sky.ts (avoids Firefox animated-SVG CPU burn) */
 .sky-canvas {
   position: fixed;
   inset: 0;

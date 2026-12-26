@@ -33,7 +33,7 @@ MAX_STEP_LIMIT_SECONDS = 0.005
 SHARED_CORE_GUARDS = {
     "per-frame sub-step loop": r"while\s*\(\s*remaining",
     "sub-step cap": r"Math\.min\(\s*MAX_STEP_SECONDS",
-    "finite value guard": r"Number\.isFinite\(",
+    "finite value guard": r"!Number\.isFinite\(\s*pos\s*\)\s*\|\|\s*!Number\.isFinite\(\s*vel\s*\)",
     "dynamic clamp span": (
         r"Math\.max\(\s*1\s*,\s*Math\.abs\(\s*target\s*-\s*start\s*\)\s*\)"
     ),
