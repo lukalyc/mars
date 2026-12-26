@@ -255,13 +255,20 @@ export function PipelineView({
                 type="text"
                 value={manualCartUrl}
                 onChange={(e) => onManualCartUrlChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !syncingCart) {
+                    e.preventDefault();
+                    onSyncCart();
+                  }
+                }}
                 placeholder="Optional Cart URL override (auto-discovered via mDNS)"
                 aria-label="Optional Cart URL override"
                 className="h-[52px] min-w-0 flex-1 rounded-hig-control border border-hig-sep-subtle bg-ink px-4 font-mono text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none focus:border-hig-active"
               />
               <PressableButton
                 onClick={onSyncCart}
-                className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control hig-btn-secondary px-[22px] text-[15px]"
+                disabled={syncingCart}
+                className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control hig-btn-secondary px-[22px] text-[15px] disabled:opacity-60"
               >
                 <RefreshCw
                   className={`h-[18px] w-[18px] ${syncingCart ? "animate-spin" : ""}`}
