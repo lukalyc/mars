@@ -29,6 +29,7 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dismissedSyncError, setDismissedSyncError] = useState<string | null>(null);
 
   const selectedEventRef = useRef<string | null>(selectedEvent);
   selectedEventRef.current = selectedEvent;
@@ -207,6 +208,15 @@ export function App() {
     };
   }, [refreshAll]);
 
+  const lastSyncError = health?.last_error || null;
+  useEffect(() => {
+    if (!lastSyncError) {
+      setDismissedSyncError(null);
+    } else if (dismissedSyncError !== null && dismissedSyncError !== lastSyncError) {
+      setDismissedSyncError(null);
+    }
+  }, [lastSyncError, dismissedSyncError]);
+
   const selectedMatch =
     selectedMatchId !== null ? matches.find((m) => m.bundle_id === selectedMatchId) ?? null : null;
 
@@ -242,6 +252,9 @@ export function App() {
       loading={loading}
       syncing={syncing}
       error={error}
+      dismissedSyncError={dismissedSyncError}
+      onDismissError={() => setError(null)}
+      onDismissSyncError={(message) => setDismissedSyncError(message)}
       onSelectEvent={(evDir) => {
         setSelectedMatchId(null);
         setSelectedEvent(evDir);
