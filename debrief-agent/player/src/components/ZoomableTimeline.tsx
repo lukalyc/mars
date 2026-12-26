@@ -252,12 +252,13 @@ export function ZoomableTimeline({
     (e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.pointerId !== activePointerIdRef.current) return;
       activePointerIdRef.current = null;
+      clearHoldTimer();
       if (!isDragging) return;
       e.stopPropagation();
-      clearHoldTimer();
 
       const win = dragWindowRef.current ?? activeWindow;
-      const finalTime = positionToTime(e.clientX, win);
+      const releaseX = e.type === "pointercancel" ? lastPointerXRef.current : e.clientX;
+      const finalTime = positionToTime(releaseX, win);
       dragWindowRef.current = null;
       dragStartPosRef.current = null;
       setIsDragging(false);
@@ -359,7 +360,7 @@ export function ZoomableTimeline({
       onClick={(e) => e.stopPropagation()}
     >
       {/* Time readout + precision zoom toggle */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 lg:grid lg:grid-cols-[1fr_auto_1fr] lg:justify-normal">
         <div
           data-testid="timeline-time"
           className="tabular-time flex items-baseline gap-2 text-[18px]"
@@ -383,7 +384,7 @@ export function ZoomableTimeline({
             </button>
             <div
               data-testid="phase-readout"
-              className="min-w-[160px] max-w-[260px] flex-1 text-center text-[18px] sm:w-[260px] sm:flex-none"
+              className="min-w-[160px] max-w-[260px] text-center text-[18px] sm:w-[260px]"
             >
               {phase ? (
                 <>
@@ -411,7 +412,7 @@ export function ZoomableTimeline({
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2">
+        <div className="flex items-center justify-center gap-2 lg:col-start-3 lg:justify-end">
           {zoom > 1 && (
             <span
               data-testid="timeline-window-range"

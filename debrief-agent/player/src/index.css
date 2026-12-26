@@ -241,6 +241,11 @@ button {
   color: var(--sheet);
 }
 
+/* Placed before the active rule below so press feedback still turns amber. */
+.bp-muted {
+  color: var(--ink-2);
+}
+
 /* ---------- Events: drawing index ---------- */
 
 .index-row {
@@ -522,6 +527,11 @@ button.index-row::after,
   letter-spacing: 0.07em;
   text-transform: uppercase;
   transition: opacity 180ms ease, transform 240ms var(--ease-out);
+}
+
+/* Keep the top bar (Back + camera switcher) clickable above the z-30 error overlay. */
+.hud.top-0 {
+  z-index: 40;
 }
 
 .hud-hidden {

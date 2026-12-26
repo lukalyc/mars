@@ -73,6 +73,7 @@ export function App() {
 
   const handleSyncNow = useCallback(async () => {
     if (syncing) return;
+    setDismissedSyncError(null);
     setSyncing(true);
     try {
       await triggerSync();
@@ -210,9 +211,7 @@ export function App() {
 
   const lastSyncError = health?.last_error || null;
   useEffect(() => {
-    if (!lastSyncError) {
-      setDismissedSyncError(null);
-    } else if (dismissedSyncError !== null && dismissedSyncError !== lastSyncError) {
+    if (dismissedSyncError !== null && dismissedSyncError !== lastSyncError) {
       setDismissedSyncError(null);
     }
   }, [lastSyncError, dismissedSyncError]);
