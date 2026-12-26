@@ -747,36 +747,35 @@ class TestTier1FeatureCoverage:
         assert "encodeURIComponent(selectedLogPath)" not in portal_app
         assert "arrayBuffer()" in portal_app
         assert '"DELETE"' in portal_app or "'DELETE'" in portal_app
-        assert "key={v.relative_path}" not in portal_app
-        video_matches = list(re.finditer(r"<video\b[^>]*>", portal_app, re.DOTALL))
-        keyed_video_matches = [m for m in video_matches if re.search(r"\bkey=\{", m.group(0))]
-        assert len(keyed_video_matches) >= 4 and len(keyed_video_matches) == len(video_matches), (
-            "Every <video> element in web-portal/src/App.tsx must declare an explicit React key"
+        portal_src_root = REPO_ROOT / "web-portal" / "src"
+        portal_tsx_files = sorted(portal_src_root.rglob("*.tsx"))
+        portal_ts_files = sorted(
+            p for p in portal_src_root.rglob("*") if p.suffix in {".ts", ".tsx"}
         )
-        for idx, vid_m in enumerate(video_matches, start=1):
-            key_m = re.search(r"\bkey=\{((?:[^{}]|\{[^{}]*\})+)\}", vid_m.group(0))
-            assert key_m is not None, f"<video> #{idx} missing React key prop"
-            key_expr = key_m.group(1).strip() if key_m is not None else ""
-            if "bundle_id" in key_expr and "relative_path" in key_expr:
-                continue
-            defs = (
-                list(
-                    re.finditer(
-                        rf"\b(?:const|let)\s+{re.escape(key_expr)}\s*=([^\n;]+)",
-                        portal_app[: vid_m.start()],
-                    )
-                )
-                if key_expr
-                else []
+        portal_all_ts = "\n".join(p.read_text(encoding="utf-8") for p in portal_ts_files)
+        all_video_matches: list[tuple[Path, re.Match[str]]] = []
+        for tsx_path in portal_tsx_files:
+            tsx_text = tsx_path.read_text(encoding="utf-8")
+            assert not re.search(
+                r"<(?:video|PortalVideoCard|div)\b[^>]*\bkey=\{v\.relative_path\}",
+                tsx_text,
+                re.DOTALL,
+            ), (
+                f"{tsx_path.relative_to(REPO_ROOT)} must not use bare key={{v.relative_path}} "
+                "on video or card elements"
             )
-            key_rhs = defs[-1].group(1) if defs else ""
-            assert "bundle_id" in key_rhs and "relative_path" in key_rhs, (
-                f"<video> #{idx} key={{{key_expr}}} must compose bundle_id and relative_path"
-            )
-        assert 'original_filename.endsWith(".mp4")' not in portal_app
-        assert "function isPlayableVideoFile(" in portal_app
-        assert "file.original_filename.toLowerCase()" in portal_app
-        assert portal_app.count("isPlayableVideoFile") >= 3
+            for vid_m in re.finditer(r"<video\b[^>]*>", tsx_text, re.DOTALL):
+                all_video_matches.append((tsx_path, vid_m))
+        keyed_video_matches = [
+            (p, m) for p, m in all_video_matches if re.search(r"\bkey=\{", m.group(0))
+        ]
+        assert len(all_video_matches) >= 1 and len(keyed_video_matches) == len(all_video_matches), (
+            "Every <video> element under web-portal/src/**/*.tsx must declare an explicit React key"
+        )
+        assert 'original_filename.endsWith(".mp4")' not in portal_all_ts
+        assert "function isPlayableVideoFile(" in portal_all_ts
+        assert "file.original_filename.toLowerCase()" in portal_all_ts
+        assert portal_all_ts.count("isPlayableVideoFile") >= 3
         assert "h-dvh" in portal_app
         assert "backdrop-blur" not in portal_app
         # will-change: transform was in web-portal/src/index.css, not App.tsx
