@@ -255,6 +255,12 @@ export function PipelineView({
                 type="text"
                 value={manualCartUrl}
                 onChange={(e) => onManualCartUrlChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !syncingCart) {
+                    e.preventDefault();
+                    onSyncCart();
+                  }
+                }}
                 placeholder="Optional Cart URL override (auto-discovered via mDNS)"
                 aria-label="Optional Cart URL override"
                 className="h-[52px] min-w-0 flex-1 rounded-hig-control border border-hig-sep-subtle bg-ink px-4 font-mono text-[13px] text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none focus:border-hig-active"

@@ -116,11 +116,17 @@ interface PitShuttleButtonProps {
   onClick?: () => void;
 }
 
-export function PitShuttleButton({
-  state,
-  remainingCount = 0,
-  onClick,
-}: PitShuttleButtonProps) {
+function getShuttleVisualStyles(
+  state: PitShuttleVisualState,
+  remainingCount = 0
+): {
+  frame: string;
+  glyph: string;
+  badgeBg: string;
+  badgeInk: string;
+  badge: ReactNode;
+  label: string;
+} {
   const styles: Record<
     PitShuttleVisualState,
     { frame: string; glyph: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
@@ -158,7 +164,49 @@ export function PitShuttleButton({
       label: "No USB shuttle inserted",
     },
   };
-  const s = styles[state];
+  return styles[state];
+}
+
+function PitShuttleBadge({
+  state,
+  remainingCount = 0,
+}: {
+  state: PitShuttleVisualState;
+  remainingCount?: number;
+}) {
+  const s = getShuttleVisualStyles(state, remainingCount);
+  return (
+    <span
+      aria-hidden="true"
+      className={`relative inline-block h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
+    >
+      <span
+        className={`pointer-events-none absolute left-[13px] ${
+          state === "syncing" ? "top-[12px]" : "top-[14px]"
+        }`}
+      >
+        <UsbGlyph colorClass={s.glyph} showSlash={state === "missing"} />
+      </span>
+      {state === "syncing" && (
+        <span className="pointer-events-none absolute bottom-[5px] left-[10px] h-[3px] w-[52px] overflow-hidden rounded-full bg-hig-inset">
+          <span className="block h-full w-full animate-pulse rounded-full bg-hig-active" />
+        </span>
+      )}
+      <span
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
+      >
+        {s.badge}
+      </span>
+    </span>
+  );
+}
+
+export function PitShuttleButton({
+  state,
+  remainingCount = 0,
+  onClick,
+}: PitShuttleButtonProps) {
+  const s = getShuttleVisualStyles(state, remainingCount);
   const tip = {
     safe_to_remove: "Shuttle safe to remove.",
     syncing: "Copying from shuttle.",
@@ -206,12 +254,17 @@ interface PitDriveSyncButtonProps {
   onClick?: () => void;
 }
 
-export function PitDriveSyncButton({
-  state,
-  pendingCount = 0,
-  uploadPct = null,
-  onClick,
-}: PitDriveSyncButtonProps) {
+function getDriveVisualStyles(
+  state: PitDriveVisualState,
+  pendingCount = 0
+): {
+  frame: string;
+  icon: string;
+  badgeBg: string;
+  badgeInk: string;
+  badge: ReactNode;
+  label: string;
+} {
   const styles: Record<
     PitDriveVisualState,
     { frame: string; icon: string; badgeBg: string; badgeInk: string; badge: ReactNode; label: string }
@@ -249,7 +302,57 @@ export function PitDriveSyncButton({
       label: "Google Drive offline (no rclone)",
     },
   };
-  const s = styles[state];
+  return styles[state];
+}
+
+function PitDriveBadge({
+  state,
+  pendingCount = 0,
+  uploadPct = null,
+}: {
+  state: PitDriveVisualState;
+  pendingCount?: number;
+  uploadPct?: number | null;
+}) {
+  const s = getDriveVisualStyles(state, pendingCount);
+  return (
+    <span
+      aria-hidden="true"
+      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+    >
+      <CloudUpload
+        className={`h-[22px] w-[22px] -translate-x-0.5 ${
+          state === "uploading" ? "-translate-y-0.5" : "translate-y-0.5"
+        } ${s.icon}`}
+      />
+      {state === "uploading" && (
+        <span className="pointer-events-none absolute bottom-[5px] left-[8px] h-[3px] w-[44px] overflow-hidden rounded-full bg-hig-inset">
+          {uploadPct != null ? (
+            <span
+              className="block h-full w-full origin-left rounded-full bg-hig-active transition-transform duration-200 ease-out motion-reduce:transition-none"
+              style={{ transform: `scaleX(${(Math.max(4, Math.min(100, uploadPct)) / 100).toFixed(4)})` }}
+            />
+          ) : (
+            <span className="block h-full w-full animate-pulse rounded-full bg-hig-active" />
+          )}
+        </span>
+      )}
+      <span
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
+      >
+        {s.badge}
+      </span>
+    </span>
+  );
+}
+
+export function PitDriveSyncButton({
+  state,
+  pendingCount = 0,
+  uploadPct = null,
+  onClick,
+}: PitDriveSyncButtonProps) {
+  const s = getDriveVisualStyles(state, pendingCount);
   const tip = {
     synced: "Google Drive synced.",
     uploading: "Uploading to Google Drive.",
@@ -588,7 +691,7 @@ export function PitFeedbackOverlay({
         className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-ok-border bg-hig-ok-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
-          <PitShuttleButton state="safe_to_remove" />
+          <PitShuttleBadge state="safe_to_remove" />
           <div className="min-w-0">
             <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
               Safe to remove FRC_SHUTTLE
@@ -615,7 +718,7 @@ export function PitFeedbackOverlay({
         className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-warn-border bg-hig-warn-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
-          <PitShuttleButton state="syncing" />
+          <PitShuttleBadge state="syncing" />
           <div className="min-w-0">
             <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
               Do not remove FRC_SHUTTLE
@@ -643,7 +746,7 @@ export function PitFeedbackOverlay({
         className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
-          <PitShuttleButton state="disabled" />
+          <PitShuttleBadge state="disabled" />
           <div className="min-w-0">
             <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
               No FRC_SHUTTLE inserted
@@ -684,7 +787,7 @@ export function PitFeedbackOverlay({
         className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-ok-border bg-hig-ok-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
-          <PitDriveSyncButton state="synced" />
+          <PitDriveBadge state="synced" />
           <div className="min-w-0">
             <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
               Google Shared Drive synced
@@ -715,7 +818,7 @@ export function PitFeedbackOverlay({
         className="hig-popover-top-right flex w-full flex-col gap-3 rounded-hig-tile border border-hig-sep-subtle bg-hig-surface px-4 py-3.5"
       >
         <div className="flex min-w-0 items-center gap-3.5">
-          <PitDriveSyncButton state="disabled" />
+          <PitDriveBadge state="disabled" />
           <div className="min-w-0">
             <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
               {disabledInSettings
@@ -770,7 +873,7 @@ export function PitFeedbackOverlay({
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3.5">
-            <PitDriveSyncButton state="uploading" pendingCount={pendingCount} uploadPct={uploadPct} />
+            <PitDriveBadge state="uploading" pendingCount={pendingCount} uploadPct={uploadPct} />
             <div className="min-w-0">
               <div className="truncate text-[16px] font-bold leading-snug text-hig-ink-primary">
                 {activeFile
@@ -783,6 +886,13 @@ export function PitFeedbackOverlay({
               </div>
             </div>
           </div>
+          <PressableButton
+            onClick={onDismiss}
+            aria-label="Dismiss"
+            className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-active-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            Dismiss
+          </PressableButton>
         </div>
       </div>
     );
@@ -793,10 +903,13 @@ export function PitFeedbackOverlay({
       role="alert"
       className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5"
     >
-      <div className="flex min-w-0 items-center gap-3.5">
-        <PitDriveSyncButton state="attention" />
-        <div className="min-w-0">
-          <div className="text-[16px] font-bold leading-snug text-hig-ink-primary">
+      <div className="flex min-w-0 flex-1 items-center gap-3.5">
+        <PitDriveBadge state="attention" />
+        <div className="min-w-0 flex-1">
+          <div
+            title={uploadLastError ?? undefined}
+            className="line-clamp-3 break-words font-mono text-[14px] font-bold leading-snug text-hig-ink-primary"
+          >
             {uploadLastError || "Google Drive upload paused"}
           </div>
           <div className="text-[13px] text-hig-err-text hig-tabular">
@@ -804,12 +917,21 @@ export function PitFeedbackOverlay({
           </div>
         </div>
       </div>
-      <PressableButton
-        onClick={onRetry}
-        className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
-      >
-        Retry now
-      </PressableButton>
+      <div className="flex shrink-0 items-center gap-2">
+        <PressableButton
+          onClick={onRetry}
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+        >
+          Retry now
+        </PressableButton>
+        <PressableButton
+          onClick={onDismiss}
+          aria-label="Dismiss"
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+        >
+          Dismiss
+        </PressableButton>
+      </div>
     </div>
   );
 }

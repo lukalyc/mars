@@ -50,12 +50,14 @@ function SettingsSwitch({
   label,
   description,
   testId,
+  disabled = false,
   onToggle,
 }: {
   checked: boolean;
   label: string;
   description: string;
   testId: string;
+  disabled?: boolean;
   onToggle: () => void;
 }) {
   return (
@@ -64,9 +66,10 @@ function SettingsSwitch({
       aria-checked={checked}
       aria-label={`${label}, ${checked ? "on" : "off"}`}
       data-testid={testId}
+      disabled={disabled}
       pressedScale={0.99}
       onClick={onToggle}
-      className="flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3 text-left hig-hover-row"
+      className="flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3 text-left hig-hover-row disabled:opacity-60"
     >
       <div className="min-w-0">
         <div className="text-[14px] font-semibold text-hig-ink-primary">{label}</div>
@@ -200,6 +203,9 @@ export function PitSettingsModal({
         const nextPath = String(patch.doglog_studio_exe ?? "");
         setDoglogInput(nextPath);
         setResolvedDoglog(nextPath || null);
+      }
+      if ("rclone_enabled" in patch) {
+        setRcloneEnabled(Boolean(patch.rclone_enabled));
       }
       onConfigSaved?.(message);
       return;
@@ -532,7 +538,16 @@ export function PitSettingsModal({
               label="Google Shared Drive auto-upload"
               description="Upload verified match bundles to Drive via rclone."
               testId="pit-toggle-rclone"
-              onToggle={() => setRcloneEnabled((v) => !v)}
+              disabled={saving}
+              onToggle={() => {
+                const next = !rcloneEnabled;
+                void saveConfigPatch(
+                  { rclone_enabled: next },
+                  next
+                    ? "Enabled Google Shared Drive auto-upload"
+                    : "Disabled Google Shared Drive auto-upload"
+                );
+              }}
             />
 
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">

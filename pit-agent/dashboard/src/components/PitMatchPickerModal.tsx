@@ -19,22 +19,48 @@ export function PitMatchPickerModal({
   onClose,
   onSubmit,
 }: Props) {
-  const initialType = /^(P|Q|E)/i.exec(initialMatchLabel)?.[1]?.toUpperCase() as
-    | "P"
-    | "Q"
-    | "E"
+  type MatchTypeCode = "P" | "Q" | "E" | "F";
+  const rawType = /^(P|Q|E|F)/i.exec(initialMatchLabel)?.[1]?.toUpperCase() as
+    | MatchTypeCode
     | undefined;
-  const initialDigits = /\d+/.exec(initialMatchLabel)?.[0] ?? "";
+  const rawDigits = /\d+/.exec(initialMatchLabel)?.[0] ?? "";
+  const parsedNum = rawDigits ? Number(rawDigits) : NaN;
 
-  const [matchType, setMatchType] = useState<"P" | "Q" | "E">(initialType ?? "Q");
+  let initialType: MatchTypeCode = rawType ?? "Q";
+  let initialDigits = rawDigits;
+  if (rawType === "E" && parsedNum >= 14 && parsedNum <= 16) {
+    initialType = "F";
+    initialDigits = String(parsedNum - 13);
+  } else if (rawType === "F") {
+    initialType = "F";
+    initialDigits = parsedNum >= 1 && parsedNum <= 3 ? String(parsedNum) : "";
+  }
+
+  const [matchType, setMatchType] = useState<MatchTypeCode>(initialType);
   const [digits, setDigits] = useState<string>(initialDigits);
   const [eventCode, setEventCode] = useState<string>(initialEventCode);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const appendDigit = useCallback((d: string) => {
-    setDigits((prev) => (prev.length >= 3 ? prev : prev === "0" ? d : prev + d));
-  }, []);
+  const handleSelectMatchType = (code: MatchTypeCode) => {
+    setMatchType(code);
+    if (code === "F" && !["1", "2", "3"].includes(digits)) {
+      setDigits("");
+    }
+  };
+
+  const appendDigit = useCallback(
+    (d: string) => {
+      if (matchType === "F") {
+        if (d === "1" || d === "2" || d === "3") {
+          setDigits(d);
+        }
+        return;
+      }
+      setDigits((prev) => (prev.length >= 3 ? prev : prev === "0" ? d : prev + d));
+    },
+    [matchType]
+  );
 
   const handleSave = useCallback(async () => {
     if (!digits || Number(digits) <= 0 || saving) return;
@@ -81,6 +107,9 @@ export function PitMatchPickerModal({
         return;
       }
       if (/^[0-9]$/.test(e.key)) {
+        if (matchType === "F" && e.key !== "1" && e.key !== "2" && e.key !== "3") {
+          return;
+        }
         e.preventDefault();
         appendDigit(e.key);
       } else if (e.key === "Backspace") {
@@ -96,7 +125,7 @@ export function PitMatchPickerModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [appendDigit, handleSave, onClose]);
+  }, [appendDigit, handleSave, matchType, onClose]);
 
   return (
     <div
@@ -147,17 +176,18 @@ export function PitMatchPickerModal({
           </label>
         </div>
 
-        <div className="mb-4 grid grid-cols-3 gap-2 rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1.5">
+        <div className="mb-4 grid grid-cols-4 gap-2 rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1.5">
           {(
             [
               ["P", "Practice"],
               ["Q", "Quals"],
               ["E", "Elims"],
+              ["F", "Finals"],
             ] as const
           ).map(([code, label]) => (
             <PressableButton
               key={code}
-              onClick={() => setMatchType(code)}
+              onClick={() => handleSelectMatchType(code)}
               className={`h-11 rounded-hig-control text-[14px] font-bold ${
                 matchType === code
                   ? "bg-hig-brand text-hig-ink-inverse"
@@ -170,19 +200,33 @@ export function PitMatchPickerModal({
         </div>
 
         <div className="grid grid-cols-3 gap-2">
-          {["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "DEL"].map((key) => (
-            <PressableButton
-              key={key}
-              onClick={() => {
-                if (key === "CLR") setDigits("");
-                else if (key === "DEL") setDigits((d) => d.slice(0, -1));
-                else appendDigit(key);
-              }}
-              className="flex h-12 items-center justify-center rounded-hig-control bg-hig-surface-raised font-mono text-[20px] font-bold text-hig-ink-primary hig-hover-surface hig-tabular"
-            >
-              {key === "DEL" ? <Delete className="h-5 w-5" /> : key}
-            </PressableButton>
-          ))}
+          {["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "DEL"].map((key) => {
+            const isFinalDisabled =
+              matchType === "F" &&
+              key !== "CLR" &&
+              key !== "DEL" &&
+              key !== "1" &&
+              key !== "2" &&
+              key !== "3";
+            return (
+              <PressableButton
+                key={key}
+                disabled={isFinalDisabled}
+                onClick={() => {
+                  if (key === "CLR") setDigits("");
+                  else if (key === "DEL") setDigits((d) => d.slice(0, -1));
+                  else appendDigit(key);
+                }}
+                className={`flex h-12 items-center justify-center rounded-hig-control font-mono text-[20px] font-bold hig-tabular ${
+                  isFinalDisabled
+                    ? "cursor-not-allowed bg-hig-inset text-hig-ink-disabled opacity-50"
+                    : "bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                }`}
+              >
+                {key === "DEL" ? <Delete className="h-5 w-5" /> : key}
+              </PressableButton>
+            );
+          })}
         </div>
 
         {error && (

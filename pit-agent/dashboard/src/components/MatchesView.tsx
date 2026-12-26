@@ -209,6 +209,10 @@ export function MatchesView({
     });
   }, [selected?.bundle_id, selectedFilesKey]);
 
+  useEffect(() => {
+    setConfirmDeleteId(null);
+  }, [selected?.bundle_id]);
+
   const uploadedCount = matches.filter(
     (m) => m.sync_state.google_drive === "complete"
   ).length;
@@ -440,7 +444,7 @@ export function MatchesView({
         {/* Left: Match List Card */}
         <section
           aria-label="Synced match list"
-          className="flex min-h-0 w-[63.2%] min-w-[520px] flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
+          className="flex min-h-0 w-[60%] min-w-[380px] flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3 xl:w-[63.2%] xl:min-w-[480px]"
         >
           <div
             ref={listScrollRef}
@@ -693,30 +697,49 @@ export function MatchesView({
                   {selected.files.map((f) => {
                     const isFileChecked = selectedFiles.has(f.relative_path);
                     const isLogFile = f.category === "robot_log" || f.category === "hoot_log";
+                    const toggleFileSelection = () => {
+                      setSelectedFiles((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(f.relative_path)) next.delete(f.relative_path);
+                        else next.add(f.relative_path);
+                        return next;
+                      });
+                    };
                     return (
                       <div
                         key={f.relative_path}
-                        className="flex items-center justify-between gap-3 rounded-hig-sm border border-hig-sep-hairline bg-hig-inset px-3.5 py-2.5"
+                        onClick={onMoveFilesBatch ? toggleFileSelection : undefined}
+                        className={`flex items-center justify-between gap-3 rounded-hig-sm border px-3.5 py-2.5 ${
+                          onMoveFilesBatch
+                            ? `cursor-pointer ${
+                                isFileChecked
+                                  ? "border-hig-active-border bg-hig-active-surface"
+                                  : "border-hig-sep-hairline bg-hig-inset hig-hover-row"
+                              }`
+                            : "border-hig-sep-hairline bg-hig-inset"
+                        }`}
                       >
                         <div className="flex min-w-0 items-center gap-2.5">
                           {onMoveFilesBatch && (
                             <PressableButton
-                              onClick={() => {
-                                setSelectedFiles((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(f.relative_path)) next.delete(f.relative_path);
-                                  else next.add(f.relative_path);
-                                  return next;
-                                });
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleFileSelection();
                               }}
                               aria-label={`Select ${f.original_filename}`}
-                              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${
-                                isFileChecked
-                                  ? "border-hig-active bg-hig-active text-hig-ink-inverse"
-                                  : "border-hig-sep-strong bg-hig-surface-raised"
-                              }`}
+                              aria-pressed={isFileChecked}
+                              className="flex h-9 w-9 min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-hig-control hig-hover-surface"
                             >
-                              {isFileChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                              <span
+                                aria-hidden="true"
+                                className={`flex h-5 w-5 items-center justify-center rounded border ${
+                                  isFileChecked
+                                    ? "border-hig-active bg-hig-active text-hig-ink-inverse"
+                                    : "border-hig-sep-strong bg-hig-surface-raised"
+                                }`}
+                              >
+                                {isFileChecked && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+                              </span>
                             </PressableButton>
                           )}
                           <div className="min-w-0">
@@ -737,7 +760,10 @@ export function MatchesView({
                           {isLogFile && (
                             <PressableButton
                               disabled={!advantagescopeAvailable}
-                              onClick={() => onOpenAdvantageScope(selected.bundle_id, f.relative_path)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenAdvantageScope(selected.bundle_id, f.relative_path);
+                              }}
                               aria-label={`Open ${f.original_filename} in AdvantageScope`}
                               title={
                                 !advantagescopeAvailable
@@ -758,7 +784,10 @@ export function MatchesView({
                             f.category === "robot_log" &&
                             /\.(?:wpilog|wpilogxz)$/i.test(f.relative_path) && (
                               <PressableButton
-                                onClick={() => onOpenDoglogStudio(selected.bundle_id, f.relative_path)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenDoglogStudio(selected.bundle_id, f.relative_path);
+                                }}
                                 aria-label={`Open ${f.original_filename} in DogLog Studio`}
                                 title="Open in DogLog Studio"
                                 className="flex h-8 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2 font-mono text-[11px] font-bold text-hig-ink-primary hig-hover-surface"
@@ -768,7 +797,10 @@ export function MatchesView({
                             )}
                           {onMoveFile && (
                             <PressableButton
-                              onClick={() => onMoveFile(selected, f)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onMoveFile(selected, f);
+                              }}
                               className="h-8 rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-2.5 text-[12px] font-semibold text-hig-ink-primary hig-hover-surface"
                             >
                               Move
@@ -869,15 +901,23 @@ export function MatchesView({
                   </PressableButton>
                   {onDeleteBundle && (
                     confirmDeleteId === selected.bundle_id ? (
-                      <PressableButton
-                        onClick={() => {
-                          setConfirmDeleteId(null);
-                          onDeleteBundle(selected.bundle_id);
-                        }}
-                        className="flex h-11 items-center justify-center gap-1.5 rounded-hig-control bg-hig-alert px-3.5 text-[13px] font-bold text-hig-ink-primary"
-                      >
-                        Confirm
-                      </PressableButton>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <PressableButton
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            onDeleteBundle(selected.bundle_id);
+                          }}
+                          className="flex h-11 items-center justify-center gap-1.5 rounded-hig-control bg-hig-alert px-3.5 text-[13px] font-bold text-hig-ink-primary"
+                        >
+                          Confirm
+                        </PressableButton>
+                        <PressableButton
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="flex h-11 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
+                        >
+                          Cancel
+                        </PressableButton>
+                      </div>
                     ) : (
                       <PressableButton
                         onClick={() => setConfirmDeleteId(selected.bundle_id)}
