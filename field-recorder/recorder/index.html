@@ -42,7 +42,7 @@
         <div class="panel-head"><h2 id="preview-heading">Live preview</h2><span id="signal">Camera disconnected</span></div>
         <div class="screen">
           <video id="preview" muted autoplay playsinline hidden></video>
-          <div id="waiting" class="waiting"><strong>Connect the capture card</strong><small>Enable the camera, then select your HDMI capture input.</small></div>
+          <div id="waiting" class="waiting"><strong>Connect the capture card</strong><small>Enable the camera to start. Switch inputs in Capture settings if needed.</small></div>
         </div>
         <div class="record-controls">
           <button id="connect">Enable camera</button>
@@ -68,13 +68,14 @@
           <label>Event<input id="event" required maxlength="64" autocomplete="off" list="events" placeholder="e.g. Houston District"></label>
           <datalist id="events"></datalist>
           <label>Year<input id="year" required inputmode="numeric" pattern="[1-9][0-9]{3}" maxlength="4" placeholder="e.g. 2027"></label>
-          <label>Match number<input id="match" required maxlength="24" autocomplete="off" placeholder="e.g. Q17"></label>
+          <div class="match-field"><label for="match">Match number</label><span class="match-input-row"><input id="match" required maxlength="24" autocomplete="off" placeholder="e.g. Q17"><button id="match-next" type="button" title="Increment match number" aria-label="Increment match number">+1</button></span></div>
           <label>Camera view<select id="view" required><option>Field-side</option><option>Full field</option></select></label>
           <div id="finish" hidden>
             <canvas id="title-card" width="3840" height="2160" aria-label="Title card preview" hidden></canvas>
             <button id="generate" type="button">Generate title card</button>
             <button id="save-title" class="primary" type="submit" disabled>Save with title card</button>
             <button id="save-plain" type="button">Save without title card</button>
+            <small id="save-plain-note" class="field-note">Saving without a title card keeps the clip local by default — clips 90s or longer with a title card auto-push to Cart.</small>
           </div>
         </form>
         <p id="status" role="status">Connect a camera to begin.</p>

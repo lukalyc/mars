@@ -27,7 +27,7 @@ h1 { font-size: clamp(30px, 5vw, 48px); }
 button, .action { min-height: 48px; padding: 10px 15px; touch-action: manipulation; border-radius: 7px; font: inherit; font-weight: 700; cursor: pointer; }
 button { background: #1c1c1c; border: 1px solid #404040; color: #fff; }
 button:hover { background: #282828; }
-button:disabled { opacity: .55; cursor: wait; }
+button:disabled { opacity: .55; cursor: not-allowed; }
 :focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .panel-head { border-bottom: 1px solid var(--line); padding: 11px 16px; min-height: 70px; }
