@@ -129,7 +129,18 @@ try {
         finally {
             Pop-Location
         }
-        Write-Host "  [OK] Frontend and Web Portal checks/builds passed." -ForegroundColor Green
+        $fieldRecorderDir = Join-Path $RepoRoot "field-recorder"
+        Push-Location $fieldRecorderDir
+        try {
+            & $npmCmd.Source run check
+            if ($LASTEXITCODE -ne 0) { throw "npm run check failed in field-recorder." }
+            & $npmCmd.Source test
+            if ($LASTEXITCODE -ne 0) { throw "npm test failed in field-recorder." }
+        }
+        finally {
+            Pop-Location
+        }
+        Write-Host "  [OK] Frontend, Web Portal, and Field Recorder checks/builds passed." -ForegroundColor Green
     }
 
     # 3. Sync version across package manifests
