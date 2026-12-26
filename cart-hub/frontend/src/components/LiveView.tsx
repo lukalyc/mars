@@ -164,7 +164,7 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
 
   if (isReady) {
     return (
-      <div className="hig-verdict-ok flex min-h-[164px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
+      <div className="hig-verdict-ok flex min-h-[132px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="text-[17px] font-bold text-hig-ok-ink">{device.label}</span>
@@ -196,7 +196,7 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
 
   if (isSyncing) {
     return (
-      <div className="hig-verdict-active flex min-h-[164px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
+      <div className="hig-verdict-active flex min-h-[132px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <Tablet className="h-[22px] w-[22px] shrink-0 text-hig-active" />
@@ -230,7 +230,7 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
 
   return (
     <div
-      className={`flex flex-1 flex-col justify-between rounded-hig-tile px-6 py-5 ${
+      className={`flex min-h-[132px] flex-1 flex-col justify-between rounded-hig-tile px-6 py-5 ${
         isError ? "hig-verdict-err" : "bg-hig-inset"
       }`}
     >
@@ -260,7 +260,10 @@ function DebriefTile({ device }: { device: DebriefDeviceState }) {
         </span>
       </div>
       <p className="text-[15px] text-hig-ink-secondary">
-        {device.detail || "Connect via USB-C Ethernet to auto-sync latest match."}
+        {device.detail ||
+          (device.connected
+            ? "Docked · Waiting for match video."
+            : "Connect via USB-C Ethernet to auto-sync latest match.")}
       </p>
     </div>
   );
@@ -312,7 +315,7 @@ export const LiveView = memo(function LiveView({
       : "Waiting for robot Ethernet";
 
   const powerDetail = activeDevice
-    ? `Pulling ${activeDevice.name} footage — ${formatBytes(activeDevice.bytes_done)} of ${formatBytes(activeDevice.bytes_total)} verified`
+    ? `Pulling ${activeDevice.name} ${activeDevice.id === "roborio" || activeDevice.name.toLowerCase().includes("roborio") ? "logs" : "footage"} — ${formatBytes(activeDevice.bytes_done)} of ${formatBytes(activeDevice.bytes_total)} verified`
     : robotSafe
       ? "WPILib, CTRE .hoot, and Limelight clips verified on cart NVMe."
       : robotError
@@ -334,10 +337,17 @@ export const LiveView = memo(function LiveView({
   const syncingDebriefCount = debriefDevices.filter(
     (d) => d.connected && d.status === "syncing"
   ).length;
+  const errorDebriefCount = debriefDevices.filter(
+    (d) => d.connected && d.status === "error"
+  ).length;
   const debriefBase =
     connectedDebriefCount === 0
       ? "No tablets docked"
-      : `${readyDebriefCount} ready · ${syncingDebriefCount} syncing`;
+      : [
+          `${readyDebriefCount} ready`,
+          `${syncingDebriefCount} syncing`,
+          ...(errorDebriefCount > 0 ? [`${errorDebriefCount} fault`] : []),
+        ].join(" · ");
   const convertingLabel = status?.ffmpeg_active_file
     ? (status.ffmpeg_pending_count ?? 0) > 0
       ? `Converting (${(status.ffmpeg_pending_count ?? 0) + 1} queued)`
@@ -360,7 +370,7 @@ export const LiveView = memo(function LiveView({
   const stagedFileCount = status?.staged_file_count ?? 0;
 
   return (
-    <div className="flex min-h-full w-full flex-col gap-4 p-6">
+    <div className="flex min-h-full w-full flex-col gap-4 p-4 xl:p-6">
       {stagedRuns.length > 0 && onOpenStagedTriage && (
         <div
           data-testid="staged-triage-banner"
@@ -464,9 +474,9 @@ export const LiveView = memo(function LiveView({
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 gap-6">
+      <div className="flex min-h-0 flex-1 gap-4 xl:gap-6">
       {/* Left Column: Match & Robot Verdict + Robot & Limelights (688px proportion) */}
-      <div className="flex w-[56%] min-w-[540px] flex-col gap-5">
+      <div className="flex w-[54%] min-w-[440px] flex-col gap-5 xl:w-[56%] xl:min-w-[540px]">
         {/* Match & Power Verdict Hero Card */}
         <section
           aria-label="Active match and robot power verdict"
@@ -630,7 +640,7 @@ export const LiveView = memo(function LiveView({
         {/* Robot & Limelights Breakdown Card */}
         <section
           aria-label="Robot and Limelight channels"
-          className="flex min-h-[340px] flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass px-6 pt-6 pb-4"
+          className="flex min-h-[240px] flex-1 flex-col justify-between overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass px-6 pt-6 pb-4 xl:min-h-[320px]"
         >
           <div className="flex min-h-0 flex-col gap-2">
             <div className="flex items-center justify-between pb-2">
@@ -709,9 +719,11 @@ export const LiveView = memo(function LiveView({
                 className={`inline-flex items-center rounded-full px-2.5 py-1 font-mono text-[13px] font-bold hig-tabular ${
                   mediaSafe
                     ? "bg-[rgba(0,0,0,0.16)] text-hig-ok-ink"
-                    : mediaTransferring
-                      ? "bg-hig-active text-hig-ink-inverse"
-                      : "bg-hig-control text-hig-ink-secondary"
+                    : mediaError
+                      ? "bg-hig-alert text-hig-ink-primary"
+                      : mediaTransferring
+                        ? "bg-hig-active text-hig-ink-inverse"
+                        : "bg-hig-control text-hig-ink-secondary"
                 }`}
               >
                 {(mediaSafe || mediaError || mediaTransferring) && (
@@ -723,9 +735,11 @@ export const LiveView = memo(function LiveView({
                 )}
                 {mediaSafe
                   ? `${formatBytes(mediaDevice?.bytes_total || mediaDevice?.bytes_done || 0)} verified`
-                  : mediaTransferring
-                    ? `${Math.round(mediaDevice?.progress_pct ?? 0)}% copying`
-                    : "Awaiting tablet"}
+                  : mediaError
+                    ? "Fault"
+                    : mediaTransferring
+                      ? `${Math.round(mediaDevice?.progress_pct ?? 0)}% copying`
+                      : "Awaiting tablet"}
               </span>
             </div>
 
@@ -799,7 +813,7 @@ export const LiveView = memo(function LiveView({
         {/* Debrief Tablets Card */}
         <section
           aria-label="Debrief tablets"
-          className="flex min-h-[340px] flex-1 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3"
+          className="flex min-h-[240px] flex-1 flex-col gap-3 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3 xl:min-h-[320px]"
         >
           <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
             <h2 className="shrink-0 text-[20px] font-semibold tracking-[-0.015em] text-hig-ink-primary">
@@ -807,7 +821,11 @@ export const LiveView = memo(function LiveView({
             </h2>
             <span
               className={`min-w-0 truncate font-mono text-[14px] font-semibold hig-tabular ${
-                readyDebriefCount > 0 ? "text-hig-ok-text" : "text-hig-ink-tertiary"
+                errorDebriefCount > 0
+                  ? "text-hig-err-text"
+                  : readyDebriefCount > 0
+                    ? "text-hig-ok-text"
+                    : "text-hig-ink-tertiary"
               }`}
             >
               {debriefSummary}

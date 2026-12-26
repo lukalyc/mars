@@ -1262,13 +1262,13 @@ export function App() {
               )}
               {selectedBundleDetail.files.map((f) => {
                 // Mirror the backend rule: Limelight `.avi` (missing `.mp4` sibling) or
-                // unconverted non-`.mp4` `field_video` clips can be converted on demand.
+                // unconverted `field_video` clips (including HDR/HEVC `.mp4`) can be converted on demand.
                 const mp4Path = limelightMp4Sibling(f.relative_path);
                 const lowerName = f.original_filename.toLowerCase();
                 const isConvertibleFieldVideo =
                   f.category === "field_video" &&
                   !f.source_device.endsWith(":ffmpeg") &&
-                  [".mov", ".m4v", ".mkv", ".avi", ".webm"].some((ext) =>
+                  [".mov", ".m4v", ".mkv", ".avi", ".webm", ".mp4"].some((ext) =>
                     lowerName.endsWith(ext)
                   );
                 const showConvert =
