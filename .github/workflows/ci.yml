@@ -161,6 +161,21 @@ jobs:
               throw "Installer/OTA smoke test failed (exit $LASTEXITCODE)."
           }
 
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify Field Recorder syntax & sync tests (Windows)
+        working-directory: field-recorder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm run check
+          if ($LASTEXITCODE -ne 0) { throw "field-recorder check failed (exit $LASTEXITCODE)." }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw "field-recorder tests failed (exit $LASTEXITCODE)." }
+
   playwright-e2e:
     name: Playwright E2E Suite
     runs-on: ubuntu-latest
