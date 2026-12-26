@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -46,20 +46,15 @@ def _app_attr(name: str, default: Any) -> Any:
 def build_matches_router(
     controller: PitAgentController,
     local_pit_only: Sequence[Any],
+    require_local_pit: Callable[[Request], None],
 ) -> APIRouter:
     ctrl = controller
     router = APIRouter()
 
-    def _enforce_local_pit(request: Request) -> None:
-        for dep in local_pit_only:
-            dependency = getattr(dep, "dependency", None)
-            if dependency is not None:
-                dependency(request)
-
     @router.get("/api/matches")
     async def list_matches(request: Request, include_unsorted: bool = False) -> list[dict[str, Any]]:
         if include_unsorted:
-            _enforce_local_pit(request)
+            require_local_pit(request)
         return [
             m.model_dump(mode="json")
             for m in ctrl.store.list_bundles()

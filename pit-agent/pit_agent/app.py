@@ -578,7 +578,7 @@ def create_app(
     local_pit_only = [Depends(require_local_pit)]
 
     app.include_router(build_system_router(ctrl, local_pit_only))
-    app.include_router(build_matches_router(ctrl, local_pit_only))
+    app.include_router(build_matches_router(ctrl, local_pit_only, require_local_pit))
 
     dist_dir = _resolve_dashboard_dist(ctrl.config)
     if dist_dir is not None:
