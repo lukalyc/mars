@@ -411,6 +411,83 @@ jobs:
               if (-not $debriefProc.HasExited) { Stop-Process -Id $debriefProc.Id -Force -ErrorAction SilentlyContinue }
           }
 
+          # Verify Field Recorder deploys cleanly with bundled Node/FFmpeg/FFprobe and serves Recorder UI
+          $smokeFrInstall = Join-Path $env:RUNNER_TEMP "smoke_fr_install"
+          $smokeFrArchive = Join-Path $env:RUNNER_TEMP "smoke_fr_archive"
+          New-Item -ItemType Directory -Path $smokeFrArchive -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 `
+            -Role FieldRecorder `
+            -Package $zipPath `
+            -InstallRoot $smokeFrInstall `
+            -DataRoot $smokeData `
+            -NoStart
+          if ($LASTEXITCODE -ne 0) { throw "deploy.ps1 FieldRecorder smoke deploy failed (exit $LASTEXITCODE)." }
+
+          $frCurrent = Join-Path $smokeFrInstall "current"
+          $frNodeExe = Join-Path $frCurrent "bin\node.exe"
+          $frFfmpegExe = Join-Path $frCurrent "bin\ffmpeg.exe"
+          $frFfprobeExe = Join-Path $frCurrent "bin\ffprobe.exe"
+          $frEntry = Join-Path $frCurrent "field-recorder\recorder.mjs"
+          if (-not (Test-Path $frNodeExe)) { throw "Bundled node.exe missing in deployed Field Recorder release!" }
+          if (-not (Test-Path $frFfmpegExe)) { throw "Bundled ffmpeg.exe missing in deployed Field Recorder release!" }
+          if (-not (Test-Path $frFfprobeExe)) { throw "Bundled ffprobe.exe missing in deployed Field Recorder release!" }
+          if (-not (Test-Path $frEntry)) { throw "field-recorder\recorder.mjs missing in deployed Field Recorder release!" }
+
+          $frCfg = Join-Path $smokeData "field-recorder-config.json"
+          [ordered]@{
+              cartUrl  = ""
+              deviceId = "field-recorder-smoke"
+              dataDir  = $smokeFrArchive
+              port     = 11855
+          } | ConvertTo-Json | Set-Content -Path $frCfg -Encoding utf8NoBOM
+
+          $frProc = $null
+          try {
+              & $frFfmpegExe -version
+              if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg.exe failed to run (exit $LASTEXITCODE)." }
+              & $frFfprobeExe -version
+              if ($LASTEXITCODE -ne 0) { throw "Bundled ffprobe.exe failed to run (exit $LASTEXITCODE)." }
+
+              $env:RECORDER_CONFIG = $frCfg
+              $env:RECORDER_PORT = "11855"
+              $env:RECORDER_DATA = $smokeFrArchive
+              $env:RECORDER_FFMPEG = $frFfmpegExe
+              $env:RECORDER_FFPROBE = $frFfprobeExe
+              $frProc = Start-Process -FilePath $frNodeExe -ArgumentList "`"$frEntry`"" -PassThru -NoNewWindow
+              $ok = $false
+              $healthJson = $null
+              for ($i = 0; $i -lt 25; $i++) {
+                  if ($frProc.HasExited) { throw "Field Recorder exited early during smoke test (exit $($frProc.ExitCode))." }
+                  try {
+                      $h = Invoke-WebRequest -Uri "http://127.0.0.1:11855/api/health" -UseBasicParsing -TimeoutSec 2
+                      if ($h.StatusCode -eq 200) {
+                          $healthJson = $h.Content | ConvertFrom-Json
+                          $ok = $true
+                          break
+                      }
+                  } catch {}
+                  Start-Sleep -Seconds 1
+              }
+              if (-not $ok) { throw "Field Recorder failed to become healthy during smoke test." }
+              if (-not $healthJson -or $healthJson.status -ne "ok" -or $healthJson.service -ne "field-recorder") {
+                  throw "Field Recorder /api/health returned unexpected payload."
+              }
+              $libResp = Invoke-WebRequest -Uri "http://127.0.0.1:11855/api/library" -UseBasicParsing -TimeoutSec 5
+              if ($libResp.StatusCode -ne 200) { throw "Field Recorder /api/library returned HTTP $($libResp.StatusCode)." }
+              $frRootResp = Invoke-WebRequest -Uri "http://127.0.0.1:11855/" -UseBasicParsing -TimeoutSec 5
+              if ($frRootResp.StatusCode -ne 200 -or $frRootResp.Content -notmatch "ROBONAUTS MATCH RECORDER") {
+                  throw "Field Recorder failed to serve Recorder UI HTML."
+              }
+              powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $frCurrent "deploy\verify-node.ps1") `
+                -Role FieldRecorder -Port 11855 -InstallRoot $smokeFrInstall -DataRoot $smokeData -ArchiveRoot $smokeFrArchive
+              if ($LASTEXITCODE -ne 0) { throw "verify-node.ps1 failed for FieldRecorder smoke test." }
+              Write-Host "[PASS] Field Recorder smoke test succeeded." -ForegroundColor Green
+          }
+          finally {
+              if ($null -ne $frProc -and -not $frProc.HasExited) { Stop-Process -Id $frProc.Id -Force -ErrorAction SilentlyContinue }
+              Remove-Item Env:RECORDER_CONFIG, Env:RECORDER_PORT, Env:RECORDER_DATA, Env:RECORDER_FFMPEG, Env:RECORDER_FFPROBE -ErrorAction SilentlyContinue
+          }
+
       - name: Generate Release Notes & Publish GitHub Release
         shell: pwsh
         env:

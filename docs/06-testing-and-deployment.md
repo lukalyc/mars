@@ -35,7 +35,7 @@ Key test suites covering competition failure modes, operator routing, and scale:
   - End-to-end pipeline verification (mock roboRIO + Limelight + Media → Cart → Shuttle → Pit → Cloud queue), operator-driven routing & `StagedTriageModal` grouping, Competition-in-a-Box drills, and Ed25519-signed Pit-to-Cart OTA handshakes.
 
 ### 1.2 Frontend Builds, Web Portal Patch & API Tests, PowerShell AST & Playwright E2E
-Build all four TypeScript/React frontends and run the Web Portal verification suites (matching `.github/workflows/ci.yml`):
+Build the four TypeScript/React frontends and run the Web Portal and Field Recorder verification suites (matching `.github/workflows/ci.yml`):
 
 ```powershell
 # Cart Hub, Pit Agent & Debrief Agent frontends
@@ -45,10 +45,14 @@ Push-Location debrief-agent/player; npm ci; npm run build; Pop-Location
 
 # Web Portal (API Worker verification + production build)
 Push-Location web-portal; npm ci; npm run test:api; npm run build; Pop-Location
+
+# Field Recorder (syntax check, sync tests & smoke test)
+Push-Location field-recorder; npm run check; npm test; npm run test:smoke; Pop-Location
 ```
 
 - **`web-portal` (`npm run test:api && npm run build`):** `scripts/test-api.mjs` verifies Cloudflare Functions auth, range streaming, `.wpilogxz` listing/download, `public/_headers` CSP, and Google Drive API behavior before TypeScript compilation and Vite bundling of the `@team581/doglog-studio-embed` portal.
-- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite across Cart Kiosk (`cart-kiosk.spec.ts`), Pit Dashboard (`pit-dashboard.spec.ts`), and Debrief Video Browser (`debrief-player.spec.ts`):
+- **`field-recorder` (`npm run check; npm test; npm run test:smoke`):** Requires `ffmpeg` and `ffprobe` (with `libx264`) on `PATH` for `npm run test:smoke`.
+- **Playwright Browser E2E (`e2e/`):** Run the automated browser E2E suite across Cart Kiosk (`cart-kiosk.spec.ts`), Pit Dashboard (`pit-dashboard.spec.ts`), Debrief Video Browser (`debrief-player.spec.ts`), Web Portal (`web-portal.spec.ts`), and Field Recorder (`field-recorder.spec.ts`). Note that `web-portal` must be built (`npm run build` in `web-portal/`) before running `e2e/` standalone:
   ```powershell
   Push-Location e2e; npm ci; npx playwright test; Pop-Location
   ```
@@ -128,21 +132,21 @@ All production scripts live in `install.ps1` and `deploy/` and are **Windows Pow
 
 ### 3.1 Cut an Official Release (CI/CD + GitHub Releases)
 Official releases are built automatically on `windows-latest` by `.github/workflows/release.yml`:
-1. Runs `ruff`, `pytest`, PowerShell 5.1 AST syntax validation, LAN addressing policy tests, and `web-portal` tests/build.
+1. Runs `ruff`, `pytest`, PowerShell 5.1 AST syntax validation, LAN addressing policy tests, `web-portal` tests/build, and `field-recorder` checks/tests.
 2. Builds all React frontends (`cart-hub/frontend`, `pit-agent/dashboard`, and `debrief-agent/player`).
 3. Downloads pinned standalone **Python 3.12** (`python-build-standalone`), **Node.js 22**, **WinSW v2.12.0**, `ffmpeg.exe`, `ffprobe.exe`, `rclone.exe`, and Android `platform-tools` with SHA-256 verification (`build-release.ps1` records `tool_sha256` and `node_bundled` in `release-manifest.json`), stages `field-recorder/`, builds a 100% ABI-matched offline `wheelhouse/`, packs `team118-mars-<version>.zip` + `.sha256`, and signs the release with Ed25519 (`.sig`).
-4. Runs an automated **end-to-end smoke test** booting `pit-agent`, `cart-hub`, and `debrief-agent` from the freshly built zip using the bundled Python runtime.
+4. Runs an automated **end-to-end smoke test** booting `pit-agent`, `cart-hub`, `debrief-agent`, and `field-recorder` from the freshly built zip using the bundled Python and Node.js runtimes.
 5. Publishes the official **GitHub Release** with attached `.zip`, `.sha256`, `.sig`, and `install.ps1`.
 
 To cut a release from your dev machine:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version 1.2.0
+powershell -ExecutionPolicy Bypass -File .\tools\cut-release.ps1 -Version X.Y.Z
 ```
 Or trigger **Actions → Build & Publish Official Release → Run workflow** directly in GitHub.
 
 To build the exact same self-contained archive locally without pushing a tag:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version 1.2.0 -DownloadTools
+powershell -ExecutionPolicy Bypass -File .\deploy\build-release.ps1 -Version X.Y.Z -DownloadTools
 ```
 
 ### 3.2 One-Command Interactive Setup Wizard (`install.ps1`)
@@ -153,7 +157,7 @@ On any fresh Windows 11 machine (no Python, Conda, Node.js, or Git required), op
 $p = "$env:TEMP\team118-install.ps1"; Remove-Item $p -ErrorAction SilentlyContinue; irm "https://raw.githubusercontent.com/lukalyc/mars/main/install.ps1" -OutFile $p; if (Test-Path $p) { & $p }
 
 # Option B — 100% Offline USB Install:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-1.2.0.zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Package .\team118-mars-<version>.zip
 ```
 
 The wizard handles everything in order:
@@ -181,7 +185,7 @@ Because the Cart Hub has **no internet access** (Wi-Fi/Bluetooth disabled) and *
 
 ```powershell
 # Deploy a local zip to Cart or Pit over wired SSH:
-powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-mars-1.2.0.zip -SshTarget carthub@10.1.18.250
+powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Package .\releases\team118-mars-<version>.zip -SshTarget carthub@10.1.18.250
 
 # Instant 3-second rollback if an issue appears at competition:
 powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -Role Cart -Rollback -SshTarget carthub@10.1.18.250

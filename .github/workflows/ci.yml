@@ -42,6 +42,10 @@ jobs:
       - name: Run Ruff linter
         run: ruff check shared cart-hub/backend pit-agent debrief-agent tools tests e2e
 
+      - name: Install ffmpeg (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run Pytest suite
         run: pytest shared/tests cart-hub/backend/tests pit-agent/tests debrief-agent/tests tests -v
 
@@ -91,9 +95,12 @@ jobs:
           npm run test:api
           npm run build
 
-      - name: Verify Field Recorder syntax & sync tests
+      - name: Install ffmpeg (Ubuntu)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Verify Field Recorder syntax, sync & smoke tests
         working-directory: field-recorder
-        run: npm run check && npm test
+        run: npm run check && npm test && npm run test:smoke
 
   powershell-syntax:
     name: PowerShell 5.1 Script Syntax Validation
@@ -168,7 +175,7 @@ jobs:
           python -m pip install --upgrade pip --no-input --disable-pip-version-check
           python -m pip install --no-input --disable-pip-version-check -e ./shared -e ./cart-hub/backend -e ./pit-agent -e ./debrief-agent
 
-      - name: Build Cart Hub, Pit Agent & Debrief Agent frontends
+      - name: Build Cart Hub, Pit Agent, Debrief Agent & Web Portal frontends
         run: |
           npm --prefix cart-hub/frontend ci
           npm --prefix cart-hub/frontend run build
@@ -176,6 +183,8 @@ jobs:
           npm --prefix pit-agent/dashboard run build
           npm --prefix debrief-agent/player ci
           npm --prefix debrief-agent/player run build
+          npm --prefix web-portal ci
+          npm --prefix web-portal run build
 
       - name: Install Playwright & Chromium
         working-directory: e2e

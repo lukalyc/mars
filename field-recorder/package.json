@@ -4,8 +4,8 @@
   "version": "1.4.0",
   "license": "BSD-3-Clause",
   "scripts": {
-    "check": "node --check recorder.mjs && node --check recorder/app.js && node --check recorder/x3.js && node --check tests/smoke.mjs && node --check tests/cart-sync.test.mjs",
-    "test": "node tests/cart-sync.test.mjs",
+    "check": "node --check recorder.mjs && node --check recorder/app.js && node --check recorder/x3.js && node --check tests/smoke.mjs && node --check tests/cart-sync.test.mjs && node --check tests/recorder-ux.test.mjs",
+    "test": "node tests/cart-sync.test.mjs && node tests/recorder-ux.test.mjs",
     "test:smoke": "node tests/smoke.mjs"
   }
 }
