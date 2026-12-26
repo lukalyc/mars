@@ -89,6 +89,7 @@ class CartTranscodeWorker:
         self._active_rel_path: str | None = None
         self._active_category: str | None = None
         self._disk_deferred: bool = False
+        self._disk_deferred_needed_bytes: int = 0
         self._last_disk_retry_mono: float = 0.0
         self._stop_event = asyncio.Event()
         self._sync_status_fields()
@@ -604,6 +605,11 @@ class CartTranscodeWorker:
                 )
             except DiskSpaceError as exc:
                 self._disk_deferred = True
+                self._disk_deferred_needed_bytes = (
+                    min(self._disk_deferred_needed_bytes, src_size)
+                    if self._disk_deferred_needed_bytes > 0
+                    else src_size
+                )
                 self._last_disk_retry_mono = time.monotonic()
                 self.state.ffmpeg_last_error = "Low disk space on Cart NVMe; skipping conversion"
                 logger.warning("Skipping transcode of %s: %s", src.name, exc)
@@ -838,14 +844,22 @@ class CartTranscodeWorker:
         try:
             ensure_disk_space(
                 self.state.store.root,
-                needed_bytes=0,
+                needed_bytes=self._disk_deferred_needed_bytes,
                 min_free_bytes=MIN_FREE_VIDEO_BYTES,
                 label="Cart NVMe",
             )
         except (DiskSpaceError, OSError):
             return 0
+        queued = await self.enqueue_existing_pending()
         self._disk_deferred = False
-        return await self.enqueue_existing_pending()
+        self._disk_deferred_needed_bytes = 0
+        if (
+            queued == 0
+            and self.state.ffmpeg_last_error == "Low disk space on Cart NVMe; skipping conversion"
+        ):
+            self.state.ffmpeg_last_error = None
+            await self.state.notify(force=True)
+        return queued
 
     async def run(self) -> None:
         await self.enqueue_existing_pending()
@@ -855,7 +869,12 @@ class CartTranscodeWorker:
                     self._queue.get(), timeout=1.0
                 )
             except asyncio.TimeoutError:
-                await self.maybe_retry_disk_deferred()
+                if self._stop_event.is_set():
+                    break
+                try:
+                    await self.maybe_retry_disk_deferred()
+                except Exception as exc:
+                    logger.exception("CartTranscodeWorker disk retry failure: %s", exc)
                 continue
             self._claim_in_flight(bundle_id, entry)
             try:

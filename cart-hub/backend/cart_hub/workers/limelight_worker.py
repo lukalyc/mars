@@ -387,6 +387,7 @@ class LimelightWorker:
         base_url = f"http://{ll_cfg.host}:{ll_cfg.port}"
         source_id = f"limelight:{ll_cfg.name}"
         probe_gen = self.state.robot_connect_gen
+        pulled = 0
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, read=60.0)) as client:
@@ -399,19 +400,19 @@ class LimelightWorker:
                     ll_state.error = None
                     ll_state.detail = "Scanning recordings..."
                     await self.state.notify(force=False)
-                else:
-                    ll_state.error = None
 
                 if not recordings:
                     prev_gen = self.state.limelight_probed_gen.get(ll_cfg.name, -1)
                     changed = (
                         ll_state.status != "complete"
                         or ll_state.detail != "Connected · No recordings"
+                        or ll_state.error is not None
                         or prev_gen < probe_gen
                     )
                     ll_state.status = "complete"
                     ll_state.current_file = None
                     ll_state.progress_pct = 100.0
+                    ll_state.error = None
                     ll_state.detail = "Connected · No recordings"
                     self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
                     await self.state.notify(force=changed)
@@ -437,7 +438,6 @@ class LimelightWorker:
                 elif len(unsynced_recs) >= 2:
                     stage_reason = "Multiple Limelight clips detected"
 
-                pulled = 0
                 clip_errors: list[str] = []
                 still_flushing = False
                 for _rec, video_name, reported_size in unsynced_recs:
@@ -472,9 +472,7 @@ class LimelightWorker:
                         )
                         pulled += 1
                     except OSError as exc:
-                        if isinstance(exc, DiskSpaceError) or (
-                            isinstance(exc, OSError) and exc.errno == errno.ENOSPC
-                        ):
+                        if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
                             return await self._handle_enospc(
                                 ll_cfg, ll_state, probe_gen, pulled, "clip", video_name, exc
                             )
@@ -517,9 +515,7 @@ class LimelightWorker:
                                 dest_filename_override=dest_override,
                             )
                         except OSError as exc:
-                            if isinstance(exc, DiskSpaceError) or (
-                                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
-                            ):
+                            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
                                 return await self._handle_enospc(
                                     ll_cfg,
                                     ll_state,
@@ -552,9 +548,7 @@ class LimelightWorker:
                                 dest_filename_override=dest_override,
                             )
                         except OSError as exc:
-                            if isinstance(exc, DiskSpaceError) or (
-                                isinstance(exc, OSError) and exc.errno == errno.ENOSPC
-                            ):
+                            if isinstance(exc, DiskSpaceError) or exc.errno == errno.ENOSPC:
                                 return await self._handle_enospc(
                                     ll_cfg,
                                     ll_state,
@@ -617,15 +611,9 @@ class LimelightWorker:
             if isinstance(exc, DiskSpaceError) or (
                 isinstance(exc, OSError) and exc.errno == errno.ENOSPC
             ):
-                logger.warning("Limelight %s hit low disk error: %s", ll_cfg.name, exc)
-                self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
-                self.state.invalidate_disk_usage_cache()
-                ll_state.status = "error"
-                ll_state.current_file = None
-                ll_state.error = str(exc)
-                ll_state.detail = "Low disk space on Cart NVMe"
-                await self.state.notify(force=True)
-                return 0
+                return await self._handle_enospc(
+                    ll_cfg, ll_state, probe_gen, pulled, "sync", ll_cfg.name, exc
+                )
             prev_gen = self.state.limelight_probed_gen.get(ll_cfg.name, -1)
             self.state.mark_limelight_probed(ll_cfg.name, probe_gen)
             if (
