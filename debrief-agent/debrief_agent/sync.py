@@ -1051,7 +1051,9 @@ class DebriefSyncEngine:
             # Prune evicted IDs that Cart no longer advertises unless disk is still full.
             targets = [m for m in manifests if m.bundle_id not in self._evicted_bundle_ids]
             if not targets:
-                await self._set_link_state("error")
+                await self._set_link_state(
+                    "error", error=self.last_error or "Low disk space on debrief laptop"
+                )
                 await self._send_heartbeat(
                     client,
                     status="error",
