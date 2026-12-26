@@ -92,6 +92,7 @@ export function ZoomableTimeline({
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartZoomRef = useRef<ZoomLevel>(1);
   const lastRafSeekRef = useRef<number>(0);
+  const lastPointerXRef = useRef<number>(0);
 
   activeZoomRef.current = zoom;
 
@@ -174,6 +175,7 @@ export function ZoomableTimeline({
       const initialWin = computeZoomWindow(currentTime, duration, activeZoomRef.current);
       dragWindowRef.current = initialWin;
       dragStartPosRef.current = { x: e.clientX, y: e.clientY };
+      lastPointerXRef.current = e.clientX;
       setIsDragging(true);
       onSeekStart?.();
 
@@ -182,11 +184,12 @@ export function ZoomableTimeline({
 
       clearHoldTimer();
       if (activeZoomRef.current === 1) {
-        const fingerFrac = clientXToFraction(e.clientX);
         // iPhone Photos press-and-hold gesture (~350ms) expands into zoomed precision scrubber.
         holdTimerRef.current = window.setTimeout(() => {
-          const anchor = positionToTime(e.clientX, initialWin);
-          promoteZoom(4, anchor, fingerFrac);
+          const liveX = lastPointerXRef.current;
+          const liveFrac = clientXToFraction(liveX);
+          const anchor = positionToTime(liveX, dragWindowRef.current ?? initialWin);
+          promoteZoom(4, anchor, liveFrac);
         }, 350);
       }
     },
@@ -207,6 +210,7 @@ export function ZoomableTimeline({
       if (!isDragging || isPinchingRef.current || duration <= 0) return;
       if (e.pointerId !== activePointerIdRef.current) return;
       e.stopPropagation();
+      lastPointerXRef.current = e.clientX;
 
       const startPos = dragStartPosRef.current;
       if (startPos) {
@@ -248,18 +252,22 @@ export function ZoomableTimeline({
     (e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.pointerId !== activePointerIdRef.current) return;
       activePointerIdRef.current = null;
+      clearHoldTimer();
       if (!isDragging) return;
       e.stopPropagation();
-      clearHoldTimer();
 
       const win = dragWindowRef.current ?? activeWindow;
-      const finalTime = positionToTime(e.clientX, win);
+      const releaseX = e.type === "pointercancel" ? lastPointerXRef.current : e.clientX;
+      const finalTime = positionToTime(releaseX, win);
       dragWindowRef.current = null;
       dragStartPosRef.current = null;
       setIsDragging(false);
       setPreviewTime(null);
-      onSeek(finalTime);
-      onSeekEnd?.(finalTime);
+      if (onSeekEnd) {
+        onSeekEnd(finalTime);
+      } else {
+        onSeek(finalTime);
+      }
     },
     [activeWindow, clearHoldTimer, isDragging, onSeek, onSeekEnd, positionToTime]
   );
@@ -352,7 +360,7 @@ export function ZoomableTimeline({
       onClick={(e) => e.stopPropagation()}
     >
       {/* Time readout + precision zoom toggle */}
-      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
+      <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 lg:grid lg:grid-cols-[1fr_auto_1fr] lg:justify-normal">
         <div
           data-testid="timeline-time"
           className="tabular-time flex items-baseline gap-2 text-[18px]"
@@ -374,7 +382,10 @@ export function ZoomableTimeline({
             >
               <ChevronLeft className="h-5 w-5" />
             </button>
-            <div data-testid="phase-readout" className="w-[260px] text-center text-[18px]">
+            <div
+              data-testid="phase-readout"
+              className="min-w-[160px] max-w-[260px] text-center text-[18px] sm:w-[260px]"
+            >
               {phase ? (
                 <>
                   <div className="truncate text-(--amber)">{phase.name}</div>
@@ -401,7 +412,7 @@ export function ZoomableTimeline({
           </div>
         )}
 
-        <div className="col-start-3 flex items-center justify-end gap-2">
+        <div className="flex items-center justify-center gap-2 lg:col-start-3 lg:justify-end">
           {zoom > 1 && (
             <span
               data-testid="timeline-window-range"

@@ -883,7 +883,7 @@ class DebriefSyncEngine:
     async def _handle_disconnect(self) -> None:
         now = self._monotonic_fn()
         self._consecutive_disconnects += 1
-        await self._set_link_state("undocked")
+        await self._set_link_state("undocked", error=None)
 
         if self.config.auto_configure_usb_nic and (now - self._last_nic_heal_mono) >= 2.0:
             self._last_nic_heal_mono = now
@@ -1051,7 +1051,9 @@ class DebriefSyncEngine:
             # Prune evicted IDs that Cart no longer advertises unless disk is still full.
             targets = [m for m in manifests if m.bundle_id not in self._evicted_bundle_ids]
             if not targets:
-                await self._set_link_state("error")
+                await self._set_link_state(
+                    "error", error=self.last_error or "Low disk space on debrief laptop"
+                )
                 await self._send_heartbeat(
                     client,
                     status="error",

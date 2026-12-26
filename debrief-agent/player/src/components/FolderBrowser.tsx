@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { ArrowLeft, ArrowUpDown, ChevronRight, Play, RefreshCw } from "lucide-react";
+import { ArrowLeft, ArrowUpDown, ChevronRight, Play, RefreshCw, X } from "lucide-react";
 import { formatBytes, formatTimeTenths } from "../api";
 import { useVideoThumbnail } from "../thumbnails";
 import {
@@ -21,6 +21,9 @@ interface FolderBrowserProps {
   loading: boolean;
   syncing: boolean;
   error: string | null;
+  dismissedSyncError: string | null;
+  onDismissError: () => void;
+  onDismissSyncError: (message: string) => void;
   onSelectEvent: (eventDir: string | null) => void;
   onSelectMatch: (match: DebriefMatchItem | null) => void;
   onToggleSort: () => void;
@@ -204,6 +207,9 @@ export function FolderBrowser({
   loading,
   syncing,
   error,
+  dismissedSyncError,
+  onDismissError,
+  onDismissSyncError,
   onSelectEvent,
   onSelectMatch,
   onToggleSort,
@@ -228,6 +234,8 @@ export function FolderBrowser({
           : "Offline";
 
   const linkState = health?.link_state ?? "undocked";
+  const visibleSyncError =
+    health?.last_error && health.last_error !== dismissedSyncError ? health.last_error : null;
   const groupedSources = selectedMatch ? groupVideos(selectedMatch.videos) : null;
   const hasFieldVideo = Boolean(groupedSources && groupedSources.field.length > 0);
   const hasAuxVideo = Boolean(
@@ -336,10 +344,34 @@ export function FolderBrowser({
       </header>
 
       <main className="sheet-body">
-        {error && <div className="redline">{error}</div>}
-        {!error && health?.last_error && (
-          <div data-testid="sync-error-banner" className="redline">
-            {health.last_error}
+        {error && (
+          <div role="alert" className="redline literal flex items-center justify-between gap-4">
+            <span className="min-w-0 wrap-anywhere">{error}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={onDismissError}
+              className="touch-btn bp-btn line-thin w-12 shrink-0 !px-0"
+            >
+              <X className="h-5 w-5" strokeWidth={1.6} />
+            </button>
+          </div>
+        )}
+        {!error && visibleSyncError && (
+          <div
+            role="alert"
+            data-testid="sync-error-banner"
+            className="redline literal flex items-center justify-between gap-4"
+          >
+            <span className="min-w-0 wrap-anywhere">{visibleSyncError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={() => onDismissSyncError(visibleSyncError)}
+              className="touch-btn bp-btn line-thin w-12 shrink-0 !px-0"
+            >
+              <X className="h-5 w-5" strokeWidth={1.6} />
+            </button>
           </div>
         )}
 
