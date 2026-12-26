@@ -378,7 +378,8 @@ export function VideoPlayer({
       {videoError && (
         <div
           data-testid="video-error-overlay"
-          className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 p-6 text-center"
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/85 p-6 pt-24 text-center"
         >
           <Film className="h-10 w-10 text-(--redline)" />
           <p className="max-w-lg text-[20px]">{videoError}</p>
@@ -464,6 +465,7 @@ export function VideoPlayer({
         className={`hud bottom-0 flex flex-col gap-3 border-t border-(--ink) ${
           hudVisible ? "" : "hud-hidden"
         }`}
+        style={videoError ? { visibility: "hidden" } : undefined}
         onClick={(e) => e.stopPropagation()}
       >
         <ZoomableTimeline
@@ -478,8 +480,8 @@ export function VideoPlayer({
           onSeekEnd={handleSeekEnd}
         />
 
-        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-4 pt-1">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 pt-1 lg:grid lg:grid-cols-[1fr_auto_1fr] lg:justify-normal">
+          <div className="flex flex-wrap items-center justify-center gap-2 lg:justify-start">
             <button
               type="button"
               data-testid="speed-toggle-btn"
@@ -524,7 +526,7 @@ export function VideoPlayer({
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3">
             <button
               type="button"
               data-testid="skip-back-5"
@@ -580,15 +582,17 @@ export function VideoPlayer({
             </button>
           </div>
 
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex items-center justify-center gap-2 lg:justify-end">
             <button
               type="button"
               data-testid="mute-toggle-btn"
               onClick={handleToggleMute}
-              aria-label={muted ? "Unmute" : "Mute"}
-              className="touch-btn bp-btn line-thin w-14 !px-0"
+              aria-label="Sound"
+              aria-pressed={!muted}
+              className={`touch-btn bp-btn ${muted ? "line-thin bp-muted" : "line-object"}`}
             >
               {muted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
+              <span>{muted ? "Muted" : "Sound"}</span>
             </button>
           </div>
         </div>

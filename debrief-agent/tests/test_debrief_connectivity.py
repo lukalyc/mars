@@ -295,3 +295,165 @@ async def test_debrief_new_bundle_hash_keepalive_never_reports_ready(tmp_path: P
     assert statuses
     assert all(st != "ready" for st, _ in statuses), f"Unexpected ready heartbeat: {statuses}"
     assert statuses[0] == ("idle", manifest_q2.bundle_id)
+
+
+@pytest.mark.asyncio
+async def test_debrief_disconnect_clears_sticky_error(tmp_path: Path) -> None:
+    """Unplugging from Cart Hub clears any sticky error and fires the state-changed callback."""
+    debrief_cfg = DebriefConfig(
+        archive_root=str(tmp_path / "debrief_archive"),
+        data_dir=str(tmp_path / "debrief_data"),
+        cart_url="http://cart.local",
+        auto_configure_usb_nic=False,
+        auto_open_on_disconnect=False,
+    )
+    engine = DebriefSyncEngine(debrief_cfg)
+    engine.link_state = "error"
+    engine.last_error = "Cart HTTP 500: /api/bundles"
+
+    callbacks: list[tuple[str, str | None]] = []
+    engine._on_state_changed = lambda: callbacks.append((engine.link_state, engine.last_error))
+
+    await engine._handle_disconnect()
+
+    assert engine.link_state == "undocked"
+    assert engine.last_error is None
+    assert callbacks == [("undocked", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_cls", [httpx.ConnectError, httpx.ReadError])
+async def test_debrief_sync_once_disconnect_clears_http_error(
+    tmp_path: Path, exc_cls: type[httpx.TransportError]
+) -> None:
+    """HTTP 500 sets sticky error; subsequent transport disconnect clears it and emits callback."""
+    should_disconnect = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if should_disconnect:
+            raise exc_cls("connection lost", request=request)
+        if request.url.path == "/api/bundles":
+            return httpx.Response(500, json={"detail": "boom"})
+        return httpx.Response(404)
+
+    debrief_cfg = DebriefConfig(
+        archive_root=str(tmp_path / "debrief_archive"),
+        data_dir=str(tmp_path / "debrief_data"),
+        cart_url="http://cart.local",
+        auto_configure_usb_nic=False,
+        auto_open_on_disconnect=False,
+    )
+    engine = DebriefSyncEngine(debrief_cfg)
+    callbacks: list[tuple[str, str | None]] = []
+    engine._on_state_changed = lambda: callbacks.append((engine.link_state, engine.last_error))
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cart.local") as client:
+        await engine.sync_once(http_client=client)
+        assert engine.link_state == "error"
+        assert engine.last_error is not None
+        assert engine.last_error == "Cart HTTP 500: /api/bundles"
+        assert callbacks == [("error", "Cart HTTP 500: /api/bundles")]
+
+        callbacks.clear()
+        should_disconnect = True
+        await engine.sync_once(http_client=client)
+
+    assert engine.link_state == "undocked"
+    assert engine.last_error is None
+    assert callbacks == [("undocked", None)]
+
+
+@pytest.mark.asyncio
+async def test_debrief_disconnect_clears_stale_error_when_already_undocked(tmp_path: Path) -> None:
+    """A stale last_error is cleared and emits callback even if link_state is already undocked."""
+    debrief_cfg = DebriefConfig(
+        archive_root=str(tmp_path / "debrief_archive"),
+        data_dir=str(tmp_path / "debrief_data"),
+        cart_url="http://cart.local",
+        auto_configure_usb_nic=False,
+        auto_open_on_disconnect=False,
+    )
+    engine = DebriefSyncEngine(debrief_cfg)
+    engine.link_state = "undocked"
+    engine.last_error = "Cart HTTP 500: /api/bundles"
+
+    callbacks: list[tuple[str, str | None]] = []
+    engine._on_state_changed = lambda: callbacks.append((engine.link_state, engine.last_error))
+
+    await engine._handle_disconnect()
+
+    assert engine.link_state == "undocked"
+    assert engine.last_error is None
+    assert callbacks == [("undocked", None)]
+
+
+@pytest.mark.asyncio
+async def test_debrief_all_evicted_redock_sets_last_error_after_disconnect(tmp_path: Path) -> None:
+    """Re-docking with all bundles evicted sets a non-None last_error after prior disconnect."""
+    import json as _json
+
+    from frc_match_core import BundleStore
+
+    cart_store = BundleStore(tmp_path / "cart_archive")
+    _bdir, manifest = cart_store.ensure_bundle(
+        event_code="TXHOU",
+        season_year=2026,
+        match_type="Q",
+        match_number=9,
+        display_name="Q9",
+    )
+
+    disconnected = True
+    heartbeats: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if disconnected:
+            raise httpx.ConnectError("cable unplugged", request=request)
+        if request.url.path == "/api/bundles":
+            return httpx.Response(
+                200,
+                json=[manifest.model_dump(mode="json")],
+                headers={"x-cart-active-event": manifest.event_dir},
+            )
+        if request.url.path == "/api/edits":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/debrief/heartbeat":
+            heartbeats.append(_json.loads(request.content.decode()))
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    debrief_cfg = DebriefConfig(
+        archive_root=str(tmp_path / "debrief_archive"),
+        data_dir=str(tmp_path / "debrief_data"),
+        cart_url="http://cart.local",
+        auto_configure_usb_nic=False,
+        auto_open_on_disconnect=False,
+    )
+    engine = DebriefSyncEngine(debrief_cfg)
+    engine.link_state = "error"
+    engine.last_error = "Cart HTTP 500: /api/bundles"
+    engine._evicted_bundle_ids.add(manifest.bundle_id)
+    engine.evicted_count = 1
+
+    callbacks: list[tuple[str, str | None]] = []
+    engine._on_state_changed = lambda: callbacks.append((engine.link_state, engine.last_error))
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cart.local") as client:
+        await engine.sync_once(http_client=client)
+        assert engine.link_state == "undocked"
+        assert engine.last_error is None
+
+        callbacks.clear()
+        disconnected = False
+        pulled = await engine.sync_once(http_client=client)
+
+    assert pulled == 0
+    assert engine.link_state == "error"
+    assert engine.last_error == "Low disk space on debrief laptop"
+    assert callbacks == [("error", "Low disk space on debrief laptop")]
+    assert heartbeats
+    assert heartbeats[-1]["status"] == "error"
+    assert heartbeats[-1]["detail"] == "Low disk space on debrief laptop"
+    assert heartbeats[-1]["synced_bundle_id"] == manifest.bundle_id
