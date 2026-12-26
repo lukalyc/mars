@@ -256,7 +256,7 @@ export function PipelineView({
                 value={manualCartUrl}
                 onChange={(e) => onManualCartUrlChange(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !syncingCart) {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !syncingCart) {
                     e.preventDefault();
                     onSyncCart();
                   }
@@ -267,7 +267,8 @@ export function PipelineView({
               />
               <PressableButton
                 onClick={onSyncCart}
-                className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control hig-btn-secondary px-[22px] text-[15px]"
+                disabled={syncingCart}
+                className="flex h-[52px] shrink-0 items-center justify-center gap-2 rounded-hig-control hig-btn-secondary px-[22px] text-[15px] disabled:opacity-60"
               >
                 <RefreshCw
                   className={`h-[18px] w-[18px] ${syncingCart ? "animate-spin" : ""}`}

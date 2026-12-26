@@ -934,7 +934,7 @@ export function App() {
         <div
           role={toast.isError ? "alert" : "status"}
           aria-live="polite"
-          className={`hig-popover-top-right fixed right-6 bottom-6 z-40 rounded-hig-control border px-4 py-3 text-[14px] font-semibold ${
+          className={`hig-popover-top-right fixed right-6 bottom-6 z-[60] rounded-hig-control border px-4 py-3 text-[14px] font-semibold ${
             toast.isError
               ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
               : "border-hig-active-border bg-hig-active-surface text-hig-active-text"

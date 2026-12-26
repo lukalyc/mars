@@ -178,7 +178,7 @@ function PitShuttleBadge({
   return (
     <span
       aria-hidden="true"
-      className={`relative inline-block h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
+      className={`relative inline-block h-[52px] w-[72px] shrink-0 rounded-hig-control shadow-none! ${s.frame}`}
     >
       <span
         className={`pointer-events-none absolute left-[13px] ${
@@ -318,7 +318,7 @@ function PitDriveBadge({
   return (
     <span
       aria-hidden="true"
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control shadow-none! ${s.frame}`}
     >
       <CloudUpload
         className={`h-[22px] w-[22px] -translate-x-0.5 ${
@@ -869,31 +869,29 @@ export function PitFeedbackOverlay({
       <div
         role="status"
         aria-live="polite"
-        className="hig-popover-top-right flex w-full flex-col gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5"
+        className="hig-popover-top-right flex w-full items-center justify-between gap-3 rounded-hig-tile border border-hig-active-border bg-hig-active-surface px-4 py-3.5"
       >
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3.5">
-            <PitDriveBadge state="uploading" pendingCount={pendingCount} uploadPct={uploadPct} />
-            <div className="min-w-0">
-              <div className="truncate text-[16px] font-bold leading-snug text-hig-ink-primary">
-                {activeFile
-                  ? `Uploading ${activeFile} to Shared Drive`
-                  : "Uploading to Shared Drive"}
-              </div>
-              <div className="text-[13px] text-hig-active-text hig-tabular">
-                {uploadPct != null ? `${Math.round(uploadPct)}% · ` : ""}
-                {pendingCount} pending · {failedCount} failed
-              </div>
+        <div className="flex min-w-0 items-center gap-3.5">
+          <PitDriveBadge state="uploading" pendingCount={pendingCount} uploadPct={uploadPct} />
+          <div className="min-w-0">
+            <div className="truncate text-[16px] font-bold leading-snug text-hig-ink-primary">
+              {activeFile
+                ? `Uploading ${activeFile} to Shared Drive`
+                : "Uploading to Shared Drive"}
+            </div>
+            <div className="text-[13px] text-hig-active-text hig-tabular">
+              {uploadPct != null ? `${Math.round(uploadPct)}% · ` : ""}
+              {pendingCount} pending · {failedCount} failed
             </div>
           </div>
-          <PressableButton
-            onClick={onDismiss}
-            aria-label="Dismiss"
-            className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-active-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
-          >
-            Dismiss
-          </PressableButton>
         </div>
+        <PressableButton
+          onClick={onDismiss}
+          aria-label="Dismiss"
+          className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-active-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+        >
+          Dismiss
+        </PressableButton>
       </div>
     );
   }
@@ -901,23 +899,24 @@ export function PitFeedbackOverlay({
   return (
     <div
       role="alert"
-      className="hig-popover-top-right flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5"
+      className="hig-popover-top-right flex w-full flex-col gap-3 rounded-hig-tile border border-hig-err-border bg-hig-err-surface px-4 py-3.5"
     >
-      <div className="flex min-w-0 flex-1 items-center gap-3.5">
+      <div className="flex min-w-0 items-center gap-3.5">
         <PitDriveBadge state="attention" />
         <div className="min-w-0 flex-1">
           <div
             title={uploadLastError ?? undefined}
-            className="line-clamp-3 break-words font-mono text-[14px] font-bold leading-snug text-hig-ink-primary"
+            data-testid="drive-fault-error"
+            className="line-clamp-3 break-words font-mono text-[13px] font-bold leading-snug text-hig-ink-primary"
           >
             {uploadLastError || "Google Drive upload paused"}
           </div>
-          <div className="text-[13px] text-hig-err-text hig-tabular">
+          <div className="mt-0.5 text-[13px] text-hig-err-text hig-tabular">
             {pendingCount + failedCount} files queued locally · Will retry automatically
           </div>
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2">
         <PressableButton
           onClick={onRetry}
           className="flex h-12 shrink-0 items-center justify-center rounded-hig-control border border-hig-err-border bg-hig-surface-raised px-[18px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"

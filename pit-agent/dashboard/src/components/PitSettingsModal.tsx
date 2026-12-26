@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Archive,
   Check,
@@ -69,7 +69,9 @@ function SettingsSwitch({
       disabled={disabled}
       pressedScale={0.99}
       onClick={onToggle}
-      className="flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3 text-left hig-hover-row disabled:opacity-60"
+      className={`flex w-full items-center justify-between gap-4 rounded-hig-tile border border-hig-sep-hairline bg-hig-inset px-4 py-3 text-left disabled:cursor-not-allowed disabled:opacity-60 ${
+        disabled ? "" : "hig-hover-row"
+      }`}
     >
       <div className="min-w-0">
         <div className="text-[14px] font-semibold text-hig-ink-primary">{label}</div>
@@ -132,6 +134,7 @@ export function PitSettingsModal({
   const [rcloneRemote, setRcloneRemote] = useState("team118-gdrive:");
   const [rcloneRootFolder, setRcloneRootFolder] = useState("FRC_MatchData");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const userMutatedRcloneRef = useRef(false);
 
   useEffect(() => {
     if (rclonePath) setResolvedRclonePath(rclonePath);
@@ -165,7 +168,9 @@ export function PitSettingsModal({
           setDoglogInput(cfg.doglog_studio_exe || "");
           setResolvedDoglog(cfg.resolved_doglog_studio_exe ?? null);
           setCartHubUrl(cfg.cart_hub_url || "");
-          setRcloneEnabled(Boolean(cfg.rclone_enabled));
+          if (!userMutatedRcloneRef.current) {
+            setRcloneEnabled(Boolean(cfg.rclone_enabled));
+          }
           setRcloneRemote(cfg.rclone_remote || "team118-gdrive:");
           setRcloneRootFolder(cfg.rclone_root_folder || "FRC_MatchData");
         }
@@ -209,6 +214,9 @@ export function PitSettingsModal({
       }
       onConfigSaved?.(message);
       return;
+    }
+    if ("rclone_enabled" in patch) {
+      userMutatedRcloneRef.current = true;
     }
     setSaving(true);
     setErrorMsg(null);
@@ -344,12 +352,16 @@ export function PitSettingsModal({
           </PressableButton>
         </div>
 
+        {errorMsg && (
+          <div
+            role="alert"
+            className="mx-6 mt-4 shrink-0 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] text-hig-err-text"
+          >
+            {errorMsg}
+          </div>
+        )}
+
         <div className="hig-scroll-clean flex-1 space-y-5 overflow-y-auto p-6">
-          {errorMsg && (
-            <div className="rounded-hig-control border border-hig-err-border bg-hig-err-surface px-4 py-2.5 text-[13px] text-hig-err-text">
-              {errorMsg}
-            </div>
-          )}
 
           {/* Display */}
           <section className="space-y-2.5">
@@ -538,7 +550,7 @@ export function PitSettingsModal({
               label="Google Shared Drive auto-upload"
               description="Upload verified match bundles to Drive via rclone."
               testId="pit-toggle-rclone"
-              disabled={saving}
+              disabled={saving || loading}
               onToggle={() => {
                 const next = !rcloneEnabled;
                 void saveConfigPatch(

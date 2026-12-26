@@ -187,8 +187,9 @@ export function PitMatchPickerModal({
           ).map(([code, label]) => (
             <PressableButton
               key={code}
+              aria-pressed={matchType === code}
               onClick={() => handleSelectMatchType(code)}
-              className={`h-11 rounded-hig-control text-[14px] font-bold ${
+              className={`h-11 whitespace-nowrap rounded-hig-control text-[14px] font-bold ${
                 matchType === code
                   ? "bg-hig-brand text-hig-ink-inverse"
                   : "text-hig-ink-secondary hig-hover-row"

@@ -167,12 +167,12 @@ export function MatchesView({
         return tb - ta;
       });
     }
-    const matchTypeRank: Record<string, number> = { P: 0, Q: 1, E: 2 };
+    const matchTypeRank: Record<string, number> = { P: 0, Q: 1, E: 2, F: 3 };
     return [...filtered].sort((a, b) => {
       if (a.season_year !== b.season_year) return b.season_year - a.season_year;
       if (a.event_dir !== b.event_dir) return a.event_dir.localeCompare(b.event_dir);
-      const ra = a.match_type ? (matchTypeRank[a.match_type] ?? 3) : 3;
-      const rb = b.match_type ? (matchTypeRank[b.match_type] ?? 3) : 3;
+      const ra = a.match_type ? (matchTypeRank[a.match_type] ?? 4) : 4;
+      const rb = b.match_type ? (matchTypeRank[b.match_type] ?? 4) : 4;
       if (ra !== rb) return ra - rb;
       const na = a.match_number ?? Number.MAX_SAFE_INTEGER;
       const nb = b.match_number ?? Number.MAX_SAFE_INTEGER;
@@ -241,6 +241,7 @@ export function MatchesView({
   const driveUploaded = selected?.sync_state.google_drive === "complete";
   const selectedNeedsReview = selected ? isBundleReview(selected) : false;
   const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
+  const canMultiSelect = (selected?.files.length ?? 0) > 1 && Boolean(onMoveFilesBatch);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -444,7 +445,7 @@ export function MatchesView({
         {/* Left: Match List Card */}
         <section
           aria-label="Synced match list"
-          className="flex min-h-0 w-[60%] min-w-[380px] flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3 xl:w-[63.2%] xl:min-w-[480px]"
+          className="flex min-h-0 w-[54%] min-w-[380px] flex-col overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-3 xl:w-[63.2%] xl:min-w-[480px]"
         >
           <div
             ref={listScrollRef}
@@ -524,7 +525,7 @@ export function MatchesView({
                         >
                           {summarizePitBundle(m)}
                         </span>
-                        <span className="font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
+                        <span className="truncate font-mono text-[13px] text-hig-ink-tertiary hig-tabular">
                           {isUnmatched
                             ? `No FMS · ${m.event_dir} · Updated ${formatTime(m.updated_at)}`
                             : `${m.event_dir} · Updated ${formatTime(m.updated_at)}`}
@@ -573,11 +574,11 @@ export function MatchesView({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center justify-between border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
-            <span className="text-hig-ink-tertiary hig-tabular">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hig-sep-hairline px-4 pt-3 pb-1 text-[13px] font-medium">
+            <span className="truncate text-hig-ink-tertiary hig-tabular">
               Showing {filteredMatches.length} of {displayTotal} synced bundles
             </span>
-            <span className="text-hig-ink-secondary">
+            <span className="truncate text-hig-ink-secondary">
               Select a match to launch AdvantageScope or open files
             </span>
           </div>
@@ -660,7 +661,7 @@ export function MatchesView({
                 </div>
 
                 {/* Full Scrollable File List with Multi-Select & Per-File Move */}
-                {selected.files.length > 1 && onMoveFilesBatch && (
+                {canMultiSelect && onMoveFilesBatch && (
                   <div className="flex shrink-0 items-center justify-between gap-2">
                     <PressableButton
                       onClick={() => {
@@ -708,19 +709,26 @@ export function MatchesView({
                     return (
                       <div
                         key={f.relative_path}
-                        onClick={onMoveFilesBatch ? toggleFileSelection : undefined}
+                        onClick={
+                          canMultiSelect
+                            ? () => {
+                                if (window.getSelection()?.toString()) return;
+                                toggleFileSelection();
+                              }
+                            : undefined
+                        }
                         className={`flex items-center justify-between gap-3 rounded-hig-sm border px-3.5 py-2.5 ${
-                          onMoveFilesBatch
+                          canMultiSelect
                             ? `cursor-pointer ${
                                 isFileChecked
-                                  ? "border-hig-active-border bg-hig-active-surface"
+                                  ? "border-hig-sep-strong bg-hig-surface-raised shadow-none!"
                                   : "border-hig-sep-hairline bg-hig-inset hig-hover-row"
                               }`
                             : "border-hig-sep-hairline bg-hig-inset"
                         }`}
                       >
                         <div className="flex min-w-0 items-center gap-2.5">
-                          {onMoveFilesBatch && (
+                          {canMultiSelect && (
                             <PressableButton
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -753,7 +761,10 @@ export function MatchesView({
                             </div>
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex shrink-0 items-center gap-2"
+                        >
                           <span className="font-mono text-[13px] font-semibold text-hig-ink-secondary hig-tabular">
                             {formatBytes(f.size_bytes)}
                           </span>
@@ -880,53 +891,61 @@ export function MatchesView({
                 )}
 
                 <div className="flex items-center gap-2.5">
-                  {onReassignBundle && (
-                    <PressableButton
-                      onClick={() => onReassignBundle(selected)}
-                      className="flex h-11 flex-1 items-center justify-center rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                  {onDeleteBundle && confirmDeleteId === selected.bundle_id ? (
+                    <div
+                      data-testid="pit-confirm-delete-row"
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-hig-control border border-hig-err-border bg-hig-err-surface px-3 py-1.5"
                     >
-                      {selected.event_code === "UNMATCHED"
-                        ? "Assign to match"
-                        : "Change match"}
-                    </PressableButton>
-                  )}
-                  <PressableButton
-                    onClick={() => onOpenFolder(selected.bundle_id)}
-                    data-testid="pit-open-folder"
-                    title="Open folder (F)"
-                    className="flex h-11 flex-1 items-center justify-center gap-2 rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
-                  >
-                    <FolderOpen className="h-4 w-4 text-hig-ink-secondary" />
-                    <span>Folder</span>
-                  </PressableButton>
-                  {onDeleteBundle && (
-                    confirmDeleteId === selected.bundle_id ? (
-                      <div className="flex shrink-0 items-center gap-2">
-                        <PressableButton
-                          onClick={() => {
-                            setConfirmDeleteId(null);
-                            onDeleteBundle(selected.bundle_id);
-                          }}
-                          className="flex h-11 items-center justify-center gap-1.5 rounded-hig-control bg-hig-alert px-3.5 text-[13px] font-bold text-hig-ink-primary"
-                        >
-                          Confirm
-                        </PressableButton>
-                        <PressableButton
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="flex h-11 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
-                        >
-                          Cancel
-                        </PressableButton>
-                      </div>
-                    ) : (
+                      <span className="shrink-0 text-[13px] font-semibold text-hig-err-text">
+                        Delete?
+                      </span>
                       <PressableButton
-                        onClick={() => setConfirmDeleteId(selected.bundle_id)}
-                        aria-label="Delete bundle"
-                        className="flex h-11 w-11 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-tertiary hig-hover-surface"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="flex h-11 min-w-0 flex-1 items-center justify-center rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-secondary hig-hover-surface"
                       >
-                        <Trash2 className="h-4 w-4" />
+                        Cancel
                       </PressableButton>
-                    )
+                      <PressableButton
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          onDeleteBundle(selected.bundle_id);
+                        }}
+                        className="flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-hig-control bg-hig-alert px-3 text-[13px] font-bold text-hig-ink-primary"
+                      >
+                        Confirm
+                      </PressableButton>
+                    </div>
+                  ) : (
+                    <>
+                      {onReassignBundle && (
+                        <PressableButton
+                          onClick={() => onReassignBundle(selected)}
+                          className="flex h-11 flex-1 items-center justify-center rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                        >
+                          {selected.event_code === "UNMATCHED"
+                            ? "Assign to match"
+                            : "Change match"}
+                        </PressableButton>
+                      )}
+                      <PressableButton
+                        onClick={() => onOpenFolder(selected.bundle_id)}
+                        data-testid="pit-open-folder"
+                        title="Open folder (F)"
+                        className="flex h-11 flex-1 items-center justify-center gap-2 rounded-hig-control bg-hig-surface-raised px-3 text-[13px] font-semibold text-hig-ink-primary hig-hover-surface"
+                      >
+                        <FolderOpen className="h-4 w-4 text-hig-ink-secondary" />
+                        <span>Folder</span>
+                      </PressableButton>
+                      {onDeleteBundle && (
+                        <PressableButton
+                          onClick={() => setConfirmDeleteId(selected.bundle_id)}
+                          aria-label="Delete bundle"
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-hig-control bg-hig-surface-raised text-hig-ink-tertiary hig-hover-surface"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </PressableButton>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
