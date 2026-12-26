@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "debrief-agent"
-version = "1.4.0"
+version = "1.5.0"
 license = { text = "BSD-3-Clause" }
 description = "Team 118 MARS (Match Archive & Robot Sync) Headless Debrief Sync Service & Touchscreen Video Browser"
 requires-python = ">=3.12"
