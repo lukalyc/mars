@@ -1,10 +1,11 @@
 import http from 'node:http'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { chmod, mkdtemp, mkdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 
@@ -13,6 +14,32 @@ const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url
 
 function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex')
+}
+
+function hasUsableWindowsTools() {
+  const resolveTool = (envKey, binaryName) => {
+    const override = process.env[envKey]
+    if (override) return override
+    for (const dir of [resolve(dirname(recorderScript), '..', 'bin'), 'C:\\Team118\\current\\bin', 'C:\\Team118\\bin']) {
+      const candidate = join(dir, binaryName + '.exe')
+      if (existsSync(candidate)) return candidate
+    }
+    return binaryName
+  }
+  const ffmpegBin = resolveTool('RECORDER_FFMPEG', 'ffmpeg')
+  const ffprobeBin = resolveTool('RECORDER_FFPROBE', 'ffprobe')
+  try {
+    const encoders = execFileSync(ffmpegBin, ['-hide_banner', '-encoders'], {
+      windowsHide: true,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    if (!/\blibx264\b/.test(encoders)) return false
+    execFileSync(ffprobeBin, ['-version'], { windowsHide: true, stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
 }
 
 function parseMultipart(contentType, rawBody) {
@@ -367,6 +394,7 @@ try {
 
   // Verify HTTP 507 guards on /api/start, /api/chunk, /api/publish, and FFmpeg ENOSPC (no real ffmpeg needed on CI).
   const fakeToolEnv = {}
+  let hasDiskGuardTools = false
   if (process.platform !== 'win32') {
     const fakeBinDir = join(tempRoot, 'fake-bin')
     await mkdir(fakeBinDir, { recursive: true })
@@ -407,80 +435,101 @@ try {
     await chmod(fakeFfprobe, 0o755)
     fakeToolEnv.RECORDER_FFMPEG = fakeFfmpeg
     fakeToolEnv.RECORDER_FFPROBE = fakeFfprobe
+    hasDiskGuardTools = true
+  } else {
+    hasDiskGuardTools = hasUsableWindowsTools()
   }
 
   const hugeThreshold = '999999999999999'
-  const lowStartData = join(tempRoot, 'low-start')
-  await mkdir(lowStartData, { recursive: true })
-  const lowStart = await startRecorder(lowStartData, { ...fakeToolEnv, RECORDER_MIN_START_BYTES: hugeThreshold })
-  try {
-    const startRes = await fetch(`${lowStart.url}/api/start`, {
-      method: 'POST',
-      headers: { Origin: lowStart.url }
-    })
-    assert.equal(startRes.status, 507)
-    const startJson = await startRes.json()
-    assert.match(startJson.error, /tablet/i)
-  } finally {
-    await stopProcess(lowStart.child)
-  }
+  if (hasDiskGuardTools) {
+    const lowStartData = join(tempRoot, 'low-start')
+    await mkdir(lowStartData, { recursive: true })
+    const lowStart = await startRecorder(lowStartData, { ...fakeToolEnv, RECORDER_MIN_START_BYTES: hugeThreshold })
+    try {
+      const startRes = await fetch(`${lowStart.url}/api/start`, {
+        method: 'POST',
+        headers: { Origin: lowStart.url }
+      })
+      assert.equal(startRes.status, 507)
+      const startJson = await startRes.json()
+      assert.match(startJson.error, /tablet/i)
+    } finally {
+      await stopProcess(lowStart.child)
+    }
 
-  const lowChunkData = join(tempRoot, 'low-chunk')
-  await mkdir(lowChunkData, { recursive: true })
-  const lowChunk = await startRecorder(lowChunkData, { ...fakeToolEnv, RECORDER_MIN_CHUNK_BYTES: hugeThreshold })
-  try {
-    const startRes = await fetch(`${lowChunk.url}/api/start`, {
-      method: 'POST',
-      headers: { Origin: lowChunk.url }
-    })
-    assert.equal(startRes.status, 201)
-    const { id } = await startRes.json()
-    const chunkRes = await fetch(`${lowChunk.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
-      method: 'POST',
-      headers: { Origin: lowChunk.url },
-      body: Buffer.from('partial-webm-bytes')
-    })
-    assert.equal(chunkRes.status, 507)
-    const chunkJson = await chunkRes.json()
-    assert.ok(!/pending/i.test(chunkJson.error), `chunk-0 507 should not mention Pending: ${chunkJson.error}`)
-    await assert.rejects(() => stat(join(lowChunkData, 'Pending', id)), { code: 'ENOENT' })
-    const pendRes = await (await fetch(`${lowChunk.url}/api/pending?id=${encodeURIComponent(id)}`)).json()
-    assert.equal(pendRes.available, false)
-  } finally {
-    await stopProcess(lowChunk.child)
-  }
+    const lowChunkData = join(tempRoot, 'low-chunk')
+    await mkdir(lowChunkData, { recursive: true })
+    const lowChunk = await startRecorder(lowChunkData, { ...fakeToolEnv, RECORDER_MIN_CHUNK_BYTES: hugeThreshold })
+    try {
+      const startRes = await fetch(`${lowChunk.url}/api/start`, {
+        method: 'POST',
+        headers: { Origin: lowChunk.url }
+      })
+      assert.equal(startRes.status, 201)
+      const { id } = await startRes.json()
+      const chunkRes = await fetch(`${lowChunk.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+        method: 'POST',
+        headers: { Origin: lowChunk.url },
+        body: Buffer.from('partial-webm-bytes')
+      })
+      assert.equal(chunkRes.status, 507)
+      const chunkJson = await chunkRes.json()
+      assert.ok(!/pending/i.test(chunkJson.error), `chunk-0 507 should not mention Pending: ${chunkJson.error}`)
+      await assert.rejects(() => stat(join(lowChunkData, 'Pending', id)), { code: 'ENOENT' })
+      const pendRes = await (await fetch(`${lowChunk.url}/api/pending?id=${encodeURIComponent(id)}`)).json()
+      assert.equal(pendRes.available, false)
+    } finally {
+      await stopProcess(lowChunk.child)
+    }
 
-  const lowPubData = join(tempRoot, 'low-publish')
-  await mkdir(lowPubData, { recursive: true })
-  const lowPub = await startRecorder(lowPubData, {
-    ...fakeToolEnv,
-    RECORDER_MIN_START_BYTES: '0',
-    RECORDER_MIN_CHUNK_BYTES: '0',
-    RECORDER_MIN_PUBLISH_BYTES: hugeThreshold
-  })
-  try {
-    const startRes = await fetch(`${lowPub.url}/api/start`, {
-      method: 'POST',
-      headers: { Origin: lowPub.url }
+    const lowPubData = join(tempRoot, 'low-publish')
+    await mkdir(lowPubData, { recursive: true })
+    const lowPub = await startRecorder(lowPubData, {
+      ...fakeToolEnv,
+      RECORDER_MIN_START_BYTES: '0',
+      RECORDER_MIN_CHUNK_BYTES: '0',
+      RECORDER_MIN_PUBLISH_BYTES: hugeThreshold
     })
-    assert.equal(startRes.status, 201)
-    const { id } = await startRes.json()
-    const chunkRes = await fetch(`${lowPub.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
-      method: 'POST',
-      headers: { Origin: lowPub.url },
-      body: Buffer.from('captured-match-bytes')
-    })
-    assert.equal(chunkRes.status, 200)
-    const pubRes = await fetch(`${lowPub.url}/api/publish?id=${encodeURIComponent(id)}`, {
-      method: 'POST',
-      headers: { Origin: lowPub.url, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event: 'Houston', match: 'Q1', view: 'Field-side' })
-    })
-    assert.equal(pubRes.status, 507)
-    const savedCapture = await readFile(join(lowPubData, 'Pending', id, 'capture.webm'))
-    assert.equal(savedCapture.toString('utf8'), 'captured-match-bytes')
-  } finally {
-    await stopProcess(lowPub.child)
+    try {
+      const startRes = await fetch(`${lowPub.url}/api/start`, {
+        method: 'POST',
+        headers: { Origin: lowPub.url }
+      })
+      assert.equal(startRes.status, 201)
+      const { id } = await startRes.json()
+      const chunkRes = await fetch(`${lowPub.url}/api/chunk?id=${encodeURIComponent(id)}&offset=0`, {
+        method: 'POST',
+        headers: { Origin: lowPub.url },
+        body: Buffer.from('captured-match-bytes')
+      })
+      assert.equal(chunkRes.status, 200)
+      const pubRes = await fetch(`${lowPub.url}/api/publish?id=${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: { Origin: lowPub.url, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'Houston', match: 'Q1', view: 'Field-side' })
+      })
+      assert.equal(pubRes.status, 507)
+      const savedCapture = await readFile(join(lowPubData, 'Pending', id, 'capture.webm'))
+      assert.equal(savedCapture.toString('utf8'), 'captured-match-bytes')
+    } finally {
+      await stopProcess(lowPub.child)
+    }
+  } else {
+    const noToolsData = join(tempRoot, 'no-tools')
+    await mkdir(noToolsData, { recursive: true })
+    const noTools = await startRecorder(noToolsData, { RECORDER_MIN_START_BYTES: hugeThreshold })
+    try {
+      const startRes = await fetch(`${noTools.url}/api/start`, {
+        method: 'POST',
+        headers: { Origin: noTools.url }
+      })
+      assert.equal(startRes.status, 503)
+      const json = await startRes.json()
+      assert.match(json.error, /FFmpeg/i)
+    } finally {
+      await stopProcess(noTools.child)
+    }
+    console.log('Note: ffmpeg/ffprobe not installed on win32; verified /api/start 503 missing-tools guard and skipped /api/start 507 disk-guard subtests.')
   }
 
   if (process.platform !== 'win32') {
@@ -801,5 +850,5 @@ try {
   await stopProcess(recorder?.child)
   await stopProcess(offlineRecorder?.child)
   await new Promise(resolve => mockCart.close(resolve))
-  await rm(tempRoot, { recursive: true, force: true })
+  await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }
