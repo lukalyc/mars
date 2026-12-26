@@ -883,7 +883,7 @@ class DebriefSyncEngine:
     async def _handle_disconnect(self) -> None:
         now = self._monotonic_fn()
         self._consecutive_disconnects += 1
-        await self._set_link_state("undocked")
+        await self._set_link_state("undocked", error=None)
 
         if self.config.auto_configure_usb_nic and (now - self._last_nic_heal_mono) >= 2.0:
             self._last_nic_heal_mono = now

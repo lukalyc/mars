@@ -295,3 +295,27 @@ async def test_debrief_new_bundle_hash_keepalive_never_reports_ready(tmp_path: P
     assert statuses
     assert all(st != "ready" for st, _ in statuses), f"Unexpected ready heartbeat: {statuses}"
     assert statuses[0] == ("idle", manifest_q2.bundle_id)
+
+
+@pytest.mark.asyncio
+async def test_debrief_disconnect_clears_sticky_error(tmp_path: Path) -> None:
+    """Unplugging from Cart Hub clears any sticky error and fires the state-changed callback."""
+    debrief_cfg = DebriefConfig(
+        archive_root=str(tmp_path / "debrief_archive"),
+        data_dir=str(tmp_path / "debrief_data"),
+        cart_url="http://cart.local",
+        auto_configure_usb_nic=False,
+        auto_open_on_disconnect=False,
+    )
+    engine = DebriefSyncEngine(debrief_cfg)
+    engine.link_state = "error"
+    engine.last_error = "Cart HTTP 500: /api/bundles"
+
+    callbacks: list[tuple[str, str | None]] = []
+    engine._on_state_changed = lambda: callbacks.append((engine.link_state, engine.last_error))
+
+    await engine._handle_disconnect()
+
+    assert engine.link_state == "undocked"
+    assert engine.last_error is None
+    assert callbacks == [("undocked", None)]
