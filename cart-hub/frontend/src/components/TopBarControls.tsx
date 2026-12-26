@@ -114,7 +114,7 @@ function UsbShuttleBadge({
   return (
     <span
       aria-hidden="true"
-      className={`relative inline-block h-[52px] w-[72px] shrink-0 rounded-hig-control ${s.frame}`}
+      className={`relative inline-block h-[52px] w-[72px] shrink-0 rounded-hig-control shadow-none! ${s.frame}`}
     >
       <span
         className={`pointer-events-none absolute left-[13px] ${
@@ -260,7 +260,7 @@ function PitStatusBadge({
   return (
     <span
       aria-hidden="true"
-      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
+      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control shadow-none! ${s.frame}`}
     >
       <Server className={`h-[22px] w-[22px] -translate-x-0.5 translate-y-0.5 ${s.icon}`} />
       <span

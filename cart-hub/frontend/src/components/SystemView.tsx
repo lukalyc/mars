@@ -256,12 +256,14 @@ export function SystemView({
     Boolean(diag?.adb_devices && diag.adb_devices.length > 0) ||
     Boolean(status?.media_device?.connected);
   const shuttleErrored = status?.shuttle_state === "error";
+  const shuttleSyncing = status?.shuttle_state === "syncing";
   const shuttleLow = Boolean(status?.disk_shuttle_low);
+  const shuttleMounted =
+    status?.shuttle_state === "synced" ||
+    status?.shuttle_state === "safe_to_pull" ||
+    Boolean(diag?.shuttle_mount);
   const shuttleOk =
-    !shuttleErrored &&
-    (status?.shuttle_state === "synced" ||
-      status?.shuttle_state === "safe_to_pull" ||
-      Boolean(diag?.shuttle_mount));
+    !shuttleErrored && !shuttleSyncing && !shuttleLow && shuttleMounted;
   const ffmpegOk = Boolean(diag?.ffmpeg_installed ?? status?.ffmpeg_available);
 
   const hardwareRows = [
@@ -313,15 +315,15 @@ export function SystemView({
         ? status?.shuttle_device?.detail?.toLowerCase().includes("full")
           ? "Full"
           : "Error"
-        : status?.shuttle_state === "synced"
-          ? "Synced"
-          : status?.shuttle_state === "syncing"
-            ? "Syncing"
-            : shuttleOk
-              ? shuttleLow
-                ? "Low space"
-                : "Mounted"
-              : "Missing",
+        : shuttleSyncing
+          ? "Syncing"
+          : shuttleLow && shuttleMounted
+            ? "Low space"
+            : status?.shuttle_state === "synced"
+              ? "Synced"
+              : shuttleOk
+                ? "Mounted"
+                : "Missing",
     },
     {
       name: "FFmpeg transcoder",
@@ -524,6 +526,8 @@ export function SystemView({
                         >
                           {row.ok ? (
                             <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
+                          ) : row.status === "Syncing" ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin text-hig-ink-secondary" />
                           ) : (
                             <CircleAlert
                               className={`h-3.5 w-3.5 ${

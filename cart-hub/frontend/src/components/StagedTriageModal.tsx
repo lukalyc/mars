@@ -25,6 +25,12 @@ interface Props {
   onClose: () => void;
 }
 
+function formatMatchTokens(text: string): string {
+  return text.replace(/\bE(1[4-6])\b/gi, (_, n: string) =>
+    formatMatchDisplayLabel(`E${n}`)
+  );
+}
+
 export function StagedTriageModal({
   runs,
   robotSafeToPowerOff,
@@ -164,7 +170,7 @@ export function StagedTriageModal({
                         <AlertTriangle className="h-5 w-5 shrink-0 text-hig-warn" />
                       )}
                       <span className="text-[18px] font-bold text-hig-ink-primary">
-                        {g.title}
+                        {formatMatchTokens(g.title)}
                       </span>
                       {g.suggested_match_label && (
                         <span className="rounded-full border border-hig-active-border bg-hig-active-surface px-2.5 py-0.5 font-mono text-[12px] font-bold text-hig-active-text">
@@ -187,7 +193,7 @@ export function StagedTriageModal({
                     </div>
 
                     <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] text-hig-ink-secondary">
-                      <span>{g.reason}</span>
+                      <span>{formatMatchTokens(g.reason)}</span>
                       {g.timestamp_utc && (
                         <span className="inline-flex items-center gap-1 font-mono text-[12px] text-hig-ink-tertiary">
                           <Clock className="h-3.5 w-3.5" />
