@@ -456,6 +456,17 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
         client_ip = request.client.host if request.client else None
         found = ctrl.store.get_bundle(body.bundle_id)
         display_name = found[1].display_name if found else body.bundle_id
+        if (
+            found is not None
+            and found[1].season_year is not None
+            and found[1].season_year >= 2023
+            and found[1].match_type == "E"
+            and found[1].match_number is not None
+            and 14 <= found[1].match_number <= 16
+        ):
+            formatted_name = f"F{found[1].match_number - 13}"
+        else:
+            formatted_name = display_name
         if found is not None:
             ctrl.store.update_sync_state(body.bundle_id, debrief_devices="complete")
         dev = ctrl.state.update_debrief_device(
@@ -467,7 +478,7 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
             synced_display_name=display_name,
             progress_pct=100.0,
             files_synced=body.files_synced,
-            detail=f"{display_name} synced · Ready to grab",
+            detail=body.detail.strip() or f"{formatted_name} synced · Ready to grab",
             disk_free_bytes=body.disk_free_bytes,
             disk_total_bytes=body.disk_total_bytes,
             evicted_count=body.evicted_count,

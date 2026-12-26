@@ -110,6 +110,7 @@ class DebriefAckRequest(BaseModel):
     label: str = ""
     bundle_id: str
     files_synced: int = 0
+    detail: str = ""
     disk_free_bytes: int | None = None
     disk_total_bytes: int | None = None
     evicted_count: int = 0
