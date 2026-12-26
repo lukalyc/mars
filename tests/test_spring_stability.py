@@ -18,32 +18,38 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-SPRING_SOURCES = [
+SHARED_SPRING_CORE = REPO_ROOT / "shared-ui/springCore.ts"
+SPRING_WRAPPERS = [
     REPO_ROOT / "cart-hub/frontend/src/motion/spring.ts",
     REPO_ROOT / "pit-agent/dashboard/src/motion/spring.tsx",
 ]
 WEB_PORTAL_SPRING = REPO_ROOT / "web-portal/src/motion/spring.tsx"
-ALL_SPRING_SOURCES = [*SPRING_SOURCES, WEB_PORTAL_SPRING]
+PRESET_SOURCES = [SHARED_SPRING_CORE, WEB_PORTAL_SPRING]
 
 # Structure is matched by shape with ``\s*`` around punctuation so these patterns tolerate
 # formatting churn (prettier reflows, spacing, renames of unrelated variables).
 MAX_STEP_PATTERN = re.compile(r"MAX_STEP_SECONDS\s*=\s*([0-9]*\.?[0-9]+)")
 MAX_STEP_LIMIT_SECONDS = 0.005
-GUARDS = {
+SHARED_CORE_GUARDS = {
     "per-frame sub-step loop": r"while\s*\(\s*remaining",
     "sub-step cap": r"Math\.min\(\s*MAX_STEP_SECONDS",
-    "initial finite target guard": r"Number\.isFinite\(\s*target\s*\)\s*\?\s*target\s*:\s*0",
-    "finite value guard": r"Number\.isFinite\(\s*posRef\.current\s*\)",
-    "unmount rAF ref reset": r"cancelAnimationFrame\(\s*rafRef\.current\s*\);\s*rafRef\.current\s*=\s*null",
+    "finite value guard": r"!Number\.isFinite\(\s*pos\s*\)\s*\|\|\s*!Number\.isFinite\(\s*vel\s*\)",
     "dynamic clamp span": (
-        r"Math\.max\(\s*1\s*,\s*Math\.abs\(\s*targetRef\.current\s*-\s*startRef\.current\s*\)\s*\)"
+        r"Math\.max\(\s*1\s*,\s*Math\.abs\(\s*target\s*-\s*start\s*\)\s*\)"
     ),
     "dynamic lower output clamp": (
-        r"Math\.min\(\s*startRef\.current\s*,\s*targetRef\.current\s*\)\s*-\s*margin"
+        r"Math\.min\(\s*start\s*,\s*target\s*\)\s*-\s*margin"
     ),
     "dynamic upper output clamp": (
-        r"Math\.max\(\s*startRef\.current\s*,\s*targetRef\.current\s*\)\s*\+\s*margin"
+        r"Math\.max\(\s*start\s*,\s*target\s*\)\s*\+\s*margin"
     ),
+}
+SPRING_WRAPPER_GUARDS = {
+    "shared stepSpringFrame import": (
+        r"""import\s*\{[^}]*\bstepSpringFrame\b[^}]*\}\s*from\s*["'][^"']*shared-ui/springCore(?:\.ts)?["']"""
+    ),
+    "initial finite target guard": r"Number\.isFinite\(\s*target\s*\)\s*\?\s*target\s*:\s*0",
+    "unmount rAF ref reset": r"cancelAnimationFrame\(\s*rafRef\.current\s*\);\s*rafRef\.current\s*=\s*null",
 }
 WEB_PORTAL_GUARDS = {
     "per-frame sub-step loop": r"while\s*\(\s*remaining",
@@ -62,8 +68,8 @@ WEB_PORTAL_GUARDS = {
     ),
 }
 FORBIDDEN_HARDCODED_CLAMPS = (
-    r"Math\.min\(\s*1\s*,\s*targetRef\.current\s*\)\s*-\s*0\.05",
-    r"Math\.max\(\s*1\s*,\s*targetRef\.current\s*\)\s*\+\s*0\.05",
+    r"Math\.min\(\s*1\s*,\s*(?:targetRef\.current|target)\s*\)\s*-\s*0\.05",
+    r"Math\.max\(\s*1\s*,\s*(?:targetRef\.current|target)\s*\)\s*\+\s*0\.05",
 )
 
 # Presets are read from source so the test tracks the shipped tuning.
@@ -140,9 +146,9 @@ def _simulate(
 
 
 def test_integrator_sub_steps_and_clamps_output() -> None:
-    """All spring sources must sub-step and use a dynamic relative clamp around [start, target]."""
+    """Shared spring core & web-portal must sub-step and clamp; app wrappers must delegate cleanly."""
     for spring_path, guard_map in (
-        *((p, GUARDS) for p in SPRING_SOURCES),
+        (SHARED_SPRING_CORE, SHARED_CORE_GUARDS),
         (WEB_PORTAL_SPRING, WEB_PORTAL_GUARDS),
     ):
         source = spring_path.read_text(encoding="utf-8")
@@ -161,10 +167,19 @@ def test_integrator_sub_steps_and_clamps_output() -> None:
                 f"{spring_path} still uses hardcoded 0..1 clamp ({bad_pattern})"
             )
 
+    for wrapper_path in SPRING_WRAPPERS:
+        source = wrapper_path.read_text(encoding="utf-8")
+        for label, pattern in SPRING_WRAPPER_GUARDS.items():
+            assert re.search(pattern, source), f"{wrapper_path} lost the {label}"
+        for bad_pattern in FORBIDDEN_HARDCODED_CLAMPS:
+            assert not re.search(bad_pattern, source), (
+                f"{wrapper_path} still uses hardcoded 0..1 clamp ({bad_pattern})"
+            )
+
 
 def test_press_preset_never_shakes_on_slow_frames() -> None:
     """Press then release (1 <-> 0.965) and unit (0 <-> 1) stay inside +-0.05 and settle."""
-    for spring_path in ALL_SPRING_SOURCES:
+    for spring_path in PRESET_SOURCES:
         damping_ratio, response = _preset(spring_path, PRESS_PRESET_PATTERN, "press")
         assert 0 < damping_ratio < 1 and response > 0, f"{spring_path} press preset out of range"
 
@@ -197,7 +212,7 @@ def test_press_preset_never_shakes_on_slow_frames() -> None:
 
 def test_toggle_preset_animates_smoothly_between_0_and_28() -> None:
     """0 <-> 28 px switch glides smoothly without snapping to 1.05 and stays bounded under spikes."""
-    for spring_path in ALL_SPRING_SOURCES:
+    for spring_path in PRESET_SOURCES:
         damping_ratio, response = _preset(spring_path, TOGGLE_PRESET_PATTERN, "toggle")
         assert 0 < damping_ratio < 1 and response > 0, f"{spring_path} toggle preset out of range"
 

@@ -44,6 +44,26 @@ def test_ci_workflow_gates_and_matrix() -> None:
     fe_runs = "\n".join(s.get("run", "") for s in fe_steps)
     assert "cmp -s cart-hub/frontend/src/index.css pit-agent/dashboard/src/index.css" in fe_runs
     assert "cmp -s cart-hub/frontend/src/sky.ts pit-agent/dashboard/src/sky.ts" in fe_runs
+    for shared_ui_file in (
+        "shared-ui/theme.css",
+        "shared-ui/sky.ts",
+        "shared-ui/matchLabel.ts",
+        "shared-ui/springCore.ts",
+        "shared-ui/assets/team-118-mark.svg",
+    ):
+        assert f"test -f {shared_ui_file}" in fe_runs
+    parity_steps = [s for s in fe_steps if s.get("name") == "Verify shared UI theme parity"]
+    assert len(parity_steps) == 1
+    parity_run = parity_steps[0]["run"]
+    assert re.search(
+        r"""legacy_svgs="\$\(find\s+shared-ui\s+cart-hub/frontend\s+pit-agent/dashboard\s+"""
+        r"""-path\s+'\*/node_modules'\s+-prune\s+-o\s+-type\s+f\s+"""
+        r"""\\\(\s+-name\s+'stars-far\.svg'\s+-o\s+-name\s+'stars-near\.svg'\s+\\\)\s+-print\)"\s*""",
+        parity_run,
+    )
+    guard_match = re.search(r'if \[ -n "\$legacy_svgs" \]; then\s+(.*?)\nfi\b', parity_run, re.DOTALL)
+    assert guard_match is not None
+    assert "exit 1" in guard_match.group(1)
     ffmpeg_idx = next(i for i, s in enumerate(fe_steps) if "ffmpeg" in s.get("run", ""))
     debrief_fe_steps = [s for s in fe_steps if s.get("working-directory") == "debrief-agent/player"]
     assert len(debrief_fe_steps) == 1
@@ -202,6 +222,11 @@ def test_build_release_and_cut_release_structure() -> None:
         r"debrief-agent\debrief_agent\__init__.py",
         r"debrief-agent\player\package.json",
         r"deploy\build-release.ps1",
+        r"shared-ui\theme.css",
+        r"shared-ui\sky.ts",
+        r"shared-ui\matchLabel.ts",
+        r"shared-ui\springCore.ts",
+        r"shared-ui\assets\team-118-mark.svg",
     ):
         assert token in cut_ps1
 

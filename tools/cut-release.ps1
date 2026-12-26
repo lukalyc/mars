@@ -99,6 +99,19 @@ try {
                 throw "Shared UI theme mismatch: cart-hub/frontend/src/$sharedAsset differs from pit-agent/dashboard/src/$sharedAsset"
             }
         }
+        foreach ($sharedUiRel in @(
+            "shared-ui\theme.css",
+            "shared-ui\sky.ts",
+            "shared-ui\matchLabel.ts",
+            "shared-ui\springCore.ts",
+            "shared-ui\assets\team-118-mark.svg"
+        )) {
+            $sharedUiPath = Join-Path $RepoRoot ($sharedUiRel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
+            if (-not (Test-Path -LiteralPath $sharedUiPath -PathType Leaf)) {
+                $displayRel = $sharedUiRel.Replace('\', '/')
+                throw "Missing shared UI file: $displayRel"
+            }
+        }
         foreach ($feRel in @("cart-hub\frontend", "pit-agent\dashboard", "debrief-agent\player")) {
             $feDir = Join-Path $RepoRoot ($feRel.Replace('\', [System.IO.Path]::DirectorySeparatorChar))
             Push-Location $feDir

@@ -158,29 +158,24 @@ def test_cart_discovery_fast_path_skips_unreachable_timeout(tmp_path: Path) -> N
 @pytest.mark.parametrize(
     "css_rel",
     [
+        "shared-ui/theme.css",
         "cart-hub/frontend/src/index.css",
         "pit-agent/dashboard/src/index.css",
     ],
 )
 def test_css_avoids_firefox_compositor_traps(css_rel: str) -> None:
-    """index.css must not use backdrop-filter blur cascades or permanent will-change on .hig-pressable."""
+    """Shared theme CSS must not use backdrop-filter blur cascades or permanent will-change on .hig-pressable."""
     text = (REPO_ROOT / css_rel).read_text(encoding="utf-8")
     assert "backdrop-filter: blur" not in text
-    pressable_block = text.split(".hig-pressable {", 1)[1].split("}", 1)[0]
-    assert "will-change" not in pressable_block
+    if css_rel == "shared-ui/theme.css" or ".hig-pressable {" in text:
+        pressable_block = text.split(".hig-pressable {", 1)[1].split("}", 1)[0]
+        assert "will-change" not in pressable_block
 
 
-@pytest.mark.parametrize(
-    "sky_rel",
-    [
-        "cart-hub/frontend/src/sky.ts",
-        "pit-agent/dashboard/src/sky.ts",
-    ],
-)
-def test_sky_renders_events_on_opaque_canvas_without_dom_spawning(sky_rel: str) -> None:
-    """sky.ts must use alpha:false canvas and render sky events without DOM createElement('span')."""
-    text = (REPO_ROOT / sky_rel).read_text(encoding="utf-8")
-    assert 'alpha: false' in text
+def test_sky_renders_events_on_opaque_canvas_without_dom_spawning() -> None:
+    """shared-ui/sky.ts must use alpha:false canvas and render sky events without DOM createElement('span')."""
+    text = (REPO_ROOT / "shared-ui/sky.ts").read_text(encoding="utf-8")
+    assert "alpha: false" in text
     assert 'createElement("span")' not in text
 
 

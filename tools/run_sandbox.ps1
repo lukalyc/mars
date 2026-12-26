@@ -72,6 +72,10 @@ function Ensure-FrontendDist {
         if (Test-Path $srcDir) {
             $inputs += Get-ChildItem -Path $srcDir -Recurse -File
         }
+        $sharedUiDir = Join-Path $RepoRoot "shared-ui"
+        if (Test-Path $sharedUiDir) {
+            $inputs += Get-ChildItem -Path $sharedUiDir -Recurse -File
+        }
         foreach ($item in $inputs) {
             if ($item.LastWriteTimeUtc -gt $distTime) {
                 $needsBuild = $true

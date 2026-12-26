@@ -10,5 +10,5 @@
 
 ## Repo Conventions
 - **Windows PowerShell 5.1 compatibility:** All `.ps1` scripts must stay compatible with Windows PowerShell 5.1 and write config/JSON/TOML/YAML files as UTF-8 **without** BOM.
-- **Shared Robonauts 118 UI theme:** Keep `pit-agent/dashboard/src/{index.css,sky.ts}` and `cart-hub/frontend/src/{index.css,sky.ts}` in sync. Never reintroduce animated SVG CSS backgrounds or `<feGaussianBlur>` filters inside `stars-*.svg` (causes multi-core CPU burn in Firefox).
+- **Shared Robonauts 118 UI theme:** Shared source lives in `shared-ui/{theme.css,sky.ts,matchLabel.ts,springCore.ts,assets/team-118-mark.svg}` and is imported by Cart Hub (`cart-hub/frontend`) and Pit Agent (`pit-agent/dashboard`); keep their thin `src/{index.css,sky.ts}` shims in sync. Dead `stars-*.svg` files were removed and must never be reintroduced (animated SVG CSS backgrounds and `<feGaussianBlur>` filters cause multi-core CPU burn in Firefox).
 - **Video pipeline:** Limelight `.avi` → H.264 (`yuv420p`) `.mp4` transcoding runs on **Cart Hub** so driver debrief tablets receive playable `.mp4` clips over Gigabit Ethernet. Keep Pit Agent FFmpeg disabled by default (`ffmpeg_enabled: false`) as an opt-in fallback only.
