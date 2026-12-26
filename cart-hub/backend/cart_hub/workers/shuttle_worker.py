@@ -95,7 +95,6 @@ class ShuttleMirrorWorker:
                     self.state.invalidate_disk_usage_cache()
                 self.state.shuttle_mount_root = mount
                 self.state.shuttle_device.connected = True
-                self.state.shuttle_device.error = None
                 shuttle_store = BundleStore(mount)
 
                 # Import Active Event pushed onto shuttle by Pit if newer than Cart cache
@@ -339,11 +338,13 @@ class ShuttleMirrorWorker:
                     or self.state.shuttle_state_obj != new_state
                     or self.state.shuttle_device.status != new_dev_status
                     or self.state.shuttle_device.detail != new_detail
+                    or self.state.shuttle_device.error is not None
                 )
                 self.state.shuttle_state_obj = new_state
                 self.state.shuttle_device.status = new_dev_status
                 self.state.shuttle_device.progress_pct = new_pct
                 self.state.shuttle_device.detail = new_detail
+                self.state.shuttle_device.error = None
                 if changed:
                     await self.state.notify(force=True)
                 return copied_files

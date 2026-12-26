@@ -438,18 +438,36 @@ export function App() {
   const handleConvertAvi = async (relativePath: string) => {
     if (!selectedBundleDetail || convertingPath) return;
     if (isDemo) {
-      showToast("Queued Limelight .avi → .mp4 conversion (demo)");
+      const target = selectedBundleDetail.files.find(
+        (f) => f.relative_path === relativePath
+      );
+      showToast(
+        target?.category === "limelight_video"
+          ? "Queued Limelight .avi → .mp4 conversion (demo)"
+          : "Queued video conversion to H.264 .mp4 (demo)"
+      );
       setSelectedBundleDetail(null);
       return;
     }
     setConvertingPath(relativePath);
     setConvertError(null);
     try {
-      await apiPost(
+      const data = await apiPost<{
+        queued?: boolean;
+        already_converted?: boolean;
+        already_queued?: boolean;
+      }>(
         `/api/bundles/${encodeURIComponent(selectedBundleDetail.bundle_id)}/transcode`,
         { relative_path: relativePath },
         "Could not start the conversion."
       );
+      if (data?.already_converted) {
+        showToast("Already playable H.264 .mp4 — no conversion needed.");
+      } else if (data?.already_queued) {
+        showToast("Conversion is already queued.");
+      } else {
+        showToast("Queued video conversion to H.264 .mp4.");
+      }
       // `already_converted` / `already_queued` are no-op successes, so every OK response
       // closes the dialog and refreshes the archive.
       setSelectedBundleDetail(null);
@@ -1262,23 +1280,23 @@ export function App() {
               )}
               {selectedBundleDetail.files.map((f) => {
                 // Mirror the backend rule: Limelight `.avi` (missing `.mp4` sibling) or
-                // unconverted non-`.mp4` `field_video` clips can be converted on demand.
+                // unconverted `field_video` clips (including HDR/HEVC `.mp4`) can be converted on demand.
                 const mp4Path = limelightMp4Sibling(f.relative_path);
                 const lowerName = f.original_filename.toLowerCase();
+                const isLimelightAvi =
+                  f.category === "limelight_video" &&
+                  lowerName.endsWith(".avi") &&
+                  mp4Path !== null &&
+                  !selectedBundleDetail.files.some(
+                    (other) => other.relative_path === mp4Path
+                  );
                 const isConvertibleFieldVideo =
                   f.category === "field_video" &&
                   !f.source_device.endsWith(":ffmpeg") &&
-                  [".mov", ".m4v", ".mkv", ".avi", ".webm"].some((ext) =>
+                  [".mov", ".m4v", ".mkv", ".avi", ".webm", ".mp4"].some((ext) =>
                     lowerName.endsWith(ext)
                   );
-                const showConvert =
-                  (f.category === "limelight_video" &&
-                    lowerName.endsWith(".avi") &&
-                    mp4Path !== null &&
-                    !selectedBundleDetail.files.some(
-                      (other) => other.relative_path === mp4Path
-                    )) ||
-                  isConvertibleFieldVideo;
+                const showConvert = isLimelightAvi || isConvertibleFieldVideo;
                 const isChecked = selectedDetailPaths.has(f.relative_path);
                 const toggleDetailPath = () => {
                   setSelectedDetailPaths((prev) => {
@@ -1362,7 +1380,9 @@ export function App() {
                         >
                           {convertingPath === f.relative_path
                             ? "Converting…"
-                            : "Convert .avi to .mp4"}
+                            : isLimelightAvi
+                              ? "Convert .avi to .mp4"
+                              : "Convert to H.264 .mp4"}
                         </PressableButton>
                       )}
                     </div>

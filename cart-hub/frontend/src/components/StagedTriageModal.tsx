@@ -25,6 +25,12 @@ interface Props {
   onClose: () => void;
 }
 
+function formatMatchTokens(text: string): string {
+  return text.replace(/\bE(1[4-6])\b/gi, (_, n: string) =>
+    formatMatchDisplayLabel(`E${n}`)
+  );
+}
+
 export function StagedTriageModal({
   runs,
   robotSafeToPowerOff,
@@ -118,7 +124,7 @@ export function StagedTriageModal({
                 </span>
               )}
               {activeMatchLabel
-                ? ` Active Match: ${activeMatchLabel}${activeEventCode ? ` (${activeEventCode})` : ""}`
+                ? ` Active Match: ${formatMatchDisplayLabel(activeMatchLabel)}${activeEventCode ? ` (${activeEventCode})` : ""}`
                 : " Active Match: Unset"}
             </p>
           </div>
@@ -164,11 +170,11 @@ export function StagedTriageModal({
                         <AlertTriangle className="h-5 w-5 shrink-0 text-hig-warn" />
                       )}
                       <span className="text-[18px] font-bold text-hig-ink-primary">
-                        {g.title}
+                        {formatMatchTokens(g.title)}
                       </span>
                       {g.suggested_match_label && (
                         <span className="rounded-full border border-hig-active-border bg-hig-active-surface px-2.5 py-0.5 font-mono text-[12px] font-bold text-hig-active-text">
-                          FMS: {g.suggested_match_label}
+                          FMS: {formatMatchDisplayLabel(g.suggested_match_label)}
                         </span>
                       )}
                       {g.was_enabled !== null && (
@@ -187,7 +193,7 @@ export function StagedTriageModal({
                     </div>
 
                     <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] text-hig-ink-secondary">
-                      <span>{g.reason}</span>
+                      <span>{formatMatchTokens(g.reason)}</span>
                       {g.timestamp_utc && (
                         <span className="inline-flex items-center gap-1 font-mono text-[12px] text-hig-ink-tertiary">
                           <Clock className="h-3.5 w-3.5" />
@@ -289,8 +295,8 @@ export function StagedTriageModal({
                       className="hig-btn-primary h-12 min-h-[48px] rounded-hig-control px-4 text-[14px]"
                     >
                       {!activeMatchLabel || g.is_mismatch
-                        ? `Switch to ${g.suggested_match_label} & Save`
-                        : `Send to ${g.suggested_match_label}`}
+                        ? `Switch to ${formatMatchDisplayLabel(g.suggested_match_label)} & Save`
+                        : `Send to ${formatMatchDisplayLabel(g.suggested_match_label)}`}
                     </PressableButton>
                   )}
 
@@ -300,7 +306,7 @@ export function StagedTriageModal({
                       onClick={() => handleAction(g, "active")}
                       className="h-12 min-h-[48px] rounded-hig-control border border-hig-active-border bg-hig-active-surface px-4 text-[14px] font-semibold text-hig-active-text"
                     >
-                      Send to Active ({activeMatchLabel})
+                      Send to Active ({formatMatchDisplayLabel(activeMatchLabel)})
                     </PressableButton>
                   )}
 

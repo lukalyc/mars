@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
 import platform
 import re
 import shutil
@@ -198,28 +199,50 @@ class MassStorageAdapter(MediaIngestAdapter):
     def _list_clips_sync(self, device: MediaDevice) -> list[MediaClip]:
         if device.root_path is None or not device.root_path.exists():
             return []
+        max_depth = 3
+        root = device.root_path
         clips: list[MediaClip] = []
-        for path in device.root_path.rglob("*"):
-            if path.name.startswith(".") or any(part in _SKIP_STORAGE_DIRS for part in path.parts):
-                continue
-            try:
-                if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                try:
+                    depth = len(Path(dirpath).relative_to(root).parts)
+                except ValueError:
+                    dirnames[:] = []
                     continue
-                stat_res = path.stat()
-            except OSError:
-                continue
-            clips.append(
-                MediaClip(
-                    clip_id=f"{device.device_id}::{path.as_posix()}",
-                    adapter_name=self.name,
-                    device_id=device.device_id,
-                    device_label=device.label,
-                    filename=path.name,
-                    remote_path=str(path),
-                    size_bytes=stat_res.st_size,
-                    mtime_epoch=stat_res.st_mtime,
-                )
-            )
+                if depth >= max_depth:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = [
+                        d
+                        for d in dirnames
+                        if not d.startswith(".") and d not in _SKIP_STORAGE_DIRS
+                    ]
+                for fname in filenames:
+                    if fname.startswith("."):
+                        continue
+                    path = Path(dirpath) / fname
+                    if path.suffix.lower() not in VIDEO_EXTENSIONS:
+                        continue
+                    try:
+                        if not path.is_file():
+                            continue
+                        stat_res = path.stat()
+                    except OSError:
+                        continue
+                    clips.append(
+                        MediaClip(
+                            clip_id=f"{device.device_id}::{path.as_posix()}",
+                            adapter_name=self.name,
+                            device_id=device.device_id,
+                            device_label=device.label,
+                            filename=path.name,
+                            remote_path=str(path),
+                            size_bytes=stat_res.st_size,
+                            mtime_epoch=stat_res.st_mtime,
+                        )
+                    )
+        except OSError:
+            return clips
         clips.sort(key=lambda c: c.mtime_epoch, reverse=True)
         return clips
 
@@ -707,11 +730,17 @@ class MediaIngestWorker:
                     available.append((adapter, dev, clip))
 
             batch_stage_reason: str | None = None
+            skipped_old_count = 0
             if force_clip_ids is not None:
                 wanted = set(force_clip_ids)
                 to_pull = [item for item in available if item[2].clip_id in wanted]
             elif cfg.auto_pull_media:
                 cutoff = time.time() - (cfg.media_recency_minutes * 60)
+                skipped_old_count = sum(
+                    1
+                    for item in available
+                    if not item[2].on_cart and item[2].mtime_epoch < cutoff
+                )
                 recent_unsynced = [
                     item
                     for item in available
@@ -746,7 +775,14 @@ class MediaIngestWorker:
                 else:
                     new_status = "idle"
                     new_pct = media.progress_pct
-                    new_detail = f"Connected ({primary_dev.label}) · No new clips"
+                    if skipped_old_count > 0:
+                        new_detail = (
+                            f"Connected ({primary_dev.label}) · {skipped_old_count} older "
+                            f"clip{'s' if skipped_old_count != 1 else ''} skipped "
+                            f"(>{cfg.media_recency_minutes}m) — use Import video manually"
+                        )
+                    else:
+                        new_detail = f"Connected ({primary_dev.label}) · No new clips"
                 changed = (
                     media.status != new_status
                     or media.progress_pct != new_pct

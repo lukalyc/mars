@@ -256,12 +256,14 @@ export function SystemView({
     Boolean(diag?.adb_devices && diag.adb_devices.length > 0) ||
     Boolean(status?.media_device?.connected);
   const shuttleErrored = status?.shuttle_state === "error";
+  const shuttleSyncing = status?.shuttle_state === "syncing";
   const shuttleLow = Boolean(status?.disk_shuttle_low);
+  const shuttleMounted =
+    status?.shuttle_state === "synced" ||
+    status?.shuttle_state === "safe_to_pull" ||
+    Boolean(diag?.shuttle_mount);
   const shuttleOk =
-    !shuttleErrored &&
-    (status?.shuttle_state === "synced" ||
-      status?.shuttle_state === "safe_to_pull" ||
-      Boolean(diag?.shuttle_mount));
+    !shuttleErrored && !shuttleSyncing && !shuttleLow && shuttleMounted;
   const ffmpegOk = Boolean(diag?.ffmpeg_installed ?? status?.ffmpeg_available);
 
   const hardwareRows = [
@@ -313,15 +315,15 @@ export function SystemView({
         ? status?.shuttle_device?.detail?.toLowerCase().includes("full")
           ? "Full"
           : "Error"
-        : status?.shuttle_state === "synced"
-          ? "Synced"
-          : status?.shuttle_state === "syncing"
-            ? "Syncing"
-            : shuttleOk
-              ? shuttleLow
-                ? "Low space"
-                : "Mounted"
-              : "Missing",
+        : shuttleSyncing
+          ? "Syncing"
+          : shuttleLow && shuttleMounted
+            ? "Low space"
+            : status?.shuttle_state === "synced"
+              ? "Synced"
+              : shuttleOk
+                ? "Mounted"
+                : "Missing",
     },
     {
       name: "FFmpeg transcoder",
@@ -437,7 +439,7 @@ export function SystemView({
       {/* Two-Column Split (520px Hardware / flex-1 Automation) */}
       <div className="flex min-h-0 flex-1 items-stretch gap-6">
         {/* Left Column: Hardware & Connections + Driver Station Portal */}
-        <div className="flex w-[42.2%] min-w-[440px] flex-col gap-5">
+        <div className="flex w-[42.2%] min-w-[380px] flex-col gap-5 xl:min-w-[440px]">
           <section
             aria-label="Hardware and connections"
             className="flex min-h-0 flex-1 flex-col justify-between gap-4 overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass p-6"
@@ -465,7 +467,13 @@ export function SystemView({
                     !row.ok &&
                     (row.status === "Missing" ||
                       row.status === "Offline" ||
-                      row.status === "Unreachable");
+                      row.status === "Unreachable" ||
+                      row.status === "Full" ||
+                      row.status === "Error");
+                  const isWarn =
+                    !row.ok &&
+                    !isFault &&
+                    (row.status === "Warning" || row.status === "Low space");
                   return (
                     <div
                       key={row.name}
@@ -511,15 +519,23 @@ export function SystemView({
                               ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
                               : isFault
                                 ? "border-hig-err-border bg-hig-err-surface text-hig-err-text"
-                                : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
+                                : isWarn
+                                  ? "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+                                  : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
                           }`}
                         >
                           {row.ok ? (
                             <CircleCheck className="h-3.5 w-3.5 text-hig-ok" />
+                          ) : row.status === "Syncing" ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin text-hig-ink-secondary" />
                           ) : (
                             <CircleAlert
                               className={`h-3.5 w-3.5 ${
-                                isFault ? "text-hig-err" : "text-hig-ink-tertiary"
+                                isFault
+                                  ? "text-hig-err"
+                                  : isWarn
+                                    ? "text-hig-warn"
+                                    : "text-hig-ink-tertiary"
                               }`}
                             />
                           )}

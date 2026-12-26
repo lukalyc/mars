@@ -6,7 +6,7 @@ from typing import Literal
 
 from frc_match_core import BundleKind, DriveApprovalState, LimelightConfig, normalize_event_name
 from frc_match_core.storage import UnsafePathError, safe_path_segment
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 def _check_event_code(value: str | None) -> str | None:
@@ -110,6 +110,7 @@ class DebriefAckRequest(BaseModel):
     label: str = ""
     bundle_id: str
     files_synced: int = 0
+    detail: str = Field(default="", max_length=500)
     disk_free_bytes: int | None = None
     disk_total_bytes: int | None = None
     evicted_count: int = 0
