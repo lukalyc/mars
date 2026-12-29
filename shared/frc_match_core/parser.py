@@ -12,20 +12,36 @@ from typing import Literal
 MatchType = Literal["P", "Q", "E"]
 
 WPILOG_REGEX = re.compile(
-    r"^FRC_(?P<date>\d{8})_(?P<time>\d{6})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?(?i:\.wpilog(?:xz)?)$"
+    r"^(?:FRC|WPILIB)_(?P<date>\d{8})_(?P<time>\d{6})(?:\.(?P<frac>\d+))?"
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?"
+    r"(?:_\d+)?(?:\.(?P<seg>\d+))?(?i:\.wpilog(?:xz)?)$"
+)
+_DS_WPILOG_STANDARD_REGEX = re.compile(
+    r"^FIRST_DS_(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})_(?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
+    r"(?:\.(?P<frac>\d+))?"
+    r"(?:_(?P<mode>FMS|TIMED)_(?P<event>[^/\\]+?)_(?P<match_type>[NPQET])_(?P<match_num>\d+)(?:\((?P<replay>\d+)\))?)?"
+    r"(?:\.(?P<seg>\d+))?(?i:\.wpilog(?:xz)?)$"
+)
+_DS_WPILOG_LEGACY_REGEX = re.compile(
+    r"^FIRST_DS_(?P<mode>FMS|TIMED)_(?P<event>[^/\\]+?)_(?P<match_type>[NPQET])_(?P<match_num>\d+)"
+    r"(?:\((?P<replay>\d+)\))?_"
+    r"(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})_(?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
+    r"(?:\.(?P<frac>\d+))?(?:\.(?P<seg>\d+))?(?i:\.wpilog(?:xz)?)$"
 )
 _AKIT_COMPACT_REGEX = re.compile(
     r"^akit_(?P<date>\d{8})_(?P<time>\d{6})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog(?:xz)?$",
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?"
+    r"(?:\.(?P<seg>\d+))?\.wpilog(?:xz)?$",
     re.IGNORECASE,
 )
 _AKIT_DASH_REGEX = re.compile(
     r"^akit_(?P<y>\d{2,4})-(?P<m>\d{2})-(?P<d>\d{2})_(?P<H>\d{2})-(?P<M>\d{2})-(?P<S>\d{2})"
-    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?\.wpilog(?:xz)?$",
+    r"(?:_(?P<event>[A-Za-z0-9]+)_(?P<match_type>[PQE])(?P<match_num>\d+))?(?:_\d+)?"
+    r"(?:\.(?P<seg>\d+))?\.wpilog(?:xz)?$",
     re.IGNORECASE,
 )
-_TBD_TEMP_WPILOG_REGEX = re.compile(r"^FRC_TBD_.*\.wpilog(?:xz)?$", re.IGNORECASE)
+_TBD_TEMP_WPILOG_REGEX = re.compile(r"^(?:FRC|WPILIB)_TBD_.*\.wpilog(?:xz)?$", re.IGNORECASE)
+_WPILOG_EXT_RE = re.compile(r"\.wpilog(?:xz)?$", re.IGNORECASE)
 
 _MANUAL_MATCH_REGEX = re.compile(r"^\s*(?P<match_type>[PQEF])\s*(?P<match_num>\d+)\s*$", re.IGNORECASE)
 _MATCH_TYPE_ORDER: dict[str | None, int] = {"P": 0, "Q": 1, "E": 2, None: 3}
@@ -62,10 +78,20 @@ class ParsedWpilog:
     match_number: int | None
     date_str: str
     time_str: str
+    segment_number: int = 1
+    replay_number: int = 0
+    is_ds_log: bool = False
+    is_timed: bool = False
+    base_stem: str | None = None
 
     @property
     def match_id(self) -> str | None:
-        if self.match_type is None or self.match_number is None:
+        if (
+            not self.is_fms
+            or self.match_type not in ("P", "Q", "E")
+            or self.match_number is None
+            or self.match_number <= 0
+        ):
             return None
         return f"{self.match_type}{self.match_number}"
 
@@ -92,11 +118,43 @@ class ParsedWpilog:
         )
 
 
+def _disambiguate_frac_and_seg(
+    frac: str | None,
+    seg: str | None,
+    *,
+    has_middle: bool,
+) -> tuple[str | None, int]:
+    """Disambiguate trailing `.digits` when no event/match section separates frac and seg."""
+    if not has_middle and frac is not None and seg is None:
+        # Treat short non-zero-padded suffixes (e.g. `.2`, `.10`) as split-segment numbers,
+        # while keeping millisecond/microsecond timestamps (`.123`, `.05`, `.123456`) as frac.
+        if len(frac) <= 2 and not frac.startswith("0") and int(frac) >= 1:
+            return None, int(frac)
+    parsed_seg = int(seg) if seg is not None else 1
+    return frac, max(1, parsed_seg)
+
+
+def _compute_base_stem(filename: str, seg_raw: str | None, *, has_seg: bool) -> str:
+    stem = _WPILOG_EXT_RE.sub("", filename)
+    if has_seg and seg_raw is not None:
+        suffix = f".{seg_raw}"
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem
+
+
+def _parse_frac_microseconds(frac: str | None) -> int:
+    if not frac:
+        return 0
+    return int(frac[:6].ljust(6, "0"))
+
+
 def parse_wpilog_filename(filename: str) -> ParsedWpilog | None:
     """Parse a WPILib DataLogManager or AdvantageKit `.wpilog` filename.
 
-    Supports both FMS match logs (`FRC_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog`),
-    non-FMS logs (`FRC_YYYYMMDD_HHMMSS.wpilog`), collision-suffixed duplicates (`_1`),
+    Supports both FMS match logs (`FRC_`/`WPILIB_YYYYMMDD_HHMMSS_<EVENT>_<P|Q|E><N>.wpilog`),
+    non-FMS logs (`FRC_`/`WPILIB_YYYYMMDD_HHMMSS.wpilog`), optional fractional seconds,
+    split-segment suffixes (`.2.wpilog`), collision-suffixed duplicates (`_1`),
     and AdvantageKit logs (`akit_...`). Match number 0 is treated as non-FMS.
     """
     match = WPILOG_REGEX.match(filename) or _AKIT_COMPACT_REGEX.match(filename)
@@ -113,16 +171,24 @@ def parse_wpilog_filename(filename: str) -> ParsedWpilog | None:
         time_str = f"{dmatch.group('H')}{dmatch.group('M')}{dmatch.group('S')}"
         match = dmatch
 
+    groups = match.groupdict()
+    event_code = groups.get("event")
+    raw_match_type = groups.get("match_type")
+    raw_match_num = groups.get("match_num")
+    has_middle = event_code is not None
+    raw_frac = groups.get("frac")
+    raw_seg = groups.get("seg")
+    frac, segment_number = _disambiguate_frac_and_seg(raw_frac, raw_seg, has_middle=has_middle)
+    seg_token = raw_seg if raw_seg is not None else (raw_frac if frac is None and raw_frac is not None else None)
+    base_stem = _compute_base_stem(filename, seg_token, has_seg=seg_token is not None)
+
     try:
         started_at = datetime.strptime(f"{date_str}{time_str}", "%Y%m%d%H%M%S").replace(
-            tzinfo=timezone.utc
+            microsecond=_parse_frac_microseconds(frac),
+            tzinfo=timezone.utc,
         )
     except ValueError:
         return None
-
-    event_code = match.group("event")
-    raw_match_type = match.group("match_type")
-    raw_match_num = match.group("match_num")
 
     parsed_num = int(raw_match_num) if raw_match_num is not None else None
     norm_type = raw_match_type.upper() if raw_match_type else None
@@ -145,6 +211,87 @@ def parse_wpilog_filename(filename: str) -> ParsedWpilog | None:
         match_number=match_number,
         date_str=date_str,
         time_str=time_str,
+        segment_number=segment_number,
+        replay_number=0,
+        is_ds_log=False,
+        is_timed=False,
+        base_stem=base_stem,
+    )
+
+
+def parse_ds_wpilog_filename(filename: str) -> ParsedWpilog | None:
+    """Parse a 2027 Driver Station `FIRST_DS_*.wpilog[xz]` filename (UTC).
+
+    Supports both standard timestamp-first format:
+        `FIRST_DS_YYYYMMDD_HHMMSS[.frac][_(FMS|TIMED)_<event>_<N|P|Q|E|T>_<num>[(<replay>)]][.<seg>].wpilog[xz]`
+    and legacy match-first beta format:
+        `FIRST_DS_(FMS|TIMED)_<event>_<N|P|Q|E|T>_<num>[(<replay>)]_YYYYMMDD_HHMMSS[.frac][.<seg>].wpilog[xz]`
+    """
+    match = _DS_WPILOG_STANDARD_REGEX.match(filename)
+    is_standard = match is not None
+    if match is None:
+        match = _DS_WPILOG_LEGACY_REGEX.match(filename)
+    if match is None:
+        return None
+
+    groups = match.groupdict()
+    date_str = f"{groups['y']}{groups['m']}{groups['d']}"
+    time_str = f"{groups['H']}{groups['M']}{groups['S']}"
+    mode = groups.get("mode")
+    raw_event = groups.get("event")
+    raw_match_type = groups.get("match_type")
+    raw_match_num = groups.get("match_num")
+    raw_replay = groups.get("replay")
+    raw_frac = groups.get("frac")
+    raw_seg = groups.get("seg")
+
+    has_middle = is_standard and mode is not None
+    frac, segment_number = _disambiguate_frac_and_seg(raw_frac, raw_seg, has_middle=has_middle)
+    seg_token = raw_seg if raw_seg is not None else (raw_frac if frac is None and raw_frac is not None else None)
+    base_stem = _compute_base_stem(filename, seg_token, has_seg=seg_token is not None)
+
+    try:
+        started_at = datetime(
+            int(groups["y"]),
+            int(groups["m"]),
+            int(groups["d"]),
+            int(groups["H"]),
+            int(groups["M"]),
+            int(groups["S"]),
+            _parse_frac_microseconds(frac),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+
+    parsed_num = int(raw_match_num) if raw_match_num is not None else None
+    norm_type = raw_match_type.upper() if raw_match_type else None
+    is_timed = mode == "TIMED"
+    is_fms = (
+        mode == "FMS"
+        and norm_type in ("P", "Q", "E")
+        and parsed_num is not None
+        and parsed_num > 0
+    )
+    match_type: MatchType | None = norm_type if (is_fms and norm_type in ("P", "Q", "E")) else None  # type: ignore[assignment]
+    event_code = raw_event.strip().upper() if (raw_event and raw_event.strip()) else None
+    replay_number = int(raw_replay) if raw_replay is not None else 0
+
+    return ParsedWpilog(
+        filename=filename,
+        started_at_utc=started_at,
+        season_year=started_at.year,
+        is_fms=is_fms,
+        event_code=event_code,
+        match_type=match_type,
+        match_number=parsed_num,
+        date_str=date_str,
+        time_str=time_str,
+        segment_number=segment_number,
+        replay_number=replay_number,
+        is_ds_log=True,
+        is_timed=is_timed,
+        base_stem=base_stem,
     )
 
 
@@ -242,7 +389,7 @@ def is_wpilog_filename(filename: str) -> bool:
 
 
 def is_tbd_temp_wpilog(filename: str) -> bool:
-    """Return True if filename is an undated WPILib temporary log (`FRC_TBD_*.wpilog[xz]`)."""
+    """Return True if filename is an undated WPILib temporary log (`FRC_TBD_*.wpilog[xz]` or `WPILIB_TBD_*.wpilog[xz]`)."""
     return _TBD_TEMP_WPILOG_REGEX.match(filename) is not None
 
 
@@ -252,9 +399,36 @@ def is_hoot_log(filename: str) -> bool:
 
 
 def is_ds_log(filename: str) -> bool:
-    """Return True if filename is an FRC Driver Station log (`.dslog` or `.dsevents`)."""
+    """Return True if filename is an FRC Driver Station log (`.dslog`, `.dsevents`, or `FIRST_DS_*.wpilog[xz]`)."""
     lower = filename.lower()
-    return lower.endswith(".dslog") or lower.endswith(".dsevents")
+    if lower.endswith((".dslog", ".dsevents")):
+        return True
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    return name.startswith("FIRST_DS_") and lower.endswith((".wpilog", ".wpilogxz"))
+
+
+def wpilog_segment_number(filename: str) -> int:
+    """Return the split-segment number (>= 1) for a `.wpilog`/`.wpilogxz` filename."""
+    if not is_wpilog_filename(filename):
+        return 1
+    parsed_ds = parse_ds_wpilog_filename(filename)
+    if parsed_ds is not None:
+        return max(1, parsed_ds.segment_number)
+    parsed_robot = parse_wpilog_filename(filename)
+    if parsed_robot is not None:
+        return max(1, parsed_robot.segment_number)
+    match = re.search(r"\.(\d+)\.wpilog(?:xz)?$", filename, re.IGNORECASE)
+    if match is None:
+        return 1
+    raw = match.group(1)
+    if len(raw) >= 3 or raw.startswith("0"):
+        return 1
+    return max(1, int(raw))
+
+
+def is_wpilog_overflow_segment(filename: str) -> bool:
+    """Return True if filename is a split `.wpilog`/`.wpilogxz` overflow segment (.2 or higher)."""
+    return wpilog_segment_number(filename) >= 2
 
 
 def parse_video_match_label(
@@ -413,6 +587,10 @@ def extract_capture_timestamp(
 ) -> tuple[datetime | None, str]:
     """Extract the real-world capture timestamp (UTC) and source tag for a file."""
     lower = filename.lower()
+
+    parsed_ds = parse_ds_wpilog_filename(filename)
+    if parsed_ds is not None:
+        return parsed_ds.started_at_utc, "ds_wpilog_filename"
 
     if is_wpilog_filename(filename):
         parsed = parse_wpilog_filename(filename)

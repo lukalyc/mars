@@ -11,6 +11,7 @@ import lzma
 import os
 import re
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -76,8 +77,17 @@ _CONTROL_WORD_ENTRY_NAMES = frozenset(
         "FMSInfo/FMSControlData",
     }
 )
+_STATUS_WORD_ENTRY_NAMES = frozenset({"Dscomm/Status/Robot/StatusWord"})
+_ROBOT_STATE_ENTRY_NAMES = frozenset({"Dscomm/Status/DriverStation/RobotState"})
+_DSCOMM_CONTROL_DATA_ENTRY_NAMES = frozenset({"Dscomm/Control/Robot/ControlData"})
+_MATCH_TYPE_ENTRY_NAMES = frozenset({"DriverStation/MatchType"})
+_MATCH_NUMBER_ENTRY_NAMES = frozenset({"DriverStation/MatchNumber"})
 _SYSTEMCORE_CONTROL_DATA_NAME = "Systemcore/Netcomm/Control/ControlData"
 _STRUCT_SCHEMA_PREFIX = ".schema/struct:"
+_INT_SCALAR_TYPES = frozenset(
+    {"int", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"}
+)
+_FLOAT_SCALAR_TYPES = frozenset({"float", "float32", "double", "float64"})
 
 _SCALAR_BIT_WIDTHS: dict[str, int] = {
     "bool": 8,
@@ -95,7 +105,7 @@ _SCALAR_BIT_WIDTHS: dict[str, int] = {
     "double": 64,
     "float64": 64,
 }
-_STRUCT_ENUM_PREFIX_RE = re.compile(r"^enum\s*\{[^}]*\}\s*")
+_STRUCT_ENUM_PREFIX_RE = re.compile(r"^enum\s*\{(?P<body>[^}]*)\}\s*")
 _STRUCT_FIELD_RE = re.compile(
     r"^(?P<type>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:\[(?P<arr>\d+)\])?(?::(?P<bits>\d+))?$"
 )
@@ -112,14 +122,23 @@ class WpilogInspection(BaseModel):
     had_test: bool = False
     duration_seconds: float = 0.0
     fms_attached: bool | None = None
+    fms_match_label: str | None = None
+    has_disabled_fms: bool = False
 
 
 def _read_uint_le(data: bytes) -> int:
     return int.from_bytes(data, byteorder="little", signed=False)
 
 
+def _read_int_le(data: bytes, *, signed: bool) -> int:
+    return int.from_bytes(data, byteorder="little", signed=signed)
+
+
 def _normalize_entry_name(name: str) -> str:
-    cleaned = name[3:] if name.startswith("NT:") else name
+    if name.startswith("NT:") or name.startswith("DS:/"):
+        cleaned = name[3:]
+    else:
+        cleaned = name
     return cleaned.lstrip("/")
 
 
@@ -139,17 +158,56 @@ def _skip_bytes(fh: BinaryIO, count: int, *, compressed: bool) -> bool:
     return True
 
 
-def _parse_struct_control_word_layout(schema_text: str) -> tuple[int, int] | None:
-    """Parse a WPILib structschema string and return `(byte_offset, byte_size)` for `control_word`."""
+@dataclass(frozen=True, slots=True)
+class _StructField:
+    name: str
+    type_name: str
+    bit_offset: int
+    bit_width: int
+    is_signed: bool
+    enum_map: dict[int, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodedDsState:
+    enabled: bool | None = None
+    auto: bool | None = None
+    test: bool | None = None
+    estop: bool | None = None
+    fms: bool | None = None
+    has_explicit_enabled: bool = False
+
+
+def _parse_enum_body(body: str) -> dict[int, str]:
+    mapping: dict[int, str] = {}
+    for entry in body.split(","):
+        item = entry.strip()
+        if not item or "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        try:
+            mapping[int(v.strip(), 0)] = k.strip().lower()
+        except ValueError:
+            continue
+    return mapping
+
+
+def _parse_struct_schema(schema_text: str) -> list[_StructField] | None:
+    """Parse a WPILib structschema string into ordered field descriptors with bit offsets."""
     bit_offset = 0
     in_bitfield_bits_remaining = 0
     in_bitfield_unit_bits = 0
+    fields: list[_StructField] = []
 
     for raw_decl in schema_text.split(";"):
         decl = raw_decl.strip()
         if not decl:
             continue
-        decl = _STRUCT_ENUM_PREFIX_RE.sub("", decl)
+        enum_map: dict[int, str] = {}
+        enum_match = _STRUCT_ENUM_PREFIX_RE.match(decl)
+        if enum_match is not None:
+            enum_map = _parse_enum_body(enum_match.group("body"))
+            decl = decl[enum_match.end() :]
         match = _STRUCT_FIELD_RE.match(decl)
         if not match:
             return None
@@ -161,8 +219,11 @@ def _parse_struct_control_word_layout(schema_text: str) -> tuple[int, int] | Non
         base_bits = _SCALAR_BIT_WIDTHS.get(type_name)
         if base_bits is None:
             return None
+        is_signed = type_name.startswith("int")
 
         if bits_raw is not None and arr_raw is None:
+            if type_name in _FLOAT_SCALAR_TYPES:
+                return None
             field_bits = int(bits_raw)
             unit_bits = 8 if type_name == "bool" else base_bits
             if field_bits <= 0 or field_bits > unit_bits:
@@ -179,8 +240,16 @@ def _parse_struct_control_word_layout(schema_text: str) -> tuple[int, int] | Non
                 in_bitfield_unit_bits = unit_bits
                 in_bitfield_bits_remaining = unit_bits - field_bits
 
-            if field_name == "control_word":
-                return (field_bit_start // 8, max(1, (field_bits + 7) // 8))
+            fields.append(
+                _StructField(
+                    name=field_name,
+                    type_name=type_name,
+                    bit_offset=field_bit_start,
+                    bit_width=field_bits,
+                    is_signed=is_signed,
+                    enum_map=enum_map,
+                )
+            )
             continue
 
         if in_bitfield_bits_remaining > 0:
@@ -191,10 +260,330 @@ def _parse_struct_control_word_layout(schema_text: str) -> tuple[int, int] | Non
         count = int(arr_raw) if arr_raw is not None else 1
         field_bits = base_bits * count
         field_bit_start = bit_offset
-        if field_name == "control_word":
-            return (field_bit_start // 8, field_bits // 8)
+        fields.append(
+            _StructField(
+                name=field_name,
+                type_name=type_name,
+                bit_offset=field_bit_start,
+                bit_width=field_bits,
+                is_signed=is_signed,
+                enum_map=enum_map,
+            )
+        )
         bit_offset += field_bits
 
+    return fields or None
+
+
+def _parse_struct_control_word_layout(schema_text: str) -> tuple[int, int] | None:
+    """Parse a WPILib structschema string and return `(byte_offset, byte_size)` for `control_word`."""
+    fields = _parse_struct_schema(schema_text)
+    if not fields:
+        return None
+    for field in fields:
+        if field.name == "control_word":
+            return (field.bit_offset // 8, max(1, (field.bit_width + 7) // 8))
+    return None
+
+
+def _extract_struct_field_int(payload: bytes, field: _StructField) -> int | None:
+    if field.type_name in _FLOAT_SCALAR_TYPES:
+        return None
+    byte_start = field.bit_offset // 8
+    bit_in_byte = field.bit_offset % 8
+    total_bits = bit_in_byte + field.bit_width
+    byte_count = (total_bits + 7) // 8
+    if byte_count <= 0 or byte_start + byte_count > len(payload):
+        return None
+    raw = _read_uint_le(payload[byte_start : byte_start + byte_count])
+    mask = (1 << field.bit_width) - 1
+    val = (raw >> bit_in_byte) & mask
+    if field.is_signed and field.bit_width > 0 and (val & (1 << (field.bit_width - 1))):
+        val -= 1 << field.bit_width
+    return val
+
+
+def _decode_mode_token(
+    label: str,
+) -> tuple[bool | None, bool | None, bool | None, bool | None]:
+    """Map mode/state label to `(enabled_hint, auto, test, estop)`."""
+    norm = label.strip("\x00").strip().lower()
+    if not norm:
+        return (None, None, None, None)
+    if "estop" in norm or "emergency" in norm:
+        return (False, None, None, True)
+    if "auto" in norm:
+        en_hint = False if "disabled" in norm else True
+        return (en_hint, True, False, False)
+    if "test" in norm or "utility" in norm:
+        en_hint = False if "disabled" in norm else True
+        return (en_hint, False, True, False)
+    if "teleop" in norm:
+        en_hint = False if "disabled" in norm else True
+        return (en_hint, False, False, False)
+    if "disabled" in norm or norm == "none":
+        return (False, None, None, False)
+    if "enabled" in norm:
+        return (True, None, None, False)
+    return (None, None, None, None)
+
+
+def _decode_bitmask_word(cw: int, *, kind: str) -> _DecodedDsState:
+    if kind == "status_word":
+        # WPILib 2027 StatusWord raw bitmask: 0x003=mode, 0x004=enabled, 0x008=estop; 0x010=brownout (ignored).
+        robot_mode = cw & 0x03
+        return _DecodedDsState(
+            enabled=bool(cw & 0x04),
+            auto=robot_mode == 1,
+            test=robot_mode == 3,
+            estop=bool(cw & 0x08),
+            fms=None,
+            has_explicit_enabled=True,
+        )
+    if kind == "control_data":
+        # Systemcore/Dscomm ControlData: bit0=enabled, bits1..2=mode, bit3=estop.
+        robot_mode = (cw >> 1) & 0x03
+        return _DecodedDsState(
+            enabled=bool(cw & 0x01),
+            auto=robot_mode == 1,
+            test=robot_mode == 3,
+            estop=bool(cw & 0x08),
+            fms=None,
+            has_explicit_enabled=True,
+        )
+    # Legacy ControlWord bitmask: bit0=enabled, bit1=auto, bit2=test, bit3=estop, bit4=fms.
+    return _DecodedDsState(
+        enabled=bool(cw & 0x01),
+        auto=bool(cw & 0x02),
+        test=bool(cw & 0x04),
+        estop=bool(cw & 0x08),
+        fms=bool(cw & 0x10),
+        has_explicit_enabled=True,
+    )
+
+
+def _decode_dynamic_ds_struct(
+    fields: list[_StructField],
+    payload: bytes,
+    *,
+    word_kind: str,
+) -> _DecodedDsState | None:
+    """Decode DS enabled/mode/estop/fms state from a dynamically parsed WPILib structschema."""
+    enabled: bool | None = None
+    auto: bool | None = None
+    test: bool | None = None
+    estop: bool | None = None
+    fms: bool | None = None
+    has_explicit_enabled = False
+    matched_any = False
+
+    def _norm(name: str) -> str:
+        return name.lower().replace("_", "")
+
+    for field in fields:
+        fname = _norm(field.name)
+        if fname in ("enabled", "enable", "robotenabled", "isenabled"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                enabled = bool(val)
+                has_explicit_enabled = True
+                matched_any = True
+        elif fname in ("disabled", "isdisabled"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None and enabled is None:
+                enabled = not bool(val)
+                has_explicit_enabled = True
+                matched_any = True
+        elif fname in ("autonomous", "auto", "isauto", "isautonomous"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                auto = bool(val)
+                matched_any = True
+        elif fname in ("teleop", "teleoperated", "isteleop", "isteleoperated"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None and bool(val):
+                if auto is None:
+                    auto = False
+                if test is None:
+                    test = False
+                matched_any = True
+        elif fname in ("test", "utility", "istest", "isutility"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                test = bool(val)
+                matched_any = True
+        elif fname in ("estop", "emergencystop", "estopped", "isestop", "isestopped"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                estop = bool(val)
+                matched_any = True
+        elif fname in ("fms", "fmsattached", "isfms", "isfmsattached"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                fms = bool(val)
+                matched_any = True
+        elif fname in ("mode", "robotmode", "state", "robotstate"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                matched_any = True
+                if val in field.enum_map:
+                    en_hint, m_auto, m_test, m_estop = _decode_mode_token(field.enum_map[val])
+                    if m_auto is not None:
+                        auto = m_auto
+                    if m_test is not None:
+                        test = m_test
+                    if m_estop is True:
+                        estop = True
+                    elif estop is None and m_estop is False:
+                        estop = False
+                    if en_hint is not None and enabled is None:
+                        enabled = en_hint
+                        if "enabled" in field.enum_map[val] or "disabled" in field.enum_map[val]:
+                            has_explicit_enabled = True
+                else:
+                    if val == 0:
+                        if enabled is None:
+                            enabled = False
+                    elif val == 1:
+                        auto = True
+                        test = False
+                        if enabled is None:
+                            enabled = True
+                    elif val == 2:
+                        auto = False
+                        test = False
+                        if enabled is None:
+                            enabled = True
+                    elif val == 3:
+                        auto = False
+                        test = True
+                        if enabled is None:
+                            enabled = True
+                    elif val == 4 and word_kind == "robot_state":
+                        estop = True
+                        if enabled is None:
+                            enabled = False
+
+    if matched_any:
+        return _DecodedDsState(
+            enabled=enabled,
+            auto=auto,
+            test=test,
+            estop=estop,
+            fms=fms,
+            has_explicit_enabled=has_explicit_enabled,
+        )
+
+    for field in fields:
+        fname = _norm(field.name)
+        if fname in ("controlword", "statusword", "word", "flags", "raw", "value"):
+            val = _extract_struct_field_int(payload, field)
+            if val is not None:
+                if word_kind == "robot_state":
+                    if val == 0:
+                        return _DecodedDsState(enabled=False, auto=False, test=False, estop=False)
+                    if val == 1:
+                        return _DecodedDsState(enabled=True, auto=True, test=False, estop=False)
+                    if val == 2:
+                        return _DecodedDsState(enabled=True, auto=False, test=False, estop=False)
+                    if val == 3:
+                        return _DecodedDsState(enabled=True, auto=False, test=True, estop=False)
+                    if val == 4:
+                        return _DecodedDsState(enabled=False, auto=False, test=False, estop=True)
+                    return None
+                return _decode_bitmask_word(val, kind=word_kind)
+
+    return None
+
+
+def _parse_match_type_token(raw: str) -> str | None:
+    norm = raw.strip("\x00").strip().lower()
+    if not norm:
+        return None
+    if "::" in norm:
+        norm = norm.rsplit("::", 1)[-1]
+    if norm.startswith("k") and len(norm) > 1:
+        candidate = norm[1:]
+        if candidate in (
+            "p",
+            "prac",
+            "practice",
+            "q",
+            "qual",
+            "qualification",
+            "e",
+            "elim",
+            "elimination",
+            "playoff",
+        ):
+            norm = candidate
+    if norm in ("p", "prac", "practice"):
+        return "P"
+    if norm in ("q", "qual", "qualification"):
+        return "Q"
+    if norm in ("e", "elim", "elimination", "playoff"):
+        return "E"
+    return None
+
+
+def _parse_match_type_value(
+    payload: bytes,
+    entry_type: str,
+    struct_schemas: dict[str, list[_StructField]],
+) -> str | None:
+    if entry_type == "string":
+        return _parse_match_type_token(payload.decode("utf-8", errors="replace"))
+    if entry_type.startswith("struct:"):
+        fields = struct_schemas.get(entry_type[len("struct:") :])
+        if not fields:
+            return None
+        target = next(
+            (f for f in fields if f.name.lower().replace("_", "") in ("matchtype", "type", "value", "state")),
+            fields[0] if len(fields) == 1 else None,
+        )
+        if target is None:
+            return None
+        val = _extract_struct_field_int(payload, target)
+        if val is None:
+            return None
+        if val in target.enum_map:
+            return _parse_match_type_token(target.enum_map[val])
+        return {1: "P", 2: "Q", 3: "E"}.get(val)
+    if (entry_type in _INT_SCALAR_TYPES or entry_type == "") and 1 <= len(payload) <= 8:
+        val = _read_int_le(payload, signed=entry_type.startswith("int"))
+        return {1: "P", 2: "Q", 3: "E"}.get(val)
+    return None
+
+
+def _parse_match_number_value(
+    payload: bytes,
+    entry_type: str,
+    struct_schemas: dict[str, list[_StructField]],
+) -> int | None:
+    val: int | None = None
+    if entry_type == "string":
+        text = payload.decode("utf-8", errors="replace").strip("\x00").strip()
+        if text.isdigit():
+            val = int(text)
+    elif entry_type.startswith("struct:"):
+        fields = struct_schemas.get(entry_type[len("struct:") :])
+        if not fields:
+            return None
+        target = next(
+            (
+                f
+                for f in fields
+                if f.name.lower().replace("_", "") in ("matchnumber", "matchnum", "number", "value")
+            ),
+            fields[0] if len(fields) == 1 else None,
+        )
+        if target is None:
+            return None
+        val = _extract_struct_field_int(payload, target)
+    elif (entry_type in _INT_SCALAR_TYPES or entry_type == "") and 1 <= len(payload) <= 8:
+        val = _read_int_le(payload, signed=entry_type.startswith("int"))
+    if val is not None and val > 0:
+        return val
     return None
 
 
@@ -244,12 +633,20 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
             fms_ids: set[int] = set()
             mode_ids: set[int] = set()
             control_ids: set[int] = set()
+            status_word_ids: set[int] = set()
+            robot_state_ids: set[int] = set()
+            dscomm_control_ids: set[int] = set()
             systemcore_control_ids: set[int] = set()
+            match_type_ids: set[int] = set()
+            match_number_ids: set[int] = set()
             schema_entry_names: dict[int, str] = {}
             entry_types: dict[int, str] = {}
+            struct_schemas: dict[str, list[_StructField]] = {}
             struct_control_word_layouts: dict[str, tuple[int, int]] = {}
 
             saw_ds_record = False
+            saw_explicit_enabled_record = False
+            saw_explicit_estop_record = False
             min_ts_us: int | None = None
             max_ts_us: int | None = None
 
@@ -264,6 +661,8 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
             had_teleop = False
             had_test = False
             fms_attached: bool | None = None
+            seen_match_type: str | None = None
+            seen_match_number: int | None = None
             truncated = False
 
             def _apply_state(
@@ -362,6 +761,16 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                                 mode_ids.add(target_id)
                             elif name in _CONTROL_WORD_ENTRY_NAMES:
                                 control_ids.add(target_id)
+                            elif name in _STATUS_WORD_ENTRY_NAMES:
+                                status_word_ids.add(target_id)
+                            elif name in _ROBOT_STATE_ENTRY_NAMES:
+                                robot_state_ids.add(target_id)
+                            elif name in _DSCOMM_CONTROL_DATA_ENTRY_NAMES:
+                                dscomm_control_ids.add(target_id)
+                            elif name in _MATCH_TYPE_ENTRY_NAMES:
+                                match_type_ids.add(target_id)
+                            elif name in _MATCH_NUMBER_ENTRY_NAMES:
+                                match_number_ids.add(target_id)
                             elif name == _SYSTEMCORE_CONTROL_DATA_NAME:
                                 systemcore_control_ids.add(target_id)
                     # Control Finish record (type == 1)
@@ -374,6 +783,11 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                         fms_ids.discard(target_id)
                         mode_ids.discard(target_id)
                         control_ids.discard(target_id)
+                        status_word_ids.discard(target_id)
+                        robot_state_ids.discard(target_id)
+                        dscomm_control_ids.discard(target_id)
+                        match_type_ids.discard(target_id)
+                        match_number_ids.discard(target_id)
                         systemcore_control_ids.discard(target_id)
                         schema_entry_names.pop(target_id, None)
                         entry_types.pop(target_id, None)
@@ -385,6 +799,11 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                     or entry_id in fms_ids
                     or entry_id in mode_ids
                     or entry_id in control_ids
+                    or entry_id in status_word_ids
+                    or entry_id in robot_state_ids
+                    or entry_id in dscomm_control_ids
+                    or entry_id in match_type_ids
+                    or entry_id in match_number_ids
                     or entry_id in systemcore_control_ids
                     or entry_id in schema_entry_names
                 ):
@@ -396,12 +815,17 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                         truncated = True
                         break
                     if entry_id in schema_entry_names:
+                        schema_name = schema_entry_names[entry_id]
                         schema_text = payload.decode("utf-8", errors="replace").strip("\x00").strip()
+                        fields = _parse_struct_schema(schema_text)
+                        if fields is not None:
+                            struct_schemas[schema_name] = fields
                         layout = _parse_struct_control_word_layout(schema_text)
                         if layout is not None:
-                            struct_control_word_layouts[schema_entry_names[entry_id]] = layout
+                            struct_control_word_layouts[schema_name] = layout
                     elif entry_id in enabled_ids and len(payload) >= 1:
                         saw_ds_record = True
+                        saw_explicit_enabled_record = True
                         raw_enabled = bool(payload[0])
                         _apply_state(ts_us, raw_enabled and not cur_estop, cur_auto, cur_test)
                     elif entry_id in auto_ids and len(payload) >= 1:
@@ -412,96 +836,302 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                         _apply_state(ts_us, cur_enabled, cur_auto, bool(payload[0]))
                     elif entry_id in estop_ids and len(payload) >= 1:
                         saw_ds_record = True
+                        saw_explicit_estop_record = True
                         cur_estop = bool(payload[0])
                         _apply_state(ts_us, raw_enabled and not cur_estop, cur_auto, cur_test)
                     elif entry_id in fms_ids and len(payload) >= 1:
                         fms_attached = bool(payload[0]) or (fms_attached is True)
                     elif entry_id in mode_ids:
-                        mode_str = payload.decode("utf-8", errors="replace").strip("\x00").strip().lower()
-                        if mode_str:
+                        en_hint, m_auto, m_test, m_estop = _decode_mode_token(
+                            payload.decode("utf-8", errors="replace")
+                        )
+                        if en_hint is not None or m_auto is not None or m_test is not None or m_estop is not None:
                             saw_ds_record = True
-                            has_explicit_enabled = bool(
-                                enabled_ids or control_ids or systemcore_control_ids
-                            )
-                            if mode_str in ("autonomous", "auto"):
-                                if not has_explicit_enabled:
-                                    raw_enabled = True
+                            if m_estop:
+                                cur_estop = True
+                                _apply_state(ts_us, False, cur_auto, cur_test)
+                            elif m_auto is not None or m_test is not None:
+                                next_auto = cur_auto if m_auto is None else m_auto
+                                next_test = cur_test if m_test is None else m_test
+                                if not saw_explicit_enabled_record and en_hint is not None:
+                                    raw_enabled = en_hint
                                 _apply_state(
                                     ts_us,
-                                    (raw_enabled and not cur_estop) if not has_explicit_enabled else cur_enabled,
-                                    True,
-                                    False,
+                                    (raw_enabled and not cur_estop) if not saw_explicit_enabled_record else cur_enabled,
+                                    next_auto,
+                                    next_test,
                                 )
-                            elif mode_str in ("utility", "test"):
-                                if not has_explicit_enabled:
-                                    raw_enabled = True
-                                _apply_state(
-                                    ts_us,
-                                    (raw_enabled and not cur_estop) if not has_explicit_enabled else cur_enabled,
-                                    False,
-                                    True,
-                                )
-                            elif mode_str in ("teleoperated", "teleop"):
-                                if not has_explicit_enabled:
-                                    raw_enabled = True
-                                _apply_state(
-                                    ts_us,
-                                    (raw_enabled and not cur_estop) if not has_explicit_enabled else cur_enabled,
-                                    False,
-                                    False,
-                                )
-                            elif mode_str == "disabled":
-                                if not has_explicit_enabled:
+                            elif en_hint is False:
+                                if not saw_explicit_enabled_record:
                                     raw_enabled = False
                                 _apply_state(
                                     ts_us,
-                                    False if not has_explicit_enabled else cur_enabled,
+                                    False if not saw_explicit_enabled_record else cur_enabled,
                                     cur_auto,
                                     cur_test,
                                 )
-                    elif entry_id in control_ids and len(payload) >= 4:
-                        saw_ds_record = True
-                        if entry_types.get(entry_id) == "struct:ControlWord" and len(payload) >= 8:
-                            cw = _read_uint_le(payload[:8])
-                            robot_mode = (cw >> 56) & 0x03
-                            cw_auto = robot_mode == 1
-                            cw_test = robot_mode == 3
-                            cw_enabled = bool((cw >> 58) & 1)
-                            cw_estop = bool((cw >> 59) & 1)
-                            cw_fms = bool((cw >> 60) & 1)
-                        else:
-                            cw = _read_uint_le(payload[:8] if len(payload) >= 8 else payload[:4])
-                            cw_enabled = bool(cw & 0x01)
-                            cw_auto = bool(cw & 0x02)
-                            cw_test = bool(cw & 0x04)
-                            cw_estop = bool(cw & 0x08)
-                            cw_fms = bool(cw & 0x10)
-                        if cw_fms:
-                            fms_attached = True
-                        elif fms_attached is None:
-                            fms_attached = False
-                        raw_enabled = cw_enabled
-                        cur_estop = cw_estop
-                        _apply_state(ts_us, cw_enabled and not cw_estop, cw_auto, cw_test)
-                    elif entry_id in systemcore_control_ids and len(payload) >= 4:
+                    elif entry_id in control_ids and len(payload) >= 1:
                         etype = entry_types.get(entry_id, "")
+                        decoded: _DecodedDsState | None = None
+                        if etype.startswith(("proto:", "protobuf:")):
+                            decoded = None
+                        elif etype.startswith("struct:"):
+                            struct_name = etype[len("struct:") :]
+                            schema_fields = struct_schemas.get(struct_name)
+                            if schema_fields is not None:
+                                decoded = _decode_dynamic_ds_struct(
+                                    schema_fields, payload, word_kind="control_word"
+                                )
+                            elif etype == "struct:ControlWord" and len(payload) == 8:
+                                cw = _read_uint_le(payload[:8])
+                                robot_mode = (cw >> 56) & 0x03
+                                decoded = _DecodedDsState(
+                                    enabled=bool((cw >> 58) & 1),
+                                    auto=robot_mode == 1,
+                                    test=robot_mode == 3,
+                                    estop=bool((cw >> 59) & 1),
+                                    fms=bool((cw >> 60) & 1),
+                                    has_explicit_enabled=True,
+                                )
+                        elif (etype in _INT_SCALAR_TYPES or etype == "") and len(payload) >= 4:
+                            cw = _read_uint_le(payload[:8] if len(payload) >= 8 else payload[:4])
+                            decoded = _decode_bitmask_word(cw, kind="control_word")
+
+                        if decoded is not None:
+                            saw_ds_record = True
+                            if decoded.enabled is not None:
+                                saw_explicit_enabled_record = True
+                            if decoded.estop is not None:
+                                saw_explicit_estop_record = True
+                            if decoded.fms is True:
+                                fms_attached = True
+                            elif decoded.fms is False and fms_attached is None:
+                                fms_attached = False
+                            next_enabled = raw_enabled if decoded.enabled is None else decoded.enabled
+                            next_estop = cur_estop if decoded.estop is None else decoded.estop
+                            next_auto = cur_auto if decoded.auto is None else decoded.auto
+                            next_test = cur_test if decoded.test is None else decoded.test
+                            raw_enabled = next_enabled
+                            cur_estop = next_estop
+                            _apply_state(ts_us, next_enabled and not next_estop, next_auto, next_test)
+                    elif entry_id in status_word_ids and len(payload) >= 1:
+                        etype = entry_types.get(entry_id, "")
+                        decoded = None
+                        # Fail open on protobuf or schema-less struct:StatusWord.
+                        if etype.startswith(("proto:", "protobuf:")):
+                            decoded = None
+                        elif etype.startswith("struct:"):
+                            schema_fields = struct_schemas.get(etype[len("struct:") :])
+                            if schema_fields is not None:
+                                decoded = _decode_dynamic_ds_struct(
+                                    schema_fields, payload, word_kind="status_word"
+                                )
+                        elif (etype in _INT_SCALAR_TYPES or etype == "") and 1 <= len(payload) <= 8:
+                            decoded = _decode_bitmask_word(
+                                _read_uint_le(payload), kind="status_word"
+                            )
+
+                        if decoded is not None:
+                            saw_ds_record = True
+                            if decoded.enabled is not None:
+                                saw_explicit_enabled_record = True
+                            if decoded.estop is not None:
+                                saw_explicit_estop_record = True
+                            if decoded.fms is True:
+                                fms_attached = True
+                            elif decoded.fms is False and fms_attached is None:
+                                fms_attached = False
+                            next_enabled = raw_enabled if decoded.enabled is None else decoded.enabled
+                            next_estop = cur_estop if decoded.estop is None else decoded.estop
+                            next_auto = cur_auto if decoded.auto is None else decoded.auto
+                            next_test = cur_test if decoded.test is None else decoded.test
+                            raw_enabled = next_enabled
+                            cur_estop = next_estop
+                            _apply_state(ts_us, next_enabled and not next_estop, next_auto, next_test)
+                    elif entry_id in robot_state_ids and len(payload) >= 1:
+                        etype = entry_types.get(entry_id, "")
+                        decoded = None
+                        # Fail open on protobuf or schema-less struct:RobotState.
+                        if etype.startswith(("proto:", "protobuf:")):
+                            decoded = None
+                        elif etype == "string":
+                            en_hint, m_auto, m_test, m_estop = _decode_mode_token(
+                                payload.decode("utf-8", errors="replace")
+                            )
+                            if (
+                                en_hint is not None
+                                or m_auto is not None
+                                or m_test is not None
+                                or m_estop is not None
+                            ):
+                                decoded = _DecodedDsState(
+                                    enabled=en_hint,
+                                    auto=m_auto,
+                                    test=m_test,
+                                    estop=m_estop,
+                                    has_explicit_enabled=False,
+                                )
+                        elif etype.startswith("struct:"):
+                            schema_fields = struct_schemas.get(etype[len("struct:") :])
+                            if schema_fields is not None:
+                                decoded = _decode_dynamic_ds_struct(
+                                    schema_fields, payload, word_kind="robot_state"
+                                )
+                        elif (etype in _INT_SCALAR_TYPES or etype == "") and 1 <= len(payload) <= 8:
+                            val = _read_int_le(payload, signed=etype.startswith("int"))
+                            if val in (0, 1, 2, 3, 4):
+                                decoded = _DecodedDsState(
+                                    enabled=val in (1, 2, 3),
+                                    auto=val == 1,
+                                    test=val == 3,
+                                    estop=val == 4,
+                                    has_explicit_enabled=False,
+                                )
+
+                        if decoded is not None:
+                            saw_ds_record = True
+                            if decoded.fms is True:
+                                fms_attached = True
+                            elif decoded.fms is False and fms_attached is None:
+                                fms_attached = False
+                            next_auto = cur_auto if decoded.auto is None else decoded.auto
+                            next_test = cur_test if decoded.test is None else decoded.test
+                            if decoded.estop is True:
+                                cur_estop = True
+                                _apply_state(ts_us, False, next_auto, next_test)
+                            else:
+                                if decoded.estop is False and not saw_explicit_estop_record:
+                                    cur_estop = False
+                                if decoded.has_explicit_enabled and decoded.enabled is not None:
+                                    saw_explicit_enabled_record = True
+                                    raw_enabled = decoded.enabled
+                                    _apply_state(
+                                        ts_us,
+                                        raw_enabled and not cur_estop,
+                                        next_auto,
+                                        next_test,
+                                    )
+                                elif not saw_explicit_enabled_record and decoded.enabled is not None:
+                                    raw_enabled = decoded.enabled
+                                    _apply_state(
+                                        ts_us,
+                                        raw_enabled and not cur_estop,
+                                        next_auto,
+                                        next_test,
+                                    )
+                                else:
+                                    _apply_state(ts_us, cur_enabled, next_auto, next_test)
+                    elif entry_id in dscomm_control_ids:
+                        etype = entry_types.get(entry_id, "")
+                        decoded = None
+                        # Fail open on protobuf/raw/unknown payloads without affecting valid_wpilog.
+                        if etype.startswith("struct:"):
+                            schema_fields = struct_schemas.get(etype[len("struct:") :])
+                            if schema_fields is not None:
+                                decoded = _decode_dynamic_ds_struct(
+                                    schema_fields, payload, word_kind="control_data"
+                                )
+                        elif etype in _INT_SCALAR_TYPES and 1 <= len(payload) <= 8:
+                            decoded = _decode_bitmask_word(
+                                _read_uint_le(payload), kind="control_data"
+                            )
+
+                        if decoded is not None:
+                            saw_ds_record = True
+                            if decoded.enabled is not None:
+                                saw_explicit_enabled_record = True
+                            if decoded.estop is not None:
+                                saw_explicit_estop_record = True
+                            if decoded.fms is True:
+                                fms_attached = True
+                            elif decoded.fms is False and fms_attached is None:
+                                fms_attached = False
+                            next_enabled = raw_enabled if decoded.enabled is None else decoded.enabled
+                            next_estop = cur_estop if decoded.estop is None else decoded.estop
+                            next_auto = cur_auto if decoded.auto is None else decoded.auto
+                            next_test = cur_test if decoded.test is None else decoded.test
+                            raw_enabled = next_enabled
+                            cur_estop = next_estop
+                            _apply_state(ts_us, next_enabled and not next_estop, next_auto, next_test)
+                    elif entry_id in match_type_ids:
+                        parsed_mt = _parse_match_type_value(
+                            payload, entry_types.get(entry_id, ""), struct_schemas
+                        )
+                        if parsed_mt is not None:
+                            seen_match_type = parsed_mt
+                    elif entry_id in match_number_ids:
+                        parsed_mn = _parse_match_number_value(
+                            payload, entry_types.get(entry_id, ""), struct_schemas
+                        )
+                        if parsed_mn is not None:
+                            seen_match_number = parsed_mn
+                    elif entry_id in systemcore_control_ids and len(payload) >= 1:
+                        etype = entry_types.get(entry_id, "")
+                        if etype.startswith(("proto:", "protobuf:")):
+                            continue
                         struct_name = etype[len("struct:") :] if etype.startswith("struct:") else ""
                         layout = struct_control_word_layouts.get(struct_name)
                         if layout is not None:
                             offset, size = layout
-                        else:
+                            if offset + size <= len(payload) and size > 0:
+                                saw_ds_record = True
+                                saw_explicit_enabled_record = True
+                                saw_explicit_estop_record = True
+                                cw = _read_uint_le(payload[offset : offset + size])
+                                decoded = _decode_bitmask_word(cw, kind="control_data")
+                                raw_enabled = bool(decoded.enabled)
+                                cur_estop = bool(decoded.estop)
+                                _apply_state(
+                                    ts_us,
+                                    raw_enabled and not cur_estop,
+                                    bool(decoded.auto),
+                                    bool(decoded.test),
+                                )
+                        elif struct_name in struct_schemas:
+                            decoded = _decode_dynamic_ds_struct(
+                                struct_schemas[struct_name], payload, word_kind="control_data"
+                            )
+                            if decoded is not None:
+                                saw_ds_record = True
+                                if decoded.enabled is not None:
+                                    saw_explicit_enabled_record = True
+                                if decoded.estop is not None:
+                                    saw_explicit_estop_record = True
+                                if decoded.fms is True:
+                                    fms_attached = True
+                                elif decoded.fms is False and fms_attached is None:
+                                    fms_attached = False
+                                next_enabled = (
+                                    raw_enabled if decoded.enabled is None else decoded.enabled
+                                )
+                                next_estop = cur_estop if decoded.estop is None else decoded.estop
+                                next_auto = cur_auto if decoded.auto is None else decoded.auto
+                                next_test = cur_test if decoded.test is None else decoded.test
+                                raw_enabled = next_enabled
+                                cur_estop = next_estop
+                                _apply_state(
+                                    ts_us, next_enabled and not next_estop, next_auto, next_test
+                                )
+                        elif (
+                            etype == "struct:ControlData"
+                            or etype in _INT_SCALAR_TYPES
+                            or etype == ""
+                        ) and len(payload) >= 4:
                             offset, size = 0, (8 if len(payload) >= 8 else 4)
-                        if offset + size <= len(payload) and size > 0:
-                            saw_ds_record = True
-                            cw = _read_uint_le(payload[offset : offset + size])
-                            cw_enabled = bool(cw & 0x01)
-                            robot_mode = (cw >> 1) & 0x03
-                            cw_auto = robot_mode == 1
-                            cw_test = robot_mode == 3
-                            cw_estop = bool(cw & 0x08)
-                            raw_enabled = cw_enabled
-                            cur_estop = cw_estop
-                            _apply_state(ts_us, cw_enabled and not cw_estop, cw_auto, cw_test)
+                            if offset + size <= len(payload) and size > 0:
+                                saw_ds_record = True
+                                saw_explicit_enabled_record = True
+                                saw_explicit_estop_record = True
+                                cw = _read_uint_le(payload[offset : offset + size])
+                                decoded = _decode_bitmask_word(cw, kind="control_data")
+                                raw_enabled = bool(decoded.enabled)
+                                cur_estop = bool(decoded.estop)
+                                _apply_state(
+                                    ts_us,
+                                    raw_enabled and not cur_estop,
+                                    bool(decoded.auto),
+                                    bool(decoded.test),
+                                )
                 else:
                     if not _skip_bytes(fh, payload_size, compressed=compressed):
                         truncated = True
@@ -526,6 +1156,17 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                 was_enabled = False
             else:
                 was_enabled = None
+            fms_match_label = (
+                f"{seen_match_type}{seen_match_number}"
+                if (
+                    fms_attached is True
+                    and seen_match_type in ("P", "Q", "E")
+                    and seen_match_number is not None
+                    and seen_match_number > 0
+                )
+                else None
+            )
+            has_disabled_fms = bool(fms_attached is True and was_enabled is False)
             return WpilogInspection(
                 valid_wpilog=True,
                 was_enabled=was_enabled,
@@ -535,6 +1176,8 @@ def inspect_wpilog(path: Path) -> WpilogInspection:
                 had_test=had_test,
                 duration_seconds=duration_s,
                 fms_attached=fms_attached,
+                fms_match_label=fms_match_label,
+                has_disabled_fms=has_disabled_fms,
             )
     except (OSError, lzma.LZMAError):
         return WpilogInspection()

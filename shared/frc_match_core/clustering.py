@@ -10,7 +10,12 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .models import FileCategory
-from .parser import is_plausible_capture_time, parse_wpilog_filename
+from .parser import (
+    is_plausible_capture_time,
+    is_wpilog_overflow_segment,
+    parse_ds_wpilog_filename,
+    parse_wpilog_filename,
+)
 
 GroupKind = Literal["fms_match", "non_fms_run", "media_only", "ds_only", "unstamped_clips"]
 
@@ -32,6 +37,9 @@ class StagedFileItem(BaseModel):
     wpilog_had_auto: bool | None = None
     wpilog_had_teleop: bool | None = None
     sort_reason: str | None = None
+    fms_replay_number: int | None = None
+    wpilog_segment: int | None = None
+    has_disabled_fms: bool | None = None
 
 
 class RecentMatchFileRef(BaseModel):
@@ -63,6 +71,7 @@ class StagedRunGroup(BaseModel):
     total_bytes: int = 0
     files: list[StagedFileItem] = Field(default_factory=list)
     recent_active_files: list[RecentMatchFileRef] = Field(default_factory=list)
+    replay_number: int | None = None
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -78,16 +87,73 @@ def _file_time(item: StagedFileItem) -> datetime | None:
         parsed = parse_wpilog_filename(item.original_filename)
         if parsed is not None:
             return _ensure_utc(parsed.started_at_utc)
+    if item.category == "ds_log":
+        parsed_ds = parse_ds_wpilog_filename(item.original_filename)
+        if parsed_ds is not None:
+            return _ensure_utc(parsed_ds.started_at_utc)
     return None
 
 
+def _is_timed_ds_log(item: StagedFileItem) -> bool:
+    if item.category != "ds_log":
+        return False
+    parsed_ds = parse_ds_wpilog_filename(item.original_filename)
+    return parsed_ds is not None and parsed_ds.is_timed
+
+
+def _is_overflow_segment(item: StagedFileItem) -> bool:
+    if item.wpilog_segment is not None and item.wpilog_segment >= 2:
+        return True
+    if item.category in ("robot_log", "ds_log"):
+        return is_wpilog_overflow_segment(item.original_filename)
+    return False
+
+
 def _fms_label(item: StagedFileItem) -> str | None:
+    if item.category == "ds_log":
+        parsed_ds = parse_ds_wpilog_filename(item.original_filename)
+        if parsed_ds is not None:
+            if parsed_ds.is_timed:
+                return None
+            if parsed_ds.is_fms:
+                return parsed_ds.match_id
+            # Explicit non-FMS match tag (_N_/_T_/_Q_0) overrides stray item.fms_match_label.
+            if parsed_ds.match_number is not None:
+                return None
     if item.fms_match_label:
-        return item.fms_match_label
+        cleaned = item.fms_match_label.strip().upper()
+        if cleaned:
+            return cleaned
     if item.category == "robot_log":
         parsed = parse_wpilog_filename(item.original_filename)
         if parsed is not None and parsed.is_fms and parsed.match_id:
             return parsed.match_id
+    return None
+
+
+def _fms_replay(item: StagedFileItem) -> int | None:
+    if item.fms_replay_number is not None:
+        return item.fms_replay_number
+    if item.category == "ds_log":
+        parsed_ds = parse_ds_wpilog_filename(item.original_filename)
+        if parsed_ds is not None and parsed_ds.is_fms:
+            return parsed_ds.replay_number
+    if item.category == "robot_log":
+        parsed = parse_wpilog_filename(item.original_filename)
+        if parsed is not None and parsed.is_fms and parsed.replay_number > 0:
+            return parsed.replay_number
+    return None
+
+
+def _base_stem(item: StagedFileItem) -> str | None:
+    if item.category == "robot_log":
+        parsed = parse_wpilog_filename(item.original_filename)
+        if parsed is not None and parsed.base_stem:
+            return parsed.base_stem
+    if item.category == "ds_log":
+        parsed_ds = parse_ds_wpilog_filename(item.original_filename)
+        if parsed_ds is not None and parsed_ds.base_stem:
+            return parsed_ds.base_stem
     return None
 
 
@@ -145,50 +211,242 @@ def group_staged_runs(
 
     # Internal mutable cluster representation
     class _Cluster:
-        def __init__(self, kind: GroupKind, label: str | None, ts: datetime | None) -> None:
+        def __init__(
+            self,
+            kind: GroupKind,
+            label: str | None,
+            ts: datetime | None,
+            replay: int | None = None,
+            anchor_is_disabled_overflow: bool = False,
+        ) -> None:
             self.kind: GroupKind = kind
             self.label: str | None = label
+            self.replay: int | None = replay
             self.ts: datetime | None = ts
+            self.anchor_is_disabled_overflow: bool = anchor_is_disabled_overflow
             self.items: list[StagedFileItem] = []
+
+    def _maybe_update_ts(
+        c: _Cluster,
+        cand_ts: datetime | None,
+        *,
+        is_overflow: bool = False,
+        is_disabled: bool = False,
+    ) -> None:
+        if cand_ts is None:
+            return
+        cand_is_dis_ovf = is_overflow and is_disabled
+        if c.ts is None:
+            c.ts = cand_ts
+            c.anchor_is_disabled_overflow = cand_is_dis_ovf
+            return
+        c_plausible = is_plausible_capture_time(c.ts, reference_now=now_utc)
+        cand_plausible = is_plausible_capture_time(cand_ts, reference_now=now_utc)
+        if not c_plausible and cand_plausible:
+            c.ts = cand_ts
+            c.anchor_is_disabled_overflow = cand_is_dis_ovf
+            return
+        if c_plausible and not cand_plausible:
+            return
+        if c.anchor_is_disabled_overflow and not cand_is_dis_ovf:
+            c.ts = cand_ts
+            c.anchor_is_disabled_overflow = False
+            return
+        if cand_is_dis_ovf:
+            return
+        if cand_ts > c.ts:
+            c.ts = cand_ts
 
     clusters: list[_Cluster] = []
 
-    # 1. Seed runs from robot_log files
+    # 1a. Seed FMS match clusters from FMS-stamped (or has_disabled_fms) DS logs keyed by
+    # (label, replay_number) so replays stay distinct while rotated DS segments merge.
+    fms_ds_logs = [
+        d
+        for d in ds_logs
+        if _fms_label(d) is not None or (d.has_disabled_fms is True and not _is_timed_ds_log(d))
+    ]
+    other_ds_logs = [
+        d
+        for d in ds_logs
+        if _fms_label(d) is None and (d.has_disabled_fms is not True or _is_timed_ds_log(d))
+    ]
+    sorted_fms_ds = sorted(
+        fms_ds_logs,
+        key=lambda f: _file_time(f) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    # Process explicit replay numbers before bare (replay=None) rotated DS segments.
+    sorted_fms_ds.sort(key=lambda f: 0 if _fms_replay(f) is not None else 1)
+    for dlog in sorted_fms_ds:
+        d_label = _fms_label(dlog)
+        d_replay = _fms_replay(dlog)
+        d_ts = _file_time(dlog)
+        d_ovf = _is_overflow_segment(dlog)
+        d_dis = dlog.wpilog_was_enabled is False
+        d_stem = _base_stem(dlog)
+
+        target_ds: _Cluster | None = None
+        if d_stem is not None:
+            for c in clusters:
+                if any(x.category == "ds_log" and _base_stem(x) == d_stem for x in c.items):
+                    target_ds = c
+                    break
+        if target_ds is None and d_label is not None:
+            if d_replay is not None:
+                for c in clusters:
+                    if c.kind == "fms_match" and c.label == d_label and c.replay == d_replay:
+                        target_ds = c
+                        break
+            else:
+                best_ds: tuple[_Cluster, float] | None = None
+                for c in clusters:
+                    if c.kind != "fms_match" or c.label != d_label:
+                        continue
+                    dist = (
+                        abs((d_ts - c.ts).total_seconds())
+                        if (d_ts is not None and c.ts is not None)
+                        else float("inf")
+                    )
+                    if best_ds is None or dist < best_ds[1]:
+                        best_ds = (c, dist)
+                if best_ds is not None:
+                    target_ds = best_ds[0]
+
+        if target_ds is not None:
+            target_ds.items.append(dlog)
+            _maybe_update_ts(target_ds, d_ts, is_overflow=d_ovf, is_disabled=d_dis)
+        else:
+            cl = _Cluster(
+                kind="fms_match",
+                label=d_label,
+                ts=d_ts,
+                replay=d_replay,
+                anchor_is_disabled_overflow=d_ovf and d_dis,
+            )
+            cl.items.append(dlog)
+            clusters.append(cl)
+
+    # 1b. Seed/attach runs from robot_log files (enabled/unknown before disabled-only
+    # so a newer disabled FMS robot log never steals an enabled DS FMS cluster).
     sorted_rios = sorted(
         robot_logs,
         key=lambda f: _file_time(f) or datetime.min.replace(tzinfo=timezone.utc),
         reverse=True,
     )
+    sorted_rios.sort(key=lambda f: 1 if f.wpilog_was_enabled is False else 0)
     for rlog in sorted_rios:
         r_label = _fms_label(rlog)
+        r_replay = _fms_replay(rlog)
+        r_stem = _base_stem(rlog)
         r_ts = _file_time(rlog)
+        r_ovf = _is_overflow_segment(rlog)
+        r_disabled = rlog.wpilog_was_enabled is False
+
+        # Group split robot log segments (e.g. .wpilog + disabled cooldown .2.wpilog)
+        # sharing the same base_stem BEFORE disabled/240s split checks.
+        if r_stem is not None:
+            stem_target: _Cluster | None = None
+            for c in clusters:
+                if any(
+                    x.category == "robot_log" and _base_stem(x) == r_stem for x in c.items
+                ):
+                    stem_target = c
+                    break
+            if stem_target is not None:
+                stem_target.items.append(rlog)
+                if r_label:
+                    if stem_target.kind != "fms_match":
+                        stem_target.kind = "fms_match"
+                        stem_target.label = r_label
+                    elif stem_target.label is None:
+                        stem_target.label = r_label
+                elif rlog.has_disabled_fms is True and stem_target.kind != "fms_match":
+                    stem_target.kind = "fms_match"
+                if stem_target.replay is None and r_replay is not None:
+                    stem_target.replay = r_replay
+                _maybe_update_ts(
+                    stem_target, r_ts, is_overflow=r_ovf, is_disabled=r_disabled
+                )
+                continue
+
+        if r_label:
+            best_fms: tuple[_Cluster, int, float] | None = None
+            for c in clusters:
+                if c.kind != "fms_match" or c.label != r_label:
+                    continue
+                if r_replay is not None and c.replay is not None and c.replay != r_replay:
+                    continue
+                c_rlogs = [x for x in c.items if x.category == "robot_log"]
+                if c_rlogs:
+                    c_disabled = all(x.wpilog_was_enabled is False for x in c_rlogs)
+                    if c_disabled != r_disabled:
+                        continue
+                elif r_disabled and any(
+                    x.category == "ds_log" and x.wpilog_was_enabled is True for x in c.items
+                ):
+                    # Do not bind a disabled-only robot log to an enabled DS FMS cluster.
+                    continue
+                replay_tier = 0 if (r_replay is not None and c.replay == r_replay) else 1
+                if r_ts is not None and c.ts is not None:
+                    dist = abs((r_ts - c.ts).total_seconds())
+                else:
+                    dist = float("inf")
+                if best_fms is None or (replay_tier, dist) < (best_fms[1], best_fms[2]):
+                    best_fms = (c, replay_tier, dist)
+            if best_fms is not None:
+                target_fms = best_fms[0]
+                target_fms.items.append(rlog)
+                if target_fms.replay is None and r_replay is not None:
+                    target_fms.replay = r_replay
+                _maybe_update_ts(
+                    target_fms, r_ts, is_overflow=r_ovf, is_disabled=r_disabled
+                )
+            else:
+                cl = _Cluster(
+                    kind="fms_match",
+                    label=r_label,
+                    ts=r_ts,
+                    replay=r_replay,
+                    anchor_is_disabled_overflow=r_ovf and r_disabled,
+                )
+                cl.items.append(rlog)
+                clusters.append(cl)
+            continue
+
+        if rlog.has_disabled_fms is True:
+            # Never auto-park an explicit disabled-FMS log in a non_fms_run cluster.
+            cl = _Cluster(
+                kind="fms_match",
+                label=None,
+                ts=r_ts,
+                replay=r_replay,
+                anchor_is_disabled_overflow=r_ovf and r_disabled,
+            )
+            cl.items.append(rlog)
+            clusters.append(cl)
+            continue
+
         merged = False
         for c in clusters:
-            c_disabled = all(x.wpilog_was_enabled is False for x in c.items if x.category == "robot_log")
-            r_disabled = rlog.wpilog_was_enabled is False
+            if c.label or c.kind != "non_fms_run":
+                continue
+            c_rlogs = [x for x in c.items if x.category == "robot_log"]
+            c_disabled = bool(c_rlogs) and all(x.wpilog_was_enabled is False for x in c_rlogs)
             if c_disabled != r_disabled:
                 continue
-            if r_label and c.label == r_label:
+            if r_ts is not None and c.ts is not None and abs((r_ts - c.ts).total_seconds()) <= 240.0:
                 c.items.append(rlog)
-                if r_ts and (c.ts is None or r_ts > c.ts):
-                    c.ts = r_ts
-                merged = True
-                break
-            if (
-                not r_label
-                and not c.label
-                and r_ts is not None
-                and c.ts is not None
-                and abs((r_ts - c.ts).total_seconds()) <= 240.0
-            ):
-                c.items.append(rlog)
-                if r_ts > c.ts:
-                    c.ts = r_ts
+                _maybe_update_ts(c, r_ts, is_overflow=r_ovf, is_disabled=r_disabled)
                 merged = True
                 break
         if not merged:
-            kind: GroupKind = "fms_match" if r_label else "non_fms_run"
-            cl = _Cluster(kind=kind, label=r_label, ts=r_ts)
+            cl = _Cluster(
+                kind="non_fms_run",
+                label=None,
+                ts=r_ts,
+                anchor_is_disabled_overflow=r_ovf and r_disabled,
+            )
             cl.items.append(rlog)
             clusters.append(cl)
 
@@ -264,12 +522,31 @@ def group_staged_runs(
             cl.items.append(h)
             clusters.append(cl)
 
-    # 3. Attach DS logs (.dslog/.dsevents) and field videos with plausible clocks
+    # 3. Attach non-FMS DS logs (.dslog/.dsevents/TIMED) and field videos with plausible clocks
     unattached_ds: list[StagedFileItem] = []
-    for d in ds_logs:
+    # Process non-overflow segments before overflow segments so base_stem matching finds primaries first.
+    ordered_other_ds = sorted(other_ds_logs, key=lambda f: 1 if _is_overflow_segment(f) else 0)
+    for d in ordered_other_ds:
+        d_stem = _base_stem(d)
+        if d_stem is not None:
+            stem_ds_target = next(
+                (
+                    c
+                    for c in clusters
+                    if any(x.category == "ds_log" and _base_stem(x) == d_stem for x in c.items)
+                ),
+                None,
+            )
+            if stem_ds_target is not None:
+                stem_ds_target.items.append(d)
+                continue
         d_ts = _file_time(d)
         if d_ts is not None and is_plausible_capture_time(d_ts, reference_now=now_utc):
-            target = _find_closest_cluster(d_ts, pre_s=180.0, post_s=360.0)
+            # Restrict TIMED DS runs to non_fms_run so they never merge into FMS matches.
+            allowed: tuple[GroupKind, ...] | None = (
+                ("non_fms_run",) if _is_timed_ds_log(d) else None
+            )
+            target = _find_closest_cluster(d_ts, pre_s=180.0, post_s=360.0, allowed_kinds=allowed)
             if target is not None:
                 target.items.append(d)
                 continue
@@ -281,11 +558,11 @@ def group_staged_runs(
         reverse=True,
     ):
         d_ts = _file_time(d)
-        d_stem = Path(d.original_filename).stem
+        d_stem = _base_stem(d) or Path(d.original_filename).stem
         placed = False
         for c in clusters:
             if c.kind == "ds_only":
-                if any(Path(x.original_filename).stem == d_stem for x in c.items):
+                if any((_base_stem(x) or Path(x.original_filename).stem) == d_stem for x in c.items):
                     c.items.append(d)
                     placed = True
                     break
@@ -369,26 +646,49 @@ def group_staged_runs(
         gid = hashlib.sha1("|".join(rels).encode("utf-8")).hexdigest()[:12]
 
         rlogs = [x for x in c.items if x.category == "robot_log"]
+        dlogs = [x for x in c.items if x.category == "ds_log"]
         was_enabled: bool | None = None
-        enabled_secs: float | None = None
+        robot_enabled: float | None = None
+        ds_enabled: float | None = None
         had_auto: bool | None = None
         had_teleop: bool | None = None
         for r in rlogs:
             if r.wpilog_was_enabled is not None:
                 was_enabled = bool(was_enabled) or r.wpilog_was_enabled
             if r.wpilog_enabled_seconds is not None:
-                enabled_secs = round((enabled_secs or 0.0) + r.wpilog_enabled_seconds, 1)
+                robot_enabled = round((robot_enabled or 0.0) + r.wpilog_enabled_seconds, 1)
             if r.wpilog_had_auto is not None:
                 had_auto = bool(had_auto) or r.wpilog_had_auto
             if r.wpilog_had_teleop is not None:
                 had_teleop = bool(had_teleop) or r.wpilog_had_teleop
+        for d in dlogs:
+            if d.wpilog_was_enabled is not None:
+                was_enabled = bool(was_enabled) or d.wpilog_was_enabled
+            if d.wpilog_enabled_seconds is not None:
+                ds_enabled = max(ds_enabled or 0.0, round(d.wpilog_enabled_seconds, 1))
+            if d.wpilog_had_auto is not None:
+                had_auto = bool(had_auto) or d.wpilog_had_auto
+            if d.wpilog_had_teleop is not None:
+                had_teleop = bool(had_teleop) or d.wpilog_had_teleop
+
+        if robot_enabled is not None and ds_enabled is not None:
+            enabled_secs: float | None = max(robot_enabled, ds_enabled)
+        elif robot_enabled is not None:
+            enabled_secs = robot_enabled
+        else:
+            enabled_secs = ds_enabled
 
         suggested = c.label
         matches_active = bool(suggested and active_clean and suggested == active_clean)
         is_mismatch = bool(suggested and active_clean and suggested != active_clean)
 
         if c.kind == "fms_match" and suggested:
-            title = f"{suggested} (FMS)"
+            if c.replay is not None and c.replay > 0:
+                title = f"{suggested} (FMS Replay {c.replay})"
+            else:
+                title = f"{suggested} (FMS)"
+        elif c.kind == "fms_match":
+            title = f"FMS Match · {_fmt_local_time(c.ts)}"
         elif c.kind == "non_fms_run":
             title = f"Robot Run · {_fmt_local_time(c.ts)}"
         elif c.kind == "media_only":
@@ -400,11 +700,17 @@ def group_staged_runs(
 
         reasons = [x.sort_reason for x in c.items if x.sort_reason]
         if is_mismatch:
-            reason = f"Robot log says {suggested}, Active Match is {active_clean}"
+            has_robot_fms = any(
+                x.category == "robot_log" and _fms_label(x) == suggested for x in c.items
+            )
+            src_label = "Robot log" if has_robot_fms else "DS FMS log"
+            reason = f"{src_label} says {suggested}, Active Match is {active_clean}"
             if c.kind == "fms_match" and was_enabled is False:
                 reason = f"{reason} (0s enabled)"
         elif reasons:
             reason = reasons[0]
+            if c.kind == "fms_match" and was_enabled is False and "0s" not in reason.lower():
+                reason = f"{reason} (0s enabled)"
         elif active_clean is None:
             reason = "No Active Match set"
             if c.kind == "fms_match" and was_enabled is False:
@@ -434,6 +740,7 @@ def group_staged_runs(
                 total_bytes=sum(x.size_bytes for x in c.items),
                 files=c.items,
                 recent_active_files=rescue_refs,
+                replay_number=c.replay,
             )
         )
 

@@ -45,9 +45,12 @@ from .parser import (
     is_plausible_capture_time,
     is_tbd_temp_wpilog,
     is_wpilog_filename,
+    is_wpilog_overflow_segment,
+    parse_ds_wpilog_filename,
     parse_manual_match_label,
     parse_video_match_label,
     parse_wpilog_filename,
+    wpilog_segment_number,
 )
 from .storage import (
     MIN_FREE_LOG_BYTES,
@@ -192,6 +195,7 @@ __all__ = [
     "is_plausible_capture_time",
     "is_tbd_temp_wpilog",
     "is_wpilog_filename",
+    "is_wpilog_overflow_segment",
     "launch_detached_deploy",
     "launch_detached_gui",
     "launch_detached_service_restart",
@@ -201,6 +205,7 @@ __all__ = [
     "load_yaml_dict",
     "normalize_event_name",
     "normalize_version",
+    "parse_ds_wpilog_filename",
     "parse_manual_match_label",
     "parse_semver",
     "parse_video_match_label",
@@ -224,4 +229,5 @@ __all__ = [
     "validate_cart_config_overrides",
     "validate_event_code",
     "verify_release_signature",
+    "wpilog_segment_number",
 ]
