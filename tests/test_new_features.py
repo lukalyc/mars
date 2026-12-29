@@ -263,7 +263,12 @@ async def test_ds_log_pusher_and_debrief_tablet_sync_end_to_end(tmp_path: Path) 
         transport=httpx.ASGITransport(app=app), base_url="http://cart-hub"
     ) as api:
         # 1. Push DS logs via DsLogPusher (requires stability across 2 consecutive polls)
-        pusher = DsLogPusher(cart_url="http://cart-hub", log_dir=ds_dir, max_age_hours=24.0)
+        pusher = DsLogPusher(
+            cart_url="http://cart-hub",
+            log_dir=ds_dir,
+            max_age_hours=24.0,
+            state_path=tmp_path / "ds_pusher_state.json",
+        )
         assert await pusher.sync_once(http_client=api) == 0
         pushed = await pusher.sync_once(http_client=api)
         assert pushed == 2

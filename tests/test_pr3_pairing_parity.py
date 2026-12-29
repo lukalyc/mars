@@ -543,8 +543,12 @@ async def test_ds_log_pusher_pairing_streaming_upload_and_state_persistence(
     ctrl = app.state.controller
     await ctrl.initialize()
 
+    orig_body = Request.body
+
     async def _forbid_request_body(self: Request) -> bytes:
-        raise AssertionError("DsLogPusher upload must stream without Request.body()")
+        if self.url.path == "/api/ds/upload":
+            raise AssertionError("DsLogPusher upload must stream without Request.body()")
+        return await orig_body(self)
 
     monkeypatch.setattr(Request, "body", _forbid_request_body)
 
