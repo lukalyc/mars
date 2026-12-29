@@ -703,6 +703,10 @@ class RobotLogWorker:
                 wpilog_had_auto=e.wpilog_had_auto,
                 wpilog_had_teleop=e.wpilog_had_teleop,
                 sort_reason=e.sort_reason,
+                fms_replay_number=e.fms_replay_number,
+                wpilog_segment=e.wpilog_segment,
+                has_disabled_fms=e.has_disabled_fms,
+                suggested_match_label=e.suggested_match_label,
             )
             for e in batch_entries
         ]
@@ -743,7 +747,35 @@ class RobotLogWorker:
         for g in remaining_groups:
             has_wpilog = any(f.category == "robot_log" for f in g.files)
             if g.group_kind == "non_fms_run" and has_wpilog:
+                primary_log = next((f for f in g.files if f.category == "robot_log"), g.files[0])
+                robot_ts = primary_log.captured_at or g.timestamp_utc
+                ds_match_label: str | None = None
+                if robot_ts is not None and robot_ts.year >= 2020:
+                    ds_match_label = self.state.find_matching_ds_fms_window(
+                        robot_ts, pre_seconds=120.0, post_seconds=300.0
+                    )
                 rels = [f.relative_path for f in g.files]
+                if ds_match_label is not None:
+                    rescue_reason = f"Robot log missing FMS stamp — matched DS {ds_match_label} window"
+                    async with self.state.session_lock:
+                        found = self.state.store.get_bundle(STAGING_BUNDLE_ID)
+                        if found is not None:
+                            bdir, st_manifest = found
+                            st_manifest.files = [
+                                f.model_copy(
+                                    update={
+                                        "sort_confidence": "needs_review",
+                                        "sort_reason": rescue_reason,
+                                        "suggested_match_label": ds_match_label,
+                                    }
+                                )
+                                if f.relative_path in rels
+                                else f
+                                for f in st_manifest.files
+                            ]
+                            st_manifest.updated_at = utc_now()
+                            self.state.store.save_manifest(bdir, st_manifest)
+                    continue
                 async with self.state.session_lock:
                     _, tm = self.state.ensure_test_run_bundle(captured_at=g.timestamp_utc)
                     _, tm, moved = self.state.store.move_files_batch(
@@ -985,6 +1017,9 @@ class RobotLogWorker:
             wpilog_enabled_seconds=insp.enabled_duration_seconds if insp else None,
             wpilog_had_auto=insp.had_autonomous if insp else None,
             wpilog_had_teleop=insp.had_teleop if insp else None,
+            wpilog_segment=(parsed.segment_number if parsed and parsed.segment_number >= 2 else None),
+            has_disabled_fms=(insp.has_disabled_fms if insp else None),
+            wpilog_duration_seconds=(insp.duration_seconds if insp else None),
         )
         self.state.store.record_file(bdir, entry)
         await self.state.ledger.mark_ingested(

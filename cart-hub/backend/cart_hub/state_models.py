@@ -109,6 +109,8 @@ class ActiveMatchSession(BaseModel):
     started_at: datetime | None = None
     provisional_timeout_minutes: int = 20
     manual_override: bool = False
+    source: Literal["manual", "ds_fms", "provisional", "idle"] = "idle"
+    replay_number: int | None = None
 
 
 class CartLiveStatus(BaseModel):
@@ -157,6 +159,10 @@ class CartLiveStatus(BaseModel):
     ds_connected: bool = False
     ds_ip: str | None = None
     ds_logs_ingested: int = 0
+    ds_status: Literal["idle", "syncing", "ready", "error", "disconnected"] = "disconnected"
+    ds_pending_files: int = 0
+    ds_latest_fms_match: str | None = None
+    ds_batch_in_progress: bool = False
 
     debrief_devices: list[DebriefDeviceState] = Field(default_factory=list)
     debrief_any_ready: bool = False

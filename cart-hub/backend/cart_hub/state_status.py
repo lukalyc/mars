@@ -181,6 +181,14 @@ class _CartStatusMixin:
         now_mono = _state_time().monotonic()
         pit_connected = (now_mono - self.pit_last_seen_mono) < 20.0 if self.pit_last_seen_mono else False
         ds_connected = (now_mono - self.ds_last_seen_mono) < 20.0 if self.ds_last_seen_mono else False
+        if not ds_connected:
+            effective_ds_status: Literal["idle", "syncing", "ready", "error", "disconnected"] = "disconnected"
+            effective_ds_pending = 0
+            effective_ds_batch = False
+        else:
+            effective_ds_status = self.ds_status if self.ds_status != "disconnected" else "idle"
+            effective_ds_pending = self.ds_pending_files
+            effective_ds_batch = self.ds_batch_in_progress
 
         pit_text = "Pit Synced" if (pit_connected and unsynced_pit == 0) else (
             f"Pit Online · {unsynced_pit} pending" if pit_connected else f"Plug into Pit Ethernet ({unsynced_pit} pending)"
@@ -264,6 +272,10 @@ class _CartStatusMixin:
             ds_connected=ds_connected,
             ds_ip=self.ds_ip if ds_connected else None,
             ds_logs_ingested=self.ds_logs_ingested,
+            ds_status=effective_ds_status,
+            ds_pending_files=effective_ds_pending,
+            ds_latest_fms_match=self.ds_latest_fms_match,
+            ds_batch_in_progress=effective_ds_batch,
             debrief_devices=debrief_list,
             debrief_any_ready=len(ready_labels) > 0,
             debrief_ready_labels=ready_labels,

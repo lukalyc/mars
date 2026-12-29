@@ -914,6 +914,21 @@ class MediaIngestWorker:
                 )
                 return bdir, manifest, decision, captured_at
 
+            if self.state.has_unresolved_staged_files():
+                bdir, manifest = self.state.ensure_staging_bundle()
+                decision = SortDecision(
+                    target_kind="staged",
+                    event_code=manifest.event_code,
+                    season_year=manifest.season_year,
+                    display_name=manifest.display_name,
+                    event_dir=manifest.event_dir,
+                    match_dir=manifest.match_dir,
+                    bundle_id=manifest.bundle_id,
+                    confidence="needs_review",
+                    reason="Pending match triage",
+                )
+                return bdir, manifest, decision, captured_at
+
             bdir, manifest = self.state.ensure_active_match_bundle()
             now_utc = utc_now()
             old_fv = any(

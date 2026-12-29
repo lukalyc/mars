@@ -40,6 +40,7 @@ class StagedFileItem(BaseModel):
     fms_replay_number: int | None = None
     wpilog_segment: int | None = None
     has_disabled_fms: bool | None = None
+    suggested_match_label: str | None = None
 
 
 class RecentMatchFileRef(BaseModel):
@@ -679,6 +680,16 @@ def group_staged_runs(
             enabled_secs = ds_enabled
 
         suggested = c.label
+        rescued_label: str | None = None
+        if not suggested and c.kind == "non_fms_run":
+            cand_labels = {
+                x.suggested_match_label.strip().upper()
+                for x in rlogs
+                if x.suggested_match_label and x.suggested_match_label.strip()
+            }
+            if len(cand_labels) == 1:
+                rescued_label = next(iter(cand_labels))
+                suggested = rescued_label
         matches_active = bool(suggested and active_clean and suggested == active_clean)
         is_mismatch = bool(suggested and active_clean and suggested != active_clean)
 
@@ -690,7 +701,10 @@ def group_staged_runs(
         elif c.kind == "fms_match":
             title = f"FMS Match · {_fmt_local_time(c.ts)}"
         elif c.kind == "non_fms_run":
-            title = f"Robot Run · {_fmt_local_time(c.ts)}"
+            if rescued_label:
+                title = f"{rescued_label} (matched DS)"
+            else:
+                title = f"Robot Run · {_fmt_local_time(c.ts)}"
         elif c.kind == "media_only":
             title = f"Field Video · {_fmt_local_time(c.ts)}"
         elif c.kind == "ds_only":
@@ -699,7 +713,7 @@ def group_staged_runs(
             title = "Unstamped Limelight Clips"
 
         reasons = [x.sort_reason for x in c.items if x.sort_reason]
-        if is_mismatch:
+        if is_mismatch and not rescued_label:
             has_robot_fms = any(
                 x.category == "robot_log" and _fms_label(x) == suggested for x in c.items
             )
@@ -711,6 +725,8 @@ def group_staged_runs(
             reason = reasons[0]
             if c.kind == "fms_match" and was_enabled is False and "0s" not in reason.lower():
                 reason = f"{reason} (0s enabled)"
+        elif is_mismatch and rescued_label:
+            reason = f"Matched DS {rescued_label} window, Active Match is {active_clean}"
         elif active_clean is None:
             reason = "No Active Match set"
             if c.kind == "fms_match" and was_enabled is False:

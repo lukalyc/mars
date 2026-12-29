@@ -215,6 +215,8 @@ class _CartRoutingMixin:
                         started_at=utc_now(),
                         provisional_timeout_minutes=self.session.provisional_timeout_minutes,
                         manual_override=False,
+                        source="provisional",
+                        replay_number=None,
                     )
 
             self.shuttle_sync_event.set()
@@ -397,6 +399,8 @@ class _CartRoutingMixin:
                 display_name="PENDING",
                 started_at=now,
                 provisional_timeout_minutes=self.session.provisional_timeout_minutes,
+                source="provisional",
+                replay_number=None,
             )
             return bdir, manifest
 
@@ -470,6 +474,8 @@ class _CartRoutingMixin:
                 started_at=utc_now(),
                 provisional_timeout_minutes=self.session.provisional_timeout_minutes,
                 manual_override=True,
+                source="manual",
+                replay_number=None,
             )
             self.shuttle_sync_event.set()
         await self.notify(force=True)

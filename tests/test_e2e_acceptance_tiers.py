@@ -1813,14 +1813,14 @@ class TestTier2BoundaryAndCornerCases:
                 )
                 assert bad_ext.status_code in (400, 415)
 
-                # 2. >128 MB .dslog rejected with HTTP 413 using a sparse temp file (<5 MB RAM).
-                sparse_file = tmp_path / "oversize_129mb.dslog"
+                # 2. >512 MB .dslog rejected with HTTP 413 using a sparse temp file (<5 MB RAM).
+                sparse_file = tmp_path / "oversize_513mb.dslog"
                 with open(sparse_file, "wb") as fh:
-                    fh.truncate(129 * 1024 * 1024)
+                    fh.truncate(513 * 1024 * 1024)
                 with open(sparse_file, "rb") as fh:
                     oversize_res = await api.post(
                         "/api/ds/upload",
-                        files={"file": ("oversize_129mb.dslog", fh, "application/octet-stream")},
+                        files={"file": ("oversize_513mb.dslog", fh, "application/octet-stream")},
                     )
                 assert oversize_res.status_code == 413
 
