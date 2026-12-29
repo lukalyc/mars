@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import signal
 import struct
@@ -41,6 +42,8 @@ DEFAULT_HEALTH_TIMEOUT_SECONDS = 1.5
 DEFAULT_DS_WEB_TIMEOUT_SECONDS = 0.5
 DEFAULT_OPEN_FILE_GRACE_SECONDS = 2.0
 DEFAULT_SNAPSHOT_GROWTH_THRESHOLD_BYTES = 65_536
+MIN_POLL_INTERVAL_SECONDS = 0.1
+MAX_HEARTBEAT_PENDING_FILES = 10_000
 
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 _WPILOG_MAGIC = b"WPILOG"
@@ -48,22 +51,37 @@ _WPILOG_VERSION = 0x0100
 _MAX_WPILOG_EXTRA_HEADER_BYTES = 16 * 1024 * 1024
 _MAX_WPILOG_RECORD_BYTES = 16 * 1024 * 1024
 _MAX_WPILOG_RECORDS = 5_000_000
+_DISCONNECT_ERRORS = (
+    httpx.ConnectError,
+    httpx.TimeoutException,
+    httpx.WriteError,
+    httpx.ReadError,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+)
 
 
 def default_ds_state_path() -> Path:
     """Return the default pusher state path kept outside FIRST log directories."""
     if os.name == "nt":
-        program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+        program_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
         return program_data / "Team118" / "ds_companion" / "ds-pusher-state.json"
     return Path.home() / ".local" / "state" / "team118-mars" / "ds-pusher-state.json"
 
 
-def compute_wpilog_complete_prefix(path: Path, max_bytes: int | None = None) -> int:
+def compute_wpilog_complete_prefix(
+    path: Path,
+    max_bytes: int | None = None,
+    start_offset: int = 0,
+) -> int:
     """Return the byte offset ending at the last complete WPILOG v1.0 record within `max_bytes`.
 
-    Returns `0` if the file cannot be read, lacks a valid WPILOG v1.0 header, has an
-    incomplete header, or contains zero complete records. Stops safely before any
-    truncated, reserved-bit, or oversized malformed record without allocating payloads.
+    When `start_offset` points past the WPILOG header to a previously verified record
+    boundary, scanning resumes incrementally from `start_offset` without re-reading
+    earlier records. Returns `0` if the file cannot be read, lacks a valid WPILOG v1.0
+    header, has an incomplete header, encounters an invalid first record at `start_offset`,
+    or contains zero complete records. Stops safely before any truncated, reserved-bit,
+    or oversized malformed record without allocating payloads.
     """
     try:
         with open(path, "rb") as fh:
@@ -77,13 +95,22 @@ def compute_wpilog_complete_prefix(path: Path, max_bytes: int | None = None) -> 
             version, extra_len = struct.unpack("<HI", header[6:12])
             if version != _WPILOG_VERSION or extra_len > _MAX_WPILOG_EXTRA_HEADER_BYTES:
                 return 0
-            offset = 12 + extra_len
-            if offset > limit:
+            header_end = 12 + extra_len
+            if header_end > limit:
                 return 0
-            if extra_len > 0:
-                fh.seek(offset, os.SEEK_SET)
 
-            last_complete = 0
+            resume = max(0, int(start_offset))
+            resuming = header_end <= resume <= limit
+            if resuming:
+                offset = resume
+                last_complete = resume
+                fh.seek(offset, os.SEEK_SET)
+            else:
+                offset = header_end
+                last_complete = 0
+                if extra_len > 0:
+                    fh.seek(offset, os.SEEK_SET)
+
             record_count = 0
             while offset < limit and record_count < _MAX_WPILOG_RECORDS:
                 bitfield_b = fh.read(1)
@@ -91,6 +118,8 @@ def compute_wpilog_complete_prefix(path: Path, max_bytes: int | None = None) -> 
                     break
                 hdr = bitfield_b[0]
                 if hdr & 0x80:
+                    if resuming and record_count == 0:
+                        return 0
                     break
                 entry_len = (hdr & 0x03) + 1
                 size_len = ((hdr >> 2) & 0x03) + 1
@@ -105,6 +134,8 @@ def compute_wpilog_complete_prefix(path: Path, max_bytes: int | None = None) -> 
                     meta[entry_len : entry_len + size_len], "little", signed=False
                 )
                 if payload_len > _MAX_WPILOG_RECORD_BYTES:
+                    if resuming and record_count == 0:
+                        return 0
                     break
                 record_end = offset + 1 + meta_len + payload_len
                 if record_end > limit:
@@ -167,6 +198,17 @@ def _is_active_wpilog_candidate(filename: str) -> bool:
     return name.startswith("FIRST_DS_") and name.lower().endswith(".wpilog")
 
 
+def _clamp_poll_interval(value: float) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        return 3.0
+    return max(MIN_POLL_INTERVAL_SECONDS, parsed)
+
+
+def _clamp_pending_files(value: int) -> int:
+    return min(MAX_HEARTBEAT_PENDING_FILES, max(0, int(value)))
+
+
 def _normalize_log_dirs(
     log_dir: Path | None,
     log_dirs: Sequence[Path] | None,
@@ -180,7 +222,7 @@ def _normalize_log_dirs(
     seen: set[str] = set()
     unique: list[Path] = []
     for entry in raw_dirs:
-        key = str(entry)
+        key = os.path.normcase(str(entry))
         if key in seen:
             continue
         seen.add(key)
@@ -250,7 +292,7 @@ class DsLogPusher:
         self.log_dirs: tuple[Path, ...] = _normalize_log_dirs(log_dir, log_dirs)
         self.log_dir: Path = self.log_dirs[0] if self.log_dirs else DEFAULT_DS_LOG_DIR_2027
         self.max_age_hours = max_age_hours
-        self.poll_interval = poll_interval
+        self.poll_interval = _clamp_poll_interval(poll_interval)
         self.pairing_token = pairing_token
         self.ds_web_url: str | None = (
             ds_web_url.rstrip("/") if ds_web_url and ds_web_url.strip() else None
@@ -259,7 +301,6 @@ class DsLogPusher:
         self.snapshot_growth_threshold_bytes = max(0, int(snapshot_growth_threshold_bytes))
         self.enable_dock_probe = bool(enable_dock_probe)
         self.enable_heartbeat = bool(enable_heartbeat)
-        self._explicit_state_path = state_path is not None
         self.state_path: Path = state_path if state_path is not None else default_ds_state_path()
         self._pushed_keys: set[tuple[str, int]] = set()
         self._pushed_snapshots: dict[str, int] = {}
@@ -298,7 +339,7 @@ class DsLogPusher:
                 if parsed_size > 0:
                     self._pushed_snapshots[str(name)] = parsed_size
 
-    def _save_state(self) -> None:
+    def _save_state(self) -> bool:
         payload: dict[str, Any] = {
             "version": 1,
             "pushed": sorted([name, size] for name, size in self._pushed_keys),
@@ -308,18 +349,35 @@ class DsLogPusher:
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_json(self.state_path, payload)
+            return True
         except OSError as exc:
             logger.warning("Failed persisting DS pusher state to %s: %s", self.state_path, exc)
+            return False
 
-    def _collect_ds_files(self) -> dict[str, tuple[Path, os.stat_result]]:
+    def _find_snapshot_entry(self, norm_name: str) -> tuple[str | None, int]:
+        for key, value in self._pushed_snapshots.items():
+            if os.path.normcase(key) == norm_name:
+                return key, value
+        return None, 0
+
+    def _pop_snapshot_entries(self, norm_name: str) -> bool:
+        matching = [k for k in self._pushed_snapshots if os.path.normcase(k) == norm_name]
+        for key in matching:
+            self._pushed_snapshots.pop(key, None)
+        return bool(matching)
+
+    def _collect_ds_files(self) -> tuple[dict[str, tuple[Path, os.stat_result]], bool]:
         cutoff = time.time() - (self.max_age_hours * 3600.0) if self.max_age_hours > 0 else 0.0
         selected: dict[str, tuple[Path, os.stat_result]] = {}
+        all_dirs_readable = True
         for directory in self.log_dirs:
             if not directory.is_dir():
+                all_dirs_readable = False
                 continue
             try:
                 entries = list(directory.iterdir())
             except OSError:
+                all_dirs_readable = False
                 continue
             for path in entries:
                 if not path.is_file() or not is_ds_log(path.name):
@@ -332,26 +390,27 @@ class DsLogPusher:
                     continue
                 if cutoff > 0 and st.st_mtime < cutoff:
                     continue
-                existing = selected.get(path.name)
+                norm_name = os.path.normcase(path.name)
+                existing = selected.get(norm_name)
                 if existing is None:
-                    selected[path.name] = (path, st)
+                    selected[norm_name] = (path, st)
                 else:
                     _, old_st = existing
                     if (st.st_mtime_ns, st.st_size) > (old_st.st_mtime_ns, old_st.st_size):
-                        selected[path.name] = (path, st)
-        return selected
+                        selected[norm_name] = (path, st)
+        return selected, all_dirs_readable
 
     def _find_latest_fms_match(
         self,
         files_by_name: dict[str, tuple[Path, os.stat_result]] | None = None,
     ) -> str | None:
-        entries = self._collect_ds_files() if files_by_name is None else files_by_name
+        entries = self._collect_ds_files()[0] if files_by_name is None else files_by_name
         best_key: tuple[float, int] | None = None
         best_match: str | None = None
-        for name, (_, st) in entries.items():
-            if not name.startswith("FIRST_DS_"):
+        for _, (path, st) in entries.items():
+            if not path.name.startswith("FIRST_DS_"):
                 continue
-            parsed = parse_ds_wpilog_filename(name)
+            parsed = parse_ds_wpilog_filename(path.name)
             if parsed is None or not parsed.is_fms or parsed.is_timed or not parsed.match_id:
                 continue
             sort_key = (parsed.started_at_utc.timestamp(), int(st.st_mtime_ns))
@@ -363,49 +422,64 @@ class DsLogPusher:
     def _discover_upload_candidates(
         self,
         files_by_name: dict[str, tuple[Path, os.stat_result]] | None = None,
-    ) -> list[_UploadCandidate]:
-        entries = self._collect_ds_files() if files_by_name is None else files_by_name
+        *,
+        all_dirs_readable: bool | None = None,
+    ) -> tuple[list[_UploadCandidate], int]:
+        if files_by_name is None:
+            entries, readable = self._collect_ds_files()
+        else:
+            entries = files_by_name
+            readable = True if all_dirs_readable is None else all_dirs_readable
+
         if not entries:
-            self._pending_snapshots.clear()
-            self._first_seen_mono.clear()
-            self._growth_polls.clear()
-            return []
+            if readable:
+                self._pending_snapshots.clear()
+                self._first_seen_mono.clear()
+                self._growth_polls.clear()
+                if self._pushed_snapshots:
+                    self._pushed_snapshots.clear()
+                    self._state_dirty = True
+            return [], 0
 
         now_mono = time.monotonic()
         ready: list[tuple[int, _UploadCandidate]] = []
         seen_names: set[str] = set()
+        pushed_norm = {(os.path.normcase(n), s) for n, s in self._pushed_keys}
+        unsettled_count = 0
 
-        for name, (path, st) in entries.items():
+        for norm_name, (path, st) in entries.items():
+            name = path.name
             size = int(st.st_size)
             mtime_ns = int(st.st_mtime_ns)
-            if (name, size) in self._pushed_keys:
-                self._pending_snapshots.pop(name, None)
-                self._first_seen_mono.pop(name, None)
-                self._growth_polls.pop(name, None)
-                if name in self._pushed_snapshots:
-                    self._pushed_snapshots.pop(name, None)
+            if (norm_name, size) in pushed_norm:
+                self._pending_snapshots.pop(norm_name, None)
+                self._first_seen_mono.pop(norm_name, None)
+                self._growth_polls.pop(norm_name, None)
+                if self._pop_snapshot_entries(norm_name):
                     self._state_dirty = True
                 continue
 
-            seen_names.add(name)
+            seen_names.add(norm_name)
             sig = (size, mtime_ns)
-            prev_sig = self._pending_snapshots.get(name)
-            prev_snap = self._pushed_snapshots.get(name, 0)
+            prev_sig = self._pending_snapshots.get(norm_name)
+            _, prev_snap = self._find_snapshot_entry(norm_name)
 
             if prev_sig is None:
-                self._pending_snapshots[name] = sig
-                self._first_seen_mono[name] = now_mono
-                self._growth_polls[name] = 0
+                self._pending_snapshots[norm_name] = sig
+                self._first_seen_mono[norm_name] = now_mono
+                self._growth_polls[norm_name] = 0
+                unsettled_count += 1
                 continue
 
             if prev_sig == sig:
                 # Track A: closed/rotated/stable across 2 consecutive polls.
                 if prev_snap > 0 and size == prev_snap:
                     self._pushed_keys.add((name, size))
-                    self._pushed_snapshots.pop(name, None)
-                    self._pending_snapshots.pop(name, None)
-                    self._first_seen_mono.pop(name, None)
-                    self._growth_polls.pop(name, None)
+                    pushed_norm.add((norm_name, size))
+                    self._pop_snapshot_entries(norm_name)
+                    self._pending_snapshots.pop(norm_name, None)
+                    self._first_seen_mono.pop(norm_name, None)
+                    self._growth_polls.pop(norm_name, None)
                     self._state_dirty = True
                     continue
                 ready.append(
@@ -424,32 +498,42 @@ class DsLogPusher:
 
             # Size or mtime changed since previous poll.
             prev_size, _ = prev_sig
-            self._pending_snapshots[name] = sig
+            self._pending_snapshots[norm_name] = sig
             if size < prev_size:
-                # File replaced or truncated — reset active-growth tracking.
-                self._first_seen_mono[name] = now_mono
-                self._growth_polls[name] = 0
-                if prev_snap > size:
-                    self._pushed_snapshots.pop(name, None)
+                # File replaced or truncated — clear stale snapshot state unconditionally.
+                self._first_seen_mono[norm_name] = now_mono
+                self._growth_polls[norm_name] = 0
+                if self._pop_snapshot_entries(norm_name):
                     self._state_dirty = True
+                unsettled_count += 1
                 continue
 
             if not _is_active_wpilog_candidate(name):
-                self._growth_polls[name] = 0
+                self._growth_polls[norm_name] = 0
+                unsettled_count += 1
                 continue
 
             # Track B: active growing 2027 FIRST_DS_*.wpilog bounded record-aligned snapshot.
             if size > prev_size:
-                self._growth_polls[name] = self._growth_polls.get(name, 0) + 1
-            first_seen = self._first_seen_mono.setdefault(name, now_mono)
+                self._growth_polls[norm_name] = self._growth_polls.get(norm_name, 0) + 1
+            first_seen = self._first_seen_mono.setdefault(norm_name, now_mono)
             grace_ready = (now_mono - first_seen) >= self.open_file_grace_seconds
-            polls_ready = self._growth_polls.get(name, 0) >= 2
+            polls_ready = self._growth_polls.get(norm_name, 0) >= 2
             if not (grace_ready or polls_ready):
+                if prev_snap == 0:
+                    unsettled_count += 1
                 continue
             if prev_snap > 0 and (size - prev_snap) < self.snapshot_growth_threshold_bytes:
                 continue
-            snapshot_len = compute_wpilog_complete_prefix(path, max_bytes=size)
+            snapshot_len = compute_wpilog_complete_prefix(
+                path,
+                max_bytes=size,
+                start_offset=prev_snap,
+            )
+            if snapshot_len <= 0 and prev_snap > 0:
+                snapshot_len = compute_wpilog_complete_prefix(path, max_bytes=size)
             if snapshot_len <= 0:
+                unsettled_count += 1
                 continue
             if prev_snap > 0 and (snapshot_len - prev_snap) < self.snapshot_growth_threshold_bytes:
                 continue
@@ -466,24 +550,34 @@ class DsLogPusher:
                 )
             )
 
-        for stale_name in [n for n in self._pending_snapshots if n not in seen_names]:
-            self._pending_snapshots.pop(stale_name, None)
-            self._first_seen_mono.pop(stale_name, None)
-            self._growth_polls.pop(stale_name, None)
+        if readable:
+            for stale_name in [n for n in self._pending_snapshots if n not in seen_names]:
+                self._pending_snapshots.pop(stale_name, None)
+                self._first_seen_mono.pop(stale_name, None)
+                self._growth_polls.pop(stale_name, None)
+            for snap_name in [
+                k for k in list(self._pushed_snapshots) if os.path.normcase(k) not in seen_names
+            ]:
+                self._pushed_snapshots.pop(snap_name, None)
+                self._state_dirty = True
 
         ready.sort(key=lambda item: item[0], reverse=True)
-        return [candidate for _, candidate in ready]
+        return [candidate for _, candidate in ready], unsettled_count
 
-    def _scan_for_sync(self) -> tuple[list[_UploadCandidate], str | None]:
-        files_by_name = self._collect_ds_files()
-        candidates = self._discover_upload_candidates(files_by_name)
+    def _scan_for_sync(self) -> tuple[list[_UploadCandidate], str | None, int]:
+        files_by_name, all_dirs_readable = self._collect_ds_files()
+        candidates, unsettled_count = self._discover_upload_candidates(
+            files_by_name,
+            all_dirs_readable=all_dirs_readable,
+        )
         latest_fms_match = (
             self._find_latest_fms_match(files_by_name) if self.enable_heartbeat else None
         )
-        return candidates, latest_fms_match
+        return candidates, latest_fms_match, unsettled_count
 
     def discover_candidates(self) -> list[Path]:
-        return [item.path for item in self._discover_upload_candidates()]
+        candidates, _ = self._discover_upload_candidates()
+        return [item.path for item in candidates]
 
     async def _probe_cart_reachable(self, client: httpx.AsyncClient) -> bool:
         try:
@@ -532,7 +626,7 @@ class DsLogPusher:
         """Send DS pusher heartbeat to Cart Hub. Returns False if caller should stop."""
         payload: dict[str, Any] = {
             "status": status,
-            "pending_files": max(0, int(pending_files)),
+            "pending_files": _clamp_pending_files(pending_files),
             "latest_fms_match": latest_fms_match,
             "batch_in_progress": bool(batch_in_progress),
         }
@@ -556,12 +650,7 @@ class DsLogPusher:
         except PermissionError as exc:
             logger.warning("DS log pusher pairing failed while signing heartbeat: %s", exc)
             return False
-        except (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.WriteError,
-            httpx.RemoteProtocolError,
-        ):
+        except _DISCONNECT_ERRORS:
             return False
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in (401, 403):
@@ -592,9 +681,10 @@ class DsLogPusher:
                     return 0
 
             # Step 3: Discover Track A (stable) and Track B (growing .wpilog snapshot) candidates.
-            candidates, latest_fms_match = await asyncio.to_thread(self._scan_for_sync)
-            if self._state_dirty:
-                await asyncio.to_thread(self._save_state)
+            candidates, latest_fms_match, unsettled_count = await asyncio.to_thread(
+                self._scan_for_sync
+            )
+            if self._state_dirty and await asyncio.to_thread(self._save_state):
                 self._state_dirty = False
 
             if not candidates and not self.enable_heartbeat:
@@ -607,12 +697,7 @@ class DsLogPusher:
                 except PermissionError as exc:
                     logger.warning("DS log pusher pairing verification failed: %s", exc)
                     return pushed
-                except (
-                    httpx.ConnectError,
-                    httpx.TimeoutException,
-                    httpx.WriteError,
-                    httpx.RemoteProtocolError,
-                ):
+                except _DISCONNECT_ERRORS:
                     return pushed
                 except httpx.HTTPStatusError as exc:
                     logger.warning(
@@ -623,11 +708,12 @@ class DsLogPusher:
 
             if not candidates:
                 if self.enable_heartbeat:
+                    idle_status = "idle" if unsettled_count > 0 else "ready"
                     await self._send_heartbeat(
                         client,
                         paired=paired,
-                        status="ready",
-                        pending_files=0,
+                        status=idle_status,
+                        pending_files=unsettled_count,
                         latest_fms_match=latest_fms_match,
                         batch_in_progress=False,
                     )
@@ -638,7 +724,7 @@ class DsLogPusher:
                     client,
                     paired=paired,
                     status="syncing",
-                    pending_files=len(candidates),
+                    pending_files=len(candidates) + unsettled_count,
                     latest_fms_match=latest_fms_match,
                     batch_in_progress=True,
                 )
@@ -648,7 +734,11 @@ class DsLogPusher:
             had_error = False
             disconnected = False
             auth_aborted = False
+            stopped = False
             for idx, item in enumerate(candidates):
+                if self._stop_event.is_set():
+                    stopped = True
+                    break
                 path = item.path
                 remaining = len(candidates) - idx - 1
                 batch_header = {"X-Team118-Batch-Remaining": str(remaining)}
@@ -720,12 +810,7 @@ class DsLogPusher:
                                 headers=batch_header,
                             )
                     resp.raise_for_status()
-                except (
-                    httpx.ConnectError,
-                    httpx.TimeoutException,
-                    httpx.WriteError,
-                    httpx.RemoteProtocolError,
-                ):
+                except _DISCONNECT_ERRORS:
                     disconnected = True
                     break
                 except httpx.HTTPStatusError as exc:
@@ -772,7 +857,9 @@ class DsLogPusher:
                     had_error = True
                     continue
 
+                norm_name = os.path.normcase(path.name)
                 if is_snapshot:
+                    self._pop_snapshot_entries(norm_name)
                     self._pushed_snapshots[path.name] = size
                     await asyncio.to_thread(self._save_state)
                     pushed += 1
@@ -784,10 +871,10 @@ class DsLogPusher:
                     )
                 else:
                     self._pushed_keys.add((path.name, size))
-                    self._pushed_snapshots.pop(path.name, None)
-                    self._pending_snapshots.pop(path.name, None)
-                    self._first_seen_mono.pop(path.name, None)
-                    self._growth_polls.pop(path.name, None)
+                    self._pop_snapshot_entries(norm_name)
+                    self._pending_snapshots.pop(norm_name, None)
+                    self._first_seen_mono.pop(norm_name, None)
+                    self._growth_polls.pop(norm_name, None)
                     await asyncio.to_thread(self._save_state)
                     pushed += 1
                     logger.info(
@@ -797,12 +884,21 @@ class DsLogPusher:
                         self.cart_url,
                     )
 
-            if self.enable_heartbeat and not disconnected and not auth_aborted:
+            if self.enable_heartbeat and not disconnected and not auth_aborted and not stopped:
+                if had_error:
+                    final_status = "error"
+                    final_pending = max(0, len(candidates) - pushed) + unsettled_count
+                elif unsettled_count > 0:
+                    final_status = "idle"
+                    final_pending = unsettled_count
+                else:
+                    final_status = "ready"
+                    final_pending = 0
                 await self._send_heartbeat(
                     client,
                     paired=paired,
-                    status="error" if had_error else "ready",
-                    pending_files=max(0, len(candidates) - pushed) if had_error else 0,
+                    status=final_status,
+                    pending_files=final_pending,
                     latest_fms_match=latest_fms_match,
                     batch_in_progress=False,
                 )
@@ -818,10 +914,36 @@ class DsLogPusher:
         dirs_display = ", ".join(str(d) for d in self.log_dirs)
         logger.info("Watching DS logs in %s -> %s", dirs_display, self.cart_url)
         while not self._stop_event.is_set():
+            sync_task = asyncio.create_task(self.sync_once())
+            stop_task = asyncio.create_task(self._stop_event.wait())
             try:
-                await self.sync_once()
-            except Exception as exc:
-                logger.warning("DS log push error: %s", exc)
+                done, pending = await asyncio.wait(
+                    (sync_task, stop_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_task in done and sync_task in pending:
+                    sync_task.cancel()
+                    try:
+                        await asyncio.wait_for(sync_task, timeout=2.0)
+                    except (asyncio.CancelledError, asyncio.TimeoutError):
+                        pass
+                elif sync_task in done:
+                    stop_task.cancel()
+                    try:
+                        await stop_task
+                    except asyncio.CancelledError:
+                        pass
+                    if not sync_task.cancelled():
+                        exc = sync_task.exception()
+                        if exc is not None:
+                            logger.warning("DS log push error: %s", exc)
+            except asyncio.CancelledError:
+                for task in (sync_task, stop_task):
+                    task.cancel()
+                await asyncio.gather(sync_task, stop_task, return_exceptions=True)
+                raise
+            if self._stop_event.is_set():
+                break
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.poll_interval)
             except asyncio.TimeoutError:
@@ -841,6 +963,8 @@ def build_pusher_from_args(argv: Sequence[str] | None = None) -> DsLogPusher:
     parser.add_argument("--ds-web-url", default=None)
     args = parser.parse_args(argv)
 
+    if args.config is not None and not args.config.is_file():
+        parser.error(f"Config file not found: {args.config}")
     cfg: dict[str, Any] = load_yaml_dict(args.config) if args.config is not None else {}
 
     cart_url = (
@@ -916,13 +1040,19 @@ async def _run_with_signals(pusher: DsLogPusher) -> None:
         except RuntimeError:
             pusher.stop()
 
+    sig_list: list[int] = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        sig_list.append(signal.SIGBREAK)
+
     prev_handlers: dict[int, Any] = {}
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in sig_list:
         try:
-            prev_handlers[sig] = signal.getsignal(sig)
+            prev = signal.getsignal(sig)
             signal.signal(sig, _request_stop)
         except (OSError, ValueError):
-            pass
+            continue
+        if prev is not None:
+            prev_handlers[sig] = prev
     try:
         await pusher.run()
     finally:

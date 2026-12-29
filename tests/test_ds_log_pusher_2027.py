@@ -10,7 +10,7 @@ import signal
 import struct
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import httpx
@@ -24,6 +24,8 @@ from tools.ds_log_pusher import (
     DEFAULT_DS_LOG_DIR,
     DEFAULT_DS_LOG_DIR_2027,
     DEFAULT_DS_LOG_DIRS,
+    MAX_HEARTBEAT_PENDING_FILES,
+    MIN_POLL_INTERVAL_SECONDS,
     DsLogPusher,
     _run_with_signals,
     build_pusher_from_args,
@@ -42,6 +44,24 @@ def _pack_record(entry_id: int, ts_us: int, payload: bytes) -> bytes:
         + entry_id.to_bytes(4, "little")
         + len(payload).to_bytes(4, "little")
         + ts_us.to_bytes(8, "little")
+        + payload
+    )
+
+
+def _pack_var_record(
+    entry_id: int,
+    entry_len: int,
+    ts_us: int,
+    ts_len: int,
+    payload: bytes,
+    size_len: int,
+) -> bytes:
+    hdr = (entry_len - 1) | ((size_len - 1) << 2) | ((ts_len - 1) << 4)
+    return (
+        bytes([hdr])
+        + entry_id.to_bytes(entry_len, "little")
+        + len(payload).to_bytes(size_len, "little")
+        + ts_us.to_bytes(ts_len, "little")
         + payload
     )
 
@@ -233,11 +253,13 @@ async def test_dual_dir_watching_and_wpilogxz_waits_for_stability(tmp_path: Path
     os.utime(f_dup_new, (now - 2, now - 2))
 
     uploaded: list[str] = []
+    heartbeats: list[dict[str, Any]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/health":
             return httpx.Response(200, json={"status": "ok"})
         if request.url.path == "/api/ds/heartbeat":
+            heartbeats.append(json.loads(request.content.decode("utf-8")))
             return httpx.Response(200, json={"ok": True})
         if request.url.path == "/api/ds/upload":
             body = request.content.decode("latin-1")
@@ -260,23 +282,32 @@ async def test_dual_dir_watching_and_wpilogxz_waits_for_stability(tmp_path: Path
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler), base_url=CART_URL
     ) as hc:
-        # Poll 1: records initial snapshots.
+        # Poll 1: records initial snapshots; emits idle (not ready) with 3 unsettled files.
         assert await pusher.sync_once(http_client=hc) == 0
+        assert heartbeats[-1]["status"] == "idle"
+        assert heartbeats[-1]["pending_files"] == 3
+
         # Grow .wpilogxz before Poll 2 -> must NOT upload as Track B snapshot.
         f_xz.write_bytes(b"\xfd7zXZ\x00" + b"A" * 1000)
         st = f_xz.stat()
         os.utime(f_xz, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
 
-        # Poll 2: stable legacy + deduped shared upload; growing .wpilogxz waits.
+        # Poll 2: stable legacy + deduped shared upload; growing .wpilogxz stays unsettled -> idle(1).
+        heartbeats.clear()
         assert await pusher.sync_once(http_client=hc) == 2
         assert set(uploaded) == {f_legacy.name, "shared.dslog"}
+        assert heartbeats[-1]["status"] == "idle"
+        assert heartbeats[-1]["pending_files"] == 1
 
-        # Poll 3: .wpilogxz now stable across Poll 2->3 -> uploads full file.
+        # Poll 3: .wpilogxz now stable across Poll 2->3 -> uploads full file and reports ready(0).
+        heartbeats.clear()
         assert await pusher.sync_once(http_client=hc) == 1
         assert f_xz.name in uploaded
+        assert heartbeats[-1]["status"] == "ready"
+        assert heartbeats[-1]["pending_files"] == 0
 
 
-def test_yaml_config_loading_cli_override_and_env_token_fallback(
+def test_yaml_config_loading_cli_override_env_fallback_and_missing_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -358,24 +389,39 @@ def test_yaml_config_loading_cli_override_and_env_token_fallback(
     assert from_env.poll_interval == 7.0
     assert from_env.pairing_token == "env-secret"
 
+    # Explicit --config pointing to a missing file must fail fast (exit code 2).
+    with pytest.raises(SystemExit) as exc_info:
+        build_pusher_from_args(["--config", str(tmp_path / "does-not-exist.yaml")])
+    assert exc_info.value.code == 2
+
 
 def test_default_state_path_outside_first_log_dirs(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from pathlib import PureWindowsPath
-
     with monkeypatch.context() as mp:
         mp.setattr(ds_pusher_mod.os, "name", "nt")
         mp.setattr(ds_pusher_mod, "Path", PureWindowsPath)
-        mp.setenv("ProgramData", r"C:\ProgramData")
-        win_path = default_ds_state_path()
-        assert win_path == PureWindowsPath(r"C:\ProgramData\Team118\ds_companion\ds-pusher-state.json")
+        mp.setenv("ProgramData", r"D:\ProgramData")
+        assert default_ds_state_path() == PureWindowsPath(
+            r"D:\ProgramData\Team118\ds_companion\ds-pusher-state.json"
+        )
+        # Empty ProgramData env var falls back cleanly to C:\ProgramData.
+        mp.setenv("ProgramData", "")
+        assert default_ds_state_path() == PureWindowsPath(
+            r"C:\ProgramData\Team118\ds_companion\ds-pusher-state.json"
+        )
 
-    monkeypatch.setattr(ds_pusher_mod.os, "name", "posix")
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    posix_path = default_ds_state_path()
-    assert posix_path == tmp_path / "home" / ".local" / "state" / "team118-mars" / "ds-pusher-state.json"
+    class _FakePosixPath(PurePosixPath):
+        @classmethod
+        def home(cls) -> PurePosixPath:
+            return cls("/home/team118")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ds_pusher_mod.os, "name", "posix")
+        mp.setattr(ds_pusher_mod, "Path", _FakePosixPath)
+        assert default_ds_state_path() == PurePosixPath(
+            "/home/team118/.local/state/team118-mars/ds-pusher-state.json"
+        )
 
 
 def test_compute_wpilog_complete_prefix_cases(tmp_path: Path) -> None:
@@ -392,17 +438,38 @@ def test_compute_wpilog_complete_prefix_cases(tmp_path: Path) -> None:
     p_trunc.write_bytes(valid + partial_tail)
     assert compute_wpilog_complete_prefix(p_trunc) == len(valid)
 
-    # 3. Invalid magic -> 0
+    # 3. Variable 1B/2B/3B entry_len/size_len/ts_len + 0-byte payload records
+    var_header = b"WPILOG" + struct.pack("<HI", 0x0100, 0)
+    r_1b = _pack_var_record(entry_id=1, entry_len=1, ts_us=10, ts_len=1, payload=b"A", size_len=1)
+    r_2b = _pack_var_record(
+        entry_id=0x0123, entry_len=2, ts_us=0x0234, ts_len=2, payload=b"B" * 300, size_len=2
+    )
+    r_3b_empty = _pack_var_record(
+        entry_id=0x010203, entry_len=3, ts_us=0x040506, ts_len=3, payload=b"", size_len=3
+    )
+    var_blob = var_header + r_1b + r_2b + r_3b_empty
+    p_var = tmp_path / "var.wpilog"
+    p_var.write_bytes(var_blob + r_2b[:5])
+    assert compute_wpilog_complete_prefix(p_var) == len(var_blob)
+
+    # 4. Incremental start_offset resumes cleanly and returns 0 if first resumed record is corrupt
+    resume_off = len(var_header + r_1b)
+    assert compute_wpilog_complete_prefix(p_var, start_offset=resume_off) == len(var_blob)
+    p_bad_resume = tmp_path / "bad_resume.wpilog"
+    p_bad_resume.write_bytes(var_header + r_1b + b"\x80\x01\x02\x03")
+    assert compute_wpilog_complete_prefix(p_bad_resume, start_offset=resume_off) == 0
+
+    # 5. Invalid magic -> 0
     p_bad_magic = tmp_path / "bad_magic.wpilog"
     p_bad_magic.write_bytes(b"NOTLOG" + struct.pack("<HI", 0x0100, 0) + b"\x00" * 64)
     assert compute_wpilog_complete_prefix(p_bad_magic) == 0
 
-    # 4. Wrong version -> 0
+    # 6. Wrong version -> 0
     p_bad_ver = tmp_path / "bad_ver.wpilog"
     p_bad_ver.write_bytes(b"WPILOG" + struct.pack("<HI", 0x0200, 0))
     assert compute_wpilog_complete_prefix(p_bad_ver) == 0
 
-    # 5. Incomplete header -> 0
+    # 7. Incomplete header -> 0
     p_short = tmp_path / "short.wpilog"
     p_short.write_bytes(b"WPILOG\x00")
     assert compute_wpilog_complete_prefix(p_short) == 0
@@ -410,12 +477,12 @@ def test_compute_wpilog_complete_prefix_cases(tmp_path: Path) -> None:
     p_short_extra.write_bytes(b"WPILOG" + struct.pack("<HI", 0x0100, 100) + b"tiny")
     assert compute_wpilog_complete_prefix(p_short_extra) == 0
 
-    # 6. Header only (0 records) -> 0
+    # 8. Header only (0 records) -> 0
     p_empty = tmp_path / "empty.wpilog"
     p_empty.write_bytes(b"WPILOG" + struct.pack("<HI", 0x0100, 0))
     assert compute_wpilog_complete_prefix(p_empty) == 0
 
-    # 7. Huge malformed payload_len stops safely at previous complete record
+    # 9. Huge malformed payload_len stops safely at previous complete record
     huge_rec = (
         bytes([3 | (3 << 2) | (7 << 4)])
         + (4).to_bytes(4, "little")
@@ -427,7 +494,7 @@ def test_compute_wpilog_complete_prefix_cases(tmp_path: Path) -> None:
     p_huge.write_bytes(valid + huge_rec)
     assert compute_wpilog_complete_prefix(p_huge) == len(valid)
 
-    # 8. Reserved high bit (0x80) stops safely at previous complete record
+    # 10. Reserved high bit (0x80) stops safely at previous complete record
     p_resv = tmp_path / "resv.wpilog"
     p_resv.write_bytes(valid + b"\x80\x01\x02\x03\x04")
     assert compute_wpilog_complete_prefix(p_resv) == len(valid)
@@ -447,6 +514,7 @@ async def test_growing_wpilog_snapshot_sha256_growth_threshold_and_final_upload(
     log_path.write_bytes(part1_complete)
 
     uploaded_bodies: list[tuple[bytes, str | None, str | None]] = []
+    heartbeats: list[dict[str, Any]] = []
     from frc_match_core.http_security import PairingNonceStore
 
     nonces = PairingNonceStore()
@@ -464,6 +532,7 @@ async def test_growing_wpilog_snapshot_sha256_growth_threshold_and_final_upload(
         if request.url.path == "/api/pairing/nonce":
             return httpx.Response(200, json={"nonce": nonces.issue()})
         if request.url.path == "/api/ds/heartbeat":
+            heartbeats.append(json.loads(request.content.decode("utf-8")))
             return httpx.Response(200, json={"ok": True})
         if request.url.path == "/api/ds/upload":
             raw = request.content
@@ -496,8 +565,10 @@ async def test_growing_wpilog_snapshot_sha256_growth_threshold_and_final_upload(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler), base_url=CART_URL
     ) as hc:
-        # Poll 1: initial discovery.
+        # Poll 1: initial discovery emits idle (not ready).
         assert await pusher.sync_once(http_client=hc) == 0
+        assert heartbeats[-1]["status"] == "idle"
+        assert heartbeats[-1]["pending_files"] == 1
 
         # Poll 2: grew with trailing truncated record -> uploads exact complete prefix.
         part2_complete = part1_complete + _pack_record(4, 150_000, b"B" * 2048)
@@ -510,13 +581,16 @@ async def test_growing_wpilog_snapshot_sha256_growth_threshold_and_final_upload(
         assert uploaded_bodies[0][2] == "0"
         assert pusher._pushed_snapshots[name] == len(part2_complete)
 
-        # Poll 3: grew by < 64 KB while active -> skips snapshot re-upload.
+        # Poll 3: grew by < 64 KB while active -> skips snapshot re-upload; status stays ready.
         part3_complete = part2_complete + _pack_record(4, 250_000, b"C" * 10_000)
         log_path.write_bytes(part3_complete)
         st = log_path.stat()
         os.utime(log_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        heartbeats.clear()
         assert await pusher.sync_once(http_client=hc) == 0
         assert len(uploaded_bodies) == 1
+        assert heartbeats[-1]["status"] == "ready"
+        assert heartbeats[-1]["pending_files"] == 0
 
         # Poll 4: grew by >= 64 KB while active -> re-uploads new record-aligned snapshot.
         part4_complete = part3_complete + _pack_record(4, 350_000, b"D" * 70_000)
@@ -546,8 +620,80 @@ async def test_growing_wpilog_snapshot_sha256_growth_threshold_and_final_upload(
     assert persisted == {"version": 1, "pushed": [[name, len(final_bytes)]]}
 
 
+def test_file_shrink_and_unreadable_dir_snapshot_hygiene(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds_logs"
+    ds_dir.mkdir()
+    name = "FIRST_DS_20270329_143000_FMS_TXMAN_Q_9.wpilog"
+    log_path = ds_dir / name
+    log_path.write_bytes(_build_wpilog_prefix(extra_payload_bytes=512))
+    initial_size = log_path.stat().st_size
+
+    state_path = tmp_path / "state.json"
+    pusher = DsLogPusher(
+        cart_url=CART_URL,
+        log_dir=ds_dir,
+        state_path=state_path,
+        ds_web_url=None,
+    )
+    pusher.discover_candidates()
+    # Simulate snapshot uploaded at size smaller than shrunk size (prev_snap <= new_size < prev_size).
+    pusher._pushed_snapshots[name] = 100
+    log_path.write_bytes(_build_wpilog_prefix(extra_payload_bytes=128))
+    new_size = log_path.stat().st_size
+    assert 100 <= new_size < initial_size
+    st = log_path.stat()
+    os.utime(log_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+    pusher.discover_candidates()
+    assert name not in pusher._pushed_snapshots
+    assert pusher._state_dirty is True
+
+    # Unreadable/missing sibling directory must NOT prune existing _pushed_snapshots.
+    missing_dir = tmp_path / "missing_drive"
+    pusher_two = DsLogPusher(
+        cart_url=CART_URL,
+        log_dirs=[ds_dir, missing_dir],
+        state_path=tmp_path / "state2.json",
+        ds_web_url=None,
+    )
+    pusher_two._pushed_snapshots["other_on_missing.wpilog"] = 2048
+    pusher_two.discover_candidates()
+    assert pusher_two._pushed_snapshots["other_on_missing.wpilog"] == 2048
+
+
 @pytest.mark.asyncio
 async def test_heartbeat_sequence_batch_remaining_and_latest_fms_match(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty_logs"
+    empty_dir.mkdir()
+    empty_events: list[dict[str, Any]] = []
+
+    def _empty_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/api/ds/heartbeat":
+            empty_events.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    empty_pusher = DsLogPusher(
+        cart_url=CART_URL,
+        log_dir=empty_dir,
+        state_path=tmp_path / "empty_state.json",
+        ds_web_url=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_empty_handler), base_url=CART_URL
+    ) as hc:
+        assert await empty_pusher.sync_once(http_client=hc) == 0
+    assert empty_events == [
+        {
+            "status": "ready",
+            "pending_files": 0,
+            "latest_fms_match": None,
+            "batch_in_progress": False,
+        }
+    ]
+
     ds_dir = tmp_path / "ds_logs"
     ds_dir.mkdir()
     now = time.time()
@@ -592,14 +738,14 @@ async def test_heartbeat_sequence_batch_remaining_and_latest_fms_match(tmp_path:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler), base_url=CART_URL
     ) as hc:
-        # Poll 1: idle docked heartbeat with latest_fms_match == Q14 (ignoring TIMED & plain).
+        # Poll 1: unsettled files emit idle (NOT ready) with latest_fms_match == Q14.
         assert await pusher.sync_once(http_client=hc) == 0
         assert events == [
             (
                 "heartbeat",
                 {
-                    "status": "ready",
-                    "pending_files": 0,
+                    "status": "idle",
+                    "pending_files": 4,
                     "latest_fms_match": "Q14",
                     "batch_in_progress": False,
                 },
@@ -618,7 +764,7 @@ async def test_heartbeat_sequence_batch_remaining_and_latest_fms_match(tmp_path:
                 "batch_in_progress": True,
             },
         )
-        assert [ev for ev in events[1:-1]] == [
+        assert list(events[1:-1]) == [
             ("upload", "3"),
             ("upload", "2"),
             ("upload", "1"),
@@ -638,7 +784,19 @@ async def test_heartbeat_sequence_batch_remaining_and_latest_fms_match(tmp_path:
         f_err = ds_dir / "FIRST_DS_20270329_152000_FMS_TXMAN_Q_15.wpilog"
         f_err.write_bytes(_build_wpilog_prefix())
         fail_upload[0] = True
+        events.clear()
         assert await pusher.sync_once(http_client=hc) == 0
+        assert events == [
+            (
+                "heartbeat",
+                {
+                    "status": "idle",
+                    "pending_files": 1,
+                    "latest_fms_match": "Q15",
+                    "batch_in_progress": False,
+                },
+            )
+        ]
         events.clear()
         assert await pusher.sync_once(http_client=hc) == 0
         assert events[-1] == (
@@ -679,6 +837,81 @@ async def test_heartbeat_sequence_batch_remaining_and_latest_fms_match(tmp_path:
     ) as hc:
         assert await p_403.sync_once(http_client=hc) == 0
     assert upload_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_hardening_poll_clamp_pending_cap_and_save_state_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad in (0.0, -5.0, 0.01):
+        p = DsLogPusher(cart_url=CART_URL, log_dir=tmp_path, state_path=tmp_path / "s.json", poll_interval=bad)
+        assert p.poll_interval == MIN_POLL_INTERVAL_SECONDS
+    p_nan = DsLogPusher(
+        cart_url=CART_URL, log_dir=tmp_path, state_path=tmp_path / "s.json", poll_interval=float("nan")
+    )
+    assert p_nan.poll_interval == 3.0
+
+    # pending_files is capped at MAX_HEARTBEAT_PENDING_FILES.
+    sent_pending: list[int] = []
+
+    def _hb_handler(request: httpx.Request) -> httpx.Response:
+        sent_pending.append(json.loads(request.content.decode("utf-8"))["pending_files"])
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_hb_handler), base_url=CART_URL
+    ) as hc:
+        assert await p_nan._send_heartbeat(
+            hc,
+            paired=False,
+            status="idle",
+            pending_files=99_999,
+            latest_fms_match=None,
+            batch_in_progress=False,
+        )
+    assert sent_pending == [MAX_HEARTBEAT_PENDING_FILES]
+
+    # _save_state returning False keeps _state_dirty set.
+    def _fail_write(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ds_pusher_mod, "atomic_write_json", _fail_write)
+    p_dirty = DsLogPusher(
+        cart_url=CART_URL, log_dir=tmp_path, state_path=tmp_path / "dirty.json", ds_web_url=None
+    )
+    p_dirty._state_dirty = True
+    assert p_dirty._save_state() is False
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"status": "ok"})),
+        base_url=CART_URL,
+    ) as hc:
+        await p_dirty.sync_once(http_client=hc)
+    assert p_dirty._state_dirty is True
+
+    # ReadError and CloseError during upload return cleanly without crashing.
+    for exc_cls in (httpx.ReadError, httpx.CloseError):
+        sub = tmp_path / f"disc_{exc_cls.__name__}"
+        sub.mkdir()
+        (sub / "match.dslog").write_bytes(b"DATA-118")
+        p_disc = DsLogPusher(
+            cart_url=CART_URL,
+            log_dir=sub,
+            state_path=tmp_path / f"state_{exc_cls.__name__}.json",
+            ds_web_url=None,
+            enable_heartbeat=False,
+        )
+        p_disc.discover_candidates()
+
+        def _disc_handler(request: httpx.Request, _exc: type[httpx.RequestError] = exc_cls) -> httpx.Response:
+            if request.url.path == "/api/health":
+                return httpx.Response(200, json={"status": "ok"})
+            raise _exc("cable pulled")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_disc_handler), base_url=CART_URL
+        ) as hc:
+            assert await p_disc.sync_once(http_client=hc) == 0
 
 
 @pytest.mark.asyncio
@@ -725,9 +958,10 @@ async def test_end_to_end_real_cart_app_heartbeat_snapshot_and_final_replace(
             transport=httpx.ASGITransport(app=app, client=("10.1.18.5", 50000)),
             base_url=CART_URL,
         ) as hc:
-            # Poll 1: initial discovery + ready heartbeat with latest_fms_match == Q21.
+            # Poll 1: initial discovery emits idle (NOT ready) with latest_fms_match == Q21.
             assert await pusher.sync_once(http_client=hc) == 0
-            assert ctrl.state.ds_status == "ready"
+            assert ctrl.state.ds_status == "idle"
+            assert ctrl.state.ds_pending_files == 1
             assert ctrl.state.ds_latest_fms_match == "Q21"
             assert ctrl.state.ds_batch_in_progress is False
 
@@ -768,6 +1002,38 @@ async def test_end_to_end_real_cart_app_heartbeat_snapshot_and_final_replace(
         await ctrl.ledger.close()
 
 
+@pytest.mark.asyncio
+async def test_stop_cancels_inflight_sync_within_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _slow_sync(self: DsLogPusher, *, http_client: httpx.AsyncClient | None = None) -> int:
+        started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return 0
+
+    monkeypatch.setattr(DsLogPusher, "sync_once", _slow_sync)
+    pusher = DsLogPusher(
+        cart_url=CART_URL,
+        log_dir=tmp_path,
+        state_path=tmp_path / "state.json",
+        poll_interval=30.0,
+    )
+    task = asyncio.create_task(pusher.run())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    pusher.stop()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert cancelled.is_set()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="os.kill(SIGTERM) terminates pytest worker on Windows")
 @pytest.mark.asyncio
 async def test_signal_handler_stops_pusher_quickly(tmp_path: Path) -> None:
     pusher = DsLogPusher(
