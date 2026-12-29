@@ -19,11 +19,11 @@ WPILOG_REGEX = re.compile(
 _DS_WPILOG_STANDARD_REGEX = re.compile(
     r"^FIRST_DS_(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})_(?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
     r"(?:\.(?P<frac>\d+))?"
-    r"(?:_(?P<mode>FMS|TIMED)_(?P<event>.*?)_(?P<match_type>[NPQET])_(?P<match_num>\d+)(?:\((?P<replay>\d+)\))?)?"
+    r"(?:_(?P<mode>FMS|TIMED)_(?P<event>[^/\\]+?)_(?P<match_type>[NPQET])_(?P<match_num>\d+)(?:\((?P<replay>\d+)\))?)?"
     r"(?:\.(?P<seg>\d+))?(?i:\.wpilog(?:xz)?)$"
 )
 _DS_WPILOG_LEGACY_REGEX = re.compile(
-    r"^FIRST_DS_(?P<mode>FMS|TIMED)_(?P<event>.*?)_(?P<match_type>[NPQET])_(?P<match_num>\d+)"
+    r"^FIRST_DS_(?P<mode>FMS|TIMED)_(?P<event>[^/\\]+?)_(?P<match_type>[NPQET])_(?P<match_num>\d+)"
     r"(?:\((?P<replay>\d+)\))?_"
     r"(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})_(?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
     r"(?:\.(?P<frac>\d+))?(?:\.(?P<seg>\d+))?(?i:\.wpilog(?:xz)?)$"
