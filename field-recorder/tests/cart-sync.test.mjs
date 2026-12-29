@@ -172,16 +172,23 @@ async function getUnusedPort() {
 
 const tempRoot = await mkdtemp(join(tmpdir(), 'mars-field-recorder-sync-'))
 let mockMode = 'bad_ack'
+let mockHealthStatus = 200
+let mockHealthOverrides = {}
 const pushRequests = []
 
 const mockCart = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/api/health') {
+    if (mockHealthStatus !== 200) {
+      res.writeHead(mockHealthStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify({ detail: 'error' }))
+      return
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
       status: 'ok',
       active_event_code: 'TXHOU',
       active_event_year: 2026,
       active_match_label: 'Q17',
-      media_push_supported: true
+      media_push_supported: true,
+      ...mockHealthOverrides
     }))
     return
   }
@@ -263,6 +270,8 @@ try {
   assert.equal(badSync.activeEventCode, 'TXHOU')
   assert.equal(badSync.activeEventYear, 2026)
   assert.equal(badSync.activeMatchLabel, 'Q17')
+  assert.equal(badSync.activeMatchSource, null)
+  assert.equal(badSync.activeMatchReplay, null)
   assert.equal(badSync.pendingCount, 1)
   assert.equal(badSync.syncedCount, 0)
   assert.match(String(badSync.lastError || ''), /SHA-256 ACK mismatch/)
@@ -317,6 +326,63 @@ try {
   assert.equal(pushRequests.length, countAfterClip1 + 1)
   assert.equal(pushRequests.at(-1).expected_sha256, clip2.sha)
 
+  // Optional active_match_source / active_match_replay parsing and resets
+  mockHealthOverrides = { active_match_source: 'ds_fms', active_match_replay: 2 }
+  const metaSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(metaSync.connected, true)
+  assert.equal(metaSync.activeMatchSource, 'ds_fms')
+  assert.equal(metaSync.activeMatchReplay, 2)
+
+  // Invalid / non-positive / blank values normalize to null
+  for (const invalid of [
+    { active_match_source: '   ', active_match_replay: 0 },
+    { active_match_source: 42, active_match_replay: -1 },
+    { active_match_source: null, active_match_replay: 1.5 },
+    { active_match_source: '', active_match_replay: '1' }
+  ]) {
+    mockHealthOverrides = invalid
+    const invalidSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: recorder.url }
+    })).json()
+    assert.equal(invalidSync.connected, true)
+    assert.equal(invalidSync.activeMatchSource, null)
+    assert.equal(invalidSync.activeMatchReplay, null)
+  }
+
+  // Non-ok status (disconnected HTTP 200) resets both fields to null
+  mockHealthOverrides = { status: 'degraded', active_match_source: 'ds_fms', active_match_replay: 1 }
+  const degradedSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(degradedSync.connected, false)
+  assert.equal(degradedSync.activeMatchSource, null)
+  assert.equal(degradedSync.activeMatchReplay, null)
+
+  // Restore valid metadata, then confirm HTTP 500 resets both fields to null
+  mockHealthOverrides = { active_match_source: 'ds_fms', active_match_replay: 1 }
+  const restoredSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(restoredSync.activeMatchSource, 'ds_fms')
+  assert.equal(restoredSync.activeMatchReplay, 1)
+
+  mockHealthStatus = 500
+  const errSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(errSync.connected, false)
+  assert.equal(errSync.activeMatchSource, null)
+  assert.equal(errSync.activeMatchReplay, null)
+  mockHealthStatus = 200
+  mockHealthOverrides = {}
+
   // Offline resilience when Cart Hub is unreachable
   const deadPort = await getUnusedPort()
   const offlineDir = join(tempRoot, 'offline')
@@ -339,6 +405,8 @@ try {
   assert.equal(offlineSync.pendingCount, 1)
   assert.equal(offlineSync.syncedCount, 0)
   assert.equal(offlineSync.lastError, 'Cart Hub unreachable')
+  assert.equal(offlineSync.activeMatchSource, null)
+  assert.equal(offlineSync.activeMatchReplay, null)
 
   // Config file dataDir and port are respected when env overrides are absent
   const cfgPort = await getUnusedPort()
@@ -387,6 +455,8 @@ try {
     assert.equal(typeof cfgHealth.disk?.free_bytes, 'number')
     assert.equal(typeof cfgHealth.disk?.total_bytes, 'number')
     assert.equal(typeof cfgHealth.disk?.free_gb, 'number')
+    assert.equal(cfgHealth.cart.activeMatchSource, null)
+    assert.equal(cfgHealth.cart.activeMatchReplay, null)
     assert.equal(typeof cfgHealth.disk?.low_warning, 'boolean')
   } finally {
     await stopProcess(cfgChild)
@@ -684,6 +754,8 @@ try {
         active_event_code: 'ROGUE',
         active_event_year: 2099,
         active_match_label: 'Q99',
+        active_match_source: 'ds_fms',
+        active_match_replay: 3,
         pairing_required: true,
         pairing_proof: 'f'.repeat(64)
       }))
@@ -758,6 +830,8 @@ try {
     assert.equal(rogueSync.activeEventCode, null)
     assert.equal(rogueSync.activeEventYear, null)
     assert.equal(rogueSync.activeMatchLabel, null)
+    assert.equal(rogueSync.activeMatchSource, null)
+    assert.equal(rogueSync.activeMatchReplay, null)
     assert.equal(rogueSync.pendingCount, 1)
     assert.equal(rogueSync.syncedCount, 0)
     assert.equal(rogueSync.lastError, 'Cart Hub pairing verification failed (check pairingToken)')

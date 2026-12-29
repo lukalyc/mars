@@ -103,6 +103,8 @@ const cartStatus = {
   activeEventCode: null,
   activeEventYear: null,
   activeMatchLabel: null,
+  activeMatchSource: null,
+  activeMatchReplay: null,
   syncing: false,
   pendingCount: 0,
   syncedCount: 0,
@@ -986,6 +988,8 @@ async function probeCartHealth() {
     cartStatus.activeEventCode = null
     cartStatus.activeEventYear = null
     cartStatus.activeMatchLabel = null
+    cartStatus.activeMatchSource = null
+    cartStatus.activeMatchReplay = null
     return false
   }
   cartStatus.configured = true
@@ -1002,6 +1006,8 @@ async function probeCartHealth() {
         cartStatus.activeEventCode = null
         cartStatus.activeEventYear = null
         cartStatus.activeMatchLabel = null
+        cartStatus.activeMatchSource = null
+        cartStatus.activeMatchReplay = null
         cartStatus.lastError = PAIRING_VERIFY_ERROR
         return false
       }
@@ -1011,6 +1017,12 @@ async function probeCartHealth() {
     cartStatus.activeEventCode = typeof data?.active_event_code === 'string' ? data.active_event_code : null
     cartStatus.activeEventYear = Number.isInteger(data?.active_event_year) ? data.active_event_year : null
     cartStatus.activeMatchLabel = typeof data?.active_match_label === 'string' ? data.active_match_label : null
+    cartStatus.activeMatchSource = cartStatus.connected && typeof data?.active_match_source === 'string' && data.active_match_source.trim()
+      ? data.active_match_source.trim()
+      : null
+    cartStatus.activeMatchReplay = cartStatus.connected && Number.isInteger(data?.active_match_replay) && data.active_match_replay > 0
+      ? data.active_match_replay
+      : null
     if (!config.pairingToken && data?.pairing_required === true) {
       cartStatus.lastError = PAIRING_REQUIRED_ERROR
     } else if (
@@ -1031,6 +1043,8 @@ async function probeCartHealth() {
     cartStatus.activeEventCode = null
     cartStatus.activeEventYear = null
     cartStatus.activeMatchLabel = null
+    cartStatus.activeMatchSource = null
+    cartStatus.activeMatchReplay = null
     if (cartStatus.lastError === PAIRING_VERIFY_ERROR || cartStatus.lastError === PAIRING_REQUIRED_ERROR) {
       cartStatus.lastError = null
     }

@@ -1033,6 +1033,179 @@ async function runTests() {
     assert.equal(hSaved.el('match').value, 'Q18')
   })
 
+  test('parseMatchRank, regressive auto-fill guard, replay handling, and provenance hints work accurately', async () => {
+    const h = createHarness({
+      localStorage: { 'robonauts-pending-recording': 'pending-rank-1' }
+    })
+    await flushMicrotasks()
+
+    // parseMatchRank ordering and format support (P < Q < E; Test / F1 / invalid -> null)
+    assert.equal(h.run("parseMatchRank('Q42')"), h.run("parseMatchRank('Q 42')"))
+    assert.equal(h.run("parseMatchRank('Q42')"), h.run("parseMatchRank('Qual 42')"))
+    assert.equal(h.run("parseMatchRank('Q042')"), h.run("parseMatchRank('QM 42')"))
+    assert.ok(h.run("parseMatchRank('P10') < parseMatchRank('Q1')"))
+    assert.ok(h.run("parseMatchRank('Q42') < parseMatchRank('Q43')"))
+    assert.ok(h.run("parseMatchRank('Q42') < parseMatchRank('E1')"))
+    assert.ok(h.run("parseMatchRank('P12') < parseMatchRank('Q5')"))
+    assert.ok(h.run("parseMatchRank('E1') < parseMatchRank('Playoff 2')"))
+    assert.equal(h.run("parseMatchRank('Test')"), null)
+    assert.equal(h.run("parseMatchRank('Test 1')"), null)
+    assert.equal(h.run("parseMatchRank('F1')"), null)
+    assert.equal(h.run("parseMatchRank('Q0')"), null)
+    assert.equal(h.run("parseMatchRank('')"), null)
+
+    // Save Q42 (no replay metadata on Cart)
+    h.el('event').value = 'TXHOU'
+    h.el('year').value = '2026'
+    h.el('match').value = 'Q42'
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.run('lastSavedMatch'), 'Q42')
+    assert.equal(h.el('match').value, '')
+
+    // Stale Cart Q41 does NOT auto-fill backwards, but keeps manual Fill from Cart visible & working.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q41',
+      activeMatchSource: 'ds_fms',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+    assert.equal(h.el('cart-hint').hidden, false)
+    assert.equal(h.el('fill-from-cart').hidden, false)
+    assert.equal(h.el('fill-from-cart').disabled, false)
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q41 · DS FMS')
+
+    // Alternate spacing for the same rank (Q 42) without replay also stays suppressed.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q 42',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+
+    // Manual Fill from Cart still lets operator deliberately pick stale Q41.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q41',
+      pendingCount: 0
+    })})`)
+    await h.el('fill-from-cart').dispatchEventAsync('click')
+    assert.equal(h.el('match').value, 'Q41')
+
+    // Clear field to verify replay & forward auto-fill directly from empty #match.
+    h.el('match').value = ''
+    h.run("lastAutoFilledMatch = ''; matchManuallyEdited = false")
+
+    // Same match Q42 with activeMatchReplay: 1 shows Replay 1 hint and auto-fills cleanly.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchSource: 'ds_fms',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q42 · DS FMS · Replay 1')
+    assert.equal(h.el('match').value, 'Q42')
+
+    // After saving replay 1 of Q42, staying on Q42 Replay 1 does not loop-refill; Replay 2 does.
+    h.run("draft = { id: 'pending-rank-2' }")
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.el('match').value, '')
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q42 · Replay 1')
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 2,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'Q42')
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q42 · Replay 2')
+
+    // Non-ds_fms source and non-positive replay add no hint clutter.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q43',
+      activeMatchSource: 'manual',
+      activeMatchReplay: 0,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'Q43')
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q43')
+
+    // Forward cross-type E1 advances past Q42.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'E1',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'E1')
+
+    // Cross-type P10 -> Q1 advances; Q5 -> P12 is regressive and does not auto-fill.
+    h.run("draft = { id: 'pending-rank-p10' }")
+    h.el('match').value = 'P10'
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.el('match').value, '')
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q1',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'Q1')
+
+    h.run("draft = { id: 'pending-rank-q5' }")
+    h.el('match').value = 'Q5'
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.el('match').value, '')
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'P12',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+    assert.equal(h.el('fill-from-cart').hidden, false)
+  })
+
   test('save() forwards eventCode, notes Deprioritized Footage, resets matchManuallyEdited, and disables controls while saving', async () => {
     // save(true) after #fill-from-cart includes eventCode: 'TXHOU' in POST body.
     const hTitle = createHarness({

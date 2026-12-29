@@ -33,6 +33,7 @@ let lastAutoFilledYear = localStorage.getItem('recorder-year') === null ? String
 let matchManuallyEdited = false
 let lastAutoFilledMatch = ''
 let lastSavedMatch = localStorage.getItem('recorder-last-match') || ''
+let lastSavedReplay = 0
 const pendingKey = 'robonauts-pending-recording'
 const BUILTIN_MIC_RE = /microphone|built-?in|internal|realtek|array|headset|airpods|bluetooth|communications|webcam|integrated|laptop|\bmic\b|dmic|smart\s*sound|hands-?free/i
 const CAPTURE_AUDIO_RE = /hdmi|capture|cam\s*link|elgato|magewell|aver|blackmagic|usb\s*video|macro\s*silicon|ugreen|genki|evga|razer\s*ripsaw|game\s*capture|digital\s*audio\s*interface/i
@@ -58,6 +59,16 @@ function formatMatchLabel(label, seasonYear) {
   const finals = /^E(1[4-6])$/i.exec(trimmed)
   if (finals) return 'F' + (Number(finals[1]) - 13)
   return trimmed
+}
+
+function parseMatchRank(label) {
+  const match = /^\s*(practice|prac|p|qualifications?|quals?|qm|q|elims?|playoffs?|e)\s*0*([1-9]\d*)\s*$/i.exec(String(label || ''))
+  if (!match) return null
+  const prefix = match[1].toLowerCase()
+  const type = prefix[0] === 'q' ? 1 : (prefix[0] === 'e' || prefix.startsWith('playoff')) ? 2 : 0
+  const num = Number(match[2])
+  if (!Number.isSafeInteger(num) || num >= 1_000_000) return null
+  return type * 1_000_000 + num
 }
 
 function incrementMatchLabel(current, lastSaved, seasonYear) {
@@ -452,7 +463,16 @@ async function save(withCard) {
     generated = false
     card.hidden = true
     localStorage.setItem('recorder-view', details.view)
+    const cartDisplay = cartState?.activeMatchLabel ? formatMatchLabel(cartState.activeMatchLabel, cartState.activeEventYear) : ''
+    const cartReplay = Number.isInteger(cartState?.activeMatchReplay) && cartState.activeMatchReplay > 0 ? cartState.activeMatchReplay : 0
+    const savedRank = parseMatchRank(details.match)
+    const cartRank = parseMatchRank(cartDisplay)
+    const matchesCart = Boolean(cartDisplay && (
+      cartDisplay.toLowerCase() === details.match.toLowerCase() ||
+      (savedRank !== null && cartRank !== null && savedRank === cartRank)
+    ))
     lastSavedMatch = details.match
+    lastSavedReplay = matchesCart ? cartReplay : 0
     localStorage.setItem('recorder-last-match', details.match)
     byId('match').value = ''
     matchManuallyEdited = false
@@ -520,19 +540,26 @@ function renderCartStatus(state) {
   }
 
   const displayMatch = state.activeMatchLabel ? formatMatchLabel(state.activeMatchLabel, state.activeEventYear) : ''
+  const replayCount = Number.isInteger(state.activeMatchReplay) && state.activeMatchReplay > 0 ? state.activeMatchReplay : 0
   const activeParts = [
     [state.activeEventYear, state.activeEventCode].filter(Boolean).join(' '),
     displayMatch
   ].filter(Boolean)
+  const metaParts = []
+  if (displayMatch) {
+    if (state.activeMatchSource === 'ds_fms') metaParts.push('DS FMS')
+    if (replayCount > 0) metaParts.push('Replay ' + replayCount)
+  }
   const hasVisibleError = Boolean(state.lastError && state.lastError !== 'Cart Hub unreachable')
   if (hasVisibleError && !(state.connected && activeParts.length)) {
     cartHintTextEl.textContent = 'Cart error: ' + state.lastError
     fillFromCartButton.hidden = true
     cartHintEl.hidden = false
   } else if (state.connected && activeParts.length) {
+    const activeLabel = activeParts.concat(metaParts).join(' · ')
     cartHintTextEl.textContent = hasVisibleError
-      ? 'Cart active: ' + activeParts.join(' · ') + ' — Cart error: ' + state.lastError
-      : 'Cart active: ' + activeParts.join(' · ')
+      ? 'Cart active: ' + activeLabel + ' — Cart error: ' + state.lastError
+      : 'Cart active: ' + activeLabel
     fillFromCartButton.hidden = false
     cartHintEl.hidden = false
   } else {
@@ -566,7 +593,14 @@ function renderCartStatus(state) {
       const matchInput = byId('match')
       const currentMatch = matchInput.value.trim()
       const matchesLastSaved = Boolean(lastSavedMatch && displayMatch.toLowerCase() === lastSavedMatch.toLowerCase())
-      if (!matchesLastSaved && !matchManuallyEdited && (!currentMatch || currentMatch === lastAutoFilledMatch)) {
+      const cartRank = parseMatchRank(displayMatch)
+      const savedRank = parseMatchRank(lastSavedMatch)
+      const sameRank = cartRank !== null && savedRank !== null && cartRank === savedRank
+      const isRegressive = cartRank !== null && savedRank !== null && cartRank < savedRank
+      const isSameMatch = matchesLastSaved || sameRank
+      const isNewReplay = isSameMatch && replayCount > lastSavedReplay
+      const blockedByLastSaved = (isSameMatch && !isNewReplay) || isRegressive
+      if (!blockedByLastSaved && !matchManuallyEdited && (!currentMatch || currentMatch === lastAutoFilledMatch)) {
         matchInput.value = displayMatch
         lastAutoFilledMatch = displayMatch
       }
