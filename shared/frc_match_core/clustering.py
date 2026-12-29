@@ -262,10 +262,14 @@ def group_staged_runs(
     # 1a. Seed FMS match clusters from FMS-stamped (or has_disabled_fms) DS logs keyed by
     # (label, replay_number) so replays stay distinct while rotated DS segments merge.
     fms_ds_logs = [
-        d for d in ds_logs if _fms_label(d) is not None or d.has_disabled_fms is True
+        d
+        for d in ds_logs
+        if _fms_label(d) is not None or (d.has_disabled_fms is True and not _is_timed_ds_log(d))
     ]
     other_ds_logs = [
-        d for d in ds_logs if _fms_label(d) is None and d.has_disabled_fms is not True
+        d
+        for d in ds_logs
+        if _fms_label(d) is None and (d.has_disabled_fms is not True or _is_timed_ds_log(d))
     ]
     sorted_fms_ds = sorted(
         fms_ds_logs,
@@ -683,6 +687,8 @@ def group_staged_runs(
                 title = f"{suggested} (FMS Replay {c.replay})"
             else:
                 title = f"{suggested} (FMS)"
+        elif c.kind == "fms_match":
+            title = f"FMS Match · {_fmt_local_time(c.ts)}"
         elif c.kind == "non_fms_run":
             title = f"Robot Run · {_fmt_local_time(c.ts)}"
         elif c.kind == "media_only":

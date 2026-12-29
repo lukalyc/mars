@@ -682,6 +682,31 @@ def test_review_fixes_clustering() -> None:
     assert len(g_dis_fms) == 1
     assert g_dis_fms[0].group_kind == "fms_match"
     assert g_dis_fms[0].suggested_match_label is None
+    assert "FMS Match" in g_dis_fms[0].title
+    assert g_dis_fms[0].title != "Unstamped Limelight Clips"
+
+    g_dis_fms_ds = group_staged_runs(
+        [
+            StagedFileItem(
+                relative_path="ds/FIRST_DS_20270320_144000.wpilog",
+                original_filename="FIRST_DS_20270320_144000.wpilog",
+                category="ds_log",
+                source_device="driver-station",
+                size_bytes=20_000,
+                captured_at=t0,
+                wpilog_was_enabled=False,
+                wpilog_enabled_seconds=0.0,
+                has_disabled_fms=True,
+            )
+        ],
+        active_match_label="Q42",
+        now=now,
+    )
+    assert len(g_dis_fms_ds) == 1
+    assert g_dis_fms_ds[0].group_kind == "fms_match"
+    assert g_dis_fms_ds[0].suggested_match_label is None
+    assert "FMS Match" in g_dis_fms_ds[0].title
+    assert g_dis_fms_ds[0].title != "Unstamped Limelight Clips"
 
     # 4) Bare rotated DS (replay=None) merges into Q42 (replay=0)
     # 5) Newer disabled FMS robot log does NOT steal enabled DS FMS cluster from enabled robot log
@@ -828,4 +853,36 @@ def test_review_fixes_clustering() -> None:
     assert len(dead.files) == 1
     nonfms = next(g for g in g_timed_nonfms if g.group_kind == "non_fms_run")
     assert len(nonfms.files) == 3  # robot + TIMED primary + TIMED .2.wpilog >360s later
+
+    # 8) TIMED DS file with stray has_disabled_fms=True stays in non_fms_run (not fms_match)
+    g_timed_stray = group_staged_runs(
+        [
+            StagedFileItem(
+                relative_path="robot/WPILIB_20270320_144400.wpilog",
+                original_filename="WPILIB_20270320_144400.wpilog",
+                category="robot_log",
+                source_device="roborio",
+                size_bytes=30_000,
+                captured_at=t0,
+                wpilog_was_enabled=True,
+                wpilog_enabled_seconds=25.0,
+            ),
+            StagedFileItem(
+                relative_path="ds/FIRST_DS_20270320_144405_TIMED_Pit_P_3.wpilog",
+                original_filename="FIRST_DS_20270320_144405_TIMED_Pit_P_3.wpilog",
+                category="ds_log",
+                source_device="driver-station",
+                size_bytes=20_000,
+                captured_at=t0 + timedelta(seconds=5),
+                wpilog_was_enabled=False,
+                wpilog_enabled_seconds=0.0,
+                has_disabled_fms=True,
+            ),
+        ],
+        active_match_label="Q42",
+        now=now,
+    )
+    assert len(g_timed_stray) == 1
+    assert g_timed_stray[0].group_kind == "non_fms_run"
+    assert len(g_timed_stray[0].files) == 2
 
