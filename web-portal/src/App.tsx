@@ -29,15 +29,19 @@ import { SplitVideoPane } from "./components/SplitVideoPane";
 import { PressableButton } from "./motion/spring";
 import type { PortalMatchSummary } from "./types";
 import {
+  DS_LOG_AUTO_LOAD_MAX_BYTES,
   buildPortalShareUrl,
   encodeLogDownloadPathUrl,
   encodeLogPathUrl,
   findMatchByParam,
   formatBytes,
   formatMatchDisplayLabel,
+  getDsWpilogFiles,
   getPlayableMatchVideos,
+  getRobotWpilogFiles,
   getWpilogFiles,
   isAbortError,
+  isDsWpilogFile,
   parsePortalUrlParams,
   resolveSyncedCamera,
   roundOffsetSec,
@@ -125,6 +129,12 @@ export function App() {
   const [logError, setLogError] = useState<string | null>(null);
   const [logFetchAttempt, setLogFetchAttempt] = useState(0);
 
+  const [dsLogEnabled, setDsLogEnabled] = useState(false);
+  const [loadedDsLog, setLoadedDsLog] = useState<LoadedLogState | null>(null);
+  const [dsLogLoading, setDsLogLoading] = useState(false);
+  const [dsLogError, setDsLogError] = useState<string | null>(null);
+  const [dsLogFetchAttempt, setDsLogFetchAttempt] = useState(0);
+
   const [sourceStatus, setSourceStatus] = useState<SourceStatus | null>(null);
   const [studioError, setStudioError] = useState<string | null>(null);
   const [studioUpdateAvailable, setStudioUpdateAvailable] = useState(false);
@@ -149,6 +159,8 @@ export function App() {
   const eventsAbortRef = useRef<AbortController | null>(null);
   const matchesAbortRef = useRef<AbortController | null>(null);
   const logAbortRef = useRef<AbortController | null>(null);
+  const dsLogAbortRef = useRef<AbortController | null>(null);
+  const activeDsLogPathRef = useRef<string>("");
   const selectedEventRef = useRef<string>("");
   const selectedMatchRef = useRef<PortalMatchSummary | null>(null);
   const selectedLogPathRef = useRef<string>("");
@@ -169,6 +181,20 @@ export function App() {
   const isMountedRef = useRef(true);
 
   const currentLogs = useMemo(() => getWpilogFiles(selectedMatch), [selectedMatch]);
+  const currentRobotLogs = useMemo(() => getRobotWpilogFiles(selectedMatch), [selectedMatch]);
+  const currentDsLogs = useMemo(() => getDsWpilogFiles(selectedMatch), [selectedMatch]);
+  const primaryDsLog = currentDsLogs[0] ?? null;
+  const primaryDsLogPath =
+    selectedMatch && primaryDsLog
+      ? `${selectedMatch.event_dir}/${selectedMatch.match_dir}/${primaryDsLog.relative_path}`
+      : "";
+  const selectedLogIsRobot =
+    Boolean(selectedMatch) &&
+    Boolean(selectedLogPath) &&
+    currentRobotLogs.some(
+      (l) => `${selectedMatch!.event_dir}/${selectedMatch!.match_dir}/${l.relative_path}` === selectedLogPath
+    );
+  const canAttachDsLog = Boolean(selectedMatch) && selectedLogIsRobot && Boolean(primaryDsLogPath);
   const currentFieldVideos = useMemo(
     () => selectedMatch?.files.filter((f) => f.category === "field_video") ?? [],
     [selectedMatch]
@@ -234,6 +260,10 @@ export function App() {
     timeRangeRef.current = timeRange;
   }, [timeRange]);
 
+  useEffect(() => {
+    activeDsLogPathRef.current = dsLogEnabled && canAttachDsLog ? primaryDsLogPath : "";
+  }, [dsLogEnabled, canAttachDsLog, primaryDsLogPath]);
+
   const applyPendingCameraSync = useCallback((video: HTMLVideoElement | null) => {
     if (!pendingCameraSyncRef.current) return;
     if (!syncEnabledRef.current || !timeRangeRef.current || !lastStudioPlaybackRef.current) {
@@ -279,8 +309,19 @@ export function App() {
     };
   }, []);
 
+  const resetDsLogState = useCallback(() => {
+    dsLogAbortRef.current?.abort();
+    dsLogAbortRef.current = null;
+    activeDsLogPathRef.current = "";
+    setDsLogEnabled(false);
+    setLoadedDsLog(null);
+    setDsLogLoading(false);
+    setDsLogError(null);
+  }, []);
+
   const clearTelemetryState = useCallback(() => {
     logAbortRef.current?.abort();
+    resetDsLogState();
     setLoadedLog(null);
     setLogLoading(false);
     setLogError(null);
@@ -294,7 +335,7 @@ export function App() {
     pendingCameraSyncRef.current = false;
     lastSyncOriginRef.current = null;
     lastVideoPushAtRef.current = 0;
-  }, []);
+  }, [resetDsLogState]);
 
   const redirectToLogin = useCallback(() => {
     eventsAbortRef.current?.abort();
@@ -365,6 +406,7 @@ export function App() {
           setSelectedMatch(null);
           selectedLogPathRef.current = "";
           setSelectedLogPath("");
+          resetDsLogState();
           setSyncedCameraPath(null);
           primarySyncVideoRef.current = false;
           pendingStudioSyncVideoTimeRef.current = null;
@@ -381,7 +423,7 @@ export function App() {
         }
       }
     },
-    [redirectToLogin]
+    [redirectToLogin, resetDsLogState]
   );
 
   const loadMatches = useCallback(
@@ -426,6 +468,9 @@ export function App() {
               ? (nextMatches.find((m) => m.bundle_id === prevMatch.bundle_id) ?? null)
               : null;
           const nextMatch = deepLinkedMatch ?? preserved ?? nextMatches[0];
+          if (!prevMatch || prevMatch.bundle_id !== nextMatch.bundle_id) {
+            resetDsLogState();
+          }
           selectedMatchRef.current = nextMatch;
           setSelectedMatch(nextMatch);
 
@@ -488,6 +533,7 @@ export function App() {
           setSelectedMatch(null);
           selectedLogPathRef.current = "";
           setSelectedLogPath("");
+          resetDsLogState();
           setSyncedCameraPath(null);
           primarySyncVideoRef.current = false;
           pendingStudioSyncVideoTimeRef.current = null;
@@ -502,7 +548,7 @@ export function App() {
         }
       }
     },
-    [redirectToLogin]
+    [redirectToLogin, resetDsLogState]
   );
 
   const checkAuthAndLoad = useCallback(
@@ -577,6 +623,7 @@ export function App() {
       eventsAbortRef.current?.abort();
       matchesAbortRef.current?.abort();
       logAbortRef.current?.abort();
+      dsLogAbortRef.current?.abort();
     };
   }, [checkAuthAndLoad]);
 
@@ -649,6 +696,65 @@ export function App() {
     };
   }, [authorized, selectedLogPath, logFetchAttempt, redirectToLogin]);
 
+  // Opt-in DS .wpilog attachment: fetched separately so failures never tear down the Robot log.
+  useEffect(() => {
+    if (!authorized || !dsLogEnabled || !canAttachDsLog || !primaryDsLogPath) {
+      resetDsLogState();
+      return;
+    }
+
+    dsLogAbortRef.current?.abort();
+    const controller = new AbortController();
+    dsLogAbortRef.current = controller;
+
+    const rawFilename = primaryDsLogPath.split("/").pop() ?? primaryDsLogPath;
+    const displayName = `DS · ${rawFilename}`;
+    setDsLogLoading(true);
+    setDsLogError(null);
+    setLoadedDsLog(null);
+
+    fetch(encodeLogPathUrl(primaryDsLogPath), { signal: controller.signal })
+      .then(async (resp) => {
+        if (controller.signal.aborted) return;
+        if (resp.status === 401) {
+          redirectToLogin();
+          return;
+        }
+        if (!resp.ok) {
+          setLoadedDsLog(null);
+          setDsLogError(`Failed to load DS log ${rawFilename} (HTTP ${resp.status}).`);
+          return;
+        }
+        const buffer = await resp.arrayBuffer();
+        if (controller.signal.aborted) return;
+        setLoadedDsLog({ path: primaryDsLogPath, filename: displayName, buffer });
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+        setLoadedDsLog(null);
+        setDsLogError(
+          `Unable to download DS log ${rawFilename}. Check your connection and try again.`
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && dsLogAbortRef.current === controller) {
+          setDsLogLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    authorized,
+    dsLogEnabled,
+    canAttachDsLog,
+    primaryDsLogPath,
+    dsLogFetchAttempt,
+    redirectToLogin,
+    resetDsLogState,
+  ]);
+
   // Keep the browser URL synchronized with current portal state once initial deep linking finishes.
   useEffect(() => {
     if (!authorized || !appliedInitialMatchRef.current) return;
@@ -696,10 +802,30 @@ export function App() {
     defaultVideoOffset,
   ]);
 
-  const embedSources = useMemo<EmbedSource[]>(() => {
-    if (!loadedLog || loadedLog.path !== selectedLogPath) return [];
-    return [{ id: loadedLog.path, name: loadedLog.filename, data: loadedLog.buffer }];
+  const robotSource = useMemo<EmbedSource | null>(() => {
+    if (!loadedLog || loadedLog.path !== selectedLogPath) return null;
+    return {
+      id: loadedLog.path,
+      name: loadedLog.filename,
+      data: loadedLog.buffer,
+    };
   }, [loadedLog, selectedLogPath]);
+
+  const embedSources = useMemo<EmbedSource[]>(() => {
+    if (!robotSource) return [];
+    if (
+      dsLogEnabled &&
+      canAttachDsLog &&
+      loadedDsLog &&
+      loadedDsLog.path === primaryDsLogPath
+    ) {
+      return [
+        robotSource,
+        { id: loadedDsLog.path, name: loadedDsLog.filename, data: loadedDsLog.buffer },
+      ];
+    }
+    return [robotSource];
+  }, [robotSource, dsLogEnabled, canAttachDsLog, loadedDsLog, primaryDsLogPath]);
 
   const pushVideoStateToStudio = useCallback(
     (
@@ -850,8 +976,17 @@ export function App() {
   }, []);
 
   const handleStudioSourceChange = useCallback((status: SourceStatus) => {
-    if (status.id !== selectedLogPathRef.current) return;
-    setSourceStatus(status);
+    if (status.id === selectedLogPathRef.current) {
+      setSourceStatus(status);
+      return;
+    }
+    if (status.id === activeDsLogPathRef.current) {
+      if (status.status === "error") {
+        setDsLogError(`DogLog Studio failed to open DS log: ${status.error}`);
+      } else if (status.status === "loaded") {
+        setDsLogError(null);
+      }
+    }
   }, []);
 
   const handleStudioKey = useCallback((key: EmbedEvents["key"]) => {
@@ -947,6 +1082,7 @@ export function App() {
     pendingSeekTimeRef.current = null;
     pendingStudioSyncVideoTimeRef.current = null;
     pendingCameraSyncRef.current = false;
+    resetDsLogState();
     setSearch("");
     setSyncedCameraPath(null);
     selectedEventRef.current = eventDir;
@@ -959,6 +1095,7 @@ export function App() {
     pendingStudioSyncVideoTimeRef.current = null;
     pendingCameraSyncRef.current = false;
     lastStudioPlaybackRef.current = null;
+    resetDsLogState();
     selectedMatchRef.current = match;
     setSelectedMatch(match);
     setSyncedCameraPath(null);
@@ -976,6 +1113,15 @@ export function App() {
     lastStudioPlaybackRef.current = null;
     selectedLogPathRef.current = logPath;
     setSelectedLogPath(logPath);
+    const match = selectedMatchRef.current;
+    const isRobot =
+      Boolean(match) &&
+      getRobotWpilogFiles(match).some(
+        (l) => `${match!.event_dir}/${match!.match_dir}/${l.relative_path}` === logPath
+      );
+    if (!isRobot) {
+      resetDsLogState();
+    }
   };
 
   const handleCopyLink = useCallback(async () => {
@@ -1095,6 +1241,7 @@ export function App() {
     eventsAbortRef.current?.abort();
     matchesAbortRef.current?.abort();
     logAbortRef.current?.abort();
+    dsLogAbortRef.current?.abort();
 
     initialUrlParamsRef.current = {};
     appliedInitialEventRef.current = true;
@@ -1342,7 +1489,7 @@ export function App() {
         {/* Main Viewer */}
         <main className="flex min-w-0 flex-1 flex-col">
           {/* Segmented View Strip */}
-          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hig-sep-hairline bg-hig-topbar/80 px-4 py-2.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-hig-sep-hairline bg-hig-topbar/80 px-4 py-2.5">
             <div className="flex gap-1 overflow-x-auto rounded-hig-well border border-hig-sep-hairline bg-hig-inset p-1">
               {(
                 [
@@ -1374,23 +1521,86 @@ export function App() {
               ))}
             </div>
 
-            {currentLogs.length > 1 && selectedMatch && (
-              <select
-                value={selectedLogPath}
-                onChange={(e) => handleSelectLogFile(e.target.value)}
-                aria-label="Select robot log file"
-                className="h-11 max-w-xs rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active hig-tabular"
-              >
-                {currentLogs.map((l) => {
-                  const full = `${selectedMatch.event_dir}/${selectedMatch.match_dir}/${l.relative_path}`;
-                  return (
-                    <option key={`${selectedMatch.bundle_id}:${l.relative_path}`} value={full}>
-                      {l.original_filename} ({formatBytes(l.size_bytes)})
-                    </option>
-                  );
-                })}
-              </select>
-            )}
+            {currentLogs.length > 1 &&
+              selectedMatch &&
+              (() => {
+                const primaryDsLogIsLarge = Boolean(
+                  primaryDsLog && primaryDsLog.size_bytes > DS_LOG_AUTO_LOAD_MAX_BYTES
+                );
+                const dsLogCountSuffix =
+                  currentDsLogs.length > 1
+                    ? ` (1 of ${currentDsLogs.length} DS logs; switch via dropdown)`
+                    : "";
+                const dsLogButtonDisabled = Boolean(logError) && !dsLogEnabled;
+                const dsLogButtonTitle = dsLogButtonDisabled
+                  ? "Load the robot log before attaching a DS log"
+                  : dsLogError
+                    ? `DS log failed (${primaryDsLog?.original_filename}) — click to remove`
+                    : dsLogEnabled
+                      ? `Remove DS log (${primaryDsLog?.original_filename})${dsLogCountSuffix}`
+                      : primaryDsLogIsLarge && primaryDsLog
+                        ? `Attach DS log (${primaryDsLog.original_filename}, ${formatBytes(primaryDsLog.size_bytes)} — large file)${dsLogCountSuffix}`
+                        : `Attach DS log (${primaryDsLog?.original_filename}, ${formatBytes(primaryDsLog?.size_bytes ?? 0)})${dsLogCountSuffix}`;
+
+                return (
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                    <select
+                      value={selectedLogPath}
+                      onChange={(e) => handleSelectLogFile(e.target.value)}
+                      aria-label="Select log file"
+                      className="h-11 min-w-0 max-w-full rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active hig-tabular sm:max-w-xs"
+                    >
+                      {currentLogs.map((l) => {
+                        const full = `${selectedMatch.event_dir}/${selectedMatch.match_dir}/${l.relative_path}`;
+                        return (
+                          <option key={`${selectedMatch.bundle_id}:${l.relative_path}`} value={full}>
+                            {isDsWpilogFile(l) ? `DS · ${l.original_filename}` : l.original_filename} (
+                            {formatBytes(l.size_bytes)})
+                          </option>
+                        );
+                      })}
+                    </select>
+                    {canAttachDsLog && (
+                      <PressableButton
+                        data-testid="toggle-ds-log"
+                        disabled={dsLogButtonDisabled}
+                        onClick={() => {
+                          if (dsLogEnabled) {
+                            resetDsLogState();
+                          } else {
+                            setDsLogError(null);
+                            setDsLogEnabled(true);
+                          }
+                        }}
+                        aria-pressed={dsLogEnabled}
+                        aria-label={dsLogButtonTitle}
+                        title={dsLogButtonTitle}
+                        className={`inline-flex h-11 shrink-0 items-center gap-1.5 rounded-hig-control border px-3 font-mono text-[13px] font-semibold shadow-hig-control disabled:cursor-not-allowed disabled:opacity-50 ${
+                          dsLogError
+                            ? "border-hig-err-border bg-hig-surface-raised text-hig-err-text"
+                            : dsLogEnabled
+                              ? "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+                              : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
+                        }`}
+                      >
+                        {dsLogLoading ? (
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        ) : dsLogError ? (
+                          <AlertCircle className="h-3.5 w-3.5" />
+                        ) : dsLogEnabled ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : null}
+                        <span>
+                          {dsLogEnabled || dsLogError ? "DS Log" : "+ DS Log"}
+                          {!dsLogEnabled && !dsLogError && primaryDsLogIsLarge && primaryDsLog
+                            ? ` · ${formatBytes(primaryDsLog.size_bytes)}`
+                            : ""}
+                        </span>
+                      </PressableButton>
+                    )}
+                  </div>
+                );
+              })()}
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1443,21 +1653,23 @@ export function App() {
                     className="h-full w-full border-0 bg-hig-canvas"
                   />
 
-                  {(logLoading || sourceStatus?.status === "loading") && (
+                  {(logLoading || dsLogLoading || sourceStatus?.status === "loading") && (
                     <div className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-2 rounded-hig-control border border-hig-sep-subtle bg-hig-surface/95 px-3 py-2 font-mono text-[12px] font-semibold text-hig-ink-primary shadow-hig-card">
                       <RefreshCw className="h-3.5 w-3.5 animate-spin text-hig-active-text" />
                       <span>
                         {logLoading
                           ? "Downloading log…"
-                          : sourceStatus?.status === "loading" &&
-                              typeof sourceStatus.progress === "number"
-                            ? `Parsing log (${Math.round(sourceStatus.progress * 100)}%)…`
-                            : "Parsing log…"}
+                          : dsLogLoading
+                            ? "Downloading DS log…"
+                            : sourceStatus?.status === "loading" &&
+                                typeof sourceStatus.progress === "number"
+                              ? `Parsing log (${Math.round(sourceStatus.progress * 100)}%)…`
+                              : "Parsing log…"}
                       </span>
                     </div>
                   )}
 
-                  {(logError || studioError || sourceStatus?.status === "error") && (
+                  {(logError || dsLogError || studioError || sourceStatus?.status === "error") && (
                     <div
                       role="alert"
                       className="absolute inset-x-4 bottom-4 z-10 mx-auto max-w-lg rounded-hig-card border border-hig-err-border bg-hig-surface/95 p-4 shadow-hig-overlay"
@@ -1470,8 +1682,14 @@ export function App() {
                               studioError ||
                               (sourceStatus?.status === "error"
                                 ? `DogLog Studio failed to open log: ${sourceStatus.error}`
-                                : "")}
+                                : (dsLogError ?? ""))}
                           </p>
+                          {dsLogError &&
+                            Boolean(logError || studioError || sourceStatus?.status === "error") && (
+                              <p className="mt-1 text-[12px] font-semibold text-hig-err-text">
+                                {dsLogError}
+                              </p>
+                            )}
                           <div className="mt-3 flex flex-wrap gap-2">
                             {logError && (
                               <PressableButton
@@ -1481,6 +1699,27 @@ export function App() {
                                 <RefreshCw className="h-3.5 w-3.5" />
                                 <span>Retry</span>
                               </PressableButton>
+                            )}
+                            {dsLogError && (
+                              <>
+                                <PressableButton
+                                  onClick={() => setDsLogFetchAttempt((n) => n + 1)}
+                                  className="inline-flex h-9 items-center gap-1.5 rounded-hig-sm border border-hig-err-border bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  <span>
+                                    {logError || studioError || sourceStatus?.status === "error"
+                                      ? "Retry DS log"
+                                      : "Retry"}
+                                  </span>
+                                </PressableButton>
+                                <PressableButton
+                                  onClick={resetDsLogState}
+                                  className="inline-flex h-9 items-center gap-1.5 rounded-hig-sm border border-hig-sep-subtle bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-secondary"
+                                >
+                                  <span>Dismiss</span>
+                                </PressableButton>
+                              </>
                             )}
                             {selectedMatch &&
                               currentLogs.map((l) => (

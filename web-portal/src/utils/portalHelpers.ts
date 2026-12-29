@@ -3,6 +3,7 @@ import type { PortalFileEntry, PortalMatchSummary } from "../types";
 export type ActiveTab = "telemetry" | "field_video" | "limelight" | "files";
 
 export const PLAYABLE_VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".m4v"] as const;
+export const DS_LOG_AUTO_LOAD_MAX_BYTES = 40 * 1024 * 1024;
 
 const VALID_TABS: ReadonlySet<string> = new Set<ActiveTab>([
   "telemetry",
@@ -40,9 +41,36 @@ export function isWpilogPath(path: string): boolean {
   return lower.endsWith(".wpilog") || lower.endsWith(".wpilogxz");
 }
 
+export function isDsWpilogFile(file: PortalFileEntry): boolean {
+  if (!isWpilogPath(file.relative_path)) return false;
+  if (file.category === "ds_log") return true;
+  const relLower = file.relative_path.toLowerCase();
+  return relLower.startsWith("ds/") || relLower.startsWith("driverstation/");
+}
+
+export function getRobotWpilogFiles(match: PortalMatchSummary | null): PortalFileEntry[] {
+  if (!match) return [];
+  return match.files.filter((f) => isWpilogPath(f.relative_path) && !isDsWpilogFile(f));
+}
+
+export function getDsWpilogFiles(match: PortalMatchSummary | null): PortalFileEntry[] {
+  if (!match) return [];
+  return match.files
+    .filter((f) => isDsWpilogFile(f))
+    .sort((a, b) => {
+      const sa = Number.isFinite(a.size_bytes) && a.size_bytes > 0 ? a.size_bytes : 0;
+      const sb = Number.isFinite(b.size_bytes) && b.size_bytes > 0 ? b.size_bytes : 0;
+      if (sa !== sb) return sb - sa;
+      const aXz = a.relative_path.toLowerCase().endsWith(".wpilogxz") ? 1 : 0;
+      const bXz = b.relative_path.toLowerCase().endsWith(".wpilogxz") ? 1 : 0;
+      if (aXz !== bXz) return aXz - bXz;
+      return a.relative_path < b.relative_path ? -1 : a.relative_path > b.relative_path ? 1 : 0;
+    });
+}
+
 export function getWpilogFiles(match: PortalMatchSummary | null): PortalFileEntry[] {
   if (!match) return [];
-  return match.files.filter((f) => isWpilogPath(f.relative_path));
+  return [...getRobotWpilogFiles(match), ...getDsWpilogFiles(match)];
 }
 
 export function isPlayableVideoFile(file: PortalFileEntry): boolean {

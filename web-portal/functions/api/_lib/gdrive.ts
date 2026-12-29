@@ -619,7 +619,6 @@ function isWpilogPath(pathOrName: string): boolean {
 function classifyFolderFile(relPath: string, filename: string): string {
   const lower = filename.toLowerCase();
   const relLower = relPath.toLowerCase();
-  if (isWpilogPath(lower)) return "robot_log";
   if (lower.endsWith(".hoot")) return "hoot_log";
   if (
     relLower.startsWith("ds/") ||
@@ -629,6 +628,7 @@ function classifyFolderFile(relPath: string, filename: string): string {
   ) {
     return "ds_log";
   }
+  if (isWpilogPath(lower)) return "robot_log";
   if (relLower.startsWith("robot/")) return "robot_log";
   if (relLower.startsWith("video/")) return "field_video";
   if (
@@ -647,6 +647,7 @@ function classifyFolderFile(relPath: string, filename: string): string {
 function normalizeManifestFileCategory(relPath: string, filename: string, rawCategory: unknown): string {
   const lower = filename.toLowerCase();
   const relLower = relPath.toLowerCase();
+  const trimmedCategory = typeof rawCategory === "string" ? rawCategory.trim() : "";
   if (lower.endsWith(".hoot")) return "hoot_log";
   if (
     lower.endsWith(".dslog") ||
@@ -656,8 +657,10 @@ function normalizeManifestFileCategory(relPath: string, filename: string, rawCat
   ) {
     return "ds_log";
   }
-  if (isWpilogPath(lower)) return "robot_log";
-  return typeof rawCategory === "string" && rawCategory.trim() ? rawCategory.trim() : classifyFolderFile(relPath, filename);
+  if (isWpilogPath(lower)) {
+    return trimmedCategory === "ds_log" ? "ds_log" : "robot_log";
+  }
+  return trimmedCategory || classifyFolderFile(relPath, filename);
 }
 
 async function listFolderTreeFiles(
