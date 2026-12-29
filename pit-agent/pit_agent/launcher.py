@@ -150,7 +150,7 @@ def open_folder_in_explorer(folder: Path) -> None:
 
 
 def open_wpilog_in_advantagescope(wpilog_path: Path, configured_exe: str | None = None) -> bool:
-    """Launch Desktop AdvantageScope directly with the requested `.wpilog` or `.hoot` file."""
+    """Launch Desktop AdvantageScope directly with the requested robot/DS `.wpilog`, `.wpilogxz`, or `.hoot` file."""
     exe = find_advantagescope_executable(configured_exe)
     resolved_log = wpilog_path.resolve()
     if exe is None:
@@ -219,7 +219,7 @@ def find_doglog_studio_executable(configured_path: str | None = None) -> Path | 
 
 
 def open_wpilog_in_doglog_studio(wpilog_path: Path, configured_exe: str | None = None) -> bool:
-    """Launch Desktop DogLog Studio directly with the requested `.wpilog` or `.wpilogxz` file."""
+    """Launch Desktop DogLog Studio directly with the requested robot or DS `.wpilog`/`.wpilogxz` file."""
     exe = find_doglog_studio_executable(configured_exe)
     resolved_log = wpilog_path.resolve()
     if exe is None:
