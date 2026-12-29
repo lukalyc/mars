@@ -59,6 +59,11 @@ export interface StagedFileItem {
   wpilog_had_auto: boolean | null;
   wpilog_had_teleop: boolean | null;
   sort_reason: string | null;
+  fms_replay_number?: number | null;
+  wpilog_segment?: number | null;
+  has_disabled_fms?: boolean | null;
+  wpilog_duration_seconds?: number | null;
+  suggested_match_label?: string | null;
 }
 
 export interface RecentMatchFileRef {
@@ -86,6 +91,7 @@ export interface StagedRunGroup {
   total_bytes: number;
   files: StagedFileItem[];
   recent_active_files: RecentMatchFileRef[];
+  replay_number?: number | null;
 }
 
 export interface TbaEventSummary {
@@ -153,6 +159,8 @@ export interface ActiveMatchSession {
   display_name: string;
   started_at: string | null;
   manual_override?: boolean;
+  source?: "manual" | "ds_fms" | "provisional" | "idle";
+  replay_number?: number | null;
 }
 
 export interface DebriefDeviceState {
@@ -217,6 +225,10 @@ export interface CartLiveStatus {
   ds_connected: boolean;
   ds_ip: string | null;
   ds_logs_ingested: number;
+  ds_status?: "idle" | "syncing" | "ready" | "error" | "disconnected";
+  ds_pending_files?: number;
+  ds_latest_fms_match?: string | null;
+  ds_batch_in_progress?: boolean;
   debrief_devices: DebriefDeviceState[];
   debrief_any_ready: boolean;
   debrief_ready_labels: string[];
@@ -270,6 +282,16 @@ export interface BundleFileEntry {
   camera_view?: string | null;
   title_card_seconds?: number | null;
   duration_seconds?: number | null;
+  wpilog_was_enabled?: boolean | null;
+  wpilog_enabled_seconds?: number | null;
+  wpilog_had_auto?: boolean | null;
+  wpilog_had_teleop?: boolean | null;
+  fms_match_label?: string | null;
+  fms_event_code?: string | null;
+  fms_replay_number?: number | null;
+  wpilog_segment?: number | null;
+  has_disabled_fms?: boolean | null;
+  wpilog_duration_seconds?: number | null;
 }
 
 export interface MatchManifest {

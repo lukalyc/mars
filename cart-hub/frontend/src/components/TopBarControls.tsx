@@ -13,10 +13,29 @@ import {
 import type { ReactNode } from "react";
 import { PressableButton } from "./PressableButton";
 import { UsbGlyph } from "./UsbGlyph";
+import { formatMatchDisplayLabel } from "../utils";
 
 export type UsbVisualState = "ready" | "syncing" | "error" | "missing" | "ejected" | "disabled";
 export type PitVisualState = "online" | "pending" | "offline" | "disabled";
-export type DsVisualState = "connected" | "none";
+export type DsVisualState = "ready" | "syncing" | "error" | "connected" | "none";
+
+export function isDsSyncing(
+  status:
+    | {
+        ds_status?: "idle" | "syncing" | "ready" | "error" | "disconnected";
+        ds_batch_in_progress?: boolean;
+        ds_pending_files?: number;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!status) return false;
+  return (
+    status.ds_status === "syncing" ||
+    Boolean(status.ds_batch_in_progress) ||
+    (status.ds_pending_files ?? 0) > 0
+  );
+}
 
 interface UsbShuttleButtonProps {
   state: UsbVisualState;
@@ -302,45 +321,148 @@ export function PitStatusButton({
 interface DsStatusButtonProps {
   state: DsVisualState;
   count?: number;
+  pendingFiles?: number;
+  ariaExpanded?: boolean;
   onClick?: () => void;
+}
+
+interface DsStyleSpec {
+  frame: string;
+  icon: string;
+  badgeBg: string;
+  badgeInk: string;
+  badgeContent: ReactNode;
+  label: string;
+  tip: string;
+}
+
+function getDsStyles(
+  state: DsVisualState,
+  count = 0,
+  pendingFiles = 0
+): DsStyleSpec {
+  const styles: Record<DsVisualState, DsStyleSpec> = {
+    ready: {
+      frame: "border border-hig-ok-border bg-hig-ok-surface",
+      icon: "text-hig-ok",
+      badgeBg: "bg-hig-ok",
+      badgeInk: "text-hig-ok-ink",
+      badgeContent: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: `Driver Station connected and safe to unplug (${count} log${count === 1 ? "" : "s"} synced).`,
+      tip: "Driver Station safe to unplug.",
+    },
+    syncing: {
+      frame: "border border-hig-active-border bg-hig-active-surface",
+      icon: "text-hig-active",
+      badgeBg: "bg-hig-active",
+      badgeInk: "text-hig-ink-inverse",
+      badgeContent: pendingFiles > 0 ? String(pendingFiles) : "…",
+      label:
+        pendingFiles > 0
+          ? `Syncing Driver Station logs (${pendingFiles} pending). Hold unplug.`
+          : "Syncing Driver Station logs. Hold unplug.",
+      tip:
+        pendingFiles > 0
+          ? `Syncing DS logs · ${pendingFiles} pending.`
+          : "Syncing DS logs.",
+    },
+    error: {
+      frame: "border border-hig-err-border bg-hig-err-surface",
+      icon: "text-hig-err",
+      badgeBg: "bg-hig-alert",
+      badgeInk: "text-hig-ink-primary",
+      badgeContent: "!",
+      label: "Driver Station sync error. Tap for details.",
+      tip: "Driver Station sync error.",
+    },
+    connected: {
+      frame: "border border-hig-active-border bg-hig-active-surface",
+      icon: "text-hig-active",
+      badgeBg: "bg-hig-active",
+      badgeInk: "text-hig-ink-inverse",
+      badgeContent:
+        count > 0 ? String(count) : <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
+      label: `Driver Station connected (${count} log${count === 1 ? "" : "s"} synced).`,
+      tip: "Driver Station connected.",
+    },
+    none: {
+      frame: "bg-hig-inset",
+      icon: "text-hig-ink-disabled",
+      badgeBg: "bg-hig-control",
+      badgeInk: "text-hig-ink-secondary",
+      badgeContent: 0,
+      label: "No Driver Station laptops connected.",
+      tip: "No Driver Station connected.",
+    },
+  };
+  return styles[state];
+}
+
+function DsStatusBadge({
+  state,
+  count = 0,
+  pendingFiles = 0,
+}: Pick<DsStatusButtonProps, "state" | "count" | "pendingFiles">) {
+  const s = getDsStyles(state, count, pendingFiles);
+  return (
+    <span
+      aria-hidden="true"
+      className={`relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control shadow-none! ${s.frame}`}
+    >
+      <Laptop
+        className={`h-[22px] w-[22px] -translate-x-0.5 ${
+          state === "syncing" ? "translate-y-0" : "translate-y-0.5"
+        } ${s.icon}`}
+      />
+      {state === "syncing" && (
+        <span className="pointer-events-none absolute bottom-[5px] left-[8px] h-[3px] w-[44px] overflow-hidden rounded-full bg-hig-inset">
+          <span className="block h-full w-2/3 animate-pulse rounded-full bg-hig-active motion-reduce:animate-none" />
+        </span>
+      )}
+      <span
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
+      >
+        {s.badgeContent}
+      </span>
+    </span>
+  );
 }
 
 export function DsStatusButton({
   state,
-  count = 2,
+  count = 0,
+  pendingFiles = 0,
+  ariaExpanded,
   onClick,
 }: DsStatusButtonProps) {
-  const connected = state === "connected";
+  const s = getDsStyles(state, count, pendingFiles);
   return (
     <PressableButton
       onClick={onClick}
-      data-tip={connected ? "Driver Station connected." : "No Driver Station connected."}
-      aria-label={
-        connected
-          ? `Driver Station connected (${count} files ingested)`
-          : "No Driver Station laptops connected"
-      }
+      aria-expanded={ariaExpanded}
+      data-tip={s.tip}
+      aria-label={s.label}
       data-testid={`ds-status-${state}`}
-      className={`hig-tip hig-tip-end relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${
-        connected
-          ? "border border-hig-active-border bg-hig-active-surface"
-          : " bg-hig-inset"
-      }`}
+      className={`hig-tip hig-tip-end relative flex h-[52px] w-[60px] shrink-0 items-center justify-center rounded-hig-control ${s.frame}`}
     >
       <Laptop
-        className={`h-[22px] w-[22px] -translate-x-0.5 translate-y-0.5 ${
-          connected ? "text-hig-active" : "text-hig-ink-disabled"
-        }`}
+        className={`h-[22px] w-[22px] -translate-x-0.5 ${
+          state === "syncing" ? "translate-y-0" : "translate-y-0.5"
+        } ${s.icon}`}
       />
+      {state === "syncing" && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-[5px] left-[8px] h-[3px] w-[44px] overflow-hidden rounded-full bg-hig-inset"
+        >
+          <span className="block h-full w-2/3 animate-pulse rounded-full bg-hig-active motion-reduce:animate-none" />
+        </span>
+      )}
       <span
         aria-hidden="true"
-        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${
-          connected
-            ? "bg-hig-active text-hig-ink-inverse"
-            : "bg-hig-control text-hig-ink-secondary"
-        }`}
+        className={`pointer-events-none absolute top-[4px] right-[4px] flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-hig-topbar px-0.5 font-mono text-[11px] font-bold leading-none hig-tabular ${s.badgeBg} ${s.badgeInk}`}
       >
-        {connected ? Math.max(1, count) : 0}
+        {s.badgeContent}
       </span>
     </PressableButton>
   );
@@ -716,6 +838,145 @@ export function PitFeedbackOverlay({
               : visualState === "pending"
                 ? "border-hig-warn-border"
                 : "border-hig-err-border"
+          }`}
+        >
+          <X className="h-5 w-5" />
+        </PressableButton>
+      </div>
+    </div>
+  );
+}
+
+interface DsFeedbackOverlayProps {
+  state: DsVisualState;
+  connected: boolean;
+  logsIngested: number;
+  pendingFiles?: number;
+  batchInProgress?: boolean;
+  latestFmsMatch?: string | null;
+  onOpenSystem?: () => void;
+  onDismiss: () => void;
+}
+
+/**
+ * Contextual Driver Station popover anchored top-right beneath the DS status button.
+ */
+export function DsFeedbackOverlay({
+  state,
+  connected,
+  logsIngested,
+  pendingFiles = 0,
+  batchInProgress = false,
+  latestFmsMatch = null,
+  onOpenSystem,
+  onDismiss,
+}: DsFeedbackOverlayProps) {
+  const isError = state === "error";
+  const isSyncing =
+    connected &&
+    !isError &&
+    (state === "syncing" || batchInProgress || pendingFiles > 0);
+  const isSafeToUnplug = connected && !isSyncing && !isError && state === "ready";
+  const isNeutralConnected = connected && !isSyncing && !isError && !isSafeToUnplug;
+
+  const badgeState: DsVisualState = !connected
+    ? "none"
+    : isError
+      ? "error"
+      : isSyncing
+        ? "syncing"
+        : isSafeToUnplug
+          ? "ready"
+          : "connected";
+
+  const surfaceClass = isSafeToUnplug
+    ? "border-hig-ok-border bg-hig-ok-surface"
+    : isSyncing || isNeutralConnected
+      ? "border-hig-active-border bg-hig-active-surface"
+      : isError
+        ? "border-hig-err-border bg-hig-err-surface"
+        : "border-hig-sep-hairline bg-hig-inset";
+
+  const subTextClass = isSafeToUnplug
+    ? "text-hig-ok-text"
+    : isSyncing || isNeutralConnected
+      ? "text-hig-active-text"
+      : isError
+        ? "text-hig-err-text"
+        : "text-hig-ink-secondary";
+
+  const title = isSyncing
+    ? "Syncing DS logs — hold unplug"
+    : isSafeToUnplug
+      ? "Safe to unplug Driver Station"
+      : isError
+        ? "Driver Station sync error"
+        : isNeutralConnected
+          ? "Driver Station connected"
+          : "No Driver Station connected";
+
+  const detailParts: string[] = [];
+  if (isSyncing && pendingFiles > 0) {
+    detailParts.push(`${pendingFiles} pending`);
+  }
+  if (isError) {
+    detailParts.push("Check DS pusher or upload at /ds");
+  }
+  if (latestFmsMatch) {
+    detailParts.push(`Last FMS match: ${formatMatchDisplayLabel(latestFmsMatch)}`);
+  }
+  detailParts.push(`${logsIngested} log${logsIngested === 1 ? "" : "s"} synced`);
+
+  return (
+    <div
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      data-testid="ds-feedback-overlay"
+      className={`hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border px-4 py-3 ${surfaceClass}`}
+    >
+      <div className="flex min-w-0 items-center gap-3.5">
+        <DsStatusBadge
+          state={badgeState}
+          count={logsIngested}
+          pendingFiles={pendingFiles}
+        />
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 text-[16px] font-bold leading-snug text-hig-ink-primary">
+            {(isSafeToUnplug || isSyncing || isError) && (
+              <span
+                className="hig-lamp"
+                data-state={isSafeToUnplug ? "safe" : isSyncing ? "hold" : "error"}
+                aria-hidden
+              />
+            )}
+            <span className="truncate">{title}</span>
+          </div>
+          <div className={`truncate text-[13px] hig-tabular ${subTextClass}`}>
+            {detailParts.join(" · ")}
+          </div>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {onOpenSystem && (
+          <PressableButton
+            onClick={onOpenSystem}
+            data-testid="toast-ds-system"
+            className="flex h-12 items-center justify-center rounded-hig-control border border-hig-sep-strong bg-hig-surface-raised px-[14px] text-[14px] font-semibold text-hig-ink-primary hig-hover-surface"
+          >
+            System
+          </PressableButton>
+        )}
+        <PressableButton
+          onClick={onDismiss}
+          aria-label="Dismiss Driver Station status"
+          className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-hig-control border bg-hig-surface-raised text-hig-ink-primary hig-hover-surface ${
+            isSafeToUnplug
+              ? "border-hig-ok-border"
+              : isSyncing || isNeutralConnected
+                ? "border-hig-active-border"
+                : isError
+                  ? "border-hig-err-border"
+                  : "border-hig-sep-subtle"
           }`}
         >
           <X className="h-5 w-5" />

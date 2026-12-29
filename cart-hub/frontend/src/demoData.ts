@@ -19,6 +19,8 @@ export const DEMO_STATUS: CartLiveStatus = {
     match_number: 42,
     display_name: "Q42",
     started_at: "2026-03-14T14:32:00.000Z",
+    source: "manual",
+    replay_number: null,
   },
   robot_card_status: "transferring",
   robot_safe_to_power_off: false,
@@ -120,6 +122,10 @@ export const DEMO_STATUS: CartLiveStatus = {
   ds_connected: true,
   ds_ip: "10.1.18.5",
   ds_logs_ingested: 2,
+  ds_status: "ready",
+  ds_pending_files: 0,
+  ds_latest_fms_match: "Q42",
+  ds_batch_in_progress: false,
   debrief_devices: [
     {
       device_id: "debrief-1",
