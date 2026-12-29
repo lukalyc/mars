@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import hmac
 import logging
+import shutil
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -180,6 +181,9 @@ class CartHubController:
         if self._initialized:
             return
         cleanup_part_files(self.config.archive_dir)
+        ds_tmp_dir = self.config.archive_dir / ".ds_tmp"
+        if ds_tmp_dir.exists():
+            shutil.rmtree(ds_tmp_dir, ignore_errors=True)
         self.store.prune_empty_bundles()
         self.state.recover_interrupted_staging_files()
         await self.ledger.init()

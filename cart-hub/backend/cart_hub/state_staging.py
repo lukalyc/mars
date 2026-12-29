@@ -231,6 +231,7 @@ class _CartStagingMixin:
                 fms_replay_number=f.fms_replay_number,
                 wpilog_segment=f.wpilog_segment,
                 has_disabled_fms=f.has_disabled_fms,
+                suggested_match_label=f.suggested_match_label,
             )
             for f in manifest.files
         ]
@@ -342,6 +343,15 @@ class _CartStagingMixin:
                 )
 
             if target_mode == "match" and switch_active_match and t_type and t_num is not None:
+                moved_dst_set = {dst for _, dst in moved_pairs}
+                assigned_replays = {
+                    f.fms_replay_number
+                    for f in target_manifest.files
+                    if f.relative_path in moved_dst_set
+                    and f.fms_replay_number is not None
+                    and f.fms_replay_number > 0
+                }
+                session_replay = next(iter(assigned_replays)) if len(assigned_replays) == 1 else None
                 self.session = ActiveMatchSession(
                     mode="active",
                     bundle_id=target_manifest.bundle_id,
@@ -354,7 +364,7 @@ class _CartStagingMixin:
                     provisional_timeout_minutes=self.session.provisional_timeout_minutes,
                     manual_override=True,
                     source="manual",
-                    replay_number=None,
+                    replay_number=session_replay,
                 )
 
             rescued_pairs: list[tuple[str, str]] = []

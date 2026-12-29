@@ -119,8 +119,8 @@ class DebriefAckRequest(BaseModel):
 
 class DsHeartbeatRequest(BaseModel):
     status: Literal["syncing", "ready", "idle", "error"] = "idle"
-    pending_files: int = Field(default=0, ge=0)
-    latest_fms_match: str | None = None
+    pending_files: int = Field(default=0, ge=0, le=10_000)
+    latest_fms_match: str | None = Field(default=None, max_length=64)
     batch_in_progress: bool = False
 
 

@@ -23,6 +23,7 @@ from frc_match_core.http_security import (
     compute_pit_request_signature,
 )
 from frc_match_core.models import utc_now
+from frc_match_core.storage import DiskSpaceError
 
 LOOPBACK_CLIENT = ("127.0.0.1", 50000)
 
@@ -703,9 +704,201 @@ async def test_robot_worker_rescues_non_fms_log_overlapping_ds_fms_window(tmp_pa
         assert rescued.suggested_match_label == "Q42"
         assert rescued.sort_reason == "Robot log missing FMS stamp — matched DS Q42 window"
 
+        # list_staged_runs() must surface the rescued label & reason for StagedTriageModal
+        await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=41)
+        staged_runs = ctrl.state.list_staged_runs()
+        assert len(staged_runs) == 1
+        assert staged_runs[0].suggested_match_label == "Q42"
+        assert staged_runs[0].title == "Q42 (matched DS)"
+        assert staged_runs[0].is_mismatch is True
+        assert staged_runs[0].matches_active is False
+        assert staged_runs[0].reason == "Robot log missing FMS stamp — matched DS Q42 window"
+
+        await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=42)
+        staged_runs_match = ctrl.state.list_staged_runs()
+        assert staged_runs_match[0].suggested_match_label == "Q42"
+        assert staged_runs_match[0].matches_active is True
+        assert staged_runs_match[0].is_mismatch is False
+
         # Non-overlapping non-FMS log still auto-saves to Test_* (local only)
         tests = [b for b in ctrl.store.list_bundles() if b.bundle_kind == "test"]
         assert len(tests) == 1
         assert any(f.original_filename == far_name for f in tests[0].files)
+    finally:
+        await ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_case_a_sweep_enqueues_limelight_avi_transcode_and_startup_cleans_ds_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _offline_cfg(tmp_path)
+    orphan_tmp = cfg.archive_dir / ".ds_tmp" / "crash_leftover.wpilog"
+    orphan_tmp.parent.mkdir(parents=True, exist_ok=True)
+    orphan_tmp.write_bytes(b"partial")
+
+    ctrl = CartHubController(cfg)
+    await ctrl.initialize()
+    assert not (cfg.archive_dir / ".ds_tmp").exists()
+
+    enqueued: list[tuple[str, str]] = []
+
+    async def _fake_enqueue(bundle_id: str, entry: BundleFileEntry) -> bool:
+        enqueued.append((bundle_id, entry.original_filename))
+        return True
+
+    monkeypatch.setattr(ctrl.transcode_worker, "enqueue_bundle_entry", _fake_enqueue)
+    try:
+        await ctrl.state.set_active_event("Manor", season_year=2026, source="pit")
+        now = utc_now()
+        _seed_staged_file(
+            ctrl,
+            rel_path="limelight/ll-front/rewind_clip.avi",
+            category="limelight_video",
+            original_filename="rewind_clip.avi",
+            captured_at=now - timedelta(seconds=15),
+            ingested_at=now - timedelta(seconds=20),
+            sort_reason="No Active Match set",
+        )
+        app = create_app(cfg, start_workers=False, controller=ctrl)
+        transport = httpx.ASGITransport(app=app, client=LOOPBACK_CLIENT)
+        async with httpx.AsyncClient(transport=transport, base_url="http://cart-hub") as api:
+            fname = f"FIRST_DS_{_ds_stamp(now)}_FMS_TXMAN_Q_42.wpilog"
+            raw = _wpilog_bytes(tmp_path, fname, enabled_segments=[(1.0, 120.0, False)])
+            res = await api.post(
+                "/api/ds/upload",
+                files={"file": (fname, raw, "application/octet-stream")},
+            )
+            assert res.status_code == 200
+            assert res.json()["bundle_id"] == "2026_Manor_Q42"
+            assert enqueued == [("2026_Manor_Q42", "rewind_clip.avi")]
+    finally:
+        await ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_enospc_on_record_file_preserves_existing_snapshot_and_does_not_commit_case_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _offline_cfg(tmp_path)
+    ctrl = CartHubController(cfg)
+    await ctrl.initialize()
+    try:
+        await ctrl.state.set_active_event("Manor", season_year=2026, source="pit")
+        now = utc_now()
+        fname = f"FIRST_DS_{_ds_stamp(now)}_FMS_TXMAN_Q_42.wpilog"
+        raw = _wpilog_bytes(tmp_path, fname, enabled_segments=[(1.0, 90.0, False)])
+
+        orig_record_file = ctrl.store.record_file
+
+        def _fail_disk_space(*_args, **_kwargs):
+            raise DiskSpaceError("simulated full disk", path=tmp_path)
+
+        monkeypatch.setattr(ctrl.store, "record_file", _fail_disk_space)
+
+        app = create_app(cfg, start_workers=False, controller=ctrl)
+        transport = httpx.ASGITransport(app=app, client=LOOPBACK_CLIENT)
+        async with httpx.AsyncClient(transport=transport, base_url="http://cart-hub") as api:
+            # 1) Case A failure must NOT switch Active Match onto an empty bundle
+            r_fail_a = await api.post(
+                "/api/ds/upload",
+                files={"file": (fname, raw, "application/octet-stream")},
+                headers={"X-Team118-Batch-Remaining": "5"},
+            )
+            assert r_fail_a.status_code == 507
+            assert ctrl.state.session.mode == "idle"
+            assert ctrl.state.active_match_label is None
+            assert ctrl.state.ds_batch_in_progress is False
+            assert ctrl.store.get_bundle("2026_Manor_Q42") is None
+
+            # 2) Existing valid snapshot must NOT be unlinked when overwrite record_file fails
+            monkeypatch.setattr(ctrl.store, "record_file", orig_record_file)
+            await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=42)
+            r_ok = await api.post(
+                "/api/ds/upload",
+                files={"file": (fname, raw, "application/octet-stream")},
+            )
+            assert r_ok.status_code == 200
+            bdir, _ = ctrl.state.ensure_active_match_bundle()
+            dest = bdir / "driverstation" / fname
+            assert dest.is_file()
+
+            monkeypatch.setattr(ctrl.store, "record_file", _fail_disk_space)
+            larger_raw = raw + b"\x00" * 256
+            r_fail_ow = await api.post(
+                "/api/ds/upload",
+                files={"file": (fname, larger_raw, "application/octet-stream")},
+            )
+            assert r_fail_ow.status_code == 507
+            assert dest.is_file()
+    finally:
+        await ctrl.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_case_a2_replay_bump_assign_staged_replay_stale_guard_and_bounds(
+    tmp_path: Path,
+) -> None:
+    cfg = _offline_cfg(tmp_path)
+    ctrl = CartHubController(cfg)
+    await ctrl.initialize()
+    try:
+        await ctrl.state.set_active_event("Manor", season_year=2026, source="pit")
+        await ctrl.state.set_manual_match(event_code=None, match_type="Q", match_number=42)
+        assert ctrl.state.session.replay_number is None
+
+        app = create_app(cfg, start_workers=False, controller=ctrl)
+        transport = httpx.ASGITransport(app=app, client=LOOPBACK_CLIENT)
+        async with httpx.AsyncClient(transport=transport, base_url="http://cart-hub") as api:
+            now = utc_now()
+            # Case A2 replay 1 updates session.replay_number to 1
+            r1_name = f"FIRST_DS_{_ds_stamp(now)}_FMS_TXMAN_Q_42(1).wpilog"
+            r1_raw = _wpilog_bytes(tmp_path, r1_name, enabled_segments=[(1.0, 90.0, False)])
+            res1 = await api.post(
+                "/api/ds/upload",
+                files={"file": (r1_name, r1_raw, "application/octet-stream")},
+                headers={"X-Team118-Batch-Remaining": "99999"},
+            )
+            assert res1.status_code == 200
+            assert ctrl.state.session.replay_number == 1
+            assert ctrl.state.ds_latest_fms_match == "Q42"
+            # Out-of-bounds X-Team118-Batch-Remaining (>10_000) is ignored
+            assert ctrl.state.ds_pending_files == 0
+            assert ctrl.state.ds_batch_in_progress is False
+
+            # Stale Q10 upload (45m old) does NOT regress ds_latest_fms_match from Q42
+            stale_name = f"FIRST_DS_{_ds_stamp(now - timedelta(minutes=45))}_FMS_TXMAN_Q_10.wpilog"
+            stale_raw = _wpilog_bytes(tmp_path, stale_name, enabled_segments=[(1.0, 60.0, False)])
+            res_stale = await api.post(
+                "/api/ds/upload",
+                files={"file": (stale_name, stale_raw, "application/octet-stream")},
+            )
+            assert res_stale.status_code == 200
+            assert res_stale.json()["bundle_id"] == STAGING_BUNDLE_ID
+            assert ctrl.state.ds_latest_fms_match == "Q42"
+
+            # Bounded DsHeartbeatRequest rejects pending_files > 10_000 and latest_fms_match > 64 chars
+            bad_pending = await api.post("/api/ds/heartbeat", json={"pending_files": 10_001})
+            assert bad_pending.status_code == 422
+            bad_match = await api.post("/api/ds/heartbeat", json={"latest_fms_match": "Q" * 65})
+            assert bad_match.status_code == 422
+
+            # assign_staged_files(switch_active_match=True) preserves unique fms_replay_number
+            q45_name = f"FIRST_DS_{_ds_stamp(now)}_FMS_TXMAN_Q_45(2).wpilog"
+            q45_raw = _wpilog_bytes(tmp_path, q45_name, enabled_segments=[(1.0, 60.0, False)])
+            res_q45 = await api.post(
+                "/api/ds/upload",
+                files={"file": (q45_name, q45_raw, "application/octet-stream")},
+            )
+            assert res_q45.status_code == 200
+            assert res_q45.json()["bundle_id"] == STAGING_BUNDLE_ID
+            await ctrl.state.assign_staged_files(
+                [f"driverstation/{q45_name}"],
+                target_mode="match",
+                match_label="Q45",
+                switch_active_match=True,
+            )
+            assert ctrl.state.session.source == "manual"
+            assert ctrl.state.session.replay_number == 2
     finally:
         await ctrl.ledger.close()

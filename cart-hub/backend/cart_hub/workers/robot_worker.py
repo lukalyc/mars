@@ -706,6 +706,7 @@ class RobotLogWorker:
                 fms_replay_number=e.fms_replay_number,
                 wpilog_segment=e.wpilog_segment,
                 has_disabled_fms=e.has_disabled_fms,
+                suggested_match_label=e.suggested_match_label,
             )
             for e in batch_entries
         ]
@@ -772,6 +773,7 @@ class RobotLogWorker:
                                 else f
                                 for f in st_manifest.files
                             ]
+                            st_manifest.updated_at = utc_now()
                             self.state.store.save_manifest(bdir, st_manifest)
                     continue
                 async with self.state.session_lock:

@@ -277,10 +277,19 @@ class CartRuntimeState(_CartStagingMixin, _CartRoutingMixin, _CartStatusMixin):
             if started_at_utc.tzinfo
             else started_at_utc.replace(tzinfo=timezone.utc)
         ).astimezone(timezone.utc)
+        now_utc = utc_now()
+        is_recent = -600.0 <= (now_utc - ts_utc).total_seconds() <= 1800.0
+        prev_latest_ts = max(
+            (w_ts for _lbl, w_ts, _rep in self._recent_ds_fms_windows),
+            default=None,
+        )
         self._recent_ds_fms_windows.append((cleaned, ts_utc, replay_number))
         if len(self._recent_ds_fms_windows) > 64:
             self._recent_ds_fms_windows = self._recent_ds_fms_windows[-64:]
-        self.ds_latest_fms_match = cleaned
+        if (prev_latest_ts is None and (is_recent or self.ds_latest_fms_match is None)) or (
+            prev_latest_ts is not None and ts_utc >= prev_latest_ts
+        ):
+            self.ds_latest_fms_match = cleaned
 
     def find_matching_ds_fms_window(
         self,
