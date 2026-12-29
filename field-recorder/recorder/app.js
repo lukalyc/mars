@@ -493,10 +493,13 @@ async function save(withCard) {
     card.hidden = true
     localStorage.setItem('recorder-view', details.view)
     const savedMatch = details.match.trim()
-    const savedEvent = String(details.eventCode || details.event || '').trim()
     const savedYear = String(details.year || '').trim()
     const cartEvent = String(cartSnapshot?.activeEventCode || '').trim()
     const cartYear = cartSnapshot?.activeEventYear ? String(cartSnapshot.activeEventYear).trim() : ''
+    const savedEvent = String(
+      details.eventCode ||
+        (cartEvent && details.event.trim().toLowerCase() === cartEvent.toLowerCase() ? cartEvent : '')
+    ).trim()
     const snapshotDifferentEvent = Boolean(
       (cartEvent && savedEvent && cartEvent.toLowerCase() !== savedEvent.toLowerCase()) ||
       (cartYear && savedYear && cartYear !== savedYear)
@@ -642,10 +645,6 @@ function renderCartStatus(state) {
       (lastSavedEvent && cartEvent && lastSavedEvent.toLowerCase() !== cartEvent.toLowerCase()) ||
       (lastSavedYear && cartYear && lastSavedYear !== cartYear)
     )
-    if (isDifferentEvent && lastSavedReplay !== 0) {
-      lastSavedReplay = 0
-      localStorage.setItem('recorder-last-replay', '0')
-    }
     if (displayMatch) {
       const matchInput = byId('match')
       const currentMatch = matchInput.value.trim()

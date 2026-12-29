@@ -1075,7 +1075,7 @@ async function runTests() {
     h.el('save-plain').dispatchEvent('click')
     await flushMicrotasks(30)
     assert.equal(h.run('lastSavedMatch'), 'Q42')
-    assert.equal(h.store.get('recorder-last-event'), 'TXHOU')
+    assert.equal(h.store.get('recorder-last-event'), '')
     assert.equal(h.store.get('recorder-last-year'), '2026')
     assert.equal(h.store.get('recorder-last-replay'), '0')
     assert.equal(h.el('match').value, '')
@@ -1168,6 +1168,7 @@ async function runTests() {
     h.el('save-plain').dispatchEvent('click')
     await flushMicrotasks(30)
     assert.equal(h.run('lastSavedReplay'), 1)
+    assert.equal(h.store.get('recorder-last-event'), 'TXHOU')
     assert.equal(h.store.get('recorder-last-replay'), '1')
     assert.equal(h.el('match').value, '')
     h.run(`renderCartStatus(${JSON.stringify({
@@ -1463,7 +1464,7 @@ async function runTests() {
     })})`)
     assert.equal(hReload.el('match').value, 'Q42')
 
-    // Event transition TXHOU Q78 -> TXAUS Q1 resets lastSavedReplay and auto-fills Q1.
+    // Event transition TXHOU Q78 -> TXAUS Q1 auto-fills Q1 without wiping lastSavedReplay on sight.
     const hEventSwitch = createHarness({
       localStorage: {
         'recorder-last-match': 'Q78',
@@ -1482,10 +1483,44 @@ async function runTests() {
       pendingCount: 0
     })})`)
     assert.equal(hEventSwitch.el('match').value, 'Q1')
-    assert.equal(hEventSwitch.run('lastSavedReplay'), 0)
-    assert.equal(hEventSwitch.store.get('recorder-last-replay'), '0')
+    assert.equal(hEventSwitch.run('lastSavedReplay'), 1)
+    assert.equal(hEventSwitch.store.get('recorder-last-replay'), '1')
 
-    // Year transition TXHOU 2025 Q78 -> TXHOU 2026 Q1 also auto-fills Q1.
+    // Momentarily polling TXAUS while TXHOU Q42 Replay 1 is saved does not wipe replay suppression.
+    const hTransient = createHarness({
+      localStorage: {
+        'recorder-last-match': 'Q42',
+        'recorder-last-event': 'TXHOU',
+        'recorder-last-year': '2026',
+        'recorder-last-replay': '1'
+      }
+    })
+    await flushMicrotasks()
+    hTransient.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXAUS',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q1',
+      pendingCount: 0
+    })})`)
+    assert.equal(hTransient.el('match').value, 'Q1')
+    assert.equal(hTransient.run('lastSavedReplay'), 1)
+    assert.equal(hTransient.store.get('recorder-last-replay'), '1')
+    hTransient.el('match').value = ''
+    hTransient.run("lastAutoFilledMatch = ''; matchManuallyEdited = false")
+    hTransient.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(hTransient.el('match').value, '')
+
+    // Year transition TXHOU 2025 Q78 -> TXHOU 2026 Q1 also auto-fills Q1 without wiping lastSavedReplay.
     const hYearSwitch = createHarness({
       localStorage: {
         'recorder-last-match': 'Q78',
@@ -1504,7 +1539,78 @@ async function runTests() {
       pendingCount: 0
     })})`)
     assert.equal(hYearSwitch.el('match').value, 'Q1')
-    assert.equal(hYearSwitch.run('lastSavedReplay'), 0)
+    assert.equal(hYearSwitch.run('lastSavedReplay'), 1)
+
+    // Free-text #event ('Houston District') while Cart reports TXHOU keeps guards and replay tracking intact.
+    const hFreeText = createHarness({
+      localStorage: { 'robonauts-pending-recording': 'pending-freetext-1' }
+    })
+    await flushMicrotasks()
+    hFreeText.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: null,
+      pendingCount: 0
+    })})`)
+    hFreeText.el('event').value = 'Houston District'
+    hFreeText.el('event').dispatchEvent('input')
+    hFreeText.el('year').value = '2026'
+    hFreeText.el('match').value = 'Q42'
+    hFreeText.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(hFreeText.run('lastSavedEvent'), '')
+    assert.equal(hFreeText.store.get('recorder-last-event'), '')
+    assert.equal(hFreeText.run('lastSavedReplay'), 0)
+    // Staying on 2026 TXHOU Q42 must NOT loop-refill.
+    hFreeText.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: null,
+      pendingCount: 0
+    })})`)
+    assert.equal(hFreeText.el('match').value, '')
+    // Stale 2026 TXHOU Q41 must NOT regress backwards.
+    hFreeText.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q41',
+      pendingCount: 0
+    })})`)
+    assert.equal(hFreeText.el('match').value, '')
+    // Replay 1 on 2026 TXHOU Q42 auto-fills cleanly, and saving it records lastSavedReplay = 1.
+    hFreeText.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(hFreeText.el('match').value, 'Q42')
+    hFreeText.run("draft = { id: 'pending-freetext-2' }")
+    hFreeText.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(hFreeText.run('lastSavedReplay'), 1)
+    assert.equal(hFreeText.store.get('recorder-last-replay'), '1')
+    hFreeText.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(hFreeText.el('match').value, '')
 
     // Backwards-compatibility: legacy localStorage with only recorder-last-match still blocks regression.
     const hLegacy = createHarness({
