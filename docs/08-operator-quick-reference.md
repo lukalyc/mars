@@ -56,3 +56,4 @@
 | "Open in AdvantageScope" button is greyed out | Open **Pit Settings** (gear icon) and set the AdvantageScope executable path. |
 | Cart needs a software update at competition | On Pit, download and push the **Cart OTA Update**; tap **`Update Cart Now`** on the Cart touchscreen (no keyboard required). |
 | Debrief Laptop needs a software update | Temporarily turn **Wi-Fi ON**, run **Start Menu → Team 118 MARS → Update to Latest Release** (or rerun `install.ps1`), then turn **Airplane Mode ON** before returning to the field. |
+| Driver Station companion (`Team118-DsCompanion`) needs to stop or restart behind the glass at FMS | Double-click **`STOP Team 118 MARS (Emergency)`** on the DS Desktop to stop it immediately (zero-UAC fast path, `[CONFIRMED]` banner; never touches NICs or DS settings). Double-click **`START Team 118 MARS (Driver Station)`** afterwards to resume automatic dock-gated sync of **2027 `FIRST_DS_*.wpilog`** and legacy `.dslog`/`.dsevents`. |

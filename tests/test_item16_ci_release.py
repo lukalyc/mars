@@ -147,6 +147,9 @@ def test_release_workflow_verify_and_package_assertions() -> None:
         "deploy/provision-pit-win11.ps1",
         "deploy/provision-debrief-win11.ps1",
         "deploy/provision-field-recorder-win11.ps1",
+        "deploy/provision-driver-station-win11.ps1",
+        "deploy/ds-emergency-stop.ps1",
+        "deploy/ds-start-companion.ps1",
         "deploy/enable-cart-kiosk.ps1",
         "deploy/verify-node.ps1",
         "deploy/update.ps1",
@@ -155,7 +158,10 @@ def test_release_workflow_verify_and_package_assertions() -> None:
         "deploy/winsw/Team118-PitAgent.xml",
         "deploy/winsw/Team118-DebriefAgent.xml",
         "deploy/winsw/Team118-FieldRecorder.xml",
+        "deploy/winsw/Team118-DsCompanion.xml",
         "field-recorder/recorder.mjs",
+        "tools/__init__.py",
+        "tools/ds_log_pusher.py",
         "bin/node.exe",
         "bin/ffprobe.exe",
         "frontend/cart-hub/index.html",
@@ -172,15 +178,31 @@ def test_release_workflow_verify_and_package_assertions() -> None:
     assert "http://127.0.0.1:18095/api/health" in build_runs
     assert "-Role FieldRecorder" in build_runs
     assert "http://127.0.0.1:11855/api/health" in build_runs
+    assert "-Role DriverStation" in build_runs
+    assert "Team118-DsCompanion" in build_runs
 
     smoke_step = next(s["run"] for s in build_pub["steps"] if "-Role FieldRecorder" in s.get("run", ""))
-    fr_section = smoke_step[smoke_step.index("-Role FieldRecorder") :]
+    fr_start = smoke_step.index("-Role FieldRecorder")
+    ds_start = smoke_step.index("-Role DriverStation")
+    assert fr_start < ds_start
+    fr_section = smoke_step[fr_start:ds_start]
     assert re.search(r'verify-node\.ps1"\)\s*`\s*-Role FieldRecorder -Port 11855', fr_section)
     assert "http://127.0.0.1:11855/api/library" in fr_section
     assert '"ROBONAUTS MATCH RECORDER"' in fr_section
     assert "finally {" in fr_section
     fr_finally = fr_section.split("finally {", 1)[1]
     assert "Remove-Item Env:RECORDER_CONFIG" in fr_finally
+
+    ds_section = smoke_step[ds_start:]
+    assert "fastapi" in ds_section and "uvicorn" in ds_section
+    assert "tools.ds_log_pusher" in ds_section
+    assert "httpx" in ds_section and "frc_match_core" in ds_section
+    assert "provision-driver-station-win11.ps1" in ds_section
+    assert "tools.ds_log_pusher --help" in ds_section
+    assert re.search(r'verify-node\.ps1"\)\s*`\s*-Role DriverStation -Port 0', ds_section)
+    assert "finally {" in ds_section
+    ds_finally = ds_section.split("finally {", 1)[1]
+    assert "Env:PYTHONPATH" in ds_finally
 
 
 def test_build_release_and_cut_release_structure() -> None:

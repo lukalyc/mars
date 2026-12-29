@@ -145,8 +145,9 @@ Opened from the top-right **gear icon** (no keyboard required):
 
 ## 5. Driver Station Interaction
 
-Because the Cart Hub serves its web app on the Cart LAN (`http://10.1.18.250:8080`), the Driver Station laptop can view live status and pull cached logs from any browser with zero UI install, while `tools/ds_log_pusher.py` automatically uploads new `.dslog` / `.dsevents` files:
-- When the DS is plugged into the cart, `tools/ds_log_pusher.py` watches `C:\Users\Public\Documents\FRC\Log Files\` and pushes new **Driver Station logs** (`.dslog`, `.dsevents`) to `POST /api/ds/upload`.
+Because the Cart Hub serves its web app on the Cart LAN (`http://10.1.18.250:8080`), the Driver Station laptop can view live status and pull cached logs from any browser with zero UI install, while the 5th MARS role (**Driver Station**, WinSW service **`Team118-DsCompanion`**) runs `tools/ds_log_pusher.py` at `BelowNormal` priority (lean Python venv with no `fastapi`/`uvicorn` and **zero NIC, firewall-IP, or DS gamepad/settings changes**):
+- **Automatic dock-gated sync:** Watches `C:\Users\Public\Documents\FIRSTDriverStation\Logs` for **2027 `FIRST_DS_*.wpilog`** logs (and legacy 2026 `.dslog` / `.dsevents` in `C:\Users\Public\Documents\FRC\Log Files\`), staying dormant during matches on the field and uploading automatically to `POST /api/ds/upload` only when docked to the Cart switch.
+- **Two Desktop shortcuts for FMS operators (behind the glass):** Provisioning creates **`STOP Team 118 MARS (Emergency)`** (`deploy/ds-emergency-stop.ps1`) and **`START Team 118 MARS (Driver Station)`** (`deploy/ds-start-companion.ps1`) with a zero-UAC fast path (via safe interactive-user service ACL), UAC `-Verb RunAs` fallback, `Win32_Process` sweep, and `[CONFIRMED]` status banners so operators can kill or restart the companion immediately during a match without hunting through Services.
 - Bookmark `http://10.1.18.250:8080/ds` on the Driver Station browser.
 - Whenever the DS is plugged into the cart, the Drive Team can view match bundles and download cached `.wpilog` / `.hoot` / video files directly from the Cart's NVMe cache over Gigabit Ethernet without hitting the roboRIO a second time.
 
