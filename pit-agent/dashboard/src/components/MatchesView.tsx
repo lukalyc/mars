@@ -226,17 +226,28 @@ export function MatchesView({
   const displayUploaded = uploadedCount;
 
   const isWpilogFile = (f: BundleFileEntry) =>
-    /\.(?:wpilog|wpilogxz)$/i.test(f.relative_path);
+    /[^/\\]\.(?:wpilog|wpilogxz)$/i.test(f.relative_path);
   const isPrimaryLogFile = (f: BundleFileEntry) =>
     f.category === "robot_log" || f.category === "hoot_log";
   const isLaunchableDsLogFile = (f: BundleFileEntry) =>
     f.category === "ds_log" && isWpilogFile(f);
+  const pickLargestLogFile = (files: BundleFileEntry[]): BundleFileEntry | null =>
+    files.length === 0
+      ? null
+      : files.reduce((best, cur) =>
+          cur.size_bytes > best.size_bytes ||
+          (cur.size_bytes === best.size_bytes && cur.relative_path > best.relative_path)
+            ? cur
+            : best
+        );
 
   const hasPrimaryLog = Boolean(selected?.files.some(isPrimaryLogFile));
-  const firstDsWpilog = selected?.files.find(isLaunchableDsLogFile) ?? null;
-  const showSplitDsLogBtn = hasPrimaryLog && firstDsWpilog !== null;
+  const primaryDsWpilog = pickLargestLogFile(
+    selected?.files.filter(isLaunchableDsLogFile) ?? []
+  );
+  const showSplitDsLogBtn = hasPrimaryLog && primaryDsWpilog !== null;
 
-  const canOpenAScope = hasPrimaryLog || firstDsWpilog !== null;
+  const canOpenAScope = hasPrimaryLog || primaryDsWpilog !== null;
   const canOpenDoglog = Boolean(
     selected?.files.some(
       (f) =>
@@ -248,6 +259,10 @@ export function MatchesView({
   const driveUploaded = selected?.sync_state.google_drive === "complete";
   const selectedNeedsReview = selected ? isBundleReview(selected) : false;
   const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
+  const primaryAscopeIsRaised =
+    Boolean(selected) &&
+    (selectedNeedsReview || selectedLocalOnly) &&
+    selected?.event_code !== "UNMATCHED";
   const canMultiSelect = (selected?.files.length ?? 0) > 1 && Boolean(onMoveFilesBatch);
 
   useEffect(() => {
@@ -855,13 +870,14 @@ export function MatchesView({
                         ? "AdvantageScope not found — configure path in Pit Settings"
                         : !canOpenAScope
                           ? "No .wpilog, .wpilogxz, or .hoot file in this bundle"
-                          : undefined
+                          : !hasPrimaryLog && primaryDsWpilog
+                            ? `Open DS log ${primaryDsWpilog.original_filename} in AdvantageScope`
+                            : undefined
                     }
                     className={`flex h-[52px] min-w-0 flex-1 items-center justify-center gap-2.5 rounded-hig-control px-3 text-[15px] ${
                       ascopeDisabled
                         ? "cursor-not-allowed border border-hig-sep-hairline bg-disabled-bg font-semibold text-disabled-fg"
-                        : (selectedNeedsReview || selectedLocalOnly) &&
-                            selected.event_code !== "UNMATCHED"
+                        : primaryAscopeIsRaised
                           ? "bg-hig-surface-raised font-semibold text-hig-ink-primary hig-hover-surface"
                           : "hig-btn-primary"
                     }`}
@@ -872,23 +888,25 @@ export function MatchesView({
                     </span>
                   </PressableButton>
 
-                  {showSplitDsLogBtn && firstDsWpilog && (
+                  {showSplitDsLogBtn && primaryDsWpilog && (
                     <PressableButton
                       disabled={!advantagescopeAvailable}
                       onClick={() =>
-                        onOpenAdvantageScope(selected.bundle_id, firstDsWpilog.relative_path)
+                        onOpenAdvantageScope(selected.bundle_id, primaryDsWpilog.relative_path)
                       }
                       data-testid="pit-open-ds-log"
-                      aria-label={`Open DS log ${firstDsWpilog.original_filename} in AdvantageScope`}
+                      aria-label={`Open DS log ${primaryDsWpilog.original_filename} in AdvantageScope`}
                       title={
                         !advantagescopeAvailable
                           ? "AdvantageScope not found — configure path in Pit Settings"
-                          : `Open ${firstDsWpilog.original_filename} in AdvantageScope`
+                          : `Open ${primaryDsWpilog.original_filename} in AdvantageScope`
                       }
-                      className={`flex h-[52px] shrink-0 items-center justify-center gap-1.5 rounded-hig-control border px-3.5 text-[14px] font-semibold whitespace-nowrap ${
+                      className={`flex h-[52px] shrink-0 items-center justify-center gap-1.5 rounded-hig-control px-3.5 text-[14px] font-semibold whitespace-nowrap ${
                         !advantagescopeAvailable
-                          ? "cursor-not-allowed border-hig-sep-hairline bg-disabled-bg text-disabled-fg"
-                          : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                          ? "cursor-not-allowed border border-hig-sep-hairline bg-disabled-bg text-disabled-fg"
+                          : primaryAscopeIsRaised
+                            ? "bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                            : "border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
                       }`}
                     >
                       <ExternalLink className="h-4 w-4 shrink-0" />

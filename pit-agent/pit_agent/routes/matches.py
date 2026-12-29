@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import uuid
 from collections.abc import Callable, Sequence
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -41,6 +42,11 @@ def _app_attr(name: str, default: Any) -> Any:
     """Resolve launcher symbols through pit_agent.app so monkeypatches on pit_agent.app.* apply."""
     app_mod = sys.modules.get("pit_agent.app")
     return getattr(app_mod, name, default) if app_mod is not None else default
+
+
+def _has_log_ext(rel_path: str, allowed_exts: tuple[str, ...]) -> bool:
+    """Return True only when rel_path has a real file suffix in allowed_exts (rejects dotfiles like '.wpilog')."""
+    return PurePosixPath(rel_path.replace("\\", "/")).suffix.lower() in allowed_exts
 
 
 def build_matches_router(
@@ -431,15 +437,25 @@ def build_matches_router(
                     detail="Only .wpilog, .wpilogxz, and .hoot files can be opened in AdvantageScope",
                 )
         else:
-            candidates = [f for f in manifest.files if f.category == "robot_log"]
+            candidates = [
+                f
+                for f in manifest.files
+                if f.category == "robot_log"
+                and _has_log_ext(f.relative_path, (".wpilog", ".wpilogxz"))
+            ]
             if not candidates:
-                candidates = [f for f in manifest.files if f.category == "hoot_log"]
+                candidates = [
+                    f
+                    for f in manifest.files
+                    if f.category == "hoot_log"
+                    and _has_log_ext(f.relative_path, (".hoot",))
+                ]
             if not candidates:
                 candidates = [
                     f
                     for f in manifest.files
                     if f.category == "ds_log"
-                    and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
+                    and _has_log_ext(f.relative_path, (".wpilog", ".wpilogxz"))
                 ]
             if not candidates:
                 raise HTTPException(status_code=404, detail="No .wpilog, .wpilogxz, or .hoot file in this bundle")
@@ -448,12 +464,13 @@ def build_matches_router(
             target_log = safe_join(bdir, chosen_entry.relative_path)
         except UnsafePathError as exc:
             raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
+        resolved_log = target_log.resolve()
         allowed_suffixes = (
             (".wpilog", ".wpilogxz")
             if chosen_entry.category == "ds_log"
             else (".wpilog", ".wpilogxz", ".hoot")
         )
-        if target_log.suffix.lower() not in allowed_suffixes:
+        if resolved_log.suffix.lower() not in allowed_suffixes:
             raise HTTPException(
                 status_code=400,
                 detail="Only .wpilog, .wpilogxz, and .hoot files can be opened in AdvantageScope",
@@ -503,14 +520,14 @@ def build_matches_router(
                 f
                 for f in manifest.files
                 if f.category == "robot_log"
-                and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
+                and _has_log_ext(f.relative_path, (".wpilog", ".wpilogxz"))
             ]
             if not candidates:
                 candidates = [
                     f
                     for f in manifest.files
                     if f.category == "ds_log"
-                    and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
+                    and _has_log_ext(f.relative_path, (".wpilog", ".wpilogxz"))
                 ]
             if not candidates:
                 raise HTTPException(status_code=404, detail="No .wpilog or .wpilogxz file in this bundle")
@@ -519,7 +536,8 @@ def build_matches_router(
             target_log = safe_join(bdir, chosen_entry.relative_path)
         except UnsafePathError as exc:
             raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
-        if not target_log.name.lower().endswith((".wpilog", ".wpilogxz")):
+        resolved_log = target_log.resolve()
+        if resolved_log.suffix.lower() not in (".wpilog", ".wpilogxz"):
             raise HTTPException(
                 status_code=400,
                 detail="Only .wpilog and .wpilogxz files can be opened in DogLog Studio",

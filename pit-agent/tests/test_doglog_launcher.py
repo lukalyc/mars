@@ -215,6 +215,7 @@ async def test_ds_wpilog_launchers_reject_legacy_and_keep_autopick_priority(
             ("ds/legacy.dslog", "ds_log", b"L" * 50),
             ("ds/legacy.dsevents", "ds_log", b"E" * 30),
             ("ds/bad.hoot", "ds_log", b"B" * 10),
+            ("ds/.wpilog", "ds_log", b"F" * 150),
         ),
     )
     # Q2: hoot_log + ds_log .wpilog (no robot_log)
@@ -241,6 +242,14 @@ async def test_ds_wpilog_launchers_reject_legacy_and_keep_autopick_priority(
         (
             ("ds/only.dslog", "ds_log", b"O" * 25),
             ("ds/only.dsevents", "ds_log", b"V" * 15),
+        ),
+    )
+    # Q5: malformed robot_log + valid ds_log .wpilog (auto-pick falls back to ds_log)
+    b_malformed_robot = _seed_files(
+        5,
+        (
+            ("robot/corrupt.txt", "robot_log", b"X" * 300),
+            ("ds/fallback.wpilog", "ds_log", b"D" * 45),
         ),
     )
 
@@ -298,6 +307,27 @@ async def test_ds_wpilog_launchers_reject_legacy_and_keep_autopick_priority(
                 f"/api/matches/{b_all}/open-doglog", json={"relative_path": "ds/bad.hoot"}
             )
         ).status_code == 400
+        # Dotfile ds/.wpilog and traversal paths must be rejected
+        assert (
+            await api.post(
+                f"/api/matches/{b_all}/open-advantagescope", json={"relative_path": "ds/.wpilog"}
+            )
+        ).status_code == 400
+        assert (
+            await api.post(
+                f"/api/matches/{b_all}/open-doglog", json={"relative_path": "ds/.wpilog"}
+            )
+        ).status_code == 400
+        assert (
+            await api.post(
+                f"/api/matches/{b_all}/open-advantagescope", json={"relative_path": "../ds/driver.wpilog"}
+            )
+        ).status_code in (400, 404)
+        assert (
+            await api.post(
+                f"/api/matches/{b_all}/open-doglog", json={"relative_path": "ds/../driver.wpilog"}
+            )
+        ).status_code in (400, 404)
 
         # Auto-pick prefers robot_log over larger ds_log in both endpoints
         assert (await api.post(f"/api/matches/{b_all}/open-advantagescope")).json()["filename"] == "robot.wpilog"
@@ -311,6 +341,10 @@ async def test_ds_wpilog_launchers_reject_legacy_and_keep_autopick_priority(
         assert (await api.post(f"/api/matches/{b_ds_only}/open-advantagescope")).json()["filename"] == "large.wpilogxz"
         assert (await api.post(f"/api/matches/{b_ds_only}/open-doglog")).json()["filename"] == "large.wpilogxz"
 
+        # Malformed robot_log does not block fallback to valid ds_log .wpilog
+        assert (await api.post(f"/api/matches/{b_malformed_robot}/open-advantagescope")).json()["filename"] == "fallback.wpilog"
+        assert (await api.post(f"/api/matches/{b_malformed_robot}/open-doglog")).json()["filename"] == "fallback.wpilog"
+
         # Legacy-only bundles return 404 on auto-pick
         assert (await api.post(f"/api/matches/{b_legacy_only}/open-advantagescope")).status_code == 404
         assert (await api.post(f"/api/matches/{b_legacy_only}/open-doglog")).status_code == 404
@@ -321,6 +355,7 @@ async def test_ds_wpilog_launchers_reject_legacy_and_keep_autopick_priority(
         "robot.wpilog",
         "can.hoot",
         "large.wpilogxz",
+        "fallback.wpilog",
     ]
     assert [p.name for p in doglog_calls] == [
         "driver.wpilog",
@@ -328,4 +363,5 @@ async def test_ds_wpilog_launchers_reject_legacy_and_keep_autopick_priority(
         "robot.wpilog",
         "driver_q2.wpilog",
         "large.wpilogxz",
+        "fallback.wpilog",
     ]

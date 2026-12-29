@@ -897,6 +897,14 @@ test.describe("Pit Agent Dashboard E2E", () => {
       const q3 = bundles.find((b) => b.event_dir === "2026_Manor" && b.display_name === "Q3");
       if (q1) {
         q1.files.push({
+          relative_path: "ds/FRC_20260401_Manor_Q1_stub.wpilog",
+          category: "ds_log",
+          original_filename: "FRC_20260401_Manor_Q1_stub.wpilog",
+          size_bytes: 512,
+          source_device: "ds",
+          sort_confidence: "verified",
+        });
+        q1.files.push({
           relative_path: "ds/FRC_20260401_Manor_Q1_ds.wpilog",
           category: "ds_log",
           original_filename: "FRC_20260401_Manor_Q1_ds.wpilog",
@@ -942,14 +950,19 @@ test.describe("Pit Agent Dashboard E2E", () => {
 
     await page.route("**/api/matches/*/open-advantagescope", async (route) => {
       const req = route.request();
-      launchPayloads.push({
-        url: new URL(req.url()).pathname,
-        body: req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null,
-      });
+      const pathname = new URL(req.url()).pathname;
+      const body = req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null;
+      launchPayloads.push({ url: pathname, body });
+      const rel = typeof body?.relative_path === "string" ? body.relative_path : "";
+      const filename = rel
+        ? rel.split("/").pop() ?? rel
+        : pathname.includes("_Q2/")
+          ? "FRC_20260401_Manor_Q2_ds.wpilogxz"
+          : "FRC_20260401_Manor_Q1_ds.wpilog";
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ status: "launched", filename: "FRC_20260401_Manor_Q1_ds.wpilog" }),
+        body: JSON.stringify({ status: "launched", filename }),
       });
     });
 
@@ -959,7 +972,7 @@ test.describe("Pit Agent Dashboard E2E", () => {
     const listbox = page.getByRole("listbox", { name: "Pit synced matches" });
     const inspector = page.locator('section[aria-label="Selected match pit inspector"]');
 
-    // Q1 has robot .wpilog + DS .wpilog + legacy .dslog -> split CTA row at exact 52px height.
+    // Q1 has robot .wpilog + small stub DS .wpilog + larger DS .wpilog + legacy .dslog -> split CTA row at exact 52px height.
     const q1Option = listbox.getByTestId("pit-match-q1");
     await q1Option.scrollIntoViewIfNeeded();
     await q1Option.click();
@@ -970,6 +983,10 @@ test.describe("Pit Agent Dashboard E2E", () => {
     await expect(dsBtn).toBeVisible();
     await expect(dsBtn).toBeEnabled();
     await expect(dsBtn).toHaveText("DS Log");
+    await expect(dsBtn).toHaveAttribute(
+      "aria-label",
+      "Open DS log FRC_20260401_Manor_Q1_ds.wpilog in AdvantageScope"
+    );
 
     const primaryBox = await primaryBtn.boundingBox();
     const dsBox = await dsBtn.boundingBox();
@@ -995,7 +1012,7 @@ test.describe("Pit Agent Dashboard E2E", () => {
       inspector.getByRole("button", { name: "Open FRC_20260401_Manor_Q1.dslog in DogLog Studio" })
     ).toHaveCount(0);
 
-    // Clicking DS Log launches the DS .wpilog explicitly.
+    // Clicking DS Log picks the larger DS .wpilog rather than the earlier stub segment.
     const [dsLaunchResp] = await Promise.all([
       page.waitForResponse((resp) => new URL(resp.url()).pathname.endsWith("/open-advantagescope")),
       dsBtn.click(),
@@ -1006,18 +1023,26 @@ test.describe("Pit Agent Dashboard E2E", () => {
       body: { relative_path: "ds/FRC_20260401_Manor_Q1_ds.wpilog" },
     });
 
-    // Q2 has DS .wpilogxz only -> no split button, main CTA enabled and launches cleanly.
+    // Q2 has DS .wpilogxz only -> no split button, main CTA enabled with DS-log tooltip and launches cleanly.
     const q2Option = listbox.getByTestId("pit-match-q2");
     await q2Option.scrollIntoViewIfNeeded();
     await q2Option.click();
     await expect(dsBtn).toHaveCount(0);
     await expect(primaryBtn).toBeEnabled();
+    await expect(primaryBtn).toHaveAttribute(
+      "title",
+      "Open DS log FRC_20260401_Manor_Q2_ds.wpilogxz in AdvantageScope"
+    );
     await expect(page.getByTestId("pit-open-doglog")).toBeEnabled();
     const [q2LaunchResp] = await Promise.all([
       page.waitForResponse((resp) => new URL(resp.url()).pathname.endsWith("/open-advantagescope")),
       primaryBtn.click(),
     ]);
     expect(q2LaunchResp.status()).toBe(200);
+    expect(await q2LaunchResp.json()).toEqual({
+      status: "launched",
+      filename: "FRC_20260401_Manor_Q2_ds.wpilogxz",
+    });
     expect(launchPayloads[1]).toEqual({
       url: "/api/matches/2026_Manor_Q2/open-advantagescope",
       body: null,
