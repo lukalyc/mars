@@ -336,12 +336,42 @@ try {
   assert.equal(metaSync.activeMatchSource, 'ds_fms')
   assert.equal(metaSync.activeMatchReplay, 2)
 
-  // Invalid / non-positive / blank values normalize to null
+  // Trimmed / case-preserved source values pass through cleanly
+  mockHealthOverrides = { active_match_source: '  ds_fms  ', active_match_replay: 1 }
+  const trimmedSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(trimmedSync.activeMatchSource, 'ds_fms')
+  assert.equal(trimmedSync.activeMatchReplay, 1)
+
+  mockHealthOverrides = { active_match_source: '  DS_FMS  ', active_match_replay: 1 }
+  const upperSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+    method: 'POST',
+    headers: { Origin: recorder.url }
+  })).json()
+  assert.equal(upperSync.activeMatchSource, 'DS_FMS')
+  assert.equal(upperSync.activeMatchReplay, 1)
+
+  // Empty/whitespace active_match_label clears activeMatchSource and activeMatchReplay
+  for (const emptyLabel of ['', '   ', null]) {
+    mockHealthOverrides = { active_match_label: emptyLabel, active_match_source: 'ds_fms', active_match_replay: 2 }
+    const emptyLabelSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
+      method: 'POST',
+      headers: { Origin: recorder.url }
+    })).json()
+    assert.equal(emptyLabelSync.connected, true)
+    assert.equal(emptyLabelSync.activeMatchSource, null)
+    assert.equal(emptyLabelSync.activeMatchReplay, null)
+  }
+
+  // Invalid / non-positive / blank / unsafe integer values normalize to null
   for (const invalid of [
     { active_match_source: '   ', active_match_replay: 0 },
     { active_match_source: 42, active_match_replay: -1 },
     { active_match_source: null, active_match_replay: 1.5 },
-    { active_match_source: '', active_match_replay: '1' }
+    { active_match_source: '', active_match_replay: '1' },
+    { active_event_year: 1e30, active_match_source: '', active_match_replay: 1e30 }
   ]) {
     mockHealthOverrides = invalid
     const invalidSync = await (await fetch(`${recorder.url}/api/cart/sync`, {
@@ -349,6 +379,7 @@ try {
       headers: { Origin: recorder.url }
     })).json()
     assert.equal(invalidSync.connected, true)
+    if ('active_event_year' in invalid) assert.equal(invalidSync.activeEventYear, null)
     assert.equal(invalidSync.activeMatchSource, null)
     assert.equal(invalidSync.activeMatchReplay, null)
   }

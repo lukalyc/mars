@@ -1015,12 +1015,13 @@ async function probeCartHealth() {
     cartStatus.connected = data?.status === 'ok'
     cartStatus.pairingRequired = data?.pairing_required === true
     cartStatus.activeEventCode = typeof data?.active_event_code === 'string' ? data.active_event_code : null
-    cartStatus.activeEventYear = Number.isInteger(data?.active_event_year) ? data.active_event_year : null
+    cartStatus.activeEventYear = Number.isSafeInteger(data?.active_event_year) ? data.active_event_year : null
     cartStatus.activeMatchLabel = typeof data?.active_match_label === 'string' ? data.active_match_label : null
-    cartStatus.activeMatchSource = cartStatus.connected && typeof data?.active_match_source === 'string' && data.active_match_source.trim()
+    const hasMatchLabel = Boolean(cartStatus.activeMatchLabel && cartStatus.activeMatchLabel.trim())
+    cartStatus.activeMatchSource = cartStatus.connected && hasMatchLabel && typeof data?.active_match_source === 'string' && data.active_match_source.trim()
       ? data.active_match_source.trim()
       : null
-    cartStatus.activeMatchReplay = cartStatus.connected && Number.isInteger(data?.active_match_replay) && data.active_match_replay > 0
+    cartStatus.activeMatchReplay = cartStatus.connected && hasMatchLabel && Number.isSafeInteger(data?.active_match_replay) && data.active_match_replay > 0
       ? data.active_match_replay
       : null
     if (!config.pairingToken && data?.pairing_required === true) {

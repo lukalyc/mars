@@ -32,8 +32,10 @@ let yearManuallyEdited = false
 let lastAutoFilledYear = localStorage.getItem('recorder-year') === null ? String(new Date().getFullYear()) : ''
 let matchManuallyEdited = false
 let lastAutoFilledMatch = ''
-let lastSavedMatch = localStorage.getItem('recorder-last-match') || ''
-let lastSavedReplay = 0
+let lastSavedMatch = (localStorage.getItem('recorder-last-match') || '').trim()
+let lastSavedEvent = (localStorage.getItem('recorder-last-event') || '').trim()
+let lastSavedYear = (localStorage.getItem('recorder-last-year') || '').trim()
+let lastSavedReplay = readSavedReplay()
 const pendingKey = 'robonauts-pending-recording'
 const BUILTIN_MIC_RE = /microphone|built-?in|internal|realtek|array|headset|airpods|bluetooth|communications|webcam|integrated|laptop|\bmic\b|dmic|smart\s*sound|hands-?free/i
 const CAPTURE_AUDIO_RE = /hdmi|capture|cam\s*link|elgato|magewell|aver|blackmagic|usb\s*video|macro\s*silicon|ugreen|genki|evga|razer\s*ripsaw|game\s*capture|digital\s*audio\s*interface/i
@@ -61,8 +63,28 @@ function formatMatchLabel(label, seasonYear) {
   return trimmed
 }
 
-function parseMatchRank(label) {
-  const match = /^\s*(practice|prac|p|qualifications?|quals?|qm|q|elims?|playoffs?|e)\s*0*([1-9]\d*)\s*$/i.exec(String(label || ''))
+function parseReplayCount(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0
+}
+
+function readSavedReplay() {
+  const raw = localStorage.getItem('recorder-last-replay')
+  if (raw === null) return 0
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return 0
+  return parseReplayCount(Number(trimmed))
+}
+
+function parseMatchRank(label, seasonYear) {
+  const text = String(label || '').trim()
+  if (!text) return null
+  const yearNum = Number(seasonYear)
+  const isModernPlayoffs = !(Number.isFinite(yearNum) && yearNum > 0 && yearNum < 2023)
+  if (isModernPlayoffs) {
+    const finals = /^(?:finals?|f)\s*0*([1-3])$/i.exec(text)
+    if (finals) return 2 * 1_000_000 + 13 + Number(finals[1])
+  }
+  const match = /^(practice|prac|p|qualifications?|quals?|qm|q|elims?|playoffs?|e)\s*0*([1-9]\d*)$/i.exec(text)
   if (!match) return null
   const prefix = match[1].toLowerCase()
   const type = prefix[0] === 'q' ? 1 : (prefix[0] === 'e' || prefix.startsWith('playoff')) ? 2 : 0
@@ -450,6 +472,13 @@ async function save(withCard) {
   const details = metadata()
   if (!details || !draft || saving) return
   if (withCard) details.card = card.toDataURL('image/png')
+  const cartSnapshot = cartState ? {
+    connected: Boolean(cartState.connected),
+    activeMatchLabel: cartState.activeMatchLabel,
+    activeEventCode: cartState.activeEventCode,
+    activeEventYear: cartState.activeEventYear,
+    activeMatchReplay: cartState.activeMatchReplay
+  } : null
   saving = true
   updateControls()
   sayError('')
@@ -463,17 +492,33 @@ async function save(withCard) {
     generated = false
     card.hidden = true
     localStorage.setItem('recorder-view', details.view)
-    const cartDisplay = cartState?.activeMatchLabel ? formatMatchLabel(cartState.activeMatchLabel, cartState.activeEventYear) : ''
-    const cartReplay = Number.isInteger(cartState?.activeMatchReplay) && cartState.activeMatchReplay > 0 ? cartState.activeMatchReplay : 0
-    const savedRank = parseMatchRank(details.match)
-    const cartRank = parseMatchRank(cartDisplay)
-    const matchesCart = Boolean(cartDisplay && (
-      cartDisplay.toLowerCase() === details.match.toLowerCase() ||
+    const savedMatch = details.match.trim()
+    const savedEvent = String(details.eventCode || details.event || '').trim()
+    const savedYear = String(details.year || '').trim()
+    const cartEvent = String(cartSnapshot?.activeEventCode || '').trim()
+    const cartYear = cartSnapshot?.activeEventYear ? String(cartSnapshot.activeEventYear).trim() : ''
+    const snapshotDifferentEvent = Boolean(
+      (cartEvent && savedEvent && cartEvent.toLowerCase() !== savedEvent.toLowerCase()) ||
+      (cartYear && savedYear && cartYear !== savedYear)
+    )
+    const cartDisplay = cartSnapshot?.connected && cartSnapshot.activeMatchLabel
+      ? formatMatchLabel(cartSnapshot.activeMatchLabel, cartSnapshot.activeEventYear)
+      : ''
+    const cartReplay = cartSnapshot?.connected ? parseReplayCount(cartSnapshot.activeMatchReplay) : 0
+    const savedRank = parseMatchRank(savedMatch, savedYear)
+    const cartRank = parseMatchRank(cartDisplay, cartSnapshot?.activeEventYear || savedYear)
+    const matchesCart = Boolean(cartSnapshot?.connected && !snapshotDifferentEvent && cartDisplay && (
+      cartDisplay.trim().toLowerCase() === savedMatch.toLowerCase() ||
       (savedRank !== null && cartRank !== null && savedRank === cartRank)
     ))
-    lastSavedMatch = details.match
+    lastSavedMatch = savedMatch
+    lastSavedEvent = savedEvent
+    lastSavedYear = savedYear
     lastSavedReplay = matchesCart ? cartReplay : 0
-    localStorage.setItem('recorder-last-match', details.match)
+    localStorage.setItem('recorder-last-match', lastSavedMatch)
+    localStorage.setItem('recorder-last-event', lastSavedEvent)
+    localStorage.setItem('recorder-last-year', lastSavedYear)
+    localStorage.setItem('recorder-last-replay', String(lastSavedReplay))
     byId('match').value = ''
     matchManuallyEdited = false
     lastAutoFilledMatch = ''
@@ -540,14 +585,16 @@ function renderCartStatus(state) {
   }
 
   const displayMatch = state.activeMatchLabel ? formatMatchLabel(state.activeMatchLabel, state.activeEventYear) : ''
-  const replayCount = Number.isInteger(state.activeMatchReplay) && state.activeMatchReplay > 0 ? state.activeMatchReplay : 0
+  const replayCount = parseReplayCount(state.activeMatchReplay)
   const activeParts = [
     [state.activeEventYear, state.activeEventCode].filter(Boolean).join(' '),
     displayMatch
   ].filter(Boolean)
   const metaParts = []
   if (displayMatch) {
-    if (state.activeMatchSource === 'ds_fms') metaParts.push('DS FMS')
+    if (typeof state.activeMatchSource === 'string' && state.activeMatchSource.trim().toLowerCase() === 'ds_fms') {
+      metaParts.push('DS FMS')
+    }
     if (replayCount > 0) metaParts.push('Replay ' + replayCount)
   }
   const hasVisibleError = Boolean(state.lastError && state.lastError !== 'Cart Hub unreachable')
@@ -589,14 +636,26 @@ function renderCartStatus(state) {
         lastAutoFilledYear = nextYear
       }
     }
+    const cartEvent = String(state.activeEventCode || '').trim()
+    const cartYear = state.activeEventYear ? String(state.activeEventYear).trim() : ''
+    const isDifferentEvent = Boolean(
+      (lastSavedEvent && cartEvent && lastSavedEvent.toLowerCase() !== cartEvent.toLowerCase()) ||
+      (lastSavedYear && cartYear && lastSavedYear !== cartYear)
+    )
+    if (isDifferentEvent && lastSavedReplay !== 0) {
+      lastSavedReplay = 0
+      localStorage.setItem('recorder-last-replay', '0')
+    }
     if (displayMatch) {
       const matchInput = byId('match')
       const currentMatch = matchInput.value.trim()
-      const matchesLastSaved = Boolean(lastSavedMatch && displayMatch.toLowerCase() === lastSavedMatch.toLowerCase())
-      const cartRank = parseMatchRank(displayMatch)
-      const savedRank = parseMatchRank(lastSavedMatch)
-      const sameRank = cartRank !== null && savedRank !== null && cartRank === savedRank
-      const isRegressive = cartRank !== null && savedRank !== null && cartRank < savedRank
+      const trimmedSavedMatch = lastSavedMatch.trim()
+      const matchesLastSaved = Boolean(!isDifferentEvent && trimmedSavedMatch && displayMatch.trim().toLowerCase() === trimmedSavedMatch.toLowerCase())
+      const cartRank = parseMatchRank(displayMatch, state.activeEventYear)
+      const savedYearForRank = lastSavedYear || state.activeEventYear || byId('year').value
+      const savedRank = !isDifferentEvent ? parseMatchRank(trimmedSavedMatch, savedYearForRank) : null
+      const sameRank = !isDifferentEvent && cartRank !== null && savedRank !== null && cartRank === savedRank
+      const isRegressive = !isDifferentEvent && cartRank !== null && savedRank !== null && cartRank < savedRank
       const isSameMatch = matchesLastSaved || sameRank
       const isNewReplay = isSameMatch && replayCount > lastSavedReplay
       const blockedByLastSaved = (isSameMatch && !isNewReplay) || isRegressive

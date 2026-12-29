@@ -1039,7 +1039,7 @@ async function runTests() {
     })
     await flushMicrotasks()
 
-    // parseMatchRank ordering and format support (P < Q < E; Test / F1 / invalid -> null)
+    // parseMatchRank ordering and format support (P < Q < E, Finals F1-F3, Test/F4/invalid -> null)
     assert.equal(h.run("parseMatchRank('Q42')"), h.run("parseMatchRank('Q 42')"))
     assert.equal(h.run("parseMatchRank('Q42')"), h.run("parseMatchRank('Qual 42')"))
     assert.equal(h.run("parseMatchRank('Q042')"), h.run("parseMatchRank('QM 42')"))
@@ -1048,10 +1048,24 @@ async function runTests() {
     assert.ok(h.run("parseMatchRank('Q42') < parseMatchRank('E1')"))
     assert.ok(h.run("parseMatchRank('P12') < parseMatchRank('Q5')"))
     assert.ok(h.run("parseMatchRank('E1') < parseMatchRank('Playoff 2')"))
+    assert.equal(h.run("parseMatchRank('F1', 2026)"), h.run("parseMatchRank('E14', 2026)"))
+    assert.equal(h.run("parseMatchRank('F1', 2026)"), h.run("parseMatchRank('F 1', 2026)"))
+    assert.equal(h.run("parseMatchRank('F1', 2026)"), h.run("parseMatchRank('F01', 2026)"))
+    assert.equal(h.run("parseMatchRank('F1', 2026)"), h.run("parseMatchRank('Final 1', 2026)"))
+    assert.equal(h.run("parseMatchRank('F2', 2026)"), h.run("parseMatchRank('Finals 2', 2026)"))
+    assert.ok(h.run("parseMatchRank('E13', 2026) < parseMatchRank('F1', 2026)"))
+    assert.ok(h.run("parseMatchRank('F1', 2026) < parseMatchRank('F2', 2026)"))
+    assert.ok(h.run("parseMatchRank('F2', 2026) < parseMatchRank('F3', 2026)"))
+    assert.equal(h.run("parseMatchRank('F1', 2022)"), null)
+    assert.equal(h.run("parseMatchRank('F0', 2026)"), null)
+    assert.equal(h.run("parseMatchRank('F4', 2026)"), null)
     assert.equal(h.run("parseMatchRank('Test')"), null)
     assert.equal(h.run("parseMatchRank('Test 1')"), null)
-    assert.equal(h.run("parseMatchRank('F1')"), null)
     assert.equal(h.run("parseMatchRank('Q0')"), null)
+    assert.equal(h.run("parseMatchRank('Q-5')"), null)
+    assert.equal(h.run("parseMatchRank('Q1.5')"), null)
+    assert.equal(h.run("parseMatchRank('Q1000000')"), null)
+    assert.equal(h.run("parseMatchRank('Q99999999999999999999')"), null)
     assert.equal(h.run("parseMatchRank('')"), null)
 
     // Save Q42 (no replay metadata on Cart)
@@ -1061,6 +1075,9 @@ async function runTests() {
     h.el('save-plain').dispatchEvent('click')
     await flushMicrotasks(30)
     assert.equal(h.run('lastSavedMatch'), 'Q42')
+    assert.equal(h.store.get('recorder-last-event'), 'TXHOU')
+    assert.equal(h.store.get('recorder-last-year'), '2026')
+    assert.equal(h.store.get('recorder-last-replay'), '0')
     assert.equal(h.el('match').value, '')
 
     // Stale Cart Q41 does NOT auto-fill backwards, but keeps manual Fill from Cart visible & working.
@@ -1070,7 +1087,7 @@ async function runTests() {
       activeEventCode: 'TXHOU',
       activeEventYear: 2026,
       activeMatchLabel: 'Q41',
-      activeMatchSource: 'ds_fms',
+      activeMatchSource: '  DS_FMS  ',
       pendingCount: 0
     })})`)
     assert.equal(h.el('match').value, '')
@@ -1090,6 +1107,19 @@ async function runTests() {
     })})`)
     assert.equal(h.el('match').value, '')
 
+    // Trimmed lastSavedMatch still guards against stale/equal matches.
+    h.run("lastSavedMatch = ' Q42 '")
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+    h.run("lastSavedMatch = 'Q42'")
+
     // Manual Fill from Cart still lets operator deliberately pick stale Q41.
     h.run(`renderCartStatus(${JSON.stringify({
       configured: true,
@@ -1105,6 +1135,19 @@ async function runTests() {
     // Clear field to verify replay & forward auto-fill directly from empty #match.
     h.el('match').value = ''
     h.run("lastAutoFilledMatch = ''; matchManuallyEdited = false")
+
+    // Unsafe integer activeMatchReplay (1e30) is ignored for hint and replay override.
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1e30,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+    assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q42')
 
     // Same match Q42 with activeMatchReplay: 1 shows Replay 1 hint and auto-fills cleanly.
     h.run(`renderCartStatus(${JSON.stringify({
@@ -1124,6 +1167,8 @@ async function runTests() {
     h.run("draft = { id: 'pending-rank-2' }")
     h.el('save-plain').dispatchEvent('click')
     await flushMicrotasks(30)
+    assert.equal(h.run('lastSavedReplay'), 1)
+    assert.equal(h.store.get('recorder-last-replay'), '1')
     assert.equal(h.el('match').value, '')
     h.run(`renderCartStatus(${JSON.stringify({
       configured: true,
@@ -1147,6 +1192,50 @@ async function runTests() {
     })})`)
     assert.equal(h.el('match').value, 'Q42')
     assert.equal(h.el('cart-hint-text').textContent, 'Cart active: 2026 TXHOU · Q42 · Replay 2')
+
+    // Replay 2 -> Replay 1 downgrade after saving Replay 2 stays suppressed.
+    h.run("draft = { id: 'pending-rank-r2' }")
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.run('lastSavedReplay'), 2)
+    assert.equal(h.store.get('recorder-last-replay'), '2')
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+
+    // Same-rank Qual 42 replay tracking against saved Q42 (Replay 1 suppressed vs 2, Replay 3 advances).
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Qual 42',
+      activeMatchReplay: 3,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'Qual 42')
+    h.run("draft = { id: 'pending-rank-qual42' }")
+    h.el('match').value = 'Q42'
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.run('lastSavedReplay'), 3)
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Qual 42',
+      activeMatchReplay: 3,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
 
     // Non-ds_fms source and non-positive replay add no hint clutter.
     h.run(`renderCartStatus(${JSON.stringify({
@@ -1172,6 +1261,62 @@ async function runTests() {
       pendingCount: 0
     })})`)
     assert.equal(h.el('match').value, 'E1')
+
+    // Finals F2 blocks stale F1, E13, and Q99; F1 <-> E14 replay tracking works seamlessly.
+    h.run("draft = { id: 'pending-rank-f2' }")
+    h.el('match').value = 'F2'
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    for (const stale of ['F1', 'E13', 'E14', 'Q99']) {
+      h.run(`renderCartStatus(${JSON.stringify({
+        configured: true,
+        connected: true,
+        activeEventCode: 'TXHOU',
+        activeEventYear: 2026,
+        activeMatchLabel: stale,
+        pendingCount: 0
+      })})`)
+      assert.equal(h.el('match').value, '', `Expected stale ${stale} not to auto-fill after F2`)
+    }
+    h.run("draft = { id: 'pending-rank-f1' }")
+    h.el('match').value = 'F1'
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.run('lastSavedReplay'), 0)
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'E14',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'F1')
+    h.run("draft = { id: 'pending-rank-f1-r1' }")
+    h.el('save-plain').dispatchEvent('click')
+    await flushMicrotasks(30)
+    assert.equal(h.run('lastSavedReplay'), 1)
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'E14',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, '')
+    h.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'E14',
+      activeMatchReplay: 2,
+      pendingCount: 0
+    })})`)
+    assert.equal(h.el('match').value, 'F1')
 
     // Cross-type P10 -> Q1 advances; Q5 -> P12 is regressive and does not auto-fill.
     h.run("draft = { id: 'pending-rank-p10' }")
@@ -1204,6 +1349,177 @@ async function runTests() {
     })})`)
     assert.equal(h.el('match').value, '')
     assert.equal(h.el('fill-from-cart').hidden, false)
+  })
+
+  test('save() snapshots cartState before await, persists replay across reload, and scopes guards per event/year', async () => {
+    // In-flight save() race: cartState advances from Q42 (no replay) to Q42 Replay 1 during publish.
+    let resolvePublish
+    const hRace = createHarness({
+      localStorage: { 'robonauts-pending-recording': 'pending-race-1' },
+      fetch: async path => {
+        if (path === '/api/library') return makeJsonResponse(200, [])
+        if (path === '/api/cart/status') return makeJsonResponse(200, { configured: false })
+        if (path.startsWith('/api/pending')) return makeJsonResponse(200, { available: true })
+        if (path.startsWith('/api/publish')) {
+          return await new Promise(resolve => {
+            resolvePublish = () => resolve(makeJsonResponse(200, {
+              location: 'Match Footage',
+              event: '2026_TXHOU',
+              duration: 135.0
+            }))
+          })
+        }
+        return makeJsonResponse(200, '')
+      }
+    })
+    await flushMicrotasks()
+    hRace.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: null,
+      pendingCount: 0
+    })})`)
+    await hRace.el('fill-from-cart').dispatchEventAsync('click')
+    hRace.el('save-plain').dispatchEvent('click')
+    assert.equal(hRace.run('saving'), true)
+
+    // Mid-publish poll updates cartState to Q42 Replay 1.
+    hRace.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    resolvePublish()
+    await flushMicrotasks(30)
+    assert.equal(hRace.run('lastSavedReplay'), 0)
+    assert.equal(hRace.store.get('recorder-last-replay'), '0')
+
+    // Subsequent status render with Q42 Replay 1 auto-fills Q42 because Replay 1 arrived after save started.
+    hRace.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(hRace.el('match').value, 'Q42')
+
+    // Disconnected cartState with stale activeMatchReplay must NOT poison lastSavedReplay.
+    hRace.run("draft = { id: 'pending-race-offline' }")
+    hRace.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: false,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 2,
+      pendingCount: 0
+    })})`)
+    hRace.el('match').value = 'Q42'
+    hRace.el('save-plain').dispatchEvent('click')
+    resolvePublish()
+    await flushMicrotasks(30)
+    assert.equal(hRace.run('lastSavedReplay'), 0)
+    assert.equal(hRace.store.get('recorder-last-replay'), '0')
+
+    // Reload with persisted recorder-last-replay suppresses Replay 1 and fills Replay 2.
+    const hReload = createHarness({
+      localStorage: {
+        'recorder-last-match': 'Q42',
+        'recorder-last-event': 'TXHOU',
+        'recorder-last-year': '2026',
+        'recorder-last-replay': '1'
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(hReload.run('lastSavedReplay'), 1)
+    hReload.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 1,
+      pendingCount: 0
+    })})`)
+    assert.equal(hReload.el('match').value, '')
+    hReload.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q42',
+      activeMatchReplay: 2,
+      pendingCount: 0
+    })})`)
+    assert.equal(hReload.el('match').value, 'Q42')
+
+    // Event transition TXHOU Q78 -> TXAUS Q1 resets lastSavedReplay and auto-fills Q1.
+    const hEventSwitch = createHarness({
+      localStorage: {
+        'recorder-last-match': 'Q78',
+        'recorder-last-event': 'TXHOU',
+        'recorder-last-year': '2026',
+        'recorder-last-replay': '1'
+      }
+    })
+    await flushMicrotasks()
+    hEventSwitch.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXAUS',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q1',
+      pendingCount: 0
+    })})`)
+    assert.equal(hEventSwitch.el('match').value, 'Q1')
+    assert.equal(hEventSwitch.run('lastSavedReplay'), 0)
+    assert.equal(hEventSwitch.store.get('recorder-last-replay'), '0')
+
+    // Year transition TXHOU 2025 Q78 -> TXHOU 2026 Q1 also auto-fills Q1.
+    const hYearSwitch = createHarness({
+      localStorage: {
+        'recorder-last-match': 'Q78',
+        'recorder-last-event': 'TXHOU',
+        'recorder-last-year': '2025',
+        'recorder-last-replay': '1'
+      }
+    })
+    await flushMicrotasks()
+    hYearSwitch.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q1',
+      pendingCount: 0
+    })})`)
+    assert.equal(hYearSwitch.el('match').value, 'Q1')
+    assert.equal(hYearSwitch.run('lastSavedReplay'), 0)
+
+    // Backwards-compatibility: legacy localStorage with only recorder-last-match still blocks regression.
+    const hLegacy = createHarness({
+      localStorage: { 'recorder-last-match': 'Q42' }
+    })
+    await flushMicrotasks()
+    hLegacy.run(`renderCartStatus(${JSON.stringify({
+      configured: true,
+      connected: true,
+      activeEventCode: 'TXHOU',
+      activeEventYear: 2026,
+      activeMatchLabel: 'Q41',
+      pendingCount: 0
+    })})`)
+    assert.equal(hLegacy.el('match').value, '')
   })
 
   test('save() forwards eventCode, notes Deprioritized Footage, resets matchManuallyEdited, and disables controls while saving', async () => {
