@@ -25,6 +25,7 @@ from frc_match_core import (
     atomic_write_json,
     cleanup_part_files,
     compute_file_sha256,
+    is_wpilog_overflow_segment,
 )
 from frc_match_core.http_security import (
     send_signed_cart_request,
@@ -115,6 +116,7 @@ class DebriefSyncEngine:
         self._startup_cleaned = False
         self._sha256_cache: dict[tuple[str, int, int], str] = {}
         self._last_acked_signature: str | None = None
+        self._last_acked_manifest_updated_at: datetime | None = None
 
         self.link_state: str = "undocked"
         self.cart_active_event: str | None = None
@@ -281,10 +283,10 @@ class DebriefSyncEngine:
                     continue
                 files.append(Path(root_dir) / fname)
 
-        # Unlink robot logs first: if AdvantageScope locks a .wpilog/.hoot file, abort BEFORE touching video.
+        # Unlink robot logs first: if AdvantageScope locks a .wpilog/.wpilogxz/.hoot file, abort BEFORE touching video.
         def _priority(p: Path) -> tuple[int, str]:
             name = p.name.lower()
-            if name.endswith((".wpilog", ".hoot", ".dslog")):
+            if name.endswith((".wpilog", ".wpilogxz", ".hoot", ".dslog")):
                 return (0, str(p))
             return (1, str(p))
 
@@ -543,6 +545,25 @@ class DebriefSyncEngine:
         for entry in rmanifest.files:
             norm_rel = entry.relative_path.replace("\\", "/")
             if pending_transcode_files and (rmanifest.bundle_id, norm_rel) in pending_transcode_files:
+                continue
+            filename = norm_rel.rsplit("/", 1)[-1]
+            orig_name = (
+                entry.original_filename.replace("\\", "/").rsplit("/", 1)[-1]
+                if entry.original_filename
+                else ""
+            )
+            if entry.category in ("robot_log", "ds_log") and (
+                is_wpilog_overflow_segment(filename)
+                or (orig_name and is_wpilog_overflow_segment(orig_name))
+                or (entry.wpilog_segment is not None and entry.wpilog_segment >= 2)
+            ):
+                logger.debug(
+                    "Skipping wpilog overflow segment in %s: %s (original=%r, segment=%r)",
+                    rmanifest.bundle_id,
+                    entry.relative_path,
+                    entry.original_filename,
+                    entry.wpilog_segment,
+                )
                 continue
             if (
                 entry.category == "limelight_video"
@@ -901,6 +922,7 @@ class DebriefSyncEngine:
             docked_seconds = now - self._docked_since_mono
             self._docked_since_mono = None
             self._last_acked_signature = None
+            self._last_acked_manifest_updated_at = None
             if (
                 self.config.auto_open_on_disconnect
                 and docked_seconds >= float(self.config.min_dock_seconds_for_auto_open)
@@ -1042,6 +1064,7 @@ class DebriefSyncEngine:
 
             if not manifests:
                 self._last_acked_signature = None
+                self._last_acked_manifest_updated_at = None
                 await self._set_link_state("docked_ready", error=None)
                 await self._send_heartbeat(
                     client, status="idle", detail="Docked · Waiting for match"
@@ -1117,7 +1140,11 @@ class DebriefSyncEngine:
                     f"{latest.bundle_id}:{len(latest_entries)}:"
                     f"{','.join(f.sha256[:8] for f in latest_entries)}"
                 )
-                if p1 > 0 or sig != self._last_acked_signature:
+                needs_reack = (
+                    latest.sync_state.debrief_devices != "complete"
+                    and latest.updated_at != self._last_acked_manifest_updated_at
+                )
+                if p1 > 0 or sig != self._last_acked_signature or needs_reack:
                     ack_resp = await send_signed_cart_request(
                         client,
                         self.cart_url,
@@ -1137,6 +1164,7 @@ class DebriefSyncEngine:
                     )
                     ack_resp.raise_for_status()
                     self._last_acked_signature = sig
+                    self._last_acked_manifest_updated_at = latest.updated_at
                     already_acked = True
                 self.last_synced_bundle_id = latest.bundle_id
                 await self._set_link_state("docked_ready", error=None)
