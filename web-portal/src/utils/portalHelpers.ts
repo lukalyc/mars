@@ -55,7 +55,17 @@ export function getRobotWpilogFiles(match: PortalMatchSummary | null): PortalFil
 
 export function getDsWpilogFiles(match: PortalMatchSummary | null): PortalFileEntry[] {
   if (!match) return [];
-  return match.files.filter((f) => isDsWpilogFile(f));
+  return match.files
+    .filter((f) => isDsWpilogFile(f))
+    .sort((a, b) => {
+      const sa = Number.isFinite(a.size_bytes) && a.size_bytes > 0 ? a.size_bytes : 0;
+      const sb = Number.isFinite(b.size_bytes) && b.size_bytes > 0 ? b.size_bytes : 0;
+      if (sa !== sb) return sb - sa;
+      const aXz = a.relative_path.toLowerCase().endsWith(".wpilogxz") ? 1 : 0;
+      const bXz = b.relative_path.toLowerCase().endsWith(".wpilogxz") ? 1 : 0;
+      if (aXz !== bXz) return aXz - bXz;
+      return a.relative_path < b.relative_path ? -1 : a.relative_path > b.relative_path ? 1 : 0;
+    });
 }
 
 export function getWpilogFiles(match: PortalMatchSummary | null): PortalFileEntry[] {

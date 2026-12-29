@@ -420,55 +420,74 @@ describe("Web Portal helpers", () => {
       assert.deepEqual(getWpilogFiles(null), []);
     });
 
-    it("classifies DS .wpilog/.wpilogxz files and sorts robot logs ahead of DS logs", () => {
+    it("classifies DS .wpilog/.wpilogxz files and sorts deterministically largest-first after robot logs", () => {
       assert.equal(DS_LOG_AUTO_LOAD_MAX_BYTES, 40 * 1024 * 1024);
 
       const dsCategorized = makeFile({
         relative_path: "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
         original_filename: "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
         category: "ds_log",
+        size_bytes: 2048,
       });
       const dsPrefixOnly = makeFile({
-        relative_path: "DriverStation/FIRST_DS_backup.WPILOGXZ",
-        original_filename: "FIRST_DS_backup.WPILOGXZ",
+        relative_path: "DriverStation/FIRST_DS_backup.WPILOG",
+        original_filename: "FIRST_DS_backup.WPILOG",
         category: "robot_log",
+        size_bytes: 4096,
       });
-      const dsShortPrefix = makeFile({
-        relative_path: "ds/legacy.wpilog",
-        original_filename: "legacy.wpilog",
+      const dsShortUpperXz = makeFile({
+        relative_path: "DS/legacy_b.WPILOGXZ",
+        original_filename: "legacy_b.WPILOGXZ",
         category: "other",
+        size_bytes: 2048,
       });
       const dsCategoryOtherPath = makeFile({
         relative_path: "logs/custom_ds.wpilog",
         original_filename: "custom_ds.wpilog",
         category: "ds_log",
+        size_bytes: 1024,
+      });
+      const dsTieAlpha = makeFile({
+        relative_path: "ds/alpha.wpilog",
+        original_filename: "alpha.wpilog",
+        category: "ds_log",
+        size_bytes: 2048,
       });
       const dsNonWpilog = makeFile({
         relative_path: "driverstation/match.dslog",
         original_filename: "match.dslog",
         category: "ds_log",
       });
+      const dsEvents = makeFile({
+        relative_path: "driverstation/match.dsevents",
+        original_filename: "match.dsevents",
+        category: "ds_log",
+      });
       const robot1 = makeFile({
         relative_path: "robot/FRC_20270320_140215_TXHOU_Q42.wpilog",
         original_filename: "FRC_20270320_140215_TXHOU_Q42.wpilog",
         category: "robot_log",
+        size_bytes: 512,
       });
       const robot2 = makeFile({
-        relative_path: "logs/secondary.wpilogxz",
-        original_filename: "secondary.wpilogxz",
+        relative_path: "logs/driverstation/foo.wpilog",
+        original_filename: "foo.wpilog",
         category: "robot_log",
+        size_bytes: 9999,
       });
       const hoot = makeFile({
-        relative_path: "robot/drive.hoot",
+        relative_path: "driverstation/drive.hoot",
         original_filename: "drive.hoot",
         category: "hoot_log",
       });
 
       assert.equal(isDsWpilogFile(dsCategorized), true);
       assert.equal(isDsWpilogFile(dsPrefixOnly), true);
-      assert.equal(isDsWpilogFile(dsShortPrefix), true);
+      assert.equal(isDsWpilogFile(dsShortUpperXz), true);
       assert.equal(isDsWpilogFile(dsCategoryOtherPath), true);
+      assert.equal(isDsWpilogFile(dsTieAlpha), true);
       assert.equal(isDsWpilogFile(dsNonWpilog), false);
+      assert.equal(isDsWpilogFile(dsEvents), false);
       assert.equal(isDsWpilogFile(robot1), false);
       assert.equal(isDsWpilogFile(robot2), false);
       assert.equal(isDsWpilogFile(hoot), false);
@@ -477,25 +496,28 @@ describe("Web Portal helpers", () => {
         files: [
           dsCategorized,
           dsNonWpilog,
+          dsEvents,
           robot1,
           dsPrefixOnly,
           hoot,
+          dsShortUpperXz,
           robot2,
-          dsShortPrefix,
+          dsTieAlpha,
           dsCategoryOtherPath,
         ],
       });
 
       assert.deepEqual(
         getRobotWpilogFiles(match).map((f) => f.relative_path),
-        ["robot/FRC_20270320_140215_TXHOU_Q42.wpilog", "logs/secondary.wpilogxz"]
+        ["robot/FRC_20270320_140215_TXHOU_Q42.wpilog", "logs/driverstation/foo.wpilog"]
       );
       assert.deepEqual(
         getDsWpilogFiles(match).map((f) => f.relative_path),
         [
+          "DriverStation/FIRST_DS_backup.WPILOG",
           "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
-          "DriverStation/FIRST_DS_backup.WPILOGXZ",
-          "ds/legacy.wpilog",
+          "ds/alpha.wpilog",
+          "DS/legacy_b.WPILOGXZ",
           "logs/custom_ds.wpilog",
         ]
       );
@@ -503,10 +525,11 @@ describe("Web Portal helpers", () => {
         getWpilogFiles(match).map((f) => f.relative_path),
         [
           "robot/FRC_20270320_140215_TXHOU_Q42.wpilog",
-          "logs/secondary.wpilogxz",
+          "logs/driverstation/foo.wpilog",
+          "DriverStation/FIRST_DS_backup.WPILOG",
           "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
-          "DriverStation/FIRST_DS_backup.WPILOGXZ",
-          "ds/legacy.wpilog",
+          "ds/alpha.wpilog",
+          "DS/legacy_b.WPILOGXZ",
           "logs/custom_ds.wpilog",
         ]
       );

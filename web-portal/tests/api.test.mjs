@@ -923,10 +923,23 @@ describe("Web Portal API — projection, resilience, authoritative names, driver
     drive.addFile(dsNew, "2026_03_20_10_00.dsevents", "dsevents-bytes");
     drive.addFile(dsNew, "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog", "ds-wpilog-bytes");
     drive.addFile(dsNew, "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilogxz", "ds-wpilogxz-bytes");
+    drive.addFile(dsNew, "inside_ds.hoot", "hoot-in-ds");
+    const dsSub = drive.addFolder(dsNew, "sub");
+    drive.addFile(dsSub, "a.wpilog", "nested-ds-wpilog");
+
+    const dsUpper = drive.addFolder(q5, "DriverStation");
+    drive.addFile(dsUpper, "UPPER.WPILOG", "upper-ds-wpilog");
 
     const dsLegacy = drive.addFolder(q5, "ds");
     drive.addFile(dsLegacy, "legacy.dslog", "legacy-bytes");
     drive.addFile(dsLegacy, "legacy.wpilog", "legacy-wpilog-bytes");
+
+    const dsLegacyUpper = drive.addFolder(q5, "DS");
+    drive.addFile(dsLegacyUpper, "UPPER.WPILOGXZ", "upper-ds-wpilogxz");
+
+    const logsDir = drive.addFolder(q5, "logs");
+    const logsDsDir = drive.addFolder(logsDir, "driverstation");
+    drive.addFile(logsDsDir, "a.wpilog", "logs-nested-robot-wpilog");
 
     const robotDir = drive.addFolder(q5, "robot");
     drive.addFile(robotDir, "run.wpilog", "wpilog-bytes");
@@ -937,15 +950,63 @@ describe("Web Portal API — projection, resilience, authoritative names, driver
     const underscoreDir = drive.addFolder(q5, "_internal");
     drive.addFile(underscoreDir, "skip.wpilog", "nope");
 
+    const q6 = drive.addFolder(evId, "Q6");
+    drive.addFile(
+      q6,
+      "manifest.json",
+      JSON.stringify({
+        event_code: "TXMAN",
+        event_dir: "2026_TXMAN",
+        match_dir: "Q6",
+        display_name: "Q6",
+        match_type: "Q",
+        match_number: 6,
+        updated_at: "2026-03-20T12:30:00Z",
+        files: [
+          {
+            relative_path: "logs/custom_ds.wpilog",
+            category: "ds_log",
+            original_filename: "custom_ds.wpilog",
+            size_bytes: 256,
+          },
+          {
+            relative_path: "logs/custom_ds.wpilogxz",
+            category: "ds_log",
+            original_filename: "custom_ds.wpilogxz",
+            size_bytes: 128,
+          },
+          {
+            relative_path: "logs/driverstation/a.wpilog",
+            category: "robot_log",
+            original_filename: "a.wpilog",
+            size_bytes: 512,
+          },
+          {
+            relative_path: "driverstation/inside_ds.hoot",
+            category: "ds_log",
+            original_filename: "inside_ds.hoot",
+            size_bytes: 64,
+          },
+          {
+            relative_path: "logs/other_cat.wpilog",
+            category: "other",
+            original_filename: "other_cat.wpilog",
+            size_bytes: 32,
+          },
+        ],
+      })
+    );
+
     globalThis.fetch = drive.fetch;
     const resp = await matchesRoute.onRequestGet(
       makeCtx(new Request("https://portal.test/api/matches?event=2026_TXMAN"), makeEnv())
     );
     assert.equal(resp.status, 200);
     const { matches } = await resp.json();
-    assert.equal(matches.length, 1);
+    assert.equal(matches.length, 2);
 
-    const byRel = new Map(matches[0].files.map((f) => [f.relative_path, f]));
+    const q5Match = matches.find((m) => m.match_dir === "Q5");
+    const byRel = new Map(q5Match.files.map((f) => [f.relative_path, f]));
     assert.equal(byRel.get("driverstation/2026_03_20_10_00.dslog")?.category, "ds_log");
     assert.equal(byRel.get("driverstation/2026_03_20_10_00.dsevents")?.category, "ds_log");
     assert.equal(
@@ -956,12 +1017,25 @@ describe("Web Portal API — projection, resilience, authoritative names, driver
       byRel.get("driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilogxz")?.category,
       "ds_log"
     );
+    assert.equal(byRel.get("driverstation/inside_ds.hoot")?.category, "hoot_log");
+    assert.equal(byRel.get("driverstation/sub/a.wpilog")?.category, "ds_log");
+    assert.equal(byRel.get("DriverStation/UPPER.WPILOG")?.category, "ds_log");
     assert.equal(byRel.get("ds/legacy.dslog")?.category, "ds_log");
     assert.equal(byRel.get("ds/legacy.wpilog")?.category, "ds_log");
+    assert.equal(byRel.get("DS/UPPER.WPILOGXZ")?.category, "ds_log");
+    assert.equal(byRel.get("logs/driverstation/a.wpilog")?.category, "robot_log");
     assert.equal(byRel.get("robot/run.wpilog")?.category, "robot_log");
     assert.equal(byRel.get("robot/ctre.hoot")?.category, "hoot_log");
     assert.equal(byRel.has(".hidden/secret.wpilog"), false);
     assert.equal(byRel.has("_internal/skip.wpilog"), false);
+
+    const q6Match = matches.find((m) => m.match_dir === "Q6");
+    const q6ByRel = new Map(q6Match.files.map((f) => [f.relative_path, f]));
+    assert.equal(q6ByRel.get("logs/custom_ds.wpilog")?.category, "ds_log");
+    assert.equal(q6ByRel.get("logs/custom_ds.wpilogxz")?.category, "ds_log");
+    assert.equal(q6ByRel.get("logs/driverstation/a.wpilog")?.category, "robot_log");
+    assert.equal(q6ByRel.get("driverstation/inside_ds.hoot")?.category, "hoot_log");
+    assert.equal(q6ByRel.get("logs/other_cat.wpilog")?.category, "robot_log");
   });
 
   it("sorts Test runs and tied matches by updated_at descending", async () => {

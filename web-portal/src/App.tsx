@@ -699,11 +699,7 @@ export function App() {
   // Opt-in DS .wpilog attachment: fetched separately so failures never tear down the Robot log.
   useEffect(() => {
     if (!authorized || !dsLogEnabled || !canAttachDsLog || !primaryDsLogPath) {
-      dsLogAbortRef.current?.abort();
-      dsLogAbortRef.current = null;
-      setLoadedDsLog(null);
-      setDsLogLoading(false);
-      setDsLogError(null);
+      resetDsLogState();
       return;
     }
 
@@ -734,14 +730,14 @@ export function App() {
         setLoadedDsLog({ path: primaryDsLogPath, filename: displayName, buffer });
       })
       .catch((err) => {
-        if (isAbortError(err)) return;
+        if (controller.signal.aborted || isAbortError(err)) return;
         setLoadedDsLog(null);
         setDsLogError(
           `Unable to download DS log ${rawFilename}. Check your connection and try again.`
         );
       })
       .finally(() => {
-        if (dsLogAbortRef.current === controller) {
+        if (!controller.signal.aborted && dsLogAbortRef.current === controller) {
           setDsLogLoading(false);
         }
       });
@@ -756,6 +752,7 @@ export function App() {
     primaryDsLogPath,
     dsLogFetchAttempt,
     redirectToLogin,
+    resetDsLogState,
   ]);
 
   // Keep the browser URL synchronized with current portal state once initial deep linking finishes.
@@ -805,13 +802,17 @@ export function App() {
     defaultVideoOffset,
   ]);
 
-  const embedSources = useMemo<EmbedSource[]>(() => {
-    if (!loadedLog || loadedLog.path !== selectedLogPath) return [];
-    const robotSource: EmbedSource = {
+  const robotSource = useMemo<EmbedSource | null>(() => {
+    if (!loadedLog || loadedLog.path !== selectedLogPath) return null;
+    return {
       id: loadedLog.path,
       name: loadedLog.filename,
       data: loadedLog.buffer,
     };
+  }, [loadedLog, selectedLogPath]);
+
+  const embedSources = useMemo<EmbedSource[]>(() => {
+    if (!robotSource) return [];
     if (
       dsLogEnabled &&
       canAttachDsLog &&
@@ -824,7 +825,7 @@ export function App() {
       ];
     }
     return [robotSource];
-  }, [loadedLog, selectedLogPath, dsLogEnabled, canAttachDsLog, loadedDsLog, primaryDsLogPath]);
+  }, [robotSource, dsLogEnabled, canAttachDsLog, loadedDsLog, primaryDsLogPath]);
 
   const pushVideoStateToStudio = useCallback(
     (
@@ -979,8 +980,12 @@ export function App() {
       setSourceStatus(status);
       return;
     }
-    if (status.id === activeDsLogPathRef.current && status.status === "error") {
-      setDsLogError(`DogLog Studio failed to open DS log: ${status.error}`);
+    if (status.id === activeDsLogPathRef.current) {
+      if (status.status === "error") {
+        setDsLogError(`DogLog Studio failed to open DS log: ${status.error}`);
+      } else if (status.status === "loaded") {
+        setDsLogError(null);
+      }
     }
   }, []);
 
@@ -1516,59 +1521,86 @@ export function App() {
               ))}
             </div>
 
-            {currentLogs.length > 1 && selectedMatch && (
-              <div className="flex shrink-0 items-center gap-2">
-                <select
-                  value={selectedLogPath}
-                  onChange={(e) => handleSelectLogFile(e.target.value)}
-                  aria-label="Select robot log file"
-                  className="h-11 max-w-xs rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active hig-tabular"
-                >
-                  {currentLogs.map((l) => {
-                    const full = `${selectedMatch.event_dir}/${selectedMatch.match_dir}/${l.relative_path}`;
-                    return (
-                      <option key={`${selectedMatch.bundle_id}:${l.relative_path}`} value={full}>
-                        {isDsWpilogFile(l) ? `DS · ${l.original_filename}` : l.original_filename} (
-                        {formatBytes(l.size_bytes)})
-                      </option>
-                    );
-                  })}
-                </select>
-                {canAttachDsLog && (
-                  <PressableButton
-                    data-testid="toggle-ds-log"
-                    onClick={() => {
-                      if (dsLogEnabled) {
-                        resetDsLogState();
-                      } else {
-                        setDsLogError(null);
-                        setDsLogEnabled(true);
-                      }
-                    }}
-                    aria-pressed={dsLogEnabled}
-                    title={
-                      dsLogEnabled
-                        ? `Remove DS log (${primaryDsLog?.original_filename})`
-                        : primaryDsLog && primaryDsLog.size_bytes > DS_LOG_AUTO_LOAD_MAX_BYTES
-                          ? `Attach DS log (${primaryDsLog.original_filename}, ${formatBytes(primaryDsLog.size_bytes)} — large file)`
-                          : `Attach DS log (${primaryDsLog?.original_filename}, ${formatBytes(primaryDsLog?.size_bytes ?? 0)})`
-                    }
-                    className={`inline-flex h-11 shrink-0 items-center gap-1.5 rounded-hig-control border px-3 font-mono text-[13px] font-semibold shadow-hig-control ${
-                      dsLogEnabled
-                        ? "border-hig-active-border bg-hig-active-surface text-hig-active-text"
-                        : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
-                    }`}
-                  >
-                    {dsLogLoading ? (
-                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                    ) : dsLogEnabled ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : null}
-                    <span>+ DS Log</span>
-                  </PressableButton>
-                )}
-              </div>
-            )}
+            {currentLogs.length > 1 &&
+              selectedMatch &&
+              (() => {
+                const primaryDsLogIsLarge = Boolean(
+                  primaryDsLog && primaryDsLog.size_bytes > DS_LOG_AUTO_LOAD_MAX_BYTES
+                );
+                const dsLogCountSuffix =
+                  currentDsLogs.length > 1
+                    ? ` (1 of ${currentDsLogs.length} DS logs; switch via dropdown)`
+                    : "";
+                const dsLogButtonDisabled = Boolean(logError) && !dsLogEnabled;
+                const dsLogButtonTitle = dsLogButtonDisabled
+                  ? "Load the robot log before attaching a DS log"
+                  : dsLogError
+                    ? `DS log failed (${primaryDsLog?.original_filename}) — click to remove`
+                    : dsLogEnabled
+                      ? `Remove DS log (${primaryDsLog?.original_filename})${dsLogCountSuffix}`
+                      : primaryDsLogIsLarge && primaryDsLog
+                        ? `Attach DS log (${primaryDsLog.original_filename}, ${formatBytes(primaryDsLog.size_bytes)} — large file)${dsLogCountSuffix}`
+                        : `Attach DS log (${primaryDsLog?.original_filename}, ${formatBytes(primaryDsLog?.size_bytes ?? 0)})${dsLogCountSuffix}`;
+
+                return (
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                    <select
+                      value={selectedLogPath}
+                      onChange={(e) => handleSelectLogFile(e.target.value)}
+                      aria-label="Select log file"
+                      className="h-11 min-w-0 max-w-full rounded-hig-control border border-hig-sep-subtle bg-hig-surface-raised px-3 font-mono text-[13px] text-hig-ink-primary outline-none focus:border-hig-active hig-tabular sm:max-w-xs"
+                    >
+                      {currentLogs.map((l) => {
+                        const full = `${selectedMatch.event_dir}/${selectedMatch.match_dir}/${l.relative_path}`;
+                        return (
+                          <option key={`${selectedMatch.bundle_id}:${l.relative_path}`} value={full}>
+                            {isDsWpilogFile(l) ? `DS · ${l.original_filename}` : l.original_filename} (
+                            {formatBytes(l.size_bytes)})
+                          </option>
+                        );
+                      })}
+                    </select>
+                    {canAttachDsLog && (
+                      <PressableButton
+                        data-testid="toggle-ds-log"
+                        disabled={dsLogButtonDisabled}
+                        onClick={() => {
+                          if (dsLogEnabled) {
+                            resetDsLogState();
+                          } else {
+                            setDsLogError(null);
+                            setDsLogEnabled(true);
+                          }
+                        }}
+                        aria-pressed={dsLogEnabled}
+                        aria-label={dsLogButtonTitle}
+                        title={dsLogButtonTitle}
+                        className={`inline-flex h-11 shrink-0 items-center gap-1.5 rounded-hig-control border px-3 font-mono text-[13px] font-semibold shadow-hig-control disabled:cursor-not-allowed disabled:opacity-50 ${
+                          dsLogError
+                            ? "border-hig-err-border bg-hig-surface-raised text-hig-err-text"
+                            : dsLogEnabled
+                              ? "border-hig-active-border bg-hig-active-surface text-hig-active-text"
+                              : "border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-secondary hig-hover-surface"
+                        }`}
+                      >
+                        {dsLogLoading ? (
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        ) : dsLogError ? (
+                          <AlertCircle className="h-3.5 w-3.5" />
+                        ) : dsLogEnabled ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : null}
+                        <span>
+                          {dsLogEnabled || dsLogError ? "DS Log" : "+ DS Log"}
+                          {!dsLogEnabled && !dsLogError && primaryDsLogIsLarge && primaryDsLog
+                            ? ` · ${formatBytes(primaryDsLog.size_bytes)}`
+                            : ""}
+                        </span>
+                      </PressableButton>
+                    )}
+                  </div>
+                );
+              })()}
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1675,7 +1707,11 @@ export function App() {
                                   className="inline-flex h-9 items-center gap-1.5 rounded-hig-sm border border-hig-err-border bg-hig-surface-raised px-3 text-[12px] font-semibold text-hig-ink-primary"
                                 >
                                   <RefreshCw className="h-3.5 w-3.5" />
-                                  <span>{logError ? "Retry DS log" : "Retry"}</span>
+                                  <span>
+                                    {logError || studioError || sourceStatus?.status === "error"
+                                      ? "Retry DS log"
+                                      : "Retry"}
+                                  </span>
                                 </PressableButton>
                                 <PressableButton
                                   onClick={resetDsLogState}
