@@ -265,3 +265,29 @@ def test_inspect_vendor_fallbacks_and_wpilogxz(tmp_path: Path) -> None:
     xz_bad = tmp_path / "corrupt.wpilogxz"
     xz_bad.write_bytes(b"\xfd7zXZ\x00not-real-xz-data")
     assert inspect_wpilog(xz_bad).valid_wpilog is False
+
+
+def test_inspect_wpilib_tbd_and_disabled_fms_label(tmp_path: Path) -> None:
+    assert is_tbd_temp_wpilog("WPILIB_TBD_abc123.wpilog") is True
+    assert is_tbd_temp_wpilog("WPILIB_TBD_abc123.2.wpilogxz") is True
+
+    log_path = _write_wpilog(
+        tmp_path / "disabled_fms.wpilog",
+        [
+            _pack_start_record(1, "DS:/Dscomm/Status/Robot/StatusWord", "uint32"),
+            _pack_start_record(2, "DS:/DriverStation/FMSAttached", "boolean"),
+            _pack_start_record(3, "NT:/DriverStation/MatchType", "int64"),
+            _pack_start_record(4, "NT:/DriverStation/MatchNumber", "int64"),
+            _pack_wpilog_record(2, 0, b"\x01"),
+            _pack_wpilog_record(3, 0, struct.pack("<q", 2)),
+            _pack_wpilog_record(4, 0, struct.pack("<q", 42)),
+            _pack_wpilog_record(1, 1_000_000, struct.pack("<I", 0x010)),  # brownout only, disabled
+            _pack_wpilog_record(1, 10_000_000, struct.pack("<I", 0x000)),
+        ],
+    )
+    info = inspect_wpilog(log_path)
+    assert info.valid_wpilog is True
+    assert info.was_enabled is False
+    assert info.fms_attached is True
+    assert info.fms_match_label == "Q42"
+    assert info.has_disabled_fms is True

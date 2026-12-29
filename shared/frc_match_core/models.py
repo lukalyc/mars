@@ -60,6 +60,10 @@ class BundleFileEntry(BaseModel):
     camera_view: str | None = None
     title_card_seconds: float | None = None
     duration_seconds: float | None = None
+    fms_replay_number: int | None = None
+    wpilog_segment: int | None = None
+    has_disabled_fms: bool | None = None
+    wpilog_duration_seconds: float | None = None
 
 
 class ActiveEventState(BaseModel):

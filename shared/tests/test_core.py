@@ -101,6 +101,26 @@ def test_match_sorting_and_helpers() -> None:
     assert parse_manual_match_label(" E11 ") == ("E", 11)
     assert parse_manual_match_label("X99") is None
 
+    w1 = parse_wpilog_filename("WPILIB_20270320_140215_TXHOU_Q42.wpilog")
+    w2 = parse_wpilog_filename("WPILIB_20270320_140215_TXHOU_Q42.2.wpilog")
+    assert w1 is not None and w2 is not None
+    assert w1.is_fms is True and w1.match_id == "Q42" and w1.segment_number == 1
+    assert w2.is_fms is True and w2.match_id == "Q42" and w2.segment_number == 2
+    assert w1.base_stem == w2.base_stem == "WPILIB_20270320_140215_TXHOU_Q42"
+
+    entry = BundleFileEntry(
+        relative_path="robot/WPILIB_20270320_140215_TXHOU_Q42.wpilog",
+        category="robot_log",
+        source_device="roborio",
+        original_filename="WPILIB_20270320_140215_TXHOU_Q42.wpilog",
+        size_bytes=123,
+        sha256="deadbeef",
+    )
+    assert entry.fms_replay_number is None
+    assert entry.wpilog_segment is None
+    assert entry.has_disabled_fms is None
+    assert entry.wpilog_duration_seconds is None
+
 
 def test_streaming_atomic_writer_commit_and_abort(tmp_path: Path) -> None:
     dest = tmp_path / "nested" / "sample.wpilog"
