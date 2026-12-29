@@ -12,8 +12,10 @@ import { PressableButton } from "./components/PressableButton";
 import { StagedTriageModal } from "./components/StagedTriageModal";
 import { SystemView } from "./components/SystemView";
 import {
+  DsFeedbackOverlay,
   PitFeedbackOverlay,
   UsbFeedbackOverlay,
+  isDsSyncing,
   type DsVisualState,
   type PitVisualState,
   type UsbVisualState,
@@ -63,8 +65,11 @@ function mapPitVisualState(status: CartLiveStatus | null, pendingCount: number):
 }
 
 function mapDsVisualState(status: CartLiveStatus | null): DsVisualState {
-  if (status?.ds_connected) return "connected";
-  return "none";
+  if (!status?.ds_connected) return "none";
+  if (status.ds_status === "error") return "error";
+  if (isDsSyncing(status)) return "syncing";
+  if (status.ds_status === "ready") return "ready";
+  return "connected";
 }
 
 export function App() {
@@ -97,6 +102,7 @@ export function App() {
 
   const [usbPopoverOpen, setUsbPopoverOpen] = useState(false);
   const [pitPopoverOpen, setPitPopoverOpen] = useState(false);
+  const [dsPopoverOpen, setDsPopoverOpen] = useState(false);
   const [recheckingPit, setRecheckingPit] = useState(false);
   const [showMatchKeypad, setShowMatchKeypad] = useState(false);
   const [reassignBundle, setReassignBundle] = useState<MatchManifest | null>(null);
@@ -176,6 +182,8 @@ export function App() {
       prevShuttleStateRef.current !== "safe_to_pull" &&
       next.shuttle_state === "safe_to_pull"
     ) {
+      setPitPopoverOpen(false);
+      setDsPopoverOpen(false);
       setUsbPopoverOpen(true);
     }
     prevShuttleStateRef.current = next.shuttle_state;
@@ -191,9 +199,9 @@ export function App() {
     if (currentStagedIds.size === 0) {
       seenStagedIdsRef.current = new Set();
       setShowStagedTriage(false);
-    } else if (next.robot_card_status === "transferring") {
+    } else if (next.robot_card_status === "transferring" || isDsSyncing(next)) {
       // Keep only still-present seen IDs; leave newly arrived staged runs unseen so
-      // triage auto-opens cleanly as soon as robot transfers finish.
+      // triage auto-opens cleanly as soon as robot and DS transfers finish.
       seenStagedIdsRef.current = new Set(
         Array.from(seenStagedIdsRef.current).filter((gid) => currentStagedIds.has(gid))
       );
@@ -379,16 +387,17 @@ export function App() {
   }, [isDemo, handleNewStatus, refreshBundles, refreshConfigAndDiag]);
 
   useEffect(() => {
-    if (!usbPopoverOpen && !pitPopoverOpen) return;
+    if (!usbPopoverOpen && !pitPopoverOpen && !dsPopoverOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setUsbPopoverOpen(false);
         setPitPopoverOpen(false);
+        setDsPopoverOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [usbPopoverOpen, pitPopoverOpen]);
+  }, [usbPopoverOpen, pitPopoverOpen, dsPopoverOpen]);
 
   const handleSetMatch = async (matchLabel: string, eventCode: string) => {
     if (isDemo) {
@@ -816,6 +825,7 @@ export function App() {
   const handleSelectTab = (next: CartViewTab) => {
     setUsbPopoverOpen(false);
     setPitPopoverOpen(false);
+    setDsPopoverOpen(false);
     setTab(next);
     if (next === "archive") void refreshBundles();
     if (next === "system") void refreshConfigAndDiag();
@@ -837,17 +847,25 @@ export function App() {
         usbPopoverOpen={usbPopoverOpen}
         onUsbClick={() => {
           setPitPopoverOpen(false);
+          setDsPopoverOpen(false);
           setUsbPopoverOpen((v) => !v);
         }}
         pitState={pitVisualState}
         pitPendingCount={effectivePendingPit}
         onPitClick={() => {
           setUsbPopoverOpen(false);
+          setDsPopoverOpen(false);
           setPitPopoverOpen((v) => !v);
         }}
         dsState={dsVisualState}
-        dsCount={status?.ds_logs_ingested || (status?.ds_connected ? 1 : 0)}
-        onDsClick={() => handleSelectTab("system")}
+        dsCount={status?.ds_logs_ingested ?? 0}
+        dsPendingFiles={status?.ds_pending_files ?? 0}
+        dsPopoverOpen={dsPopoverOpen}
+        onDsClick={() => {
+          setUsbPopoverOpen(false);
+          setPitPopoverOpen(false);
+          setDsPopoverOpen((v) => !v);
+        }}
         chimesEnabled={Boolean(status?.audio_chimes ?? config?.audio_chimes ?? true)}
         onChimesToggle={() => {
           const curr = Boolean(config?.audio_chimes ?? status?.audio_chimes ?? true);
@@ -922,6 +940,29 @@ export function App() {
               rechecking={recheckingPit}
               onRecheck={handleRecheckPit}
               onDismiss={() => setPitPopoverOpen(false)}
+            />
+          </div>
+        </>
+      )}
+
+      {/* Contextual Driver Station Top-Right Popover */}
+      {dsPopoverOpen && (
+        <>
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-20"
+            onPointerDown={() => setDsPopoverOpen(false)}
+          />
+          <div className="fixed top-[88px] right-6 z-30">
+            <DsFeedbackOverlay
+              state={dsVisualState}
+              connected={Boolean(status?.ds_connected)}
+              logsIngested={status?.ds_logs_ingested ?? 0}
+              pendingFiles={status?.ds_pending_files ?? 0}
+              batchInProgress={Boolean(status?.ds_batch_in_progress)}
+              latestFmsMatch={status?.ds_latest_fms_match ?? null}
+              onOpenSystem={() => handleSelectTab("system")}
+              onDismiss={() => setDsPopoverOpen(false)}
             />
           </div>
         </>

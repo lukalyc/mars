@@ -157,11 +157,14 @@ export function IconStatesPreview() {
                   Driver Station laptops
                 </span>
                 <span className="text-[13px] text-hig-ink-tertiary">
-                  Active count (2) · None connected (0, dashed)
+                  Ready · Syncing (2) · Connected (2) · Error · None (0)
                 </span>
               </div>
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2">
+                <DsStatusButton state="ready" count={2} />
+                <DsStatusButton state="syncing" pendingFiles={2} />
                 <DsStatusButton state="connected" count={2} />
+                <DsStatusButton state="error" count={1} />
                 <DsStatusButton state="none" />
               </div>
             </div>
