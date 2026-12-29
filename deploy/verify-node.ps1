@@ -6,7 +6,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Cart", "Pit", "Debrief", "FieldRecorder")]
+    [ValidateSet("Cart", "Pit", "Debrief", "FieldRecorder", "DriverStation")]
     [string]$Role,
     [int]$Port = 0,
     [string]$InstallRoot = "C:\Team118",
@@ -24,6 +24,7 @@ if ($Port -eq 0) {
         "Cart" { 8080 }
         "Debrief" { 8095 }
         "FieldRecorder" { 1185 }
+        "DriverStation" { 0 }
         default { 8090 }
     }
 }
@@ -43,6 +44,9 @@ if (-not $PSBoundParameters.ContainsKey("ArchiveRoot")) {
             }
             catch {}
         }
+    }
+    elseif ($Role -eq "DriverStation") {
+        $cfgEarlyPath = ""
     }
     elseif ($Role -eq "Pit") {
         $cfgEarlyPath = Join-Path $DataRoot "pit-config.yaml"
@@ -144,6 +148,7 @@ $ServiceName = switch ($Role) {
     "Cart" { "Team118-CartHub" }
     "Debrief" { "Team118-DebriefAgent" }
     "FieldRecorder" { "Team118-FieldRecorder" }
+    "DriverStation" { "Team118-DsCompanion" }
     default { "Team118-PitAgent" }
 }
 $svcObj = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -167,59 +172,104 @@ if ($null -ne $tz) {
         -Detail "$($tz.Id) (UTC$($tz.BaseUtcOffset))"
 }
 
-$BaseUrl = "http://127.0.0.1:$Port"
+if ($Role -ne "DriverStation" -and $Port -gt 0) {
+    $BaseUrl = "http://127.0.0.1:$Port"
 
-# 1. Core HTTP Health Endpoints (Critical)
-$HealthEndpoints = switch ($Role) {
-    "Debrief" { @("/api/health", "/api/events") }
-    "FieldRecorder" { @("/api/health", "/api/library") }
-    default { @("/api/health", "/api/status") }
-}
-$LiveVersion = ""
-foreach ($ep in $HealthEndpoints) {
-    try {
-        $resp = Invoke-WebRequest -Uri ($BaseUrl + $ep) -UseBasicParsing -TimeoutSec 5
-        Add-Check -Name ("HTTP " + $ep) -Passed ($resp.StatusCode -eq 200) -Detail ("HTTP " + $resp.StatusCode) -Critical $true
-        if ($ep -eq "/api/health" -and $resp.Content) {
-            try {
-                $hJson = $resp.Content | ConvertFrom-Json
-                if ($hJson.version) { $LiveVersion = [string]$hJson.version }
+    # 1. Core HTTP Health Endpoints (Critical)
+    $HealthEndpoints = switch ($Role) {
+        "Debrief" { @("/api/health", "/api/events") }
+        "FieldRecorder" { @("/api/health", "/api/library") }
+        default { @("/api/health", "/api/status") }
+    }
+    $LiveVersion = ""
+    foreach ($ep in $HealthEndpoints) {
+        try {
+            $resp = Invoke-WebRequest -Uri ($BaseUrl + $ep) -UseBasicParsing -TimeoutSec 5
+            Add-Check -Name ("HTTP " + $ep) -Passed ($resp.StatusCode -eq 200) -Detail ("HTTP " + $resp.StatusCode) -Critical $true
+            if ($ep -eq "/api/health" -and $resp.Content) {
+                try {
+                    $hJson = $resp.Content | ConvertFrom-Json
+                    if ($hJson.version) { $LiveVersion = [string]$hJson.version }
+                }
+                catch {}
             }
-            catch {}
         }
+        catch {
+            Add-Check -Name ("HTTP " + $ep) -Passed $false -Detail $_.Exception.Message -Critical $true
+        }
+    }
+    # Diagnostics bundle is advisory so older v1.3.1 Debrief laptops without it do not falsely fail.
+    try {
+        $diagResp = Invoke-WebRequest -Uri ($BaseUrl + "/api/diagnostics/bundle") -UseBasicParsing -TimeoutSec 5
+        Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed ($diagResp.StatusCode -eq 200) -Detail ("HTTP " + $diagResp.StatusCode) -Critical $false
     }
     catch {
-        Add-Check -Name ("HTTP " + $ep) -Passed $false -Detail $_.Exception.Message -Critical $true
-    }
-}
-# Diagnostics bundle is advisory so older v1.3.1 Debrief laptops without it do not falsely fail.
-try {
-    $diagResp = Invoke-WebRequest -Uri ($BaseUrl + "/api/diagnostics/bundle") -UseBasicParsing -TimeoutSec 5
-    Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed ($diagResp.StatusCode -eq 200) -Detail ("HTTP " + $diagResp.StatusCode) -Critical $false
-}
-catch {
-    $diagStatus = $null
-    try {
-        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
-            $diagStatus = [int]$_.Exception.Response.StatusCode
+        $diagStatus = $null
+        try {
+            if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                $diagStatus = [int]$_.Exception.Response.StatusCode
+            }
+        }
+        catch {}
+        if ($diagStatus -eq 404) {
+            Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed $true -Detail "Not exposed on this version (HTTP 404; advisory)" -Critical $false
+        }
+        else {
+            Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed $false -Detail $_.Exception.Message -Critical $false
         }
     }
-    catch {}
-    if ($diagStatus -eq 404) {
-        Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed $true -Detail "Not exposed on this version (HTTP 404; advisory)" -Critical $false
-    }
-    else {
-        Add-Check -Name "HTTP /api/diagnostics/bundle" -Passed $false -Detail $_.Exception.Message -Critical $false
+    if ($ExpectedVersion -and $LiveVersion) {
+        $verMatch = ($LiveVersion.Trim() -eq $ExpectedVersion.Trim())
+        Add-Check -Name "Service Version Match" -Passed $verMatch -Critical $true `
+            -Detail $(if ($verMatch) { "running v$LiveVersion matches manifest v$ExpectedVersion" } else { "STALE PROCESS: running v$LiveVersion but manifest is v$ExpectedVersion" })
     }
 }
-if ($ExpectedVersion -and $LiveVersion) {
-    $verMatch = ($LiveVersion.Trim() -eq $ExpectedVersion.Trim())
-    Add-Check -Name "Service Version Match" -Passed $verMatch -Critical $true `
-        -Detail $(if ($verMatch) { "running v$LiveVersion matches manifest v$ExpectedVersion" } else { "STALE PROCESS: running v$LiveVersion but manifest is v$ExpectedVersion" })
+else {
+    # 1. Core Companion Artifacts & Runtime Imports (Critical, non-HTTP)
+    $dsCfgPath = Join-Path $DataRoot "ds-config.yaml"
+    Add-Check -Name "DS Companion Config" -Passed (Test-Path $dsCfgPath) -Critical $true `
+        -Detail $(if (Test-Path $dsCfgPath) { $dsCfgPath } else { "Missing $dsCfgPath" })
+
+    $dsPusherPath = Join-Path (Join-Path $InstallRoot "current") "tools\ds_log_pusher.py"
+    Add-Check -Name "DS Log Pusher Script" -Passed (Test-Path $dsPusherPath) -Critical $true `
+        -Detail $(if (Test-Path $dsPusherPath) { $dsPusherPath } else { "Missing $dsPusherPath" })
+
+    $dsVenvPy = Join-Path (Join-Path $InstallRoot "current") "venv\Scripts\python.exe"
+    if (Test-Path $dsVenvPy) {
+        $currentDir = Join-Path $InstallRoot "current"
+        $prevPyPath = $env:PYTHONPATH
+        $prevEap = $ErrorActionPreference
+        try {
+            $env:PYTHONPATH = if ($prevPyPath) { "$currentDir;$prevPyPath" } else { $currentDir }
+            $ErrorActionPreference = "Continue"
+            $global:LASTEXITCODE = 0
+            $importOut = (& $dsVenvPy -c "import tools.ds_log_pusher, httpx, frc_match_core" 2>&1 | Out-String).Trim()
+            $importOk = ($LASTEXITCODE -eq 0)
+            $importDetail = if ($importOk) { "tools.ds_log_pusher, httpx, frc_match_core imported cleanly" } else { "Python import failed (exit $LASTEXITCODE): $importOut" }
+        }
+        catch {
+            $importOk = $false
+            $importDetail = "Python import check failed: $($_.Exception.Message)"
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+            if ($null -eq $prevPyPath) {
+                Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:PYTHONPATH = $prevPyPath
+            }
+        }
+        Add-Check -Name "DS Companion Python Imports" -Passed $importOk -Critical $true -Detail $importDetail
+    }
+    else {
+        Add-Check -Name "DS Companion Python Imports" -Passed $false -Critical $true `
+            -Detail "Missing venv Python at $dsVenvPy"
+    }
 }
 
 # 2. Disk Space Check (Critical < 5 GB, Warn < 50 GB / < 25 GB on Debrief)
-$CheckPath = if ($Role -eq "Cart") { $DataRoot } else { $ArchiveRoot }
+$CheckPath = if ($Role -in @("Cart", "DriverStation")) { $DataRoot } else { $ArchiveRoot }
 if (-not (Test-Path $CheckPath)) { $CheckPath = "C:\" }
 try {
     $driveRoot = ([IO.Path]::GetPathRoot((Resolve-Path $CheckPath).Path)).TrimEnd("\")
@@ -249,6 +299,7 @@ if ($TeamNumber -le 0) {
         "Cart" { Join-Path $DataRoot "cart-config.yaml" }
         "Debrief" { Join-Path $DataRoot "debrief-config.yaml" }
         "FieldRecorder" { Join-Path $DataRoot "field-recorder-config.json" }
+        "DriverStation" { Join-Path $DataRoot "ds-config.yaml" }
         default { Join-Path $DataRoot "pit-config.yaml" }
     }
     if ($Role -ne "FieldRecorder" -and (Test-Path $roleConfigPath)) {
@@ -263,18 +314,27 @@ $ipv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notlike "127.*" })
 $addrSummary = ($ipv4 | ForEach-Object { "$($_.InterfaceAlias)=$($_.IPAddress)/$($_.PrefixLength)" }) -join ", "
 $hasTeamLan = @($ipv4 | Where-Object { $_.IPAddress -match $teamPrefixPattern }).Count -gt 0
-if ($Role -in @("Debrief", "FieldRecorder") -and -not $hasTeamLan) {
-    Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $true -Critical $false `
-        -Detail $(if ($Role -eq "Debrief") { "Undocked / dynamic USB-C Ethernet auto-config enabled (dock to Cart to bind $teamPrefix.x)" } else { "Offline / standalone capture mode (optional static $teamPrefix.248/24 for Cart Hub LAN push)" })
+if ($Role -in @("Debrief", "FieldRecorder", "DriverStation") -and -not $hasTeamLan) {
+    $lanDetail = switch ($Role) {
+        "Debrief" { "Undocked / dynamic USB-C Ethernet auto-config enabled (dock to Cart to bind $teamPrefix.x)" }
+        "DriverStation" { "DHCP managed by FMS / Cart (no static IP configured by MARS)" }
+        default { "Offline / standalone capture mode (optional static $teamPrefix.248/24 for Cart Hub LAN push)" }
+    }
+    Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $true -Critical $false -Detail $lanDetail
 }
 else {
     Add-Check -Name "Robot/Cart LAN ($teamPrefix.x)" -Passed $hasTeamLan -Critical $false `
         -Detail $(if ($hasTeamLan) { $addrSummary } else { "no $teamPrefix.x address - this node cannot reach the other side over the pit/robot LAN (found: $addrSummary)" })
 }
 
-if ($Role -in @("Debrief", "FieldRecorder")) {
-    Add-Check -Name "Network Profile (firewall)" -Passed $true -Critical $false `
-        -Detail "Loopback-only service (no inbound firewall rules required)"
+if ($Role -in @("Debrief", "FieldRecorder", "DriverStation")) {
+    $fwAdvDetail = if ($Role -eq "DriverStation") {
+        "Outbound-only companion (no local HTTP server or inbound firewall rules)"
+    }
+    else {
+        "Loopback-only service (no inbound firewall rules required)"
+    }
+    Add-Check -Name "Network Profile (firewall)" -Passed $true -Critical $false -Detail $fwAdvDetail
 }
 else {
     $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |
@@ -329,7 +389,7 @@ if ($null -ne $defaultRoute) {
         $internetDetail = "$($defaultRoute.InterfaceAlias) -> $($defaultRoute.NextHop) (gateway $(if ($gatewayPing) { "answers" } else { "does not answer" }))"
     }
 }
-if ($Role -in @("Cart", "Debrief", "FieldRecorder") -and -not $internetOk) {
+if ($Role -in @("Cart", "Debrief", "FieldRecorder", "DriverStation") -and -not $internetOk) {
     Add-Check -Name "Internet Access (route + DNS)" -Passed $true -Critical $false `
         -Detail "Offline (expected for air-gapped $Role node)"
 }
@@ -342,7 +402,12 @@ else {
 $lanStatePath = Join-Path $DataRoot "network-state.json"
 $lanState = $null
 if (Get-Command Read-TeamLanState -ErrorAction SilentlyContinue) { $lanState = Read-TeamLanState -Path $lanStatePath }
-if ($null -eq $lanState) {
+if ($Role -eq "DriverStation") {
+    $hasLanState = Test-Path $lanStatePath
+    Add-Check -Name "LAN addressing mode" -Passed (-not $hasLanState) -Critical $false `
+        -Detail $(if ($hasLanState) { "Unexpected $lanStatePath present on DriverStation (MARS must not modify DS NIC settings)" } else { "No network-state.json present (expected: FMS/Cart DHCP untouched by MARS)" })
+}
+elseif ($null -eq $lanState) {
     if ($Role -eq "Debrief") {
         Add-Check -Name "LAN addressing mode" -Passed $true -Critical $false `
             -Detail "Dynamic USB-C Ethernet auto-config (no static NIC recorded)"
@@ -582,6 +647,139 @@ elseif ($Role -eq "FieldRecorder") {
     else {
         Add-Check -Name "Cart Hub reachable" -Passed $true -Critical $false `
             -Detail "Cart LAN push disabled (cartUrl empty; standalone capture mode)"
+    }
+}
+elseif ($Role -eq "DriverStation") {
+    $dsCfgPath = Join-Path $DataRoot "ds-config.yaml"
+    $dsCfgText = ""
+    $dsCfgReadable = $false
+    if (Test-Path $dsCfgPath) {
+        try {
+            $dsCfgText = [System.IO.File]::ReadAllText($dsCfgPath, [System.Text.Encoding]::UTF8)
+            $dsCfgReadable = $true
+        }
+        catch {}
+    }
+    Add-Check -Name "DS Config Readable" -Passed $dsCfgReadable -Critical $false `
+        -Detail $(if ($dsCfgReadable) { $dsCfgPath } else { "Unable to read $dsCfgPath" })
+
+    $dsTeam = if ($TeamNumber -gt 0) { $TeamNumber } else { 118 }
+    $dsCartUrl = ""
+    $dsLogDirs = @()
+    if ($dsCfgReadable) {
+        if ($dsCfgText -match '(?m)^\s*team_number\s*:\s*(\d+)') { $dsTeam = [int]$Matches[1] }
+        if ($dsCfgText -match '(?m)^\s*cart_url\s*:\s*"([^"\r\n]*)"') {
+            $dsCartUrl = ($Matches[1].Trim()) -replace '\\\\', '\'
+        }
+        elseif ($dsCfgText -match "(?m)^\s*cart_url\s*:\s*'([^'\r\n]*)'") {
+            $dsCartUrl = $Matches[1].Trim()
+        }
+        elseif ($dsCfgText -match '(?m)^\s*cart_url\s*:\s*([^\r\n#]+)') {
+            $dsCartUrl = $Matches[1].Trim()
+        }
+
+        if ($dsCfgText -match '(?m)^\s*log_dirs\s*:\s*\[([^\]]*)\]') {
+            foreach ($entry in ($Matches[1] -split ",")) {
+                $cleanEntry = $entry.Trim().Trim('"').Trim("'")
+                if ($cleanEntry) { $dsLogDirs += ($cleanEntry -replace '\\\\', '\') }
+            }
+        }
+        else {
+            $inLogDirs = $false
+            foreach ($line in ($dsCfgText -split "\r?\n")) {
+                if ($line -match '^\s*log_dirs\s*:\s*$') {
+                    $inLogDirs = $true
+                    continue
+                }
+                if ($inLogDirs) {
+                    if ($line -match '^\s*-\s*"([^"]+)"') {
+                        $dsLogDirs += (($Matches[1].Trim()) -replace '\\\\', '\')
+                        continue
+                    }
+                    if ($line -match "^\s*-\s*'([^']+)'") {
+                        $dsLogDirs += $Matches[1].Trim()
+                        continue
+                    }
+                    if ($line -match '^\s*-\s*([^#\r\n]+)') {
+                        $dsLogDirs += $Matches[1].Trim()
+                        continue
+                    }
+                    if ($line -notmatch '^\s*(#|$)') {
+                        $inLogDirs = $false
+                    }
+                }
+            }
+        }
+        if ($dsLogDirs.Count -eq 0) {
+            if ($dsCfgText -match '(?m)^\s*log_dir\s*:\s*"([^"\r\n]*)"') {
+                $dsLogDirs += (($Matches[1].Trim()) -replace '\\\\', '\')
+            }
+            elseif ($dsCfgText -match "(?m)^\s*log_dir\s*:\s*'([^'\r\n]*)'") {
+                $dsLogDirs += $Matches[1].Trim()
+            }
+            elseif ($dsCfgText -match '(?m)^\s*log_dir\s*:\s*([^\r\n#]+)') {
+                $singleDir = $Matches[1].Trim()
+                if ($singleDir -and $singleDir -ne "null") { $dsLogDirs += $singleDir }
+            }
+        }
+    }
+    if ($dsLogDirs.Count -eq 0) {
+        $dsLogDirs = @(
+            "C:\Users\Public\Documents\FIRSTDriverStation\Logs",
+            "C:\Users\Public\Documents\FRC\Log Files"
+        )
+    }
+    $existingLogDirs = @($dsLogDirs | Where-Object { $_ -and (Test-Path $_) })
+    Add-Check -Name "DS Log Directories" -Passed ($existingLogDirs.Count -gt 0) -Critical $false `
+        -Detail $(if ($existingLogDirs.Count -gt 0) { "Found: $($existingLogDirs -join '; ')" } else { "None found yet (checked: $($dsLogDirs -join '; '))" })
+
+    if (-not $dsCartUrl -or $dsCartUrl -eq "null") {
+        $dsCartUrl = "http://10.$([math]::Floor($dsTeam / 100)).$($dsTeam % 100).250:8080"
+    }
+    $dsCartUrl = $dsCartUrl.TrimEnd("/")
+    try {
+        $cartHealth = Invoke-RestMethod -Uri "$dsCartUrl/api/health" -TimeoutSec 5
+        Add-Check -Name "Cart Hub reachable" -Passed $true -Critical $false `
+            -Detail "$dsCartUrl -> v$($cartHealth.version)"
+    }
+    catch {
+        Add-Check -Name "Cart Hub reachable" -Passed $false -Critical $false `
+            -Detail "$dsCartUrl unreachable (normal on the field; connect to Cart switch to sync)"
+    }
+
+    # Check Hibernation disabled (parse ONLY the available sleep states section of powercfg /a)
+    $hiberFile = "C:\hiberfil.sys"
+    $hiberOff = -not (Test-Path $hiberFile)
+    try {
+        $pcfgA = & powercfg /a 2>$null | Out-String
+        if ($pcfgA -match '(?i)Hibernation has not been enabled') {
+            $hiberOff = $true
+        }
+        else {
+            $availSection = ($pcfgA -split '(?i)not available on this system')[0]
+            if ($availSection -match '(?i)\bHibernate\b') {
+                $hiberOff = $false
+            }
+        }
+    }
+    catch {}
+    Add-Check -Name "Hibernation Disabled" -Passed $hiberOff -Critical $false `
+        -Detail $(if ($hiberOff) { "Hibernation off" } else { "Hibernation enabled - run deploy/provision-driver-station-win11.ps1 or powercfg /h off" })
+
+    $upWireless = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -match "Wi-Fi|Wireless|Bluetooth" -or $_.InterfaceDescription -match "Wi-Fi|Wireless|Bluetooth|802\.11") -and $_.Status -eq "Up"
+    }
+    Add-Check -Name "Competition Airplane Mode (Wi-Fi/BT off)" -Passed ($null -eq $upWireless -or @($upWireless).Count -eq 0) `
+        -Detail $(if ($upWireless) { "Wireless adapter Up - turn Airplane Mode ON (Wi-Fi/BT OFF) for matches" } else { "All Wi-Fi/BT down or disabled" }) -Critical $false
+
+    foreach ($helperName in @("ds-emergency-stop.ps1", "ds-start-companion.ps1")) {
+        $helperFound = @(
+            (Join-Path $InstallRoot $helperName),
+            (Join-Path (Join-Path $InstallRoot "current\deploy") $helperName),
+            (Join-Path $DataRoot $helperName)
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+        Add-Check -Name "DS Helper Script ($helperName)" -Passed ([bool]$helperFound) -Critical $false `
+            -Detail $(if ($helperFound) { $helperFound } else { "$helperName not found in $InstallRoot or $InstallRoot\current\deploy" })
     }
 }
 else {

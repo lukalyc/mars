@@ -53,7 +53,7 @@ if (-not $Force) {
 }
 
 # 1. Stop and uninstall Windows Services (WinSW)
-foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAgent", "Team118-FieldRecorder")) {
+foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAgent", "Team118-FieldRecorder", "Team118-DsCompanion")) {
     $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($null -ne $svc) {
         Write-Host "Stopping and uninstalling service $svcName..." -ForegroundColor Cyan
@@ -70,7 +70,7 @@ foreach ($svcName in @("Team118-PitAgent", "Team118-CartHub", "Team118-DebriefAg
 }
 
 # 2. Stop and unregister Scheduled Tasks
-foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk", "Team118-DebriefAgent", "Team118-DebriefBrowser", "Team118-FieldRecorder")) {
+foreach ($taskName in @("Team118-PitAgent", "Team118-PitDashboard", "Team118-CartHub", "Team118-CartKiosk", "Team118-DebriefAgent", "Team118-DebriefBrowser", "Team118-FieldRecorder", "Team118-DsCompanion")) {
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Write-Host "Removing Scheduled Task $taskName..." -ForegroundColor Cyan
@@ -84,7 +84,8 @@ foreach ($launcherPath in @(
     (Join-Path $DataRoot "launch-debrief-browser.ps1"),
     (Join-Path $InstallRoot "launch-pit-dashboard.ps1"),
     (Join-Path $InstallRoot "run-debriefagent.ps1"),
-    (Join-Path $InstallRoot "run-field-recorder.ps1")
+    (Join-Path $InstallRoot "run-field-recorder.ps1"),
+    (Join-Path $InstallRoot "run-dscompanion.ps1")
 )) {
     if (Test-Path $launcherPath) {
         Write-Host "Removing launcher script $launcherPath..." -ForegroundColor DarkGray
@@ -93,7 +94,7 @@ foreach ($launcherPath in @(
 }
 
 # 3. Remove Firewall Rules & best-effort Defender exclusions (if admin)
-foreach ($fwName in @("Team118-PitAgent-mDNS", "Team118-CartHub-HTTP", "Team118-CartHub-mDNS")) {
+foreach ($fwName in @("Team118-PitAgent-mDNS", "Team118-CartHub-HTTP", "Team118-CartHub-mDNS", "Team118-DsCompanion*")) {
     if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
         Remove-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue
     }
@@ -120,6 +121,8 @@ foreach ($scName in @(
     "Team 118 Field Recorder.lnk",
     "Team 118 Field Recorder.url",
     "Team 118 Field Footage.lnk",
+    "STOP Team 118 MARS (Emergency).lnk",
+    "START Team 118 MARS (Driver Station).lnk",
     "Team 118 Match Data Folder.lnk",
     "Team 118 Pit Dashboard.lnk",
     "Team 118 Pit Dashboard.url",

@@ -629,6 +629,17 @@ try {
         Invoke-Robocopy $fieldRecorderSrc (Join-Path $StageRoot "field-recorder") -ExcludeDirs @("data", "tests", "packaging", "node_modules", ".git")
     }
 
+    Write-Host "Staging Driver Station companion tools..."
+    $ToolsStage = Join-Path $StageRoot "tools"
+    New-Item -ItemType Directory -Path $ToolsStage -Force | Out-Null
+    foreach ($toolFile in @("__init__.py", "ds_log_pusher.py")) {
+        $toolSrc = Join-Path (Join-Path $RepoRoot "tools") $toolFile
+        if (-not (Test-Path $toolSrc)) {
+            throw "Required Driver Station tool file missing: $toolSrc"
+        }
+        Copy-Item -Path $toolSrc -Destination (Join-Path $ToolsStage $toolFile) -Force
+    }
+
     Write-Host "Staging built frontend assets..."
     $FrontendStage = Join-Path $StageRoot "frontend"
     $CartDist = Join-Path (Join-Path (Join-Path $RepoRoot "cart-hub") "frontend") "dist"
