@@ -921,9 +921,12 @@ describe("Web Portal API — projection, resilience, authoritative names, driver
     const dsNew = drive.addFolder(q5, "driverstation");
     drive.addFile(dsNew, "2026_03_20_10_00.dslog", "ds-bytes");
     drive.addFile(dsNew, "2026_03_20_10_00.dsevents", "dsevents-bytes");
+    drive.addFile(dsNew, "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog", "ds-wpilog-bytes");
+    drive.addFile(dsNew, "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilogxz", "ds-wpilogxz-bytes");
 
     const dsLegacy = drive.addFolder(q5, "ds");
     drive.addFile(dsLegacy, "legacy.dslog", "legacy-bytes");
+    drive.addFile(dsLegacy, "legacy.wpilog", "legacy-wpilog-bytes");
 
     const robotDir = drive.addFolder(q5, "robot");
     drive.addFile(robotDir, "run.wpilog", "wpilog-bytes");
@@ -945,7 +948,16 @@ describe("Web Portal API — projection, resilience, authoritative names, driver
     const byRel = new Map(matches[0].files.map((f) => [f.relative_path, f]));
     assert.equal(byRel.get("driverstation/2026_03_20_10_00.dslog")?.category, "ds_log");
     assert.equal(byRel.get("driverstation/2026_03_20_10_00.dsevents")?.category, "ds_log");
+    assert.equal(
+      byRel.get("driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog")?.category,
+      "ds_log"
+    );
+    assert.equal(
+      byRel.get("driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilogxz")?.category,
+      "ds_log"
+    );
     assert.equal(byRel.get("ds/legacy.dslog")?.category, "ds_log");
+    assert.equal(byRel.get("ds/legacy.wpilog")?.category, "ds_log");
     assert.equal(byRel.get("robot/run.wpilog")?.category, "robot_log");
     assert.equal(byRel.get("robot/ctre.hoot")?.category, "hoot_log");
     assert.equal(byRel.has(".hidden/secret.wpilog"), false);

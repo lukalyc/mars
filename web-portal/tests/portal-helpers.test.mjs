@@ -9,6 +9,7 @@ if (!BUILD_DIR) {
 }
 
 const {
+  DS_LOG_AUTO_LOAD_MAX_BYTES,
   buildPortalShareUrl,
   encodeLogDownloadPathUrl,
   encodeLogPathUrl,
@@ -16,9 +17,12 @@ const {
   findMatchByParam,
   formatBytes,
   formatMatchDisplayLabel,
+  getDsWpilogFiles,
   getPlayableMatchVideos,
+  getRobotWpilogFiles,
   getWpilogFiles,
   isAbortError,
+  isDsWpilogFile,
   isPlayableVideoFile,
   isWpilogPath,
   parsePortalUrlParams,
@@ -414,6 +418,100 @@ describe("Web Portal helpers", () => {
         ["logs/a.wpilog", "logs/b.WPILOGXZ"]
       );
       assert.deepEqual(getWpilogFiles(null), []);
+    });
+
+    it("classifies DS .wpilog/.wpilogxz files and sorts robot logs ahead of DS logs", () => {
+      assert.equal(DS_LOG_AUTO_LOAD_MAX_BYTES, 40 * 1024 * 1024);
+
+      const dsCategorized = makeFile({
+        relative_path: "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
+        original_filename: "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
+        category: "ds_log",
+      });
+      const dsPrefixOnly = makeFile({
+        relative_path: "DriverStation/FIRST_DS_backup.WPILOGXZ",
+        original_filename: "FIRST_DS_backup.WPILOGXZ",
+        category: "robot_log",
+      });
+      const dsShortPrefix = makeFile({
+        relative_path: "ds/legacy.wpilog",
+        original_filename: "legacy.wpilog",
+        category: "other",
+      });
+      const dsCategoryOtherPath = makeFile({
+        relative_path: "logs/custom_ds.wpilog",
+        original_filename: "custom_ds.wpilog",
+        category: "ds_log",
+      });
+      const dsNonWpilog = makeFile({
+        relative_path: "driverstation/match.dslog",
+        original_filename: "match.dslog",
+        category: "ds_log",
+      });
+      const robot1 = makeFile({
+        relative_path: "robot/FRC_20270320_140215_TXHOU_Q42.wpilog",
+        original_filename: "FRC_20270320_140215_TXHOU_Q42.wpilog",
+        category: "robot_log",
+      });
+      const robot2 = makeFile({
+        relative_path: "logs/secondary.wpilogxz",
+        original_filename: "secondary.wpilogxz",
+        category: "robot_log",
+      });
+      const hoot = makeFile({
+        relative_path: "robot/drive.hoot",
+        original_filename: "drive.hoot",
+        category: "hoot_log",
+      });
+
+      assert.equal(isDsWpilogFile(dsCategorized), true);
+      assert.equal(isDsWpilogFile(dsPrefixOnly), true);
+      assert.equal(isDsWpilogFile(dsShortPrefix), true);
+      assert.equal(isDsWpilogFile(dsCategoryOtherPath), true);
+      assert.equal(isDsWpilogFile(dsNonWpilog), false);
+      assert.equal(isDsWpilogFile(robot1), false);
+      assert.equal(isDsWpilogFile(robot2), false);
+      assert.equal(isDsWpilogFile(hoot), false);
+
+      const match = makeMatch({
+        files: [
+          dsCategorized,
+          dsNonWpilog,
+          robot1,
+          dsPrefixOnly,
+          hoot,
+          robot2,
+          dsShortPrefix,
+          dsCategoryOtherPath,
+        ],
+      });
+
+      assert.deepEqual(
+        getRobotWpilogFiles(match).map((f) => f.relative_path),
+        ["robot/FRC_20270320_140215_TXHOU_Q42.wpilog", "logs/secondary.wpilogxz"]
+      );
+      assert.deepEqual(
+        getDsWpilogFiles(match).map((f) => f.relative_path),
+        [
+          "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
+          "DriverStation/FIRST_DS_backup.WPILOGXZ",
+          "ds/legacy.wpilog",
+          "logs/custom_ds.wpilog",
+        ]
+      );
+      assert.deepEqual(
+        getWpilogFiles(match).map((f) => f.relative_path),
+        [
+          "robot/FRC_20270320_140215_TXHOU_Q42.wpilog",
+          "logs/secondary.wpilogxz",
+          "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
+          "DriverStation/FIRST_DS_backup.WPILOGXZ",
+          "ds/legacy.wpilog",
+          "logs/custom_ds.wpilog",
+        ]
+      );
+      assert.deepEqual(getRobotWpilogFiles(null), []);
+      assert.deepEqual(getDsWpilogFiles(null), []);
     });
 
     it("rounds offsets to 2 decimal places without -0", () => {

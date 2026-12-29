@@ -619,7 +619,6 @@ function isWpilogPath(pathOrName: string): boolean {
 function classifyFolderFile(relPath: string, filename: string): string {
   const lower = filename.toLowerCase();
   const relLower = relPath.toLowerCase();
-  if (isWpilogPath(lower)) return "robot_log";
   if (lower.endsWith(".hoot")) return "hoot_log";
   if (
     relLower.startsWith("ds/") ||
@@ -629,6 +628,7 @@ function classifyFolderFile(relPath: string, filename: string): string {
   ) {
     return "ds_log";
   }
+  if (isWpilogPath(lower)) return "robot_log";
   if (relLower.startsWith("robot/")) return "robot_log";
   if (relLower.startsWith("video/")) return "field_video";
   if (

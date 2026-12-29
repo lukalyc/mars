@@ -607,4 +607,190 @@ test.describe("Web Portal (Match Archive & DogLog Embed)", () => {
     await expect(page.getByRole("alert")).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("toggles + DS Log opt-in with Robot pinned as sources[0], cleans up on toggle off/match switch, and isolates DS fetch errors", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const robotRelPath = "robot/FRC_20270320_140215_TXHOU_Q42.wpilog";
+    const dsRelPath = "driverstation/FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog";
+    const robotFullPath = `2026_TXHOU/Q42/${robotRelPath}`;
+    const dsFullPath = `2026_TXHOU/Q42/${dsRelPath}`;
+    const logRequests: string[] = [];
+    let failDsFetch = false;
+
+    await page.route(/^https?:\/\/(?!127\.0\.0\.1(?::|\/|$)|localhost(?::|\/|$))/, (route) => {
+      const resourceType = route.request().resourceType();
+      if (resourceType === "stylesheet") {
+        return route.fulfill({ status: 200, contentType: "text/css", body: "" });
+      }
+      if (resourceType === "document") {
+        return route.fulfill({
+          status: 200,
+          contentType: "text/html",
+          body: `<!doctype html><html><body>Mock Studio<script>
+window.__cmds = [];
+window.__order = [];
+window.addEventListener("message", (ev) => {
+  if (ev.data && ev.data.tag === "doglog-studio-embed" && ev.data.type === "connect" && ev.ports[0]) {
+    const port = ev.ports[0];
+    port.onmessage = (m) => {
+      const msg = m.data;
+      if (msg && msg.type === "command") {
+        window.__cmds.push({
+          command: msg.command,
+          id: msg.input && msg.input.id,
+          name: msg.input && msg.input.name,
+          ids: msg.input && msg.input.ids,
+        });
+        if (msg.command === "source_order") window.__order = msg.input.ids;
+        port.postMessage({ type: "reply", id: msg.id, ok: true, result: null });
+      }
+    };
+    port.postMessage({ type: "connected" });
+  }
+});
+window.parent.postMessage({ tag: "doglog-studio-embed", type: "ready" }, "*");
+</script></body></html>`,
+        });
+      }
+      return route.fulfill({ status: 204 });
+    });
+
+    await page.route("**/api/matches*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("event") === "2026_TXHOU") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            matches: [
+              {
+                bundle_id: "2026_TXHOU_Q42",
+                event_code: "TXHOU",
+                event_dir: "2026_TXHOU",
+                match_dir: "Q42",
+                display_name: "Q42",
+                match_type: "Q",
+                match_number: 42,
+                updated_at: "2026-03-21T16:00:00Z",
+                files: [
+                  // Intentionally list DS log FIRST to confirm Robot log is selected by default.
+                  {
+                    relative_path: dsRelPath,
+                    category: "ds_log",
+                    original_filename: "FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog",
+                    size_bytes: 2048,
+                  },
+                  {
+                    relative_path: robotRelPath,
+                    category: "robot_log",
+                    original_filename: "FRC_20270320_140215_TXHOU_Q42.wpilog",
+                    size_bytes: 4096,
+                  },
+                ],
+              },
+              {
+                bundle_id: "2026_TXHOU_Q41",
+                event_code: "TXHOU",
+                event_dir: "2026_TXHOU",
+                match_dir: "Q41",
+                display_name: "Q41",
+                match_type: "Q",
+                match_number: 41,
+                updated_at: "2026-03-21T15:00:00Z",
+                files: [
+                  {
+                    relative_path: "robot/FRC_20270320_135000_TXHOU_Q41.wpilog",
+                    category: "robot_log",
+                    original_filename: "FRC_20270320_135000_TXHOU_Q41.wpilog",
+                    size_bytes: 2048,
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+      }
+      return route.continue();
+    });
+
+    await page.route("**/api/logs/**", (route) => {
+      const pathname = decodeURIComponent(new URL(route.request().url()).pathname);
+      logRequests.push(pathname);
+      if (failDsFetch && pathname.endsWith(dsRelPath)) {
+        return route.fulfill({ status: 500, body: "Injected DS error" });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/octet-stream",
+        body: STUB_LOG_BYTES,
+      });
+    });
+
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+
+    const logSelect = page.getByLabel("Select robot log file");
+    await expect(logSelect).toHaveValue(robotFullPath);
+    await expect(logSelect.locator(`option[value="${dsFullPath}"]`)).toContainText(
+      "DS · FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog"
+    );
+
+    const dsToggle = page.getByTestId("toggle-ds-log");
+    await expect(dsToggle).toBeVisible();
+    await expect(dsToggle).toHaveText("+ DS Log");
+    await expect(dsToggle).toHaveAttribute("aria-pressed", "false");
+
+    const studioFrame = page.frames().find((f) => f.url().startsWith("https://doglog.studio/"));
+    expect(studioFrame).toBeDefined();
+
+    await expect
+      .poll(async () => studioFrame!.evaluate(() => (window as { __order?: string[] }).__order))
+      .toEqual([robotFullPath]);
+    expect(logRequests.filter((p) => p.endsWith(dsRelPath))).toEqual([]);
+
+    // Toggle ON: fetches DS log and pins Robot log at sources[0]
+    await dsToggle.click();
+    await expect(dsToggle).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(async () => studioFrame!.evaluate(() => (window as { __order?: string[] }).__order))
+      .toEqual([robotFullPath, dsFullPath]);
+    expect(logRequests.filter((p) => p.endsWith(dsRelPath)).length).toBe(1);
+
+    // Toggle OFF: removes DS source cleanly without deleting the Robot source
+    await dsToggle.click();
+    await expect(dsToggle).toHaveAttribute("aria-pressed", "false");
+    await expect
+      .poll(async () => studioFrame!.evaluate(() => (window as { __order?: string[] }).__order))
+      .toEqual([robotFullPath]);
+    const deletedIds = await studioFrame!.evaluate(() =>
+      ((window as { __cmds?: Array<{ command: string; id?: string }> }).__cmds ?? [])
+        .filter((c) => c.command === "source_delete")
+        .map((c) => c.id)
+    );
+    expect(deletedIds).toEqual([dsFullPath]);
+
+    // Failure path: DS HTTP 500 surfaces alert while preserving Robot log
+    failDsFetch = true;
+    await dsToggle.click();
+    await expect(page.getByRole("alert")).toContainText(
+      "Failed to load DS log FIRST_DS_20270320_140215_FMS_TXHOU_Q_42.wpilog (HTTP 500)."
+    );
+    expect(await studioFrame!.evaluate(() => (window as { __order?: string[] }).__order)).toEqual([
+      robotFullPath,
+    ]);
+
+    // Switching matches resets DS toggle and clears DS error
+    await page.locator("aside").getByRole("button", { name: /\bQ41\b/ }).click();
+    await expect(dsToggle).toBeHidden();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+
+    // Switching back to Q42 starts with + DS Log OFF again
+    await page.locator("aside").getByRole("button", { name: /\bQ42\b/ }).click();
+    await expect(dsToggle).toBeVisible();
+    await expect(dsToggle).toHaveAttribute("aria-pressed", "false");
+    expect(pageErrors).toEqual([]);
+  });
 });
