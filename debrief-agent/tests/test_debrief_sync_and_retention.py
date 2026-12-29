@@ -1163,3 +1163,113 @@ async def test_phase2_error_ack_ordering_locked_edit_retry_and_sync_lock(
         assert max_active == 1
 
 
+def test_select_bundle_entries_skips_wpilog_overflow_and_strict_remove_locks_wpilogxz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = DebriefConfig(
+        archive_root=str(tmp_path / "archive"),
+        data_dir=str(tmp_path / "state"),
+        cart_url="http://cart",
+        auto_configure_usb_nic=False,
+    )
+    engine = DebriefSyncEngine(cfg)
+    now = datetime(2027, 3, 15, 12, 0, tzinfo=timezone.utc)
+
+    def _entry(rel_path: str, category: str) -> BundleFileEntry:
+        return BundleFileEntry(
+            relative_path=rel_path,
+            category=category,  # type: ignore[arg-type]
+            source_device="test",
+            original_filename=Path(rel_path).name,
+            size_bytes=128,
+            sha256="a" * 64,
+            captured_at=now,
+            ingested_at=now,
+        )
+
+    primary_robot = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.wpilog", "robot_log")
+    primary_robot_xz = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.wpilogxz", "robot_log")
+    primary_ds = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilog", "ds_log")
+    primary_ds_xz = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilogxz", "ds_log")
+    overflow_robot = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.2.wpilog", "robot_log")
+    overflow_robot_xz = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.3.wpilogxz", "robot_log")
+    overflow_ds = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.2.wpilog", "ds_log")
+    overflow_ds_xz = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.02.wpilogxz", "ds_log")
+    field_video = _entry("video/q42.mp4", "field_video")
+
+    manifest = MatchManifest(
+        bundle_id="2027_TXMAN_Q42",
+        event_code="TXMAN",
+        season_year=2027,
+        match_type="Q",
+        match_number=42,
+        display_name="Q42",
+        event_dir="2027_TXMAN",
+        match_dir="Q42",
+        created_at=now,
+        updated_at=now,
+        files=[
+            primary_robot,
+            overflow_robot,
+            primary_robot_xz,
+            overflow_robot_xz,
+            primary_ds,
+            overflow_ds,
+            primary_ds_xz,
+            overflow_ds_xz,
+            field_video,
+        ],
+    )
+
+    selected = engine._select_bundle_entries(manifest, pending_transcode=set())
+    assert [e.relative_path for e in selected] == [
+        primary_robot.relative_path,
+        primary_robot_xz.relative_path,
+        primary_ds.relative_path,
+        primary_ds_xz.relative_path,
+        field_video.relative_path,
+    ]
+
+    # Verify _remove_bundle_strict unlinks .wpilogxz before video and aborts cleanly if locked.
+    seeded_manifest, log_fp = _seed_bundle_file(
+        tmp_path,
+        engine.store,
+        event_code="TXMAN",
+        match_type="Q",
+        match_number=42,
+        display_name="Q42",
+        bundle_kind="match",
+        rel_path="robot/WPILIB_20270315_120000_TXMAN_Q42.wpilogxz",
+        category="robot_log",
+        payload=b"COMPRESSED_LOG",
+        created_at=now,
+    )
+    bdir = log_fp.parent.parent
+    vid_path = bdir / "limelight" / "q42.mp4"
+    vid_path.parent.mkdir(parents=True, exist_ok=True)
+    vid_path.write_bytes(b"VID_BYTES")
+    engine.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="limelight/q42.mp4",
+            category="limelight_video",
+            source_device="limelight",
+            original_filename="q42.mp4",
+            size_bytes=9,
+            sha256=hashlib.sha256(b"VID_BYTES").hexdigest(),
+        ),
+    )
+
+    unlink_attempts: list[str] = []
+    orig_unlink = Path.unlink
+
+    def _lock_wpilogxz(self: Path, missing_ok: bool = False) -> None:
+        unlink_attempts.append(self.name)
+        if self.name.endswith(".wpilogxz"):
+            raise PermissionError("Locked by AdvantageScope")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _lock_wpilogxz)
+    assert engine._remove_bundle_strict(bdir, seeded_manifest.bundle_id) is False
+    assert unlink_attempts == ["WPILIB_20270315_120000_TXMAN_Q42.wpilogxz"]
+    assert vid_path.is_file()

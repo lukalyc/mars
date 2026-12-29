@@ -229,3 +229,31 @@ def test_pit_main_forwards_config_path_to_create_app(
     assert captured["start_workers"] is True
     assert captured["uvicorn_app"] == "FAKE_APP"
 
+
+def test_priority_for_file_wpilog_overflow_segments() -> None:
+    from pit_agent.cloud_uploader import priority_for_file
+
+    assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.wpilog") == 10
+    assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.wpilogxz") == 10
+    assert priority_for_file("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilog") == 10
+    assert priority_for_file("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilogxz") == 10
+    assert priority_for_file("hoot_log", "robot/sample.hoot") == 10
+
+    field_prio = priority_for_file("field_video", "video/q42.mp4")
+    ll_mp4_prio = priority_for_file("limelight_video", "limelight/clip.mp4")
+    ll_avi_prio = priority_for_file("limelight_video", "limelight/clip.avi")
+    assert field_prio == 20
+    assert ll_mp4_prio == 30
+    assert ll_avi_prio == 35
+
+    overflow_cases = [
+        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.2.wpilog"),
+        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.3.wpilogxz"),
+        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.2.wpilog"),
+        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.3.wpilogxz"),
+        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.02.wpilogxz"),
+    ]
+    for category, rel_path in overflow_cases:
+        prio = priority_for_file(category, rel_path)
+        assert prio == 25
+        assert field_prio < prio < ll_mp4_prio

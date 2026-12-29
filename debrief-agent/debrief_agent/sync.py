@@ -25,6 +25,7 @@ from frc_match_core import (
     atomic_write_json,
     cleanup_part_files,
     compute_file_sha256,
+    is_wpilog_overflow_segment,
 )
 from frc_match_core.http_security import (
     send_signed_cart_request,
@@ -281,10 +282,10 @@ class DebriefSyncEngine:
                     continue
                 files.append(Path(root_dir) / fname)
 
-        # Unlink robot logs first: if AdvantageScope locks a .wpilog/.hoot file, abort BEFORE touching video.
+        # Unlink robot logs first: if AdvantageScope locks a .wpilog/.wpilogxz/.hoot file, abort BEFORE touching video.
         def _priority(p: Path) -> tuple[int, str]:
             name = p.name.lower()
-            if name.endswith((".wpilog", ".hoot", ".dslog")):
+            if name.endswith((".wpilog", ".wpilogxz", ".hoot", ".dslog")):
                 return (0, str(p))
             return (1, str(p))
 
@@ -543,6 +544,9 @@ class DebriefSyncEngine:
         for entry in rmanifest.files:
             norm_rel = entry.relative_path.replace("\\", "/")
             if pending_transcode_files and (rmanifest.bundle_id, norm_rel) in pending_transcode_files:
+                continue
+            filename = norm_rel.rsplit("/", 1)[-1]
+            if entry.category in ("robot_log", "ds_log") and is_wpilog_overflow_segment(filename):
                 continue
             if (
                 entry.category == "limelight_video"

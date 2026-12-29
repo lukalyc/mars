@@ -18,6 +18,7 @@ from frc_match_core import (
     MatchManifest,
     TransferLedger,
     compute_file_sha256,
+    is_wpilog_overflow_segment,
     should_upload_to_drive,
 )
 from frc_match_core.storage import UnsafePathError, safe_join, safe_path_segment
@@ -29,12 +30,17 @@ logger = logging.getLogger(__name__)
 
 
 def priority_for_file(category: str, relative_path: str) -> int:
-    """Return 3-tier upload priority (lower number uploads first).
+    """Return upload priority tiers (lower number uploads first).
 
-    Tier 1: `.wpilog` telemetry logs and `manifest.json`
-    Tier 2: Field-side match video
-    Tier 3: Limelight clips (.mp4 before .avi), manifests, bootlogs
+    Tier 1 (10): Primary `.wpilog`/`.wpilogxz`, `.hoot`, and DS logs, plus `manifest.json`
+    Tier 2 (20): Field-side match video
+    Tier 2.5 (25): Overflow `.wpilog`/`.wpilogxz` segments (`.2+`)
+    Tier 3 (30/35): Limelight clips (.mp4 before .avi)
+    Tier 4 (40): Other files (manifests, bootlogs)
     """
+    filename = relative_path.replace("\\", "/").rsplit("/", 1)[-1]
+    if category in ("robot_log", "ds_log") and is_wpilog_overflow_segment(filename):
+        return 25
     if category in ("robot_log", "hoot_log", "ds_log") or relative_path == "manifest.json":
         return 10
     if category == "field_video":
