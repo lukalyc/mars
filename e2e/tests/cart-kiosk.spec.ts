@@ -661,31 +661,51 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await expect(dsOverlay).toContainText("Syncing DS logs — hold unplug");
     await expect(dsOverlay).toContainText("2 pending");
     await expect(dsOverlay).toContainText("Last FMS match: Q42");
-    await expect(dsOverlay).toContainText("Logs synced: 3");
+    await expect(dsOverlay).toContainText("3 logs synced");
     await expect(dsOverlay).not.toContainText(/battery|%/i);
 
     // Escape closes the popover cleanly.
     await page.keyboard.press("Escape");
     await expect(dsOverlay).toBeHidden();
 
-    // 5. Transition DS to ready over WS -> badge updates, overlay says Safe to unplug Driver Station,
-    // and StagedTriageModal auto-opens once DS batch completes.
-    dsPhase = "ready";
+    // 5. Passive idle state (no pusher heartbeat) MUST NOT claim Safe to unplug Driver Station.
     expect(activeWs).not.toBeNull();
     expect(lastStatusPayload).not.toBeNull();
+    const idlePayload: Record<string, unknown> = {
+      ...lastStatusPayload!,
+      ds_status: "idle",
+      ds_pending_files: 0,
+      ds_batch_in_progress: false,
+      ds_logs_ingested: 1,
+    };
+    activeWs!.send(JSON.stringify(idlePayload));
+    await expect(page.getByTestId("ds-status-connected")).toBeVisible();
+    await expect(triageModal).toBeVisible();
+    await triageModal.getByRole("button", { name: /Decide Later/i }).click();
+    await expect(triageModal).toBeHidden();
+
+    await page.getByTestId("ds-status-connected").click();
+    await expect(dsOverlay).toBeVisible();
+    await expect(dsOverlay).toContainText("Driver Station connected");
+    await expect(dsOverlay).toContainText("1 log synced");
+    await expect(dsOverlay).not.toContainText(/Safe to unplug Driver Station/i);
+    await expect(dsOverlay.locator('.hig-lamp[data-state="safe"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(dsOverlay).toBeHidden();
+
+    // 6. Transition DS to ready over WS -> badge updates and overlay says Safe to unplug Driver Station.
+    dsPhase = "ready";
     const nextPayload = { ...lastStatusPayload! };
     patchStatus(nextPayload);
     activeWs!.send(JSON.stringify(nextPayload));
     await expect(page.getByTestId("ds-status-ready")).toBeVisible();
-    await expect(triageModal).toBeVisible();
-    await triageModal.getByRole("button", { name: /Decide Later/i }).click();
-    await expect(triageModal).toBeHidden();
 
     await page.getByTestId("ds-status-ready").click();
     await expect(dsOverlay).toBeVisible();
     await expect(dsOverlay).toContainText("Safe to unplug Driver Station");
     await expect(dsOverlay).toContainText("Last FMS match: Q42");
-    await expect(dsOverlay).toContainText("Logs synced: 5");
+    await expect(dsOverlay).toContainText("5 logs synced");
+    await expect(dsOverlay.locator('.hig-lamp[data-state="safe"]')).toHaveCount(1);
 
     expect(consoleErrors).toEqual([]);
   });
@@ -695,12 +715,13 @@ test.describe("Cart Hub Kiosk E2E", () => {
   }) => {
     const consoleErrors = trackConsoleErrors(page);
 
+    let mockDsStatus: "idle" | "ready" = "idle";
     // 1. On loopback kiosk host, localhost:6768 links MUST be hidden and Back to kiosk visible.
     await page.route("**/api/status", async (route) => {
       const response = await route.fetch();
       const payload = await response.json();
       payload.ds_connected = true;
-      payload.ds_status = "ready";
+      payload.ds_status = mockDsStatus;
       payload.ds_pending_files = 0;
       payload.ds_batch_in_progress = false;
       payload.ds_logs_ingested = 4;
@@ -717,7 +738,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
           {
             relative_path: "driverstation/FRC_20260401_140000_Manor_Q99.wpilog",
             category: "ds_log",
-            source_device: "ds:10.1.18.5",
+            source_device: "ds-10.1.18.5",
             original_filename: "FRC_20260401_140000_Manor_Q99.wpilog",
             size_bytes: 2 * 1024 * 1024,
             sha256: "",
@@ -734,6 +755,15 @@ test.describe("Cart Hub Kiosk E2E", () => {
     await expect(page.getByRole("heading", { name: "Driver Station Hub" })).toBeVisible();
     await expect(page.getByText("Loading cached matches...")).toBeHidden();
 
+    // Passive ds_status="idle" MUST NOT display "Auto-sync pusher active".
+    await expect(page.getByTestId("ds-autosync-active-pill")).toHaveCount(0);
+
+    // Explicit pusher heartbeat ("ready") shows "Auto-sync pusher active".
+    mockDsStatus = "ready";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByRole("heading", { name: "Driver Station Hub" })).toBeVisible();
+    await expect(page.getByText("Loading cached matches...")).toBeHidden();
+
     // Accepts .wpilog and .wpilogxz alongside legacy extensions.
     const fileInput = page.locator('input[type="file"]');
     await expect(fileInput).toHaveAttribute("accept", ".wpilog,.wpilogxz,.dslog,.dsevents");
@@ -741,7 +771,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
     // Loopback kiosk hides localhost:6768 quick-launch links and shows Back to kiosk.
     await expect(page.getByRole("link", { name: /Back to kiosk/i })).toBeVisible();
     await expect(page.getByRole("link", { name: /Open DS AdvantageScope/i })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: /Local DS Logs/i })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: /Open local DS logs/i })).toHaveCount(0);
 
     // Auto-sync pusher active pill & enabled badge on .wpilog DS log row.
     await expect(page.getByTestId("ds-autosync-active-pill")).toContainText(
@@ -763,8 +793,28 @@ test.describe("Cart Hub Kiosk E2E", () => {
     });
     await expect(page.getByText(/exceeds maximum allowed size \(512 MB\)/i)).toBeVisible();
 
+    // _UNSORTED_* upload reports Unsorted and MUST NOT claim Active Match auto-set.
+    await page.route("**/api/ds/upload", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          bundle_id: "_UNSORTED_2026",
+          display_name: "UNSORTED",
+          file: { sort_reason: "Non-FMS idle DS log" },
+        }),
+      });
+    });
+    await fileInput.setInputFiles({
+      name: "FRC_20260401_140500_idle.wpilog",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from("IDLE_WPILOG_TEST"),
+    });
+    await expect(page.getByText(/Saved 1 idle\/non-FMS Driver Station file to Unsorted/i)).toBeVisible();
+    await expect(page.getByText(/Active Match auto-set from FMS log/i)).toHaveCount(0);
+
     // 2. On non-loopback DS laptop host, localhost:6768 links appear as plain target=_blank anchors
-    // and Back to kiosk is hidden. Zero JS fetches to localhost:6768!
+    // with concise visible labels and Back to kiosk is hidden. Zero JS fetches to localhost:6768!
     const dsHostRequestsTo6768: string[] = [];
     page.on("request", (req) => {
       if (req.url().includes("localhost:6768")) {
@@ -778,20 +828,31 @@ test.describe("Cart Hub Kiosk E2E", () => {
       await route.fulfill({ response: resp });
     });
 
+    await page.setViewportSize({ width: 1280, height: 450 });
     await page.goto("http://cart-ds.test/ds", { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: "Driver Station Hub" })).toBeVisible();
     await expect(page.getByText("Loading cached matches...")).toBeHidden();
     await expect(page.getByRole("link", { name: /Back to kiosk/i })).toHaveCount(0);
 
-    const ascopeLink = page.getByRole("link", { name: /Open DS AdvantageScope/i });
-    const logfilesLink = page.getByRole("link", { name: /Local DS Logs/i });
+    // Subtitle hides cleanly at <= 520px height; search bar and first match card stay visible.
+    await expect(page.getByText(/Download cached match logs/i)).toBeHidden();
+    await expect(page.getByRole("searchbox")).toBeVisible();
+    await expect(page.getByRole("link", { name: /Download log/i }).first()).toBeVisible();
+
+    const ascopeLink = page.getByRole("link", { name: "Open DS AdvantageScope" });
+    const logfilesLink = page.getByRole("link", { name: "Open local DS logs" });
+    await expect(ascopeLink).toHaveText("AdvantageScope");
     await expect(ascopeLink).toHaveAttribute("href", "http://localhost:6768/ascope");
     await expect(ascopeLink).toHaveAttribute("target", "_blank");
     await expect(ascopeLink).toHaveAttribute("rel", "noopener noreferrer");
+    await expect(logfilesLink).toHaveText("Local Logs");
     await expect(logfilesLink).toHaveAttribute("href", "http://localhost:6768/logfiles");
     await expect(logfilesLink).toHaveAttribute("target", "_blank");
     await expect(logfilesLink).toHaveAttribute("rel", "noopener noreferrer");
     expect(dsHostRequestsTo6768).toEqual([]);
+
+    // Restore standard viewport for ArchiveView check.
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     // 3. ArchiveView shows (.wpilog) for 2027 .wpilog DS logs instead of hardcoded (.dslog).
     await page.route("**/api/bundles", async (route) => {
@@ -808,7 +869,7 @@ test.describe("Cart Hub Kiosk E2E", () => {
           {
             relative_path: "driverstation/FRC_20260401_140000_Manor_Q99.wpilog",
             category: "ds_log",
-            source_device: "ds:10.1.18.5",
+            source_device: "ds-10.1.18.5",
             original_filename: "FRC_20260401_140000_Manor_Q99.wpilog",
             size_bytes: 2 * 1024 * 1024,
             sha256: "",

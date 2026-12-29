@@ -153,8 +153,9 @@ export function StagedTriageModal({
             const isBusy = busyGroup === g.group_id;
             const rescueChecked = !rescueDisabled.has(g.group_id);
             const isBypassedFms =
-              g.files.some((f) => f.has_disabled_fms === true) ||
-              (g.group_kind === "fms_match" && g.was_enabled === false);
+              g.was_enabled !== true &&
+              (g.files.some((f) => f.has_disabled_fms === true) ||
+                (g.group_kind === "fms_match" && g.was_enabled === false));
 
             return (
               <div
@@ -186,7 +187,7 @@ export function StagedTriageModal({
                           {formatMatchDisplayLabel(g.suggested_match_label)}
                         </span>
                       )}
-                      {g.was_enabled !== null && (
+                      {g.was_enabled !== null && !isBypassedFms && (
                         <span
                           className={`rounded-full border px-2.5 py-0.5 text-[12px] font-semibold ${
                             g.was_enabled

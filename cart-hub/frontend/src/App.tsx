@@ -15,6 +15,7 @@ import {
   DsFeedbackOverlay,
   PitFeedbackOverlay,
   UsbFeedbackOverlay,
+  isDsSyncing,
   type DsVisualState,
   type PitVisualState,
   type UsbVisualState,
@@ -66,13 +67,7 @@ function mapPitVisualState(status: CartLiveStatus | null, pendingCount: number):
 function mapDsVisualState(status: CartLiveStatus | null): DsVisualState {
   if (!status?.ds_connected) return "none";
   if (status.ds_status === "error") return "error";
-  if (
-    status.ds_status === "syncing" ||
-    status.ds_batch_in_progress ||
-    (status.ds_pending_files ?? 0) > 0
-  ) {
-    return "syncing";
-  }
+  if (isDsSyncing(status)) return "syncing";
   if (status.ds_status === "ready") return "ready";
   return "connected";
 }
@@ -187,6 +182,8 @@ export function App() {
       prevShuttleStateRef.current !== "safe_to_pull" &&
       next.shuttle_state === "safe_to_pull"
     ) {
+      setPitPopoverOpen(false);
+      setDsPopoverOpen(false);
       setUsbPopoverOpen(true);
     }
     prevShuttleStateRef.current = next.shuttle_state;
@@ -202,11 +199,7 @@ export function App() {
     if (currentStagedIds.size === 0) {
       seenStagedIdsRef.current = new Set();
       setShowStagedTriage(false);
-    } else if (
-      next.robot_card_status === "transferring" ||
-      next.ds_status === "syncing" ||
-      Boolean(next.ds_batch_in_progress)
-    ) {
+    } else if (next.robot_card_status === "transferring" || isDsSyncing(next)) {
       // Keep only still-present seen IDs; leave newly arrived staged runs unseen so
       // triage auto-opens cleanly as soon as robot and DS transfers finish.
       seenStagedIdsRef.current = new Set(

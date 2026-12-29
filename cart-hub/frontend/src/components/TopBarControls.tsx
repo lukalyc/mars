@@ -19,6 +19,24 @@ export type UsbVisualState = "ready" | "syncing" | "error" | "missing" | "ejecte
 export type PitVisualState = "online" | "pending" | "offline" | "disabled";
 export type DsVisualState = "ready" | "syncing" | "error" | "connected" | "none";
 
+export function isDsSyncing(
+  status:
+    | {
+        ds_status?: "idle" | "syncing" | "ready" | "error" | "disconnected";
+        ds_batch_in_progress?: boolean;
+        ds_pending_files?: number;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!status) return false;
+  return (
+    status.ds_status === "syncing" ||
+    Boolean(status.ds_batch_in_progress) ||
+    (status.ds_pending_files ?? 0) > 0
+  );
+}
+
 interface UsbShuttleButtonProps {
   state: UsbVisualState;
   remainingFiles?: number;
@@ -330,7 +348,7 @@ function getDsStyles(
       badgeBg: "bg-hig-ok",
       badgeInk: "text-hig-ok-ink",
       badgeContent: <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
-      label: `Driver Station connected and safe to unplug (${count} logs synced).`,
+      label: `Driver Station connected and safe to unplug (${count} log${count === 1 ? "" : "s"} synced).`,
       tip: "Driver Station safe to unplug.",
     },
     syncing: {
@@ -364,7 +382,7 @@ function getDsStyles(
       badgeInk: "text-hig-ink-inverse",
       badgeContent:
         count > 0 ? String(count) : <Check className="h-[11px] w-[11px]" strokeWidth={3.2} />,
-      label: `Driver Station connected (${count} logs synced).`,
+      label: `Driver Station connected (${count} log${count === 1 ? "" : "s"} synced).`,
       tip: "Driver Station connected.",
     },
     none: {
@@ -858,7 +876,8 @@ export function DsFeedbackOverlay({
     connected &&
     !isError &&
     (state === "syncing" || batchInProgress || pendingFiles > 0);
-  const isSafeToUnplug = connected && !isSyncing && !isError;
+  const isSafeToUnplug = connected && !isSyncing && !isError && state === "ready";
+  const isNeutralConnected = connected && !isSyncing && !isError && !isSafeToUnplug;
 
   const badgeState: DsVisualState = !connected
     ? "none"
@@ -866,13 +885,13 @@ export function DsFeedbackOverlay({
       ? "error"
       : isSyncing
         ? "syncing"
-        : state === "ready"
+        : isSafeToUnplug
           ? "ready"
           : "connected";
 
   const surfaceClass = isSafeToUnplug
     ? "border-hig-ok-border bg-hig-ok-surface"
-    : isSyncing
+    : isSyncing || isNeutralConnected
       ? "border-hig-active-border bg-hig-active-surface"
       : isError
         ? "border-hig-err-border bg-hig-err-surface"
@@ -880,7 +899,7 @@ export function DsFeedbackOverlay({
 
   const subTextClass = isSafeToUnplug
     ? "text-hig-ok-text"
-    : isSyncing
+    : isSyncing || isNeutralConnected
       ? "text-hig-active-text"
       : isError
         ? "text-hig-err-text"
@@ -892,21 +911,26 @@ export function DsFeedbackOverlay({
       ? "Safe to unplug Driver Station"
       : isError
         ? "Driver Station sync error"
-        : "No Driver Station connected";
+        : isNeutralConnected
+          ? "Driver Station connected"
+          : "No Driver Station connected";
 
   const detailParts: string[] = [];
   if (isSyncing && pendingFiles > 0) {
     detailParts.push(`${pendingFiles} pending`);
   }
+  if (isError) {
+    detailParts.push("Check DS pusher or upload at /ds");
+  }
   if (latestFmsMatch) {
     detailParts.push(`Last FMS match: ${formatMatchDisplayLabel(latestFmsMatch)}`);
   }
-  detailParts.push(`Logs synced: ${logsIngested}`);
+  detailParts.push(`${logsIngested} log${logsIngested === 1 ? "" : "s"} synced`);
 
   return (
     <div
       role={isError ? "alert" : "status"}
-      aria-live="polite"
+      aria-live={isError ? "assertive" : "polite"}
       data-testid="ds-feedback-overlay"
       className={`hig-popover-top-right flex w-[512px] max-w-[calc(100vw-32px)] items-center justify-between gap-4 rounded-hig-tile border px-4 py-3 ${surfaceClass}`}
     >
@@ -948,7 +972,7 @@ export function DsFeedbackOverlay({
           className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-hig-control border bg-hig-surface-raised text-hig-ink-primary hig-hover-surface ${
             isSafeToUnplug
               ? "border-hig-ok-border"
-              : isSyncing
+              : isSyncing || isNeutralConnected
                 ? "border-hig-active-border"
                 : isError
                   ? "border-hig-err-border"

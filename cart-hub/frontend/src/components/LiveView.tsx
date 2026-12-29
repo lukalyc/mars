@@ -487,8 +487,12 @@ export const LiveView = memo(function LiveView({
             <PressableButton
               onClick={onOpenMatchKeypad}
               data-testid="switch-match-btn"
-              aria-label={`Switch active match ${matchLabel}`}
-              className="flex h-[68px] min-w-0 items-center gap-2.5 rounded-hig-control bg-hig-surface-raised pl-4 pr-3.5 hig-hover-surface hig-cap-red xl:gap-4 xl:pl-[22px] xl:pr-5"
+              aria-label={
+                activeMatchSet
+                  ? `Switch active match ${matchLabel}${(status?.session.replay_number ?? 0) > 0 ? ` R${status?.session.replay_number}` : ""}${status?.session.source === "ds_fms" ? " from DS FMS" : ""}`
+                  : "Set active match"
+              }
+              className="flex h-[68px] min-w-0 items-center gap-2 rounded-hig-control bg-hig-surface-raised pl-3 pr-3 hig-hover-surface hig-cap-red xl:gap-4 xl:pl-[22px] xl:pr-5"
             >
               <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
                 <span className="min-w-[72px] text-left font-mono text-[28px] font-bold leading-none tracking-[-0.03em] text-red-text hig-tabular xl:text-[36px]">
@@ -504,7 +508,7 @@ export const LiveView = memo(function LiveView({
                 )}
               </span>
               <span className="flex min-w-0 flex-col text-left">
-                <span className="hig-eyebrow truncate leading-tight">
+                <span className="hig-eyebrow truncate leading-tight tracking-[0.06em]! xl:tracking-[0.1em]!">
                   {activeMatchSet
                     ? status?.session.source === "ds_fms"
                       ? `DS FMS · ${status?.session.season_year ?? new Date().getFullYear()}_${status?.event_code ?? "TEST"}`

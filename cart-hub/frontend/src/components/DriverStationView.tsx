@@ -28,6 +28,7 @@ import { formatBytes, formatMatchDisplayLabel, formatTime, readErrorDetail } fro
 
 const PAIRING_TOKEN_STORAGE_KEY = "team118_ds_pairing_token";
 const MAX_DS_LOG_BYTES = 512 * 1024 * 1024;
+const BROWSER_SIGNED_DS_LOG_LIMIT_BYTES = 128 * 1024 * 1024;
 
 function loadStoredPairingToken(): string {
   try {
@@ -134,12 +135,20 @@ export function DriverStationView() {
     }
   };
 
+  const revealPairingError = (message: string) => {
+    setPairingVerified(false);
+    setPairingError(message);
+    if (pairingDetailsRef.current) {
+      pairingDetailsRef.current.open = true;
+    }
+    pairingInputRef.current?.focus();
+  };
+
   const handleVerifyPairing = async (event?: FormEvent) => {
     event?.preventDefault();
     const candidate = pairingToken.trim();
     if (!candidate) {
-      setPairingVerified(false);
-      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      revealPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
       return;
     }
     const seq = ++verifySeqRef.current;
@@ -150,7 +159,7 @@ export function DriverStationView() {
       if (verifySeqRef.current !== seq || pairingTokenRef.current.trim() !== candidate) return;
       setPairingVerified(ok);
       if (!ok) {
-        setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
+        revealPairingError("Verification failed — check the pairing token and Cart Hub connection.");
       }
     } finally {
       if (verifySeqRef.current === seq) {
@@ -214,12 +223,7 @@ export function DriverStationView() {
 
   const handleUploadClick = () => {
     if (pairingRequired && !pairingToken.trim()) {
-      setPairingVerified(false);
-      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
-      if (pairingDetailsRef.current) {
-        pairingDetailsRef.current.open = true;
-      }
-      pairingInputRef.current?.focus();
+      revealPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
       return;
     }
     fileInputRef.current?.click();
@@ -229,8 +233,7 @@ export function DriverStationView() {
     if (!files || files.length === 0) return;
     const token = pairingToken.trim();
     if (pairingRequired && !token) {
-      setPairingVerified(false);
-      setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      revealPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
       setUploadSummary({
         successMessage: null,
         errors: ["Pairing token required to upload Driver Station logs."],
@@ -245,6 +248,7 @@ export function DriverStationView() {
     let autoSetActive = false;
     let stagedCount = 0;
     let unsortedCount = 0;
+    let testCount = 0;
     let dupCount = 0;
     const activeTargets = new Set<string>();
     let stagedReason: string | null = null;
@@ -255,8 +259,7 @@ export function DriverStationView() {
         const verified = await verifyPairingToken(token);
         if (!verified) {
           if (pairingTokenRef.current.trim() === token) {
-            setPairingVerified(false);
-            setPairingError("Verification failed — check the pairing token and Cart Hub connection.");
+            revealPairingError("Verification failed — check the pairing token and Cart Hub connection.");
           }
           setUploadSummary({
             successMessage: null,
@@ -273,6 +276,12 @@ export function DriverStationView() {
       for (const file of Array.from(files)) {
         if (file.size > MAX_DS_LOG_BYTES) {
           errors.push(`${file.name}: exceeds maximum allowed size (512 MB)`);
+          continue;
+        }
+        if (pairingRequired && file.size > BROWSER_SIGNED_DS_LOG_LIMIT_BYTES) {
+          errors.push(
+            `${file.name}: exceeds 128 MB browser-signed upload limit — use the background DS pusher for large logs up to 512 MB.`
+          );
           continue;
         }
         let phase: "local" | "network" = "local";
@@ -331,8 +340,7 @@ export function DriverStationView() {
             if (resp.status === 403) {
               const detail = await readErrorDetail(resp);
               if (pairingTokenRef.current.trim() === token) {
-                setPairingVerified(false);
-                setPairingError("Pairing token was rejected by Cart Hub.");
+                revealPairingError("Pairing token was rejected by Cart Hub.");
               }
               errors.push(
                 `${file.name}: pairing rejected (${detail ?? "HTTP 403"}) — check the pairing token and try again.`
@@ -356,29 +364,31 @@ export function DriverStationView() {
             deduplicated?: boolean;
             file?: { sort_reason?: string | null };
           } = await resp.json().catch(() => ({}));
+          const bundleId = data.bundle_id ?? "";
           if (data.deduplicated) {
             dupCount += 1;
-          } else if (data.bundle_id === "_STAGING_INBOX") {
+          } else if (bundleId === "_STAGING_INBOX") {
             stagedCount += 1;
             if (!stagedReason && data.file?.sort_reason) {
               stagedReason = data.file.sort_reason;
             }
-          } else if (data.bundle_id === "_UNSORTED") {
+          } else if (bundleId === "_UNSORTED" || bundleId.startsWith("_UNSORTED_")) {
             unsortedCount += 1;
+          } else if (bundleId.includes("_Test_") || bundleId.startsWith("Test_")) {
+            testCount += 1;
           } else {
             activeCount += 1;
             const reasonLower = data.file?.sort_reason?.toLowerCase() ?? "";
             if (
               reasonLower.includes("active match set") ||
-              reasonLower.includes("auto-set") ||
-              status?.session.mode !== "active"
+              reasonLower.includes("auto-set")
             ) {
               autoSetActive = true;
             }
             if (data.display_name) {
               activeTargets.add(data.display_name);
-            } else if (data.bundle_id) {
-              activeTargets.add(data.bundle_id);
+            } else if (bundleId) {
+              activeTargets.add(bundleId);
             }
           }
         } catch (err) {
@@ -409,6 +419,11 @@ export function DriverStationView() {
         const reasonSuffix = stagedReason ? ` (${stagedReason})` : "";
         parts.push(
           `Uploaded ${stagedCount} Driver Station file${stagedCount === 1 ? "" : "s"} to Staging Inbox${reasonSuffix} — assign on Cart kiosk.`
+        );
+      }
+      if (testCount > 0) {
+        parts.push(
+          `Saved ${testCount} Driver Station file${testCount === 1 ? "" : "s"} to Test Run.`
         );
       }
       if (unsortedCount > 0) {
@@ -458,7 +473,10 @@ export function DriverStationView() {
     : bundles;
 
   const autoSyncActive = Boolean(
-    status?.ds_connected && status?.ds_status !== "disconnected"
+    status?.ds_connected &&
+      (status?.ds_status === "syncing" ||
+        status?.ds_status === "ready" ||
+        status?.ds_status === "error")
   );
 
   const pairingForm = (
@@ -544,7 +562,7 @@ export function DriverStationView() {
               <h1 className="text-2xl font-bold text-ink-primary [@media(max-height:700px)]:text-xl">
                 Driver Station Hub
               </h1>
-              <p className="mt-1 text-sm text-ink-muted [@media(max-height:700px)]:mt-0.5 [@media(max-height:700px)]:text-xs">
+              <p className="mt-1 text-sm text-ink-muted [@media(max-height:700px)]:mt-0.5 [@media(max-height:700px)]:text-xs [@media(max-height:520px)]:hidden">
                 Download cached match logs (.wpilog, .hoot) and video, or push DS logs (.wpilog, .wpilogxz, .dslog, .dsevents) to the Cart Hub.
               </p>
               <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs [@media(max-height:700px)]:mt-1.5">
@@ -616,19 +634,21 @@ export function DriverStationView() {
                     href="http://localhost:6768/ascope"
                     target="_blank"
                     rel="noopener noreferrer"
+                    aria-label="Open DS AdvantageScope"
                     className="flex h-12 items-center gap-1.5 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3.5 text-sm [@media(max-height:700px)]:h-10 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:text-xs"
                   >
                     <ExternalLink className="h-4 w-4 shrink-0" />
-                    Open DS AdvantageScope
+                    AdvantageScope
                   </a>
                   <a
                     href="http://localhost:6768/logfiles"
                     target="_blank"
                     rel="noopener noreferrer"
+                    aria-label="Open local DS logs"
                     className="flex h-12 items-center gap-1.5 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3.5 text-sm [@media(max-height:700px)]:h-10 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:text-xs"
                   >
                     <ExternalLink className="h-4 w-4 shrink-0" />
-                    Local DS Logs
+                    Local Logs
                   </a>
                 </>
               )}
@@ -740,8 +760,13 @@ export function DriverStationView() {
                       const isEnabled =
                         f.wpilog_was_enabled === true ||
                         (f.wpilog_enabled_seconds ?? 0) > 0;
+                      const enabledSeconds = f.wpilog_enabled_seconds;
                       const enabledLabel = isEnabled
-                        ? `Enabled ${Math.round(f.wpilog_enabled_seconds ?? 0)}s`
+                        ? enabledSeconds === null || enabledSeconds === undefined
+                          ? "Enabled"
+                          : enabledSeconds > 0 && enabledSeconds < 0.5
+                            ? "Enabled <1s"
+                            : `Enabled ${Math.round(enabledSeconds)}s`
                         : "Idle 0s";
                       return (
                         <div

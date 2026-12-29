@@ -20,7 +20,7 @@ export const DEMO_STATUS: CartLiveStatus = {
     display_name: "Q42",
     started_at: "2026-03-14T14:32:00.000Z",
     source: "manual",
-    replay_number: 0,
+    replay_number: null,
   },
   robot_card_status: "transferring",
   robot_safe_to_power_off: false,
