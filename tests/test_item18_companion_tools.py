@@ -459,6 +459,10 @@ async def test_ds_log_pusher_stability_permission_isolation_persistence_and_stop
     uploaded: list[str] = []
     api_app = FastAPI()
 
+    @api_app.get("/api/health")
+    async def _health() -> dict[str, str]:
+        return {"status": "ok"}
+
     @api_app.post("/api/ds/upload")
     async def _upload(request: Request) -> dict[str, str]:
         form = await request.form()
@@ -466,6 +470,8 @@ async def test_ds_log_pusher_stability_permission_isolation_persistence_and_stop
         uploaded.append(str(getattr(f, "filename", "unknown")))
         return {"status": "ok"}
 
+    default_state_file = tmp_path / "ds_state" / "ds-pusher-state.json"
+    monkeypatch.setattr("tools.ds_log_pusher.default_ds_state_path", lambda: default_state_file)
     pusher = DsLogPusher(cart_url="http://cart", log_dir=ds_dir, max_age_hours=24.0, poll_interval=5.0)
     orig_open = builtins.open
     block_a = [True]
@@ -487,9 +493,9 @@ async def test_ds_log_pusher_stability_permission_isolation_persistence_and_stop
         st_g = growing.stat()
         os.utime(growing, ns=(st_g.st_atime_ns, st_g.st_mtime_ns + 5_000_000))
 
-        monkeypatch.setattr(builtins, "open", gated_open)
-        pushed2 = await pusher.sync_once(http_client=api)
-        monkeypatch.undo()
+        with monkeypatch.context() as mp:
+            mp.setattr(builtins, "open", gated_open)
+            pushed2 = await pusher.sync_once(http_client=api)
         assert pushed2 == 1
         assert uploaded == ["b.dslog"]  # b.dslog uploaded cleanly despite a.dslog PermissionError
 
@@ -499,9 +505,9 @@ async def test_ds_log_pusher_stability_permission_isolation_persistence_and_stop
         assert pushed3 == 2
         assert set(uploaded) == {"a.dslog", "b.dslog", "growing.dslog"}
 
-    # Restarted pusher with default state_path loads persisted keys and pushes 0 across 2 polls
-    state_file = ds_dir / ".mars_ds_pusher_state.json"
-    assert state_file.is_file()
+    # Restarted pusher with default state_path loads persisted keys outside ds_dir and pushes 0 across 2 polls
+    assert not (ds_dir / ".mars_ds_pusher_state.json").exists()
+    assert default_state_file.is_file()
     restarted = DsLogPusher(cart_url="http://cart", log_dir=ds_dir, max_age_hours=24.0)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api_app), base_url="http://cart"
