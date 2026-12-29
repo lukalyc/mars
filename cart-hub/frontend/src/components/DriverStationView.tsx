@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Search,
@@ -26,7 +27,7 @@ import {
 import { formatBytes, formatMatchDisplayLabel, formatTime, readErrorDetail } from "../utils";
 
 const PAIRING_TOKEN_STORAGE_KEY = "team118_ds_pairing_token";
-const MAX_DS_LOG_BYTES = 128 * 1024 * 1024;
+const MAX_DS_LOG_BYTES = 512 * 1024 * 1024;
 
 function loadStoredPairingToken(): string {
   try {
@@ -48,12 +49,18 @@ function saveStoredPairingToken(token: string): void {
   }
 }
 
-function formatLogLabel(category: string): string {
+function formatLogLabel(category: string, filename?: string): string {
   switch (category) {
     case "hoot_log":
       return "CTRE .hoot log";
-    case "ds_log":
+    case "ds_log": {
+      const lower = filename?.toLowerCase() ?? "";
+      if (lower.endsWith(".wpilogxz")) return "Driver Station log (.wpilogxz)";
+      if (lower.endsWith(".wpilog")) return "Driver Station log (.wpilog)";
+      if (lower.endsWith(".dsevents")) return "Driver Station events (.dsevents)";
+      if (lower.endsWith(".dslog")) return "Driver Station log (.dslog)";
       return "Driver Station log";
+    }
     default:
       return "WPILib log";
   }
@@ -92,6 +99,7 @@ export function DriverStationView() {
   const [pairingError, setPairingError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pairingInputRef = useRef<HTMLInputElement>(null);
+  const pairingDetailsRef = useRef<HTMLDetailsElement>(null);
   const verifySeqRef = useRef(0);
   const pairingTokenRef = useRef<string>(pairingToken);
 
@@ -208,6 +216,9 @@ export function DriverStationView() {
     if (pairingRequired && !pairingToken.trim()) {
       setPairingVerified(false);
       setPairingError("Enter the pairing token from cart-config.yaml or your station setup.");
+      if (pairingDetailsRef.current) {
+        pairingDetailsRef.current.open = true;
+      }
       pairingInputRef.current?.focus();
       return;
     }
@@ -231,7 +242,10 @@ export function DriverStationView() {
     setUploading(true);
     setUploadSummary(null);
     let activeCount = 0;
+    let autoSetActive = false;
     let stagedCount = 0;
+    let unsortedCount = 0;
+    let dupCount = 0;
     const activeTargets = new Set<string>();
     let stagedReason: string | null = null;
     const errors: string[] = [];
@@ -258,7 +272,7 @@ export function DriverStationView() {
 
       for (const file of Array.from(files)) {
         if (file.size > MAX_DS_LOG_BYTES) {
-          errors.push(`${file.name}: exceeds maximum allowed size (128 MB)`);
+          errors.push(`${file.name}: exceeds maximum allowed size (512 MB)`);
           continue;
         }
         let phase: "local" | "network" = "local";
@@ -337,17 +351,30 @@ export function DriverStationView() {
             continue;
           }
           const data: {
-            bundle_id?: string;
+            bundle_id?: string | null;
             display_name?: string;
+            deduplicated?: boolean;
             file?: { sort_reason?: string | null };
           } = await resp.json().catch(() => ({}));
-          if (data.bundle_id === "_STAGING_INBOX") {
+          if (data.deduplicated) {
+            dupCount += 1;
+          } else if (data.bundle_id === "_STAGING_INBOX") {
             stagedCount += 1;
             if (!stagedReason && data.file?.sort_reason) {
               stagedReason = data.file.sort_reason;
             }
+          } else if (data.bundle_id === "_UNSORTED") {
+            unsortedCount += 1;
           } else {
             activeCount += 1;
+            const reasonLower = data.file?.sort_reason?.toLowerCase() ?? "";
+            if (
+              reasonLower.includes("active match set") ||
+              reasonLower.includes("auto-set") ||
+              status?.session.mode !== "active"
+            ) {
+              autoSetActive = true;
+            }
             if (data.display_name) {
               activeTargets.add(data.display_name);
             } else if (data.bundle_id) {
@@ -373,14 +400,25 @@ export function DriverStationView() {
             : status?.session.mode === "active" && status.session.display_name
               ? `active match (${formatMatchDisplayLabel(status.session.display_name)})`
               : "active match";
+        const autoSuffix = autoSetActive ? " (Active Match auto-set from FMS log)" : "";
         parts.push(
-          `Uploaded ${activeCount} Driver Station file${activeCount === 1 ? "" : "s"} to ${targetText}.`
+          `Uploaded ${activeCount} Driver Station file${activeCount === 1 ? "" : "s"} to ${targetText}${autoSuffix}.`
         );
       }
       if (stagedCount > 0) {
         const reasonSuffix = stagedReason ? ` (${stagedReason})` : "";
         parts.push(
           `Uploaded ${stagedCount} Driver Station file${stagedCount === 1 ? "" : "s"} to Staging Inbox${reasonSuffix} — assign on Cart kiosk.`
+        );
+      }
+      if (unsortedCount > 0) {
+        parts.push(
+          `Saved ${unsortedCount} idle/non-FMS Driver Station file${unsortedCount === 1 ? "" : "s"} to Unsorted.`
+        );
+      }
+      if (dupCount > 0) {
+        parts.push(
+          `Skipped ${dupCount} duplicate Driver Station file${dupCount === 1 ? "" : "s"} already on Cart Hub.`
         );
       }
 
@@ -419,9 +457,76 @@ export function DriverStationView() {
       })
     : bundles;
 
+  const autoSyncActive = Boolean(
+    status?.ds_connected && status?.ds_status !== "disconnected"
+  );
+
+  const pairingForm = (
+    <form
+      onSubmit={handleVerifyPairing}
+      className={autoSyncActive ? "pt-2.5" : "mt-3 border-t border-border-subtle pt-3"}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <label
+          htmlFor="ds-pairing-token"
+          className="text-xs font-semibold text-hig-ink-secondary"
+        >
+          Pairing Token
+        </label>
+        <div className="flex h-10 min-w-[200px] max-w-xs flex-1 items-center rounded-hig-sm border border-hig-sep-subtle bg-hig-inset pl-3 pr-1 focus-within:border-hig-sep-strong">
+          <input
+            ref={pairingInputRef}
+            id="ds-pairing-token"
+            type={showPairingToken ? "text" : "password"}
+            value={pairingToken}
+            onChange={(e) => handlePairingTokenChange(e.target.value)}
+            placeholder="Enter pairing token"
+            autoComplete="off"
+            spellCheck={false}
+            className="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => setShowPairingToken((prev) => !prev)}
+            aria-label={showPairingToken ? "Hide pairing token" : "Show pairing token"}
+            aria-pressed={showPairingToken}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-hig-sm text-hig-ink-secondary hig-hover-surface hig-pressable"
+          >
+            {showPairingToken ? (
+              <EyeOff className="h-4 w-4" />
+            ) : (
+              <Eye className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+        <button
+          type="submit"
+          disabled={verifyingPairing || !pairingToken.trim()}
+          className="flex h-10 items-center rounded-hig-control hig-btn-tertiary hig-hover-surface hig-pressable px-3 text-xs disabled:opacity-50"
+        >
+          {verifyingPairing ? "Verifying..." : "Verify"}
+        </button>
+        <span
+          className={`rounded-full border px-3 py-1 font-mono text-xs font-semibold ${
+            pairingVerified
+              ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+              : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
+          }`}
+        >
+          {pairingVerified ? "Paired" : "Pairing required to upload"}
+        </span>
+      </div>
+      {pairingError && (
+        <p role="alert" className="mt-1.5 text-xs text-hig-err-text">
+          {pairingError}
+        </p>
+      )}
+    </form>
+  );
+
   return (
-    <div className="stars h-screen select-text overflow-y-auto p-6 text-left text-ink-primary">
-      <div className="mx-auto max-w-4xl space-y-6">
+    <div className="stars h-screen select-text overflow-y-auto p-6 text-left text-ink-primary [@media(max-height:700px)]:p-3">
+      <div className="mx-auto max-w-4xl space-y-6 [@media(max-height:700px)]:space-y-3">
         {offlineError && (
           <div
             role="alert"
@@ -433,16 +538,16 @@ export function DriverStationView() {
           </div>
         )}
 
-        <div className="rounded-hig-card border border-hig-sep-hairline hig-glass p-4">
-          <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="rounded-hig-card border border-hig-sep-hairline hig-glass p-4 [@media(max-height:700px)]:px-4 [@media(max-height:700px)]:py-3">
+          <div className="flex flex-wrap items-center justify-between gap-4 [@media(max-height:700px)]:gap-2.5">
             <div className="min-w-0 flex-1">
-              <h1 className="text-2xl font-bold text-ink-primary">
+              <h1 className="text-2xl font-bold text-ink-primary [@media(max-height:700px)]:text-xl">
                 Driver Station Hub
               </h1>
-              <p className="mt-1 text-sm text-ink-muted">
-                Download cached match logs (.wpilog, .hoot) and video, or push .dslog / .dsevents files to the Cart Hub.
+              <p className="mt-1 text-sm text-ink-muted [@media(max-height:700px)]:mt-0.5 [@media(max-height:700px)]:text-xs">
+                Download cached match logs (.wpilog, .hoot) and video, or push DS logs (.wpilog, .wpilogxz, .dslog, .dsevents) to the Cart Hub.
               </p>
-              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs [@media(max-height:700px)]:mt-1.5">
                 <span className="rounded-full border border-hig-sep-subtle bg-hig-inset px-3 py-1 font-mono font-semibold text-hig-ink-secondary">
                   Event: {activeEventDisplay ?? "—"}
                 </span>
@@ -455,6 +560,15 @@ export function DriverStationView() {
                 >
                   Active Match: {activeMatchDisplay ?? "Unset (uploads go to Staging Inbox)"}
                 </span>
+                {autoSyncActive && (
+                  <span
+                    data-testid="ds-autosync-active-pill"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-hig-ok-border bg-hig-ok-surface px-3 py-1 font-mono font-semibold text-hig-ok-text"
+                  >
+                    <span className="hig-lamp" data-state="safe" aria-hidden />
+                    Auto-sync pusher active
+                  </span>
+                )}
               </div>
               {uploadSummary?.successMessage && (
                 <p className="mt-2 text-xs font-bold text-hig-ok-text">
@@ -483,7 +597,7 @@ export function DriverStationView() {
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".dslog,.dsevents"
+                accept=".wpilog,.wpilogxz,.dslog,.dsevents"
                 onChange={(e) => handleUploadDsLogs(e.target.files)}
                 className="hidden"
               />
@@ -491,15 +605,37 @@ export function DriverStationView() {
                 type="button"
                 disabled={uploading}
                 onClick={handleUploadClick}
-                className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-primary px-4 text-sm"
+                className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-primary px-4 text-sm [@media(max-height:700px)]:h-10 [@media(max-height:700px)]:px-3"
               >
                 <Upload className="h-4 w-4" />
                 {uploading ? "Uploading..." : "Upload DS logs"}
               </button>
+              {!showKioskLink && (
+                <>
+                  <a
+                    href="http://localhost:6768/ascope"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex h-12 items-center gap-1.5 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3.5 text-sm [@media(max-height:700px)]:h-10 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:text-xs"
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    Open DS AdvantageScope
+                  </a>
+                  <a
+                    href="http://localhost:6768/logfiles"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex h-12 items-center gap-1.5 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3.5 text-sm [@media(max-height:700px)]:h-10 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:text-xs"
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    Local DS Logs
+                  </a>
+                </>
+              )}
               {showKioskLink && (
                 <a
                   href="/"
-                  className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-4"
+                  className="flex h-12 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-4 [@media(max-height:700px)]:h-10 [@media(max-height:700px)]:px-3"
                 >
                   <ArrowLeft className="h-5 w-5" />
                   Back to kiosk
@@ -508,72 +644,24 @@ export function DriverStationView() {
             </div>
           </div>
 
-          {pairingRequired && (
-            <form
-              onSubmit={handleVerifyPairing}
-              className="mt-3 border-t border-border-subtle pt-3"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <label
-                  htmlFor="ds-pairing-token"
-                  className="text-xs font-semibold text-hig-ink-secondary"
-                >
-                  Pairing Token
-                </label>
-                <div className="flex h-10 min-w-[200px] max-w-xs flex-1 items-center rounded-hig-sm border border-hig-sep-subtle bg-hig-inset pl-3 pr-1 focus-within:border-hig-sep-strong">
-                  <input
-                    ref={pairingInputRef}
-                    id="ds-pairing-token"
-                    type={showPairingToken ? "text" : "password"}
-                    value={pairingToken}
-                    onChange={(e) => handlePairingTokenChange(e.target.value)}
-                    placeholder="Enter pairing token"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPairingToken((prev) => !prev)}
-                    aria-label={showPairingToken ? "Hide pairing token" : "Show pairing token"}
-                    aria-pressed={showPairingToken}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-hig-sm text-hig-ink-secondary hig-hover-surface hig-pressable"
-                  >
-                    {showPairingToken ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
-                  </button>
-                </div>
-                <button
-                  type="submit"
-                  disabled={verifyingPairing || !pairingToken.trim()}
-                  className="flex h-10 items-center rounded-hig-control hig-btn-tertiary hig-hover-surface hig-pressable px-3 text-xs disabled:opacity-50"
-                >
-                  {verifyingPairing ? "Verifying..." : "Verify"}
-                </button>
-                <span
-                  className={`rounded-full border px-3 py-1 font-mono text-xs font-semibold ${
-                    pairingVerified
-                      ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
-                      : "border-hig-warn-border bg-hig-warn-surface text-hig-warn-text"
-                  }`}
-                >
-                  {pairingVerified ? "Paired" : "Pairing required to upload"}
-                </span>
-              </div>
-              {pairingError && (
-                <p role="alert" className="mt-1.5 text-xs text-hig-err-text">
-                  {pairingError}
-                </p>
-              )}
-            </form>
-          )}
+          {pairingRequired &&
+            (autoSyncActive ? (
+              <details
+                ref={pairingDetailsRef}
+                className="mt-3 border-t border-border-subtle pt-2.5 [@media(max-height:700px)]:mt-2 [@media(max-height:700px)]:pt-2"
+              >
+                <summary className="cursor-pointer select-none text-xs font-semibold text-hig-ink-secondary hover:text-hig-ink-primary">
+                  Manual browser upload token (background pusher already paired)
+                </summary>
+                {pairingForm}
+              </details>
+            ) : (
+              pairingForm
+            ))}
         </div>
 
         {/* Search / Filter Input */}
-        <div className="flex items-center gap-2 rounded-hig-card border border-hig-sep-hairline hig-glass px-4 py-2.5">
+        <div className="flex items-center gap-2 rounded-hig-card border border-hig-sep-hairline hig-glass px-4 py-2.5 [@media(max-height:700px)]:py-1.5">
           <Search className="h-4 w-4 shrink-0 text-hig-ink-tertiary" />
           <input
             type="search"
@@ -581,7 +669,7 @@ export function DriverStationView() {
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Filter by match, event, or filename (e.g. Q42, Manor, .wpilog)…"
             aria-label="Filter matches and events"
-            className="h-9 min-w-0 flex-1 bg-transparent text-sm text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none"
+            className="h-9 min-w-0 flex-1 bg-transparent text-sm text-hig-ink-primary placeholder:text-hig-ink-tertiary outline-none [@media(max-height:700px)]:h-8"
           />
           {searchQuery && (
             <button
@@ -608,7 +696,7 @@ export function DriverStationView() {
             No matches match &ldquo;{searchQuery}&rdquo;.
           </div>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-4 [@media(max-height:700px)]:space-y-2.5">
             {filteredBundles.map((b) => {
               const logs = b.files.filter(
                 (f) =>
@@ -624,7 +712,7 @@ export function DriverStationView() {
                   key={b.bundle_id}
                   className="overflow-hidden rounded-hig-card border border-hig-sep-hairline hig-glass"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-inset px-4 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-inset px-4 py-3 [@media(max-height:700px)]:py-2">
                     <div className="flex items-center gap-3">
                       <span className="rounded-full bg-hig-control px-3 py-1 font-mono text-base font-bold text-hig-ink-primary">
                         {formatMatchDisplayLabel(b.display_name, b.season_year, b.match_type, b.match_number)}
@@ -639,33 +727,63 @@ export function DriverStationView() {
                   </div>
 
                   <div className="divide-y divide-border-subtle">
-                    {logs.map((f) => (
-                      <div
-                        key={f.relative_path}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-mono text-sm font-semibold text-ink-primary">
-                            {f.original_filename}
-                          </div>
-                          <div className="text-xs text-ink-muted">
-                            {formatLogLabel(f.category)}, {formatBytes(f.size_bytes)}
-                          </div>
-                        </div>
-                        <a
-                          href={`/api/bundles/${encodeURIComponent(b.bundle_id)}/files/${encodeRelativePath(f.relative_path)}?role=ds`}
-                          download={f.original_filename}
-                          className="flex h-10 items-center gap-2 rounded-hig-control hig-btn-secondary px-4 text-sm"
+                    {logs.map((f) => {
+                      const lowerName = f.original_filename.toLowerCase();
+                      const isWpilogFile =
+                        lowerName.endsWith(".wpilog") || lowerName.endsWith(".wpilogxz");
+                      const hasEnabledMeta =
+                        isWpilogFile &&
+                        ((f.wpilog_was_enabled !== null &&
+                          f.wpilog_was_enabled !== undefined) ||
+                          (f.wpilog_enabled_seconds !== null &&
+                            f.wpilog_enabled_seconds !== undefined));
+                      const isEnabled =
+                        f.wpilog_was_enabled === true ||
+                        (f.wpilog_enabled_seconds ?? 0) > 0;
+                      const enabledLabel = isEnabled
+                        ? `Enabled ${Math.round(f.wpilog_enabled_seconds ?? 0)}s`
+                        : "Idle 0s";
+                      return (
+                        <div
+                          key={f.relative_path}
+                          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 [@media(max-height:700px)]:py-2"
                         >
-                          <Download className="h-4 w-4" />
-                          Download log
-                        </a>
-                      </div>
-                    ))}
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="truncate font-mono text-sm font-semibold text-ink-primary">
+                                {f.original_filename}
+                              </span>
+                              {hasEnabledMeta && (
+                                <span
+                                  className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold hig-tabular ${
+                                    isEnabled
+                                      ? "border-hig-ok-border bg-hig-ok-surface text-hig-ok-text"
+                                      : "border-hig-sep-subtle bg-hig-inset text-hig-ink-secondary"
+                                  }`}
+                                >
+                                  {enabledLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-ink-muted">
+                              {formatLogLabel(f.category, f.original_filename)}, {formatBytes(f.size_bytes)}
+                            </div>
+                          </div>
+                          <a
+                            href={`/api/bundles/${encodeURIComponent(b.bundle_id)}/files/${encodeRelativePath(f.relative_path)}?role=ds`}
+                            download={f.original_filename}
+                            className="flex h-10 items-center gap-2 rounded-hig-control hig-btn-secondary px-4 text-sm [@media(max-height:700px)]:h-9 [@media(max-height:700px)]:px-3"
+                          >
+                            <Download className="h-4 w-4" />
+                            Download log
+                          </a>
+                        </div>
+                      );
+                    })}
                     {videos.map((f) => (
                       <div
                         key={f.relative_path}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 [@media(max-height:700px)]:py-2"
                       >
                         <div className="min-w-0">
                           <div className="truncate font-mono text-xs text-ink-secondary">
@@ -679,7 +797,7 @@ export function DriverStationView() {
                         <a
                           href={`/api/bundles/${encodeURIComponent(b.bundle_id)}/files/${encodeRelativePath(f.relative_path)}?role=ds`}
                           download={f.original_filename}
-                          className="flex h-10 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3 text-xs"
+                          className="flex h-10 items-center gap-2 rounded-hig-control hig-btn-tertiary hig-hover-surface px-3 text-xs [@media(max-height:700px)]:h-9"
                         >
                           <Download className="h-4 w-4" />
                           Download video

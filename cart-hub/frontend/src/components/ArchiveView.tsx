@@ -68,10 +68,26 @@ function formatManifestRows(files: BundleFileEntry[]) {
 
   const dsLogs = files.filter((f) => f.category === "ds_log");
   if (dsLogs.length > 0) {
+    const hasWpilog = dsLogs.some((f) => {
+      const lower = f.original_filename.toLowerCase();
+      return lower.endsWith(".wpilog") || lower.endsWith(".wpilogxz");
+    });
+    const hasLegacy = dsLogs.some((f) => {
+      const lower = f.original_filename.toLowerCase();
+      return lower.endsWith(".dslog") || lower.endsWith(".dsevents");
+    });
+    const dsExtLabel =
+      hasWpilog && hasLegacy
+        ? " (.wpilog / .dslog)"
+        : hasWpilog
+          ? " (.wpilog)"
+          : hasLegacy
+            ? " (.dslog)"
+            : "";
     rows.push({
       key: "ds_log",
       name: "Driver Station",
-      kind: `${dsLogs.length} file${dsLogs.length === 1 ? "" : "s"} (.dslog)`,
+      kind: `${dsLogs.length} file${dsLogs.length === 1 ? "" : "s"}${dsExtLabel}`,
       sizeBytes: dsLogs.reduce((s, f) => s + f.size_bytes, 0),
     });
   }

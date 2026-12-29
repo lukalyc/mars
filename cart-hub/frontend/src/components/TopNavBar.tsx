@@ -32,6 +32,8 @@ interface TopNavBarProps {
   onPitClick: () => void;
   dsState: DsVisualState;
   dsCount: number;
+  dsPendingFiles?: number;
+  dsPopoverOpen?: boolean;
   onDsClick: () => void;
   chimesEnabled: boolean;
   onChimesToggle: () => void;
@@ -57,6 +59,8 @@ export const TopNavBar = memo(function TopNavBar({
   onPitClick,
   dsState,
   dsCount,
+  dsPendingFiles = 0,
+  dsPopoverOpen = false,
   onDsClick,
   chimesEnabled,
   onChimesToggle,
@@ -214,6 +218,8 @@ export const TopNavBar = memo(function TopNavBar({
         <DsStatusButton
           state={dsState}
           count={dsCount}
+          pendingFiles={dsPendingFiles}
+          ariaExpanded={dsPopoverOpen}
           onClick={onDsClick}
         />
         <div className="h-7 w-px shrink-0 bg-hig-sep-subtle" aria-hidden="true" />

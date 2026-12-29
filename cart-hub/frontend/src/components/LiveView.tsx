@@ -490,13 +490,25 @@ export const LiveView = memo(function LiveView({
               aria-label={`Switch active match ${matchLabel}`}
               className="flex h-[68px] min-w-0 items-center gap-2.5 rounded-hig-control bg-hig-surface-raised pl-4 pr-3.5 hig-hover-surface hig-cap-red xl:gap-4 xl:pl-[22px] xl:pr-5"
             >
-              <span className="min-w-[72px] shrink-0 whitespace-nowrap text-left font-mono text-[28px] font-bold leading-none tracking-[-0.03em] text-red-text hig-tabular xl:text-[36px]">
-                {matchLabel}
+              <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+                <span className="min-w-[72px] text-left font-mono text-[28px] font-bold leading-none tracking-[-0.03em] text-red-text hig-tabular xl:text-[36px]">
+                  {matchLabel}
+                </span>
+                {activeMatchSet && (status?.session.replay_number ?? 0) > 0 && (
+                  <span
+                    data-testid="active-match-replay-pill"
+                    className="inline-flex items-center rounded-full border border-hig-sep-strong bg-hig-control px-2 py-0.5 font-mono text-[12px] font-bold leading-none text-hig-ink-primary hig-tabular"
+                  >
+                    R{status?.session.replay_number}
+                  </span>
+                )}
               </span>
               <span className="flex min-w-0 flex-col text-left">
                 <span className="hig-eyebrow truncate leading-tight">
                   {activeMatchSet
-                    ? `Active match · ${status?.session.season_year ?? new Date().getFullYear()}_${status?.event_code ?? "TEST"}`
+                    ? status?.session.source === "ds_fms"
+                      ? `DS FMS · ${status?.session.season_year ?? new Date().getFullYear()}_${status?.event_code ?? "TEST"}`
+                      : `Active match · ${status?.session.season_year ?? new Date().getFullYear()}_${status?.event_code ?? "TEST"}`
                     : "No active match set"}
                 </span>
                 <span className="truncate text-[15px] font-semibold leading-tight text-hig-brand">

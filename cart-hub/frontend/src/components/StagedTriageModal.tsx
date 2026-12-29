@@ -152,6 +152,9 @@ export function StagedTriageModal({
             const isExp = Boolean(expanded[g.group_id]);
             const isBusy = busyGroup === g.group_id;
             const rescueChecked = !rescueDisabled.has(g.group_id);
+            const isBypassedFms =
+              g.files.some((f) => f.has_disabled_fms === true) ||
+              (g.group_kind === "fms_match" && g.was_enabled === false);
 
             return (
               <div
@@ -172,9 +175,15 @@ export function StagedTriageModal({
                       <span className="text-[18px] font-bold text-hig-ink-primary">
                         {formatMatchTokens(g.title)}
                       </span>
+                      {(g.replay_number ?? 0) > 0 && (
+                        <span className="rounded-full border border-hig-sep-strong bg-hig-control px-2 py-0.5 font-mono text-[12px] font-bold text-hig-ink-primary hig-tabular">
+                          R{g.replay_number}
+                        </span>
+                      )}
                       {g.suggested_match_label && (
                         <span className="rounded-full border border-hig-active-border bg-hig-active-surface px-2.5 py-0.5 font-mono text-[12px] font-bold text-hig-active-text">
-                          FMS: {formatMatchDisplayLabel(g.suggested_match_label)}
+                          {g.group_kind === "non_fms_run" ? "DS match" : "FMS"}:{" "}
+                          {formatMatchDisplayLabel(g.suggested_match_label)}
                         </span>
                       )}
                       {g.was_enabled !== null && (
@@ -194,6 +203,11 @@ export function StagedTriageModal({
 
                     <div className="mt-1 flex flex-wrap items-center gap-3 text-[13px] text-hig-ink-secondary">
                       <span>{formatMatchTokens(g.reason)}</span>
+                      {isBypassedFms && (
+                        <span className="text-[12px] font-medium text-hig-ink-tertiary">
+                          Bypassed / 0s
+                        </span>
+                      )}
                       {g.timestamp_utc && (
                         <span className="inline-flex items-center gap-1 font-mono text-[12px] text-hig-ink-tertiary">
                           <Clock className="h-3.5 w-3.5" />
