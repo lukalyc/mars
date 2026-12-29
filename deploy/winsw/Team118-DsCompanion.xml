@@ -1,0 +1,20 @@
+<service>
+  <id>Team118-DsCompanion</id>
+  <name>Team 118 MARS Driver Station Companion</name>
+  <description>Lean dock-gated 2027 FIRST Driver Station log pusher for Team 118 MARS.</description>
+  <executable>C:\Team118\current\venv\Scripts\python.exe</executable>
+  <arguments>-m tools.ds_log_pusher --config C:\ProgramData\Team118\ds-config.yaml</arguments>
+  <workingdirectory>C:\Team118\current</workingdirectory>
+  <env name="PYTHONUNBUFFERED" value="1" />
+  <env name="PYTHONPATH" value="C:\Team118\current" />
+  <priority>BelowNormal</priority>
+  <startmode>Automatic</startmode>
+  <stoptimeout>5 sec</stoptimeout>
+  <onfailure action="restart" delay="3 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <logpath>C:\ProgramData\Team118\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>
