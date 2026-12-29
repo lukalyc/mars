@@ -411,10 +411,21 @@ def build_matches_router(
             chosen_entry = next((f for f in manifest.files if f.relative_path == norm_rel), None)
             if chosen_entry is None:
                 raise HTTPException(status_code=404, detail="Requested log file not found in bundle")
-            if (
-                chosen_entry.category not in ("robot_log", "hoot_log")
-                or not norm_rel.lower().endswith((".wpilog", ".wpilogxz", ".hoot"))
-            ):
+            lower_rel = norm_rel.lower()
+            is_allowed_robot_or_hoot = (
+                chosen_entry.category in ("robot_log", "hoot_log")
+                and lower_rel.endswith((".wpilog", ".wpilogxz", ".hoot"))
+            )
+            is_allowed_ds_wpilog = (
+                chosen_entry.category == "ds_log"
+                and lower_rel.endswith((".wpilog", ".wpilogxz"))
+            )
+            if not (is_allowed_robot_or_hoot or is_allowed_ds_wpilog):
+                if chosen_entry.category == "ds_log" and lower_rel.endswith((".dslog", ".dsevents")):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Legacy Driver Station .dslog and .dsevents files cannot be opened in AdvantageScope; only .wpilog, .wpilogxz, and .hoot files are supported",
+                    )
                 raise HTTPException(
                     status_code=400,
                     detail="Only .wpilog, .wpilogxz, and .hoot files can be opened in AdvantageScope",
@@ -424,13 +435,25 @@ def build_matches_router(
             if not candidates:
                 candidates = [f for f in manifest.files if f.category == "hoot_log"]
             if not candidates:
+                candidates = [
+                    f
+                    for f in manifest.files
+                    if f.category == "ds_log"
+                    and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
+                ]
+            if not candidates:
                 raise HTTPException(status_code=404, detail="No .wpilog, .wpilogxz, or .hoot file in this bundle")
             chosen_entry = max(candidates, key=lambda f: (f.size_bytes, f.relative_path))
         try:
             target_log = safe_join(bdir, chosen_entry.relative_path)
         except UnsafePathError as exc:
             raise HTTPException(status_code=400, detail="Unsafe log path in bundle") from exc
-        if target_log.suffix.lower() not in (".wpilog", ".wpilogxz", ".hoot"):
+        allowed_suffixes = (
+            (".wpilog", ".wpilogxz")
+            if chosen_entry.category == "ds_log"
+            else (".wpilog", ".wpilogxz", ".hoot")
+        )
+        if target_log.suffix.lower() not in allowed_suffixes:
             raise HTTPException(
                 status_code=400,
                 detail="Only .wpilog, .wpilogxz, and .hoot files can be opened in AdvantageScope",
@@ -461,10 +484,16 @@ def build_matches_router(
             chosen_entry = next((f for f in manifest.files if f.relative_path == norm_rel), None)
             if chosen_entry is None:
                 raise HTTPException(status_code=404, detail="Requested log file not found in bundle")
+            lower_rel = norm_rel.lower()
             if (
-                chosen_entry.category != "robot_log"
-                or not norm_rel.lower().endswith((".wpilog", ".wpilogxz"))
+                chosen_entry.category not in ("robot_log", "ds_log")
+                or not lower_rel.endswith((".wpilog", ".wpilogxz"))
             ):
+                if chosen_entry.category == "ds_log" and lower_rel.endswith((".dslog", ".dsevents")):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Legacy Driver Station .dslog and .dsevents files cannot be opened in DogLog Studio; only .wpilog and .wpilogxz files are supported",
+                    )
                 raise HTTPException(
                     status_code=400,
                     detail="Only .wpilog and .wpilogxz files can be opened in DogLog Studio",
@@ -476,6 +505,13 @@ def build_matches_router(
                 if f.category == "robot_log"
                 and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
             ]
+            if not candidates:
+                candidates = [
+                    f
+                    for f in manifest.files
+                    if f.category == "ds_log"
+                    and f.relative_path.lower().endswith((".wpilog", ".wpilogxz"))
+                ]
             if not candidates:
                 raise HTTPException(status_code=404, detail="No .wpilog or .wpilogxz file in this bundle")
             chosen_entry = max(candidates, key=lambda f: (f.size_bytes, f.relative_path))

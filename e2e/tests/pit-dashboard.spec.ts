@@ -826,4 +826,211 @@ test.describe("Pit Agent Dashboard E2E", () => {
 
     expect(consoleErrors).toEqual([]);
   });
+
+  test("DS .wpilog split action CTA fits viewport height, launches DS log, enables DL, and ignores legacy .dslog", async ({
+    page,
+  }) => {
+    const consoleErrors = trackConsoleErrors(page);
+    const launchPayloads: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+
+    await page.route("**/api/status", async (route) => {
+      let response: APIResponse;
+      try {
+        response = await route.fetch();
+      } catch {
+        await route.abort().catch(() => {});
+        return;
+      }
+      const payload = (await response.json()) as Record<string, unknown>;
+      payload.advantagescope_available = true;
+      payload.doglog_studio_available = true;
+      await route.fulfill({ response, json: payload }).catch(() => {});
+    });
+
+    await page.routeWebSocket("**/ws/status", (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((message) => {
+        if (typeof message === "string") {
+          try {
+            const parsed = JSON.parse(message);
+            if (parsed && typeof parsed === "object" && "advantagescope_available" in parsed) {
+              parsed.advantagescope_available = true;
+              parsed.doglog_studio_available = true;
+              ws.send(JSON.stringify(parsed));
+              return;
+            }
+          } catch {
+            // Pass non-JSON frames straight through.
+          }
+        }
+        ws.send(message);
+      });
+      ws.onMessage((message) => {
+        try {
+          server.send(message);
+        } catch {
+          // Ignore teardown race if backend WebSocket already closed.
+        }
+      });
+    });
+
+    await page.route("**/api/matches", async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue().catch(() => {});
+        return;
+      }
+      let response: APIResponse;
+      try {
+        response = await route.fetch();
+      } catch {
+        await route.abort().catch(() => {});
+        return;
+      }
+      const bundles = (await response.json()) as Array<{
+        bundle_id: string;
+        display_name: string;
+        event_dir: string;
+        files: Array<Record<string, unknown>>;
+      }>;
+      const q1 = bundles.find((b) => b.event_dir === "2026_Manor" && b.display_name === "Q1");
+      const q2 = bundles.find((b) => b.event_dir === "2026_Manor" && b.display_name === "Q2");
+      const q3 = bundles.find((b) => b.event_dir === "2026_Manor" && b.display_name === "Q3");
+      if (q1) {
+        q1.files.push({
+          relative_path: "ds/FRC_20260401_Manor_Q1_ds.wpilog",
+          category: "ds_log",
+          original_filename: "FRC_20260401_Manor_Q1_ds.wpilog",
+          size_bytes: 2048,
+          source_device: "ds",
+          sort_confidence: "verified",
+        });
+        q1.files.push({
+          relative_path: "ds/FRC_20260401_Manor_Q1.dslog",
+          category: "ds_log",
+          original_filename: "FRC_20260401_Manor_Q1.dslog",
+          size_bytes: 1024,
+          source_device: "ds",
+          sort_confidence: "verified",
+        });
+      }
+      if (q2) {
+        q2.files = [
+          {
+            relative_path: "ds/FRC_20260401_Manor_Q2_ds.wpilogxz",
+            category: "ds_log",
+            original_filename: "FRC_20260401_Manor_Q2_ds.wpilogxz",
+            size_bytes: 4096,
+            source_device: "ds",
+            sort_confidence: "verified",
+          },
+        ];
+      }
+      if (q3) {
+        q3.files = [
+          {
+            relative_path: "ds/FRC_20260401_Manor_Q3.dslog",
+            category: "ds_log",
+            original_filename: "FRC_20260401_Manor_Q3.dslog",
+            size_bytes: 1024,
+            source_device: "ds",
+            sort_confidence: "verified",
+          },
+        ];
+      }
+      await route.fulfill({ response, json: bundles }).catch(() => {});
+    });
+
+    await page.route("**/api/matches/*/open-advantagescope", async (route) => {
+      const req = route.request();
+      launchPayloads.push({
+        url: new URL(req.url()).pathname,
+        body: req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null,
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "launched", filename: "FRC_20260401_Manor_Q1_ds.wpilog" }),
+      });
+    });
+
+    await openPitDashboard(page, ctx.pitUrl);
+    await page.getByTestId("pit-event-filter").selectOption("2026_Manor");
+
+    const listbox = page.getByRole("listbox", { name: "Pit synced matches" });
+    const inspector = page.locator('section[aria-label="Selected match pit inspector"]');
+
+    // Q1 has robot .wpilog + DS .wpilog + legacy .dslog -> split CTA row at exact 52px height.
+    const q1Option = listbox.getByTestId("pit-match-q1");
+    await q1Option.scrollIntoViewIfNeeded();
+    await q1Option.click();
+    const primaryBtn = page.getByTestId("pit-open-advantagescope");
+    const dsBtn = page.getByTestId("pit-open-ds-log");
+    await expect(primaryBtn).toBeVisible();
+    await expect(primaryBtn).toBeEnabled();
+    await expect(dsBtn).toBeVisible();
+    await expect(dsBtn).toBeEnabled();
+    await expect(dsBtn).toHaveText("DS Log");
+
+    const primaryBox = await primaryBtn.boundingBox();
+    const dsBox = await dsBtn.boundingBox();
+    expect(primaryBox).not.toBeNull();
+    expect(dsBox).not.toBeNull();
+    expect(Math.round(primaryBox?.height ?? 0)).toBe(52);
+    expect(Math.round(dsBox?.height ?? 0)).toBe(52);
+    expect(Math.abs((primaryBox?.y ?? 0) - (dsBox?.y ?? 0))).toBeLessThanOrEqual(1);
+    expect((primaryBox?.y ?? 0) + (primaryBox?.height ?? 0)).toBeLessThanOrEqual(802);
+    expect((dsBox?.y ?? 0) + (dsBox?.height ?? 0)).toBeLessThanOrEqual(802);
+
+    // Per-file buttons enabled for DS .wpilog and absent for legacy .dslog.
+    await expect(
+      inspector.getByRole("button", { name: "Open FRC_20260401_Manor_Q1_ds.wpilog in AdvantageScope" })
+    ).toBeVisible();
+    await expect(
+      inspector.getByRole("button", { name: "Open FRC_20260401_Manor_Q1_ds.wpilog in DogLog Studio" })
+    ).toBeVisible();
+    await expect(
+      inspector.getByRole("button", { name: "Open FRC_20260401_Manor_Q1.dslog in AdvantageScope" })
+    ).toHaveCount(0);
+    await expect(
+      inspector.getByRole("button", { name: "Open FRC_20260401_Manor_Q1.dslog in DogLog Studio" })
+    ).toHaveCount(0);
+
+    // Clicking DS Log launches the DS .wpilog explicitly.
+    const [dsLaunchResp] = await Promise.all([
+      page.waitForResponse((resp) => new URL(resp.url()).pathname.endsWith("/open-advantagescope")),
+      dsBtn.click(),
+    ]);
+    expect(dsLaunchResp.status()).toBe(200);
+    expect(launchPayloads[0]).toEqual({
+      url: "/api/matches/2026_Manor_Q1/open-advantagescope",
+      body: { relative_path: "ds/FRC_20260401_Manor_Q1_ds.wpilog" },
+    });
+
+    // Q2 has DS .wpilogxz only -> no split button, main CTA enabled and launches cleanly.
+    const q2Option = listbox.getByTestId("pit-match-q2");
+    await q2Option.scrollIntoViewIfNeeded();
+    await q2Option.click();
+    await expect(dsBtn).toHaveCount(0);
+    await expect(primaryBtn).toBeEnabled();
+    await expect(page.getByTestId("pit-open-doglog")).toBeEnabled();
+    const [q2LaunchResp] = await Promise.all([
+      page.waitForResponse((resp) => new URL(resp.url()).pathname.endsWith("/open-advantagescope")),
+      primaryBtn.click(),
+    ]);
+    expect(q2LaunchResp.status()).toBe(200);
+    expect(launchPayloads[1]).toEqual({
+      url: "/api/matches/2026_Manor_Q2/open-advantagescope",
+      body: null,
+    });
+
+    // Q3 has legacy .dslog only -> no split button and main AdvantageScope / DogLog buttons disabled.
+    const q3Option = listbox.getByTestId("pit-match-q3");
+    await q3Option.scrollIntoViewIfNeeded();
+    await q3Option.click();
+    await expect(dsBtn).toHaveCount(0);
+    await expect(primaryBtn).toBeDisabled();
+    await expect(page.getByTestId("pit-open-doglog")).toBeDisabled();
+
+    expect(consoleErrors).toEqual([]);
+  });
 });
