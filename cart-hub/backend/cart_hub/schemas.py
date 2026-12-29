@@ -117,6 +117,13 @@ class DebriefAckRequest(BaseModel):
     agent_version: str | None = None
 
 
+class DsHeartbeatRequest(BaseModel):
+    status: Literal["syncing", "ready", "idle", "error"] = "idle"
+    pending_files: int = Field(default=0, ge=0)
+    latest_fms_match: str | None = None
+    batch_in_progress: bool = False
+
+
 class ConfigUpdateRequest(BaseModel):
     team_number: int | None = None
     default_event_code: str | None = None

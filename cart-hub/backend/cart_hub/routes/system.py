@@ -68,6 +68,8 @@ def build_system_router(controller: CartHubController, deps: CartAuthDeps) -> AP
             "active_event_code": ctrl.state.active_event.event_code,
             "active_event_year": ctrl.state.active_event.season_year,
             "active_match_label": ctrl.state.active_match_label,
+            "active_match_source": ctrl.state.session.source,
+            "active_match_replay": ctrl.state.session.replay_number,
             "media_push_supported": True,
         }
         # Answer a Pit challenge so it can tell this Cart from a rogue one without sending the token

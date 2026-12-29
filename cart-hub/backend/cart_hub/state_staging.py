@@ -228,6 +228,9 @@ class _CartStagingMixin:
                 wpilog_had_auto=f.wpilog_had_auto,
                 wpilog_had_teleop=f.wpilog_had_teleop,
                 sort_reason=f.sort_reason,
+                fms_replay_number=f.fms_replay_number,
+                wpilog_segment=f.wpilog_segment,
+                has_disabled_fms=f.has_disabled_fms,
             )
             for f in manifest.files
         ]
@@ -350,6 +353,8 @@ class _CartStagingMixin:
                     started_at=utc_now(),
                     provisional_timeout_minutes=self.session.provisional_timeout_minutes,
                     manual_override=True,
+                    source="manual",
+                    replay_number=None,
                 )
 
             rescued_pairs: list[tuple[str, str]] = []

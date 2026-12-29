@@ -7,22 +7,33 @@ import errno
 import json
 import logging
 import time
-from datetime import timedelta, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from frc_match_core import (
+    ActiveEventState,
     BundleFileEntry,
     SortDecision,
     StreamingAtomicWriter,
+    UnsafePathError,
     extract_capture_timestamp,
+    extract_test_windows,
+    inspect_wpilog,
     is_ds_log,
+    is_wpilog_filename,
+    normalize_event_name,
+    parse_ds_wpilog_filename,
+    parse_wpilog_filename,
 )
 from frc_match_core.models import utc_now
 from frc_match_core.storage import (
+    _SPECIAL_EVENT_DIRS,
     MIN_FREE_LOG_BYTES,
     DiskSpaceError,
+    _replace_with_retry,
     ensure_disk_space,
     safe_join,
     safe_path_segment,
@@ -39,8 +50,9 @@ from ..schemas import (
     DebriefHeartbeatRequest,
     DownloadClipsRequest,
     DownloadPathsRequest,
+    DsHeartbeatRequest,
 )
-from ..state import DEBRIEF_ONLINE_TTL_SECONDS
+from ..state import DEBRIEF_ONLINE_TTL_SECONDS, STAGING_BUNDLE_ID, ActiveMatchSession
 from ..workers.media_worker import PUSH_VIDEO_EXTENSIONS
 from . import CartAuthDeps
 
@@ -48,6 +60,38 @@ if TYPE_CHECKING:
     from ..app import CartHubController
 
 logger = logging.getLogger(__name__)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_batch_remaining(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+def _extract_staged_fms_label(entry: BundleFileEntry) -> str | None:
+    if entry.fms_match_label:
+        cleaned = entry.fms_match_label.strip().upper()
+        if cleaned:
+            return cleaned
+    if entry.category == "ds_log":
+        parsed_ds = parse_ds_wpilog_filename(entry.original_filename)
+        if parsed_ds is not None and parsed_ds.is_fms and parsed_ds.match_id:
+            return parsed_ds.match_id
+    elif entry.category == "robot_log":
+        parsed = parse_wpilog_filename(entry.original_filename)
+        if parsed is not None and parsed.is_fms and parsed.match_id:
+            return parsed.match_id
+    return None
 
 
 def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> APIRouter:
@@ -204,9 +248,41 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.post("/api/ds/heartbeat", dependencies=deps.paired_client_only)
+    async def ds_heartbeat(request: Request, body: DsHeartbeatRequest) -> dict[str, Any]:
+        """Receive live sync status from the Driver Station log pusher."""
+        client_ip = request.client.host if request.client else "driver-station"
+        time_mod = _app_attr("time", time)
+        now_mono = time_mod.monotonic()
+        was_online = (
+            (now_mono - ctrl.state.ds_last_seen_mono) < 20.0
+            if ctrl.state.ds_last_seen_mono
+            else False
+        )
+        prev_status = ctrl.state.ds_status
+        prev_pending = ctrl.state.ds_pending_files
+        prev_batch = ctrl.state.ds_batch_in_progress
+        prev_latest = ctrl.state.ds_latest_fms_match
+        result = ctrl.state.update_ds_heartbeat(
+            client_ip=client_ip,
+            status=body.status,
+            pending_files=body.pending_files,
+            latest_fms_match=body.latest_fms_match,
+            batch_in_progress=body.batch_in_progress,
+        )
+        changed = (
+            not was_online
+            or prev_status != ctrl.state.ds_status
+            or prev_pending != ctrl.state.ds_pending_files
+            or prev_batch != ctrl.state.ds_batch_in_progress
+            or prev_latest != ctrl.state.ds_latest_fms_match
+        )
+        await ctrl.state.notify(force=changed)
+        return result
+
     @router.post("/api/ds/upload", dependencies=deps.pairing_preflight_only)
     async def upload_ds_log(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
-        """Ingest a Driver Station log (.dslog / .dsevents) into the active bundle."""
+        """Ingest a Driver Station log (.wpilog, .wpilogxz, .dslog, .dsevents)."""
         await deps.require_paired_client_after_body(request)
 
         class _DsUploadTooLarge(Exception):
@@ -233,10 +309,14 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
         if not is_ds_log(safe_name):
             raise HTTPException(
                 status_code=400,
-                detail="Only .dslog and .dsevents files are accepted.",
+                detail="Only .wpilog, .wpilogxz, .dslog, and .dsevents files are accepted.",
             )
 
-        upload_size = file.size if file.size is not None else await asyncio.to_thread(_measure_upload_size, file.file)
+        upload_size = (
+            file.size
+            if file.size is not None
+            else await asyncio.to_thread(_measure_upload_size, file.file)
+        )
         if upload_size is not None and upload_size > max_ds_bytes:
             raise HTTPException(
                 status_code=413,
@@ -259,13 +339,23 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
             if ctrl.state.ds_last_seen_mono
             else False
         )
+        batch_remaining = _parse_batch_remaining(request.headers.get("x-team118-batch-remaining"))
+        prev_batch = ctrl.state.ds_batch_in_progress
+        prev_pending = ctrl.state.ds_pending_files
         ctrl.state.mark_ds_seen(client_ip)
+        if batch_remaining is not None:
+            ctrl.state.ds_batch_in_progress = batch_remaining > 0
+            ctrl.state.ds_pending_files = batch_remaining
+        batch_changed = (
+            prev_batch != ctrl.state.ds_batch_in_progress
+            or prev_pending != ctrl.state.ds_pending_files
+        )
         source_id = f"ds:{client_ip}"
 
         if upload_size is not None and await ctrl.ledger.is_ingested(
             source_id, safe_name, upload_size
         ):
-            if not was_ds:
+            if not was_ds or batch_changed:
                 await ctrl.state.notify(force=True)
             return {
                 "status": "duplicate",
@@ -275,6 +365,490 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
                 "size_bytes": upload_size,
             }
 
+        def _copy_and_hash_sync(target_dest: Path) -> tuple[int, str]:
+            total_written = 0
+            try:
+                file.file.seek(0)
+            except Exception:
+                pass
+            with writer_cls(target_dest) as writer:
+                while True:
+                    chunk = file.file.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > max_ds_bytes:
+                        raise _DsUploadTooLarge(
+                            f"DS log exceeds maximum allowed size ({max_ds_bytes // (1024 * 1024)} MB)."
+                        )
+                    writer.write(chunk)
+            return writer.bytes_written, writer.sha256
+
+        if is_wpilog_filename(safe_name):
+            tmp_dir = ctrl.config.archive_dir / ".ds_tmp"
+            temp_path = tmp_dir / f"{uuid.uuid4().hex}_{safe_name}"
+            should_record_arrival = False
+            try:
+                try:
+                    bytes_written, sha256 = await asyncio.to_thread(_copy_and_hash_sync, temp_path)
+                except _DsUploadTooLarge as exc:
+                    raise HTTPException(status_code=413, detail=str(exc)) from exc
+                except DiskSpaceError as exc:
+                    ctrl.state.invalidate_disk_usage_cache()
+                    raise HTTPException(status_code=507, detail=str(exc)) from exc
+                except OSError as exc:
+                    if exc.errno == errno.ENOSPC:
+                        ctrl.state.invalidate_disk_usage_cache()
+                        raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
+                    raise
+
+                if upload_size is None and await ctrl.ledger.is_ingested(
+                    source_id, safe_name, bytes_written
+                ):
+                    if not was_ds or batch_changed:
+                        await ctrl.state.notify(force=True)
+                    return {
+                        "status": "duplicate",
+                        "deduplicated": True,
+                        "bundle_id": None,
+                        "filename": safe_name,
+                        "size_bytes": bytes_written,
+                    }
+
+                parsed_ds = parse_ds_wpilog_filename(safe_name)
+                insp = await asyncio.to_thread(inspect_wpilog, temp_path)
+
+                explicit_non_fms = bool(
+                    parsed_ds is not None
+                    and (
+                        parsed_ds.is_timed
+                        or (parsed_ds.match_number is not None and not parsed_ds.is_fms)
+                    )
+                )
+                is_timed = bool(parsed_ds is not None and parsed_ds.is_timed)
+                is_fms = bool(
+                    parsed_ds is not None
+                    and parsed_ds.is_fms
+                    and parsed_ds.match_type in ("P", "Q", "E")
+                    and parsed_ds.match_number is not None
+                    and parsed_ds.match_number > 0
+                )
+                # Corroborate _FMS_ filename against in-log fms_attached flag.
+                if is_fms and insp.fms_attached is False:
+                    is_fms = False
+
+                if parsed_ds is not None:
+                    captured_at = _ensure_utc(parsed_ds.started_at_utc)
+                else:
+                    extracted_ts, _ = extract_capture_timestamp(safe_name)
+                    captured_at = _ensure_utc(extracted_ts) if extracted_ts is not None else utc_now()
+
+                fms_label = (
+                    (parsed_ds.match_id or insp.fms_match_label)
+                    if (is_fms and parsed_ds is not None)
+                    else None
+                )
+                if fms_label:
+                    fms_label = fms_label.strip().upper()
+                fms_event_code = parsed_ds.event_code if (is_fms and parsed_ds is not None) else None
+                replay_number = (
+                    parsed_ds.replay_number
+                    if (is_fms and parsed_ds is not None and parsed_ds.replay_number > 0)
+                    else None
+                )
+                wpilog_segment = (
+                    parsed_ds.segment_number
+                    if (parsed_ds is not None and parsed_ds.segment_number >= 2)
+                    else None
+                )
+                has_disabled_fms = bool(
+                    (is_fms and insp.was_enabled is False)
+                    or (not explicit_non_fms and insp.has_disabled_fms)
+                )
+
+                try:
+                    async with ctrl.state.session_lock:
+                        now_utc = utc_now()
+                        active_lbl = ctrl.state.active_match_label
+
+                        if not is_fms and not has_disabled_fms and insp.was_enabled is False:
+                            # Case 1: Non-FMS + 0s enabled -> _UNSORTED (no triage modal).
+                            bdir, manifest = ctrl.state.ensure_unsorted_bundle()
+                            decision = SortDecision(
+                                target_kind="unsorted",
+                                event_code=manifest.event_code,
+                                season_year=manifest.season_year,
+                                display_name=manifest.display_name,
+                                event_dir=manifest.event_dir,
+                                match_dir=manifest.match_dir,
+                                bundle_id=manifest.bundle_id,
+                                confidence="auto",
+                                reason="DS idle / disabled only (0s enabled) — parked in Unsorted",
+                            )
+                        elif not is_fms and not has_disabled_fms and insp.was_enabled is True:
+                            # Case 2: Non-FMS + enabled (incl. TIMED) -> nearby Test_* or new Test_* (local only).
+                            best_test: tuple[float, Any] | None = None
+                            for tm, t_start, t_end in extract_test_windows(ctrl.store.list_bundles()):
+                                lo = t_start - timedelta(seconds=180)
+                                hi = t_end + timedelta(seconds=240)
+                                if lo <= captured_at <= hi:
+                                    if t_start <= captured_at <= t_end:
+                                        dist = 0.0
+                                    elif captured_at < t_start:
+                                        dist = (t_start - captured_at).total_seconds()
+                                    else:
+                                        dist = (captured_at - t_end).total_seconds()
+                                    if best_test is None or dist < best_test[0]:
+                                        best_test = (dist, tm)
+                            if best_test is not None:
+                                found_test = ctrl.store.get_bundle(best_test[1].bundle_id)
+                                if found_test is not None:
+                                    bdir, manifest = found_test
+                                else:
+                                    bdir, manifest = ctrl.state.ensure_test_run_bundle(
+                                        captured_at=captured_at
+                                    )
+                            else:
+                                bdir, manifest = ctrl.state.ensure_test_run_bundle(
+                                    captured_at=captured_at
+                                )
+                            decision = SortDecision(
+                                target_kind="test",
+                                event_code=manifest.event_code,
+                                season_year=manifest.season_year,
+                                display_name=manifest.display_name,
+                                event_dir=manifest.event_dir,
+                                match_dir=manifest.match_dir,
+                                bundle_id=manifest.bundle_id,
+                                confidence="auto",
+                                reason=(
+                                    "Timed practice run (local only)"
+                                    if is_timed
+                                    else "Non-FMS DS run (local only)"
+                                ),
+                            )
+                            should_record_arrival = True
+                        elif (
+                            is_fms
+                            and fms_label
+                            and parsed_ds is not None
+                            and parsed_ds.match_type is not None
+                            and parsed_ds.match_number is not None
+                        ):
+                            # Case 3: Genuine corroborated FMS log (including 0s bypassed).
+                            ctrl.state.record_ds_fms_window(fms_label, captured_at, replay_number)
+                            if ctrl.state.session.mode == "idle" and active_lbl is None:
+                                # Case A: Active Match UNSET -> verify 4 safety gates + staging contents.
+                                age_s = (now_utc - captured_at).total_seconds()
+                                recency_ok = -600.0 <= age_s <= 1800.0
+                                staged_found = ctrl.store.get_bundle(STAGING_BUNDLE_ID)
+                                staged_all = list(staged_found[1].files) if staged_found is not None else []
+                                if getattr(ctrl.state, "_robot_batch_in_progress", False):
+                                    staged_to_check = [
+                                        sf for sf in staged_all if sf.sort_reason != "Staging for routing"
+                                    ]
+                                else:
+                                    staged_to_check = staged_all
+                                conflicting_fms = {
+                                    lbl
+                                    for sf in staged_to_check
+                                    if (lbl := _extract_staged_fms_label(sf)) is not None
+                                    and lbl != fms_label
+                                }
+
+                                def _can_auto_sweep(sf: BundleFileEntry) -> bool:
+                                    if sf.ingested_at is None:
+                                        return False
+                                    if (now_utc - _ensure_utc(sf.ingested_at)).total_seconds() > 120.0:
+                                        return False
+                                    if not (sf.sort_reason or "").startswith("No Active Match set"):
+                                        return False
+                                    if _extract_staged_fms_label(sf) == fms_label:
+                                        return True
+                                    if sf.captured_at is None:
+                                        return False
+                                    sf_cap = _ensure_utc(sf.captured_at)
+                                    if sf_cap.year < 2020:
+                                        return False
+                                    return -180.0 <= (sf_cap - captured_at).total_seconds() <= 360.0
+
+                                sweep_ok = all(_can_auto_sweep(sf) for sf in staged_to_check)
+                                if recency_ok and not conflicting_fms and sweep_ok:
+                                    if (
+                                        ctrl.state.active_event.source in ("pit", "cart")
+                                        or ctrl.state._event_manually_set
+                                    ):
+                                        ev = ctrl.state.active_event.event_code
+                                        yr = ctrl.state.active_event.season_year
+                                    else:
+                                        yr = captured_at.year
+                                        ev = ctrl.state.active_event.event_code
+                                        if fms_event_code and fms_event_code not in _SPECIAL_EVENT_DIRS:
+                                            try:
+                                                cand_ev = normalize_event_name(
+                                                    fms_event_code, season_year=yr
+                                                )
+                                                if cand_ev not in _SPECIAL_EVENT_DIRS:
+                                                    ev = cand_ev
+                                            except UnsafePathError:
+                                                pass
+                                        if (
+                                            ev != ctrl.state.active_event.event_code
+                                            or yr != ctrl.state.active_event.season_year
+                                        ):
+                                            ctrl.state.active_event = ActiveEventState(
+                                                event_code=ev,
+                                                season_year=yr,
+                                                updated_at=now_utc,
+                                                source="default",
+                                            )
+                                            ctrl.state._save_active_event_to_disk()
+                                    event_dir = f"{yr}_{ev}"
+                                    bundle_id = f"{event_dir}_{fms_label}"
+                                    bdir, manifest = ctrl.store.ensure_bundle(
+                                        event_code=ev,
+                                        season_year=yr,
+                                        match_type=parsed_ds.match_type,
+                                        match_number=parsed_ds.match_number,
+                                        display_name=fms_label,
+                                        event_dir=event_dir,
+                                        match_dir=fms_label,
+                                        bundle_id=bundle_id,
+                                        bundle_kind="match",
+                                    )
+                                    ctrl.state.session = ActiveMatchSession(
+                                        mode="active",
+                                        bundle_id=manifest.bundle_id,
+                                        event_code=ev,
+                                        season_year=yr,
+                                        match_type=parsed_ds.match_type,
+                                        match_number=parsed_ds.match_number,
+                                        display_name=fms_label,
+                                        started_at=now_utc,
+                                        provisional_timeout_minutes=ctrl.state.session.provisional_timeout_minutes,
+                                        manual_override=False,
+                                        source="ds_fms",
+                                        replay_number=replay_number,
+                                    )
+                                    auto_reason = f"Active match set to {fms_label} from DS FMS"
+                                    if has_disabled_fms:
+                                        auto_reason = f"{auto_reason} — warning: 0s enabled"
+                                    if staged_to_check:
+                                        _, manifest, moved_pairs = ctrl.store.move_files_batch(
+                                            STAGING_BUNDLE_ID,
+                                            [sf.relative_path for sf in staged_to_check],
+                                            target_event_code=ev,
+                                            target_season_year=yr,
+                                            target_match_type=parsed_ds.match_type,
+                                            target_match_number=parsed_ds.match_number,
+                                            target_display_name=fms_label,
+                                            target_bundle_kind="match",
+                                            target_event_dir=event_dir,
+                                            target_match_dir=fms_label,
+                                            sort_confidence="auto",
+                                            sort_reason=f"Active match set to {fms_label} from DS FMS",
+                                            include_limelight_siblings=True,
+                                        )
+                                        for s_rel, d_rel in moved_pairs:
+                                            await ctrl.ledger.move_file_records(
+                                                STAGING_BUNDLE_ID, s_rel, manifest.bundle_id, d_rel
+                                            )
+                                    decision = SortDecision(
+                                        target_kind="match",
+                                        event_code=ev,
+                                        season_year=yr,
+                                        match_type=parsed_ds.match_type,
+                                        match_number=parsed_ds.match_number,
+                                        display_name=fms_label,
+                                        event_dir=event_dir,
+                                        match_dir=fms_label,
+                                        bundle_id=manifest.bundle_id,
+                                        confidence="verified",
+                                        reason=auto_reason,
+                                    )
+                                    should_record_arrival = True
+                                else:
+                                    if not recency_ok:
+                                        st_reason = f"Older DS FMS log ({fms_label}) — confirm match"
+                                    elif conflicting_fms:
+                                        st_reason = f"DS FMS log says {fms_label} — review staged matches"
+                                    elif not sweep_ok:
+                                        st_reason = f"DS FMS log says {fms_label} — review staged files"
+                                    else:
+                                        st_reason = "No Active Match set"
+                                    if has_disabled_fms:
+                                        st_reason = f"{st_reason} (0s enabled)"
+                                    bdir, manifest = ctrl.state.ensure_staging_bundle()
+                                    decision = SortDecision(
+                                        target_kind="staged",
+                                        event_code=manifest.event_code,
+                                        season_year=manifest.season_year,
+                                        display_name=manifest.display_name,
+                                        event_dir=manifest.event_dir,
+                                        match_dir=manifest.match_dir,
+                                        bundle_id=manifest.bundle_id,
+                                        confidence="needs_review",
+                                        reason=st_reason,
+                                    )
+                            elif active_lbl == fms_label:
+                                # Case A2: Matches Active Match -> route directly, bypass old_ds > 5m guard.
+                                bdir, manifest = ctrl.state.ensure_active_match_bundle()
+                                match_reason = (
+                                    f"Active match ({active_lbl}) — warning: 0s enabled"
+                                    if has_disabled_fms
+                                    else f"Active match ({active_lbl})"
+                                )
+                                decision = SortDecision(
+                                    target_kind="match",
+                                    event_code=manifest.event_code,
+                                    season_year=manifest.season_year,
+                                    match_type=manifest.match_type,
+                                    match_number=manifest.match_number,
+                                    display_name=manifest.display_name,
+                                    event_dir=manifest.event_dir,
+                                    match_dir=manifest.match_dir,
+                                    bundle_id=manifest.bundle_id,
+                                    confidence="verified",
+                                    reason=match_reason,
+                                )
+                                should_record_arrival = True
+                            else:
+                                # Case B: Active Match differs (or provisional) -> stage for 1-tap triage.
+                                if active_lbl is not None:
+                                    st_reason = f"DS FMS log says {fms_label}, Active Match is {active_lbl}"
+                                else:
+                                    st_reason = f"DS FMS log says {fms_label} — confirm match"
+                                if has_disabled_fms:
+                                    st_reason = f"{st_reason} (0s enabled)"
+                                bdir, manifest = ctrl.state.ensure_staging_bundle()
+                                decision = SortDecision(
+                                    target_kind="staged",
+                                    event_code=manifest.event_code,
+                                    season_year=manifest.season_year,
+                                    display_name=manifest.display_name,
+                                    event_dir=manifest.event_dir,
+                                    match_dir=manifest.match_dir,
+                                    bundle_id=manifest.bundle_id,
+                                    confidence="needs_review",
+                                    reason=st_reason,
+                                )
+                        else:
+                            # Fallback: bare disabled-FMS or unknown enabled state -> stage for review.
+                            bdir, manifest = ctrl.state.ensure_staging_bundle()
+                            decision = SortDecision(
+                                target_kind="staged",
+                                event_code=manifest.event_code,
+                                season_year=manifest.season_year,
+                                display_name=manifest.display_name,
+                                event_dir=manifest.event_dir,
+                                match_dir=manifest.match_dir,
+                                bundle_id=manifest.bundle_id,
+                                confidence="needs_review",
+                                reason=(
+                                    "FMS match log (0s enabled) — review and assign"
+                                    if has_disabled_fms
+                                    else "Non-FMS DS log (enabled state unknown) — review match"
+                                ),
+                            )
+                except DiskSpaceError as exc:
+                    ctrl.state.invalidate_disk_usage_cache()
+                    raise HTTPException(status_code=507, detail=str(exc)) from exc
+                except OSError as exc:
+                    if exc.errno == errno.ENOSPC:
+                        ctrl.state.invalidate_disk_usage_cache()
+                        raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
+                    raise
+
+                rel_path = f"driverstation/{safe_name}"
+                dest = safe_join(bdir, rel_path)
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(_replace_with_retry, temp_path, dest)
+                except DiskSpaceError as exc:
+                    ctrl.state.invalidate_disk_usage_cache()
+                    raise HTTPException(status_code=507, detail=str(exc)) from exc
+                except OSError as exc:
+                    if exc.errno == errno.ENOSPC:
+                        ctrl.state.invalidate_disk_usage_cache()
+                        raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
+                    raise
+
+                entry = BundleFileEntry(
+                    relative_path=rel_path,
+                    category="ds_log",
+                    source_device=f"ds-{client_ip}",
+                    original_filename=safe_name,
+                    size_bytes=bytes_written,
+                    sha256=sha256,
+                    ingested_at=utc_now(),
+                    captured_at=captured_at,
+                    sort_confidence=decision.confidence,
+                    sort_reason=decision.reason,
+                    suggested_match_label=decision.suggested_match_label,
+                    suggested_event_code=decision.suggested_event_code,
+                    fms_event_code=fms_event_code,
+                    fms_match_label=fms_label,
+                    fms_replay_number=replay_number,
+                    wpilog_segment=wpilog_segment,
+                    has_disabled_fms=has_disabled_fms,
+                    wpilog_was_enabled=insp.was_enabled,
+                    wpilog_enabled_seconds=insp.enabled_duration_seconds,
+                    wpilog_had_auto=insp.had_autonomous,
+                    wpilog_had_teleop=insp.had_teleop,
+                    wpilog_duration_seconds=insp.duration_seconds,
+                )
+                try:
+                    await asyncio.to_thread(ctrl.store.record_file, bdir, entry)
+                except DiskSpaceError as exc:
+                    dest.unlink(missing_ok=True)
+                    ctrl.state.invalidate_disk_usage_cache()
+                    raise HTTPException(status_code=507, detail=str(exc)) from exc
+                except OSError as exc:
+                    if exc.errno == errno.ENOSPC:
+                        dest.unlink(missing_ok=True)
+                        ctrl.state.invalidate_disk_usage_cache()
+                        raise HTTPException(status_code=507, detail=f"Disk full on Cart NVMe: {exc}") from exc
+                    raise
+                await ctrl.ledger.mark_ingested(
+                    source_id=source_id,
+                    original_name=safe_name,
+                    size_bytes=bytes_written,
+                    mtime_epoch=time_mod.time(),
+                    sha256=sha256,
+                    bundle_id=manifest.bundle_id,
+                    relative_path=rel_path,
+                )
+                ctrl.state.ds_logs_ingested += 1
+                ctrl.state.shuttle_sync_event.set()
+                logger.info(
+                    "Ingested DS log %s (%.1f KB) from %s -> %s",
+                    safe_name,
+                    bytes_written / 1024,
+                    client_ip,
+                    manifest.bundle_id,
+                )
+                if should_record_arrival:
+                    await ctrl.state.record_arrival(
+                        manifest=manifest,
+                        relative_path=rel_path,
+                        filename=safe_name,
+                        category="ds_log",
+                        sort_confidence=decision.confidence,
+                        sort_reason=decision.reason,
+                        suggested_match_label=decision.suggested_match_label,
+                        captured_at=captured_at,
+                    )
+                else:
+                    await ctrl.state.notify(force=True)
+                return {
+                    "bundle_id": manifest.bundle_id,
+                    "display_name": manifest.display_name,
+                    "file": entry.model_dump(mode="json"),
+                }
+            finally:
+                temp_path.unlink(missing_ok=True)
+
+        # Legacy .dslog / .dsevents routing (with snapshot-replacement bypass for matching filename).
         captured_at, _ = extract_capture_timestamp(safe_name)
         if captured_at is None:
             captured_at = utc_now()
@@ -291,10 +865,13 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
                 else:
                     bdir, manifest = ctrl.state.ensure_active_match_bundle()
                     now_utc = utc_now()
-                    old_ds = any(
+                    same_name = any(
+                        f.category == "ds_log" and f.original_filename == safe_name
+                        for f in manifest.files
+                    )
+                    old_ds = (not same_name) and any(
                         f.category == "ds_log"
-                        and (now_utc - (f.ingested_at if f.ingested_at.tzinfo else f.ingested_at.replace(tzinfo=timezone.utc)))
-                        > timedelta(minutes=5)
+                        and (now_utc - _ensure_utc(f.ingested_at)) > timedelta(minutes=5)
                         for f in manifest.files
                     )
                     if old_ds:
@@ -339,27 +916,8 @@ def build_ingest_router(controller: CartHubController, deps: CartAuthDeps) -> AP
         rel_path = f"driverstation/{safe_name}"
         dest = safe_join(bdir, rel_path)
 
-        def _copy_and_hash_sync() -> tuple[int, str]:
-            total_written = 0
-            try:
-                file.file.seek(0)
-            except Exception:
-                pass
-            with writer_cls(dest) as writer:
-                while True:
-                    chunk = file.file.read(256 * 1024)
-                    if not chunk:
-                        break
-                    total_written += len(chunk)
-                    if total_written > max_ds_bytes:
-                        raise _DsUploadTooLarge(
-                            f"DS log exceeds maximum allowed size ({max_ds_bytes // (1024 * 1024)} MB)."
-                        )
-                    writer.write(chunk)
-            return writer.bytes_written, writer.sha256
-
         try:
-            bytes_written, sha256 = await asyncio.to_thread(_copy_and_hash_sync)
+            bytes_written, sha256 = await asyncio.to_thread(_copy_and_hash_sync, dest)
         except _DsUploadTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except DiskSpaceError as exc:

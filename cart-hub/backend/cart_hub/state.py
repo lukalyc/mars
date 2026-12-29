@@ -126,6 +126,11 @@ class CartRuntimeState(_CartStagingMixin, _CartRoutingMixin, _CartStatusMixin):
         self.ds_last_seen_mono: float = 0.0
         self.ds_ip: str | None = None
         self.ds_logs_ingested: int = 0
+        self.ds_status: Literal["idle", "syncing", "ready", "error", "disconnected"] = "disconnected"
+        self.ds_pending_files: int = 0
+        self.ds_latest_fms_match: str | None = None
+        self.ds_batch_in_progress: bool = False
+        self._recent_ds_fms_windows: list[tuple[str, datetime, int | None]] = []
         self.debrief_devices: dict[str, DebriefDeviceState] = {}
         self.debrief_last_seen_mono: dict[str, float] = {}
 
@@ -217,6 +222,110 @@ class CartRuntimeState(_CartStagingMixin, _CartRoutingMixin, _CartStatusMixin):
     def mark_ds_seen(self, ip: str) -> None:
         self.ds_last_seen_mono = time.monotonic()
         self.ds_ip = ip
+        if self.ds_status == "disconnected":
+            self.ds_status = "idle"
+
+    def update_ds_heartbeat(
+        self,
+        *,
+        client_ip: str,
+        status: Literal["syncing", "ready", "idle", "error"] = "idle",
+        pending_files: int = 0,
+        latest_fms_match: str | None = None,
+        batch_in_progress: bool = False,
+    ) -> dict[str, Any]:
+        self.ds_last_seen_mono = time.monotonic()
+        self.ds_ip = client_ip
+        self.ds_status = status
+        self.ds_pending_files = max(0, int(pending_files))
+        if latest_fms_match is not None:
+            cleaned = latest_fms_match.strip().upper()
+            self.ds_latest_fms_match = cleaned or None
+        self.ds_batch_in_progress = bool(batch_in_progress)
+        return {
+            "ok": True,
+            "ds_connected": True,
+            "ds_ip": self.ds_ip,
+            "ds_status": self.ds_status,
+            "ds_pending_files": self.ds_pending_files,
+            "ds_latest_fms_match": self.ds_latest_fms_match,
+            "ds_batch_in_progress": self.ds_batch_in_progress,
+        }
+
+    def expire_ds_heartbeat(self) -> bool:
+        changed = (
+            self.ds_status != "disconnected"
+            or self.ds_pending_files != 0
+            or self.ds_batch_in_progress
+        )
+        self.ds_status = "disconnected"
+        self.ds_pending_files = 0
+        self.ds_batch_in_progress = False
+        return changed
+
+    def record_ds_fms_window(
+        self,
+        label: str,
+        started_at_utc: datetime,
+        replay_number: int | None = None,
+    ) -> None:
+        cleaned = label.strip().upper()
+        if not cleaned:
+            return
+        ts_utc = (
+            started_at_utc
+            if started_at_utc.tzinfo
+            else started_at_utc.replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc)
+        self._recent_ds_fms_windows.append((cleaned, ts_utc, replay_number))
+        if len(self._recent_ds_fms_windows) > 64:
+            self._recent_ds_fms_windows = self._recent_ds_fms_windows[-64:]
+        self.ds_latest_fms_match = cleaned
+
+    def find_matching_ds_fms_window(
+        self,
+        captured_at: datetime,
+        *,
+        pre_seconds: float = 120.0,
+        post_seconds: float = 300.0,
+    ) -> str | None:
+        """Return a unique DS FMS match label whose window covers `captured_at`."""
+        ts_utc = (
+            captured_at if captured_at.tzinfo else captured_at.replace(tzinfo=timezone.utc)
+        ).astimezone(timezone.utc)
+        if ts_utc.year < 2020:
+            return None
+
+        matched: set[str] = set()
+        for label, ds_ts, _replay in self._recent_ds_fms_windows:
+            if ds_ts.year < 2020:
+                continue
+            delta = (ts_utc - ds_ts).total_seconds()
+            if -pre_seconds <= delta <= post_seconds:
+                matched.add(label)
+
+        for manifest in self.store.list_bundles():
+            if manifest.bundle_kind not in ("match", "staged"):
+                continue
+            for entry in manifest.files:
+                if entry.category != "ds_log" or not entry.fms_match_label or entry.captured_at is None:
+                    continue
+                ds_ts = (
+                    entry.captured_at
+                    if entry.captured_at.tzinfo
+                    else entry.captured_at.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                if ds_ts.year < 2020:
+                    continue
+                delta = (ts_utc - ds_ts).total_seconds()
+                if -pre_seconds <= delta <= post_seconds:
+                    cleaned = entry.fms_match_label.strip().upper()
+                    if cleaned:
+                        matched.add(cleaned)
+
+        if len(matched) == 1:
+            return next(iter(matched))
+        return None
 
     def _prune_debrief_devices(self, now_mono: float, *, keep_device_id: str | None = None) -> None:
         stale_ids = [
@@ -465,4 +574,6 @@ class CartRuntimeState(_CartStagingMixin, _CartRoutingMixin, _CartStatusMixin):
                 self.session.display_name = "UNSET"
                 self.session.match_type = None
                 self.session.match_number = None
+                self.session.source = "idle"
+                self.session.replay_number = None
         await self.notify(force=True)

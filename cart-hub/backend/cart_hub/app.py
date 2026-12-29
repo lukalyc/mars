@@ -219,10 +219,13 @@ class CartHubController:
 
     async def _status_expiry_loop(self) -> None:
         """Broadcast live status immediately when Pit, DS, or tablet TTLs expire."""
-        def _snapshot_online() -> tuple[bool, bool, dict[str, bool]]:
+        def _snapshot_online() -> tuple[bool, bool, str, dict[str, bool]]:
             now_mono = time.monotonic()
             pit_on = (now_mono - self.state.pit_last_seen_mono) < 20.0 if self.state.pit_last_seen_mono else False
             ds_on = (now_mono - self.state.ds_last_seen_mono) < 20.0 if self.state.ds_last_seen_mono else False
+            if not ds_on:
+                self.state.expire_ds_heartbeat()
+            ds_eff_status = self.state.ds_status if ds_on else "disconnected"
             debrief_on = {
                 dev_id: (
                     (now_mono - self.state.debrief_last_seen_mono.get(dev_id, 0.0)) < DEBRIEF_ONLINE_TTL_SECONDS
@@ -231,7 +234,7 @@ class CartHubController:
                 )
                 for dev_id in self.state.debrief_devices
             }
-            return pit_on, ds_on, debrief_on
+            return pit_on, ds_on, ds_eff_status, debrief_on
 
         prev = _snapshot_online()
         while True:
