@@ -225,22 +225,44 @@ export function MatchesView({
   const displayTotal = Math.max(totalMatchesCount, matches.length);
   const displayUploaded = uploadedCount;
 
-  const canOpenAScope = Boolean(
-    selected?.files.some(
-      (f) => f.category === "robot_log" || f.category === "hoot_log"
-    )
+  const isWpilogFile = (f: BundleFileEntry) =>
+    /[^/\\]\.(?:wpilog|wpilogxz)$/i.test(f.relative_path);
+  const isPrimaryLogFile = (f: BundleFileEntry) =>
+    f.category === "robot_log" || f.category === "hoot_log";
+  const isLaunchableDsLogFile = (f: BundleFileEntry) =>
+    f.category === "ds_log" && isWpilogFile(f);
+  const pickLargestLogFile = (files: BundleFileEntry[]): BundleFileEntry | null =>
+    files.length === 0
+      ? null
+      : files.reduce((best, cur) =>
+          cur.size_bytes > best.size_bytes ||
+          (cur.size_bytes === best.size_bytes && cur.relative_path > best.relative_path)
+            ? cur
+            : best
+        );
+
+  const hasPrimaryLog = Boolean(selected?.files.some(isPrimaryLogFile));
+  const primaryDsWpilog = pickLargestLogFile(
+    selected?.files.filter(isLaunchableDsLogFile) ?? []
   );
+  const showSplitDsLogBtn = hasPrimaryLog && primaryDsWpilog !== null;
+
+  const canOpenAScope = hasPrimaryLog || primaryDsWpilog !== null;
   const canOpenDoglog = Boolean(
     selected?.files.some(
       (f) =>
-        f.category === "robot_log" &&
-        /\.(?:wpilog|wpilogxz)$/i.test(f.relative_path)
+        (f.category === "robot_log" || f.category === "ds_log") &&
+        isWpilogFile(f)
     )
   );
   const ascopeDisabled = !canOpenAScope || !advantagescopeAvailable;
   const driveUploaded = selected?.sync_state.google_drive === "complete";
   const selectedNeedsReview = selected ? isBundleReview(selected) : false;
   const selectedLocalOnly = selected ? isBundleLocalOnly(selected) : false;
+  const primaryAscopeIsRaised =
+    Boolean(selected) &&
+    (selectedNeedsReview || selectedLocalOnly) &&
+    selected?.event_code !== "UNMATCHED";
   const canMultiSelect = (selected?.files.length ?? 0) > 1 && Boolean(onMoveFilesBatch);
 
   useEffect(() => {
@@ -697,7 +719,7 @@ export function MatchesView({
                   <div ref={detailContentRef} className="flex flex-col gap-2">
                   {selected.files.map((f) => {
                     const isFileChecked = selectedFiles.has(f.relative_path);
-                    const isLogFile = f.category === "robot_log" || f.category === "hoot_log";
+                    const isLogFile = isPrimaryLogFile(f) || isLaunchableDsLogFile(f);
                     const toggleFileSelection = () => {
                       setSelectedFiles((prev) => {
                         const next = new Set(prev);
@@ -792,8 +814,8 @@ export function MatchesView({
                           )}
                           {doglogStudioAvailable &&
                             onOpenDoglogStudio &&
-                            f.category === "robot_log" &&
-                            /\.(?:wpilog|wpilogxz)$/i.test(f.relative_path) && (
+                            (f.category === "robot_log" || f.category === "ds_log") &&
+                            isWpilogFile(f) && (
                               <PressableButton
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -838,29 +860,60 @@ export function MatchesView({
                     </PressableButton>
                   )}
 
-                <PressableButton
-                  disabled={ascopeDisabled}
-                  onClick={() => onOpenAdvantageScope(selected.bundle_id)}
-                  data-testid="pit-open-advantagescope"
-                  title={
-                    !advantagescopeAvailable
-                      ? "AdvantageScope not found — configure path in Pit Settings"
-                      : !canOpenAScope
-                        ? "No .wpilog or .hoot file in this bundle"
-                        : undefined
-                  }
-                  className={`flex h-[52px] w-full items-center justify-center gap-2.5 rounded-hig-control text-[15px] ${
-                    ascopeDisabled
-                      ? "cursor-not-allowed border border-hig-sep-hairline bg-disabled-bg font-semibold text-disabled-fg"
-                      : (selectedNeedsReview || selectedLocalOnly) &&
-                          selected.event_code !== "UNMATCHED"
-                        ? "bg-hig-surface-raised font-semibold text-hig-ink-primary hig-hover-surface"
-                        : "hig-btn-primary"
-                  }`}
-                >
-                  <ExternalLink className="h-5 w-5" />
-                  <span>Open {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} in AdvantageScope</span>
-                </PressableButton>
+                <div className="flex h-[52px] w-full shrink-0 items-center gap-2">
+                  <PressableButton
+                    disabled={ascopeDisabled}
+                    onClick={() => onOpenAdvantageScope(selected.bundle_id)}
+                    data-testid="pit-open-advantagescope"
+                    title={
+                      !advantagescopeAvailable
+                        ? "AdvantageScope not found — configure path in Pit Settings"
+                        : !canOpenAScope
+                          ? "No .wpilog, .wpilogxz, or .hoot file in this bundle"
+                          : !hasPrimaryLog && primaryDsWpilog
+                            ? `Open DS log ${primaryDsWpilog.original_filename} in AdvantageScope`
+                            : undefined
+                    }
+                    className={`flex h-[52px] min-w-0 flex-1 items-center justify-center gap-2.5 rounded-hig-control px-3 text-[15px] ${
+                      ascopeDisabled
+                        ? "cursor-not-allowed border border-hig-sep-hairline bg-disabled-bg font-semibold text-disabled-fg"
+                        : primaryAscopeIsRaised
+                          ? "bg-hig-surface-raised font-semibold text-hig-ink-primary hig-hover-surface"
+                          : "hig-btn-primary"
+                    }`}
+                  >
+                    <ExternalLink className="h-5 w-5 shrink-0" />
+                    <span className="truncate">
+                      Open {formatMatchDisplayLabel(selected.display_name, selected.season_year, selected.match_type, selected.match_number)} in AdvantageScope
+                    </span>
+                  </PressableButton>
+
+                  {showSplitDsLogBtn && primaryDsWpilog && (
+                    <PressableButton
+                      disabled={!advantagescopeAvailable}
+                      onClick={() =>
+                        onOpenAdvantageScope(selected.bundle_id, primaryDsWpilog.relative_path)
+                      }
+                      data-testid="pit-open-ds-log"
+                      aria-label={`Open DS log ${primaryDsWpilog.original_filename} in AdvantageScope`}
+                      title={
+                        !advantagescopeAvailable
+                          ? "AdvantageScope not found — configure path in Pit Settings"
+                          : `Open ${primaryDsWpilog.original_filename} in AdvantageScope`
+                      }
+                      className={`flex h-[52px] shrink-0 items-center justify-center gap-1.5 rounded-hig-control px-3.5 text-[14px] font-semibold whitespace-nowrap ${
+                        !advantagescopeAvailable
+                          ? "cursor-not-allowed border border-hig-sep-hairline bg-disabled-bg text-disabled-fg"
+                          : primaryAscopeIsRaised
+                            ? "bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                            : "border border-hig-sep-subtle bg-hig-surface-raised text-hig-ink-primary hig-hover-surface"
+                      }`}
+                    >
+                      <ExternalLink className="h-4 w-4 shrink-0" />
+                      <span>DS Log</span>
+                    </PressableButton>
+                  )}
+                </div>
                 {!advantagescopeAvailable && (
                   <p className="text-center text-[12px] text-hig-ink-tertiary">
                     AdvantageScope not found — set path in Settings
