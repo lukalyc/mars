@@ -1163,3 +1163,281 @@ async def test_phase2_error_ack_ordering_locked_edit_retry_and_sync_lock(
         assert max_active == 1
 
 
+def test_select_bundle_entries_skips_wpilog_overflow_and_strict_remove_locks_wpilogxz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = DebriefConfig(
+        archive_root=str(tmp_path / "archive"),
+        data_dir=str(tmp_path / "state"),
+        cart_url="http://cart",
+        auto_configure_usb_nic=False,
+    )
+    engine = DebriefSyncEngine(cfg)
+    now = datetime(2027, 3, 15, 12, 0, tzinfo=timezone.utc)
+
+    def _entry(
+        rel_path: str,
+        category: str,
+        *,
+        original_filename: str | None = None,
+        wpilog_segment: int | None = None,
+    ) -> BundleFileEntry:
+        return BundleFileEntry(
+            relative_path=rel_path,
+            category=category,  # type: ignore[arg-type]
+            source_device="test",
+            original_filename=original_filename or Path(rel_path.replace("\\", "/")).name,
+            size_bytes=128,
+            sha256="a" * 64,
+            captured_at=now,
+            ingested_at=now,
+            wpilog_segment=wpilog_segment,
+        )
+
+    primary_robot = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.wpilog", "robot_log")
+    primary_robot_upper = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.WPILOG", "robot_log")
+    primary_robot_seg1 = _entry(
+        "robot/WPILIB_20270315_120000_TXMAN_Q42.1.wpilog", "robot_log", wpilog_segment=1
+    )
+    primary_robot_xz = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.wpilogxz", "robot_log")
+    primary_robot_xz_upper = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.WPILOGXZ", "robot_log")
+    primary_ds = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilog", "ds_log")
+    primary_ds_xz = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilogxz", "ds_log")
+    primary_hoot_seg2 = _entry("robot/sample.2.hoot", "hoot_log")
+    primary_dslog_seg2 = _entry("ds/session.2.dslog", "ds_log")
+    field_video = _entry("video/q42.mp4", "field_video")
+    field_video_dot2 = _entry("video/q42.2.mp4", "field_video")
+
+    overflow_robot = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.2.wpilog", "robot_log")
+    overflow_robot_backslash = _entry("robot\\WPILIB_20270315_120000_TXMAN_Q42.2.wpilog", "robot_log")
+    overflow_robot_upper = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.2.WPILOG", "robot_log")
+    overflow_robot_xz = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.3.wpilogxz", "robot_log")
+    overflow_robot_xz_upper = _entry("robot/WPILIB_20270315_120000_TXMAN_Q42.3.WPILOGXZ", "robot_log")
+    overflow_ds = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.2.wpilog", "ds_log")
+    overflow_ds_xz = _entry("ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.02.wpilogxz", "ds_log")
+    overflow_collision = _entry(
+        "robot/WPILIB_20270315_120000_TXMAN_Q42.2_1.wpilog",
+        "robot_log",
+        original_filename="WPILIB_20270315_120000_TXMAN_Q42.2.wpilog",
+    )
+    overflow_seg_meta = _entry("robot/renamed_part.wpilog", "robot_log", wpilog_segment=2)
+
+    manifest = MatchManifest(
+        bundle_id="2027_TXMAN_Q42",
+        event_code="TXMAN",
+        season_year=2027,
+        match_type="Q",
+        match_number=42,
+        display_name="Q42",
+        event_dir="2027_TXMAN",
+        match_dir="Q42",
+        created_at=now,
+        updated_at=now,
+        files=[
+            primary_robot,
+            overflow_robot,
+            overflow_robot_backslash,
+            primary_robot_upper,
+            overflow_robot_upper,
+            primary_robot_seg1,
+            primary_robot_xz,
+            overflow_robot_xz,
+            primary_robot_xz_upper,
+            overflow_robot_xz_upper,
+            primary_ds,
+            overflow_ds,
+            primary_ds_xz,
+            overflow_ds_xz,
+            overflow_collision,
+            overflow_seg_meta,
+            primary_hoot_seg2,
+            primary_dslog_seg2,
+            field_video,
+            field_video_dot2,
+        ],
+    )
+
+    selected = engine._select_bundle_entries(manifest, pending_transcode=set())
+    assert [e.relative_path for e in selected] == [
+        primary_robot.relative_path,
+        primary_robot_upper.relative_path,
+        primary_robot_seg1.relative_path,
+        primary_robot_xz.relative_path,
+        primary_robot_xz_upper.relative_path,
+        primary_ds.relative_path,
+        primary_ds_xz.relative_path,
+        primary_hoot_seg2.relative_path,
+        primary_dslog_seg2.relative_path,
+        field_video.relative_path,
+        field_video_dot2.relative_path,
+    ]
+
+    # Verify _remove_bundle_strict unlinks .wpilogxz before video and aborts cleanly if locked.
+    seeded_manifest, log_fp = _seed_bundle_file(
+        tmp_path,
+        engine.store,
+        event_code="TXMAN",
+        match_type="Q",
+        match_number=42,
+        display_name="Q42",
+        bundle_kind="match",
+        rel_path="robot/WPILIB_20270315_120000_TXMAN_Q42.wpilogxz",
+        category="robot_log",
+        payload=b"COMPRESSED_LOG",
+        created_at=now,
+    )
+    bdir = log_fp.parent.parent
+    vid_path = bdir / "limelight" / "q42.mp4"
+    vid_path.parent.mkdir(parents=True, exist_ok=True)
+    vid_path.write_bytes(b"VID_BYTES")
+    engine.store.record_file(
+        bdir,
+        BundleFileEntry(
+            relative_path="limelight/q42.mp4",
+            category="limelight_video",
+            source_device="limelight",
+            original_filename="q42.mp4",
+            size_bytes=9,
+            sha256=hashlib.sha256(b"VID_BYTES").hexdigest(),
+        ),
+    )
+
+    unlink_attempts: list[str] = []
+    orig_unlink = Path.unlink
+
+    def _lock_wpilogxz(self: Path, missing_ok: bool = False) -> None:
+        unlink_attempts.append(self.name)
+        if self.name.endswith(".wpilogxz"):
+            raise PermissionError("Locked by AdvantageScope")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _lock_wpilogxz)
+    assert engine._remove_bundle_strict(bdir, seeded_manifest.bundle_id) is False
+    assert unlink_attempts == ["WPILIB_20270315_120000_TXMAN_Q42.wpilogxz"]
+    assert log_fp.is_file()
+    assert vid_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_post_ack_overflow_triggers_single_reack_without_downloading(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from frc_match_core import SyncState
+
+    primary_bytes = b"PRIMARY_LOG_BYTES"
+    overflow_bytes = b"OVERFLOW_LOG_BYTES"
+    t0 = datetime(2027, 3, 15, 12, 0, tzinfo=timezone.utc)
+    primary_entry = BundleFileEntry(
+        relative_path="robot/WPILIB_20270315_120000_TXMAN_Q42.wpilog",
+        category="robot_log",
+        source_device="roborio",
+        original_filename="WPILIB_20270315_120000_TXMAN_Q42.wpilog",
+        size_bytes=len(primary_bytes),
+        sha256=hashlib.sha256(primary_bytes).hexdigest(),
+        captured_at=t0,
+        ingested_at=t0,
+    )
+    overflow_entry = BundleFileEntry(
+        relative_path="robot/WPILIB_20270315_120000_TXMAN_Q42.2.wpilog",
+        category="robot_log",
+        source_device="roborio",
+        original_filename="WPILIB_20270315_120000_TXMAN_Q42.2.wpilog",
+        size_bytes=len(overflow_bytes),
+        sha256=hashlib.sha256(overflow_bytes).hexdigest(),
+        captured_at=t0,
+        ingested_at=t0 + timedelta(seconds=30),
+    )
+
+    state: dict[str, Any] = {
+        "manifest": MatchManifest(
+            bundle_id="2027_TXMAN_Q42",
+            event_code="TXMAN",
+            season_year=2027,
+            match_type="Q",
+            match_number=42,
+            display_name="Q42",
+            event_dir="2027_TXMAN",
+            match_dir="Q42",
+            created_at=t0,
+            updated_at=t0,
+            files=[primary_entry],
+            sync_state=SyncState(debrief_devices="pending"),
+        ),
+        "auto_complete_ack": True,
+    }
+    acks: list[dict[str, Any]] = []
+    downloaded: list[str] = []
+
+    api_app = FastAPI()
+
+    @api_app.get("/api/bundles")
+    def _bundles() -> Response:
+        return Response(
+            content=json.dumps([state["manifest"].model_dump(mode="json")]),
+            media_type="application/json",
+            headers={"X-Cart-Active-Event": "2027_TXMAN"},
+        )
+
+    @api_app.get("/api/edits")
+    def _edits() -> list[dict[str, Any]]:
+        return []
+
+    @api_app.get("/api/bundles/{bundle_id}/files/{rel_path:path}")
+    def _file(bundle_id: str, rel_path: str) -> Response:
+        downloaded.append(rel_path)
+        if ".2.wpilog" in rel_path:
+            raise AssertionError("Overflow segment must NOT be downloaded by Debrief!")
+        return Response(content=primary_bytes, media_type="application/octet-stream")
+
+    @api_app.post("/api/debrief/heartbeat")
+    def _hb() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @api_app.post("/api/debrief/ack")
+    async def _ack(req: Request) -> dict[str, str]:
+        acks.append(await req.json())
+        if state["auto_complete_ack"]:
+            state["manifest"] = state["manifest"].model_copy(
+                update={"sync_state": SyncState(debrief_devices="complete")}
+            )
+        return {"status": "ok"}
+
+    cfg = DebriefConfig(
+        archive_root=str(tmp_path / "archive"),
+        data_dir=str(tmp_path / "state"),
+        cart_url="http://cart",
+        auto_configure_usb_nic=False,
+    )
+    engine = DebriefSyncEngine(cfg)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_app), base_url="http://cart"
+    ) as api:
+        # 1) Initial sync downloads primary log and ACKs once.
+        assert await engine.sync_once(http_client=api) == 1
+        assert len(acks) == 1
+        assert downloaded == [primary_entry.relative_path]
+
+        # 2) Steady poll with debrief_devices="complete" does not re-ACK.
+        assert await engine.sync_once(http_client=api) == 0
+        assert len(acks) == 1
+
+        # 3) Overflow segment arrives post-ACK (updated_at bumped, debrief_devices reset to "pending").
+        #    Disable auto_complete_ack to also prove a static pending response will not spam ACKs.
+        state["auto_complete_ack"] = False
+        state["manifest"] = state["manifest"].model_copy(
+            update={
+                "updated_at": t0 + timedelta(seconds=30),
+                "files": [primary_entry, overflow_entry],
+                "sync_state": SyncState(debrief_devices="pending"),
+            }
+        )
+        assert await engine.sync_once(http_client=api) == 0
+        assert len(acks) == 2
+        assert downloaded == [primary_entry.relative_path]
+
+        # 4) Repeated poll at the same updated_at with debrief_devices still "pending" sends 0 extra ACKs.
+        assert await engine.sync_once(http_client=api) == 0
+        assert len(acks) == 2
