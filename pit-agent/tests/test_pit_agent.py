@@ -235,25 +235,40 @@ def test_priority_for_file_wpilog_overflow_segments() -> None:
 
     assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.wpilog") == 10
     assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.wpilogxz") == 10
+    assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.WPILOG") == 10
+    assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.WPILOGXZ") == 10
+    assert priority_for_file("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.1.wpilog") == 10
     assert priority_for_file("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilog") == 10
     assert priority_for_file("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.wpilogxz") == 10
     assert priority_for_file("hoot_log", "robot/sample.hoot") == 10
+    assert priority_for_file("hoot_log", "robot/sample.2.hoot") == 10
+    assert priority_for_file("ds_log", "ds/session.2.dslog") == 10
 
     field_prio = priority_for_file("field_video", "video/q42.mp4")
     ll_mp4_prio = priority_for_file("limelight_video", "limelight/clip.mp4")
     ll_avi_prio = priority_for_file("limelight_video", "limelight/clip.avi")
     assert field_prio == 20
+    assert priority_for_file("field_video", "video/q42.2.mp4") == 20
     assert ll_mp4_prio == 30
+    assert priority_for_file("limelight_video", "limelight/clip.2.mp4") == 30
     assert ll_avi_prio == 35
 
     overflow_cases = [
-        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.2.wpilog"),
-        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.3.wpilogxz"),
-        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.2.wpilog"),
-        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.3.wpilogxz"),
-        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.02.wpilogxz"),
+        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.2.wpilog", None),
+        ("robot_log", "robot\\WPILIB_20270315_120000_TXMAN_Q42.2.wpilog", None),
+        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.2.WPILOG", None),
+        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.3.wpilogxz", None),
+        ("robot_log", "robot/WPILIB_20270315_120000_TXMAN_Q42.3.WPILOGXZ", None),
+        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.2.wpilog", None),
+        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.3.wpilogxz", None),
+        ("ds_log", "ds/FIRST_DS_20270315_120000_FMS_TXMAN_Q_42.02.wpilogxz", None),
+        (
+            "robot_log",
+            "robot/WPILIB_20270315_120000_TXMAN_Q42.2_1.wpilog",
+            "WPILIB_20270315_120000_TXMAN_Q42.2.wpilog",
+        ),
     ]
-    for category, rel_path in overflow_cases:
-        prio = priority_for_file(category, rel_path)
+    for category, rel_path, orig_name in overflow_cases:
+        prio = priority_for_file(category, rel_path, orig_name)
         assert prio == 25
         assert field_prio < prio < ll_mp4_prio

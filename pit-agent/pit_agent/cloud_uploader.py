@@ -29,17 +29,30 @@ from .sync_engine import PitLiveStatus
 logger = logging.getLogger(__name__)
 
 
-def priority_for_file(category: str, relative_path: str) -> int:
+def priority_for_file(
+    category: str,
+    relative_path: str,
+    original_filename: str | None = None,
+) -> int:
     """Return upload priority tiers (lower number uploads first).
 
-    Tier 1 (10): Primary `.wpilog`/`.wpilogxz`, `.hoot`, and DS logs, plus `manifest.json`
+    Tier 1 (10): Primary `.wpilog`/`.wpilogxz`, `.hoot`, and DS logs (`manifest.json`
+        in this helper; `enqueue_bundle` queues `manifest.json` at priority `15`)
     Tier 2 (20): Field-side match video
     Tier 2.5 (25): Overflow `.wpilog`/`.wpilogxz` segments (`.2+`)
-    Tier 3 (30/35): Limelight clips (.mp4 before .avi)
-    Tier 4 (40): Other files (manifests, bootlogs)
+    Tier 3 (30/35): Limelight clips (`.mp4` at `30`, `.avi` at `35`)
+    Tier 4 (40): Other files (`limelight_manifest`, bootlogs)
     """
     filename = relative_path.replace("\\", "/").rsplit("/", 1)[-1]
-    if category in ("robot_log", "ds_log") and is_wpilog_overflow_segment(filename):
+    orig_name = (
+        original_filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if original_filename
+        else ""
+    )
+    if category in ("robot_log", "ds_log") and (
+        is_wpilog_overflow_segment(filename)
+        or (orig_name and is_wpilog_overflow_segment(orig_name))
+    ):
         return 25
     if category in ("robot_log", "hoot_log", "ds_log") or relative_path == "manifest.json":
         return 10
@@ -261,7 +274,11 @@ class CloudUploadWorker:
             self._enqueued_keys.add(key)
             await self._queue.put(
                 _QueuedUpload(
-                    priority=priority_for_file(entry.category, entry.relative_path),
+                    priority=priority_for_file(
+                        entry.category,
+                        entry.relative_path,
+                        entry.original_filename,
+                    ),
                     seq=next(self._seq),
                     bundle_id=manifest.bundle_id,
                     event_dir=manifest.event_dir,
