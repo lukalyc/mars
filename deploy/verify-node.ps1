@@ -224,7 +224,7 @@ if ($Role -ne "DriverStation" -and $Port -gt 0) {
             -Detail $(if ($verMatch) { "running v$LiveVersion matches manifest v$ExpectedVersion" } else { "STALE PROCESS: running v$LiveVersion but manifest is v$ExpectedVersion" })
     }
 }
-else {
+elseif ($Role -eq "DriverStation") {
     # 1. Core Companion Artifacts & Runtime Imports (Critical, non-HTTP)
     $dsCfgPath = Join-Path $DataRoot "ds-config.yaml"
     Add-Check -Name "DS Companion Config" -Passed (Test-Path $dsCfgPath) -Critical $true `
@@ -655,7 +655,7 @@ elseif ($Role -eq "DriverStation") {
     $dsCfgReadable = $false
     if (Test-Path $dsCfgPath) {
         try {
-            $dsCfgText = [System.IO.File]::ReadAllText($dsCfgPath, [System.Text.Encoding]::UTF8)
+            $dsCfgText = ([System.IO.File]::ReadAllText($dsCfgPath, [System.Text.Encoding]::UTF8)).TrimStart([char]0xFEFF)
             $dsCfgReadable = $true
         }
         catch {}

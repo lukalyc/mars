@@ -1495,7 +1495,13 @@ try {
             "`nCreate Desktop shortcuts?"
         }
         $CreateDesktop = Read-YesNo -Prompt $deskPrompt -Default $true
-        $CreateStartMenu = Read-YesNo -Prompt "Create Start Menu shortcuts (Dashboard, Update, Reconfigure, Health Check, Uninstall)?" -Default $true
+        $startMenuPrompt = if ($Role -eq "DriverStation") {
+            "Create Start Menu shortcuts (Emergency Stop/Start, DS Logs, Update, Reconfigure, Health Check, Uninstall)?"
+        }
+        else {
+            "Create Start Menu shortcuts (Dashboard, Update, Reconfigure, Health Check, Uninstall)?"
+        }
+        $CreateStartMenu = Read-YesNo -Prompt $startMenuPrompt -Default $true
     }
     $ProvisionArgs["CreateDesktopShortcuts"] = $CreateDesktop
     $ProvisionArgs["CreateStartMenuShortcuts"] = $CreateStartMenu

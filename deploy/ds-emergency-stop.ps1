@@ -14,6 +14,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ($ServiceName -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "Invalid ServiceName '$ServiceName'. Only letters, digits, '.', '_', and '-' are allowed."
+}
+
 function Test-IsAdmin {
     if ($env:OS -ne "Windows_NT") { return $false }
     try {
@@ -42,39 +46,63 @@ function Test-IsAccessDeniedError {
     return $false
 }
 
-function Format-QuotedArg {
-    param([string]$Value, [switch]$TrimTrailingSlash)
-    $clean = if ($TrimTrailingSlash) { $Value.TrimEnd('\') } else { $Value }
-    return '"' + $clean.Replace('"', '\"') + '"'
+function Format-Win32Arg {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
 }
 
 function Get-CompanionProcesses {
     param([string]$TargetServiceName)
     $svcExeName = "$TargetServiceName.exe"
     $raw = @()
+    $enumerated = $false
+    $enumError = ""
     try {
         $raw = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+        $enumerated = $true
     }
     catch {
+        $enumError = [string]$_.Exception.Message
         try {
-            $raw = @(Get-WmiObject -Class Win32_Process -ErrorAction SilentlyContinue)
+            $raw = @(Get-WmiObject -Class Win32_Process -ErrorAction Stop)
+            $enumerated = $true
+            $enumError = ""
         }
         catch {
+            $enumError = [string]$_.Exception.Message
             $raw = @()
         }
     }
     $found = @()
+    $unreadablePythonCount = 0
+    $pusherRegex = '(?i)(?:-m\s+tools\.ds_log_pusher\b|tools[\\/]+ds_log_pusher\.py\b)'
     foreach ($p in $raw) {
         if ($null -eq $p.ProcessId) { continue }
         $procId = [int]$p.ProcessId
         if ($procId -eq $PID) { continue }
         $pName = [string]$p.Name
         $cmdLine = [string]$p.CommandLine
-        if (($pName -ieq $svcExeName) -or ($pName -match '^pythonw?\.exe$' -and $cmdLine -match 'ds_log_pusher')) {
+        if ($pName -ieq $svcExeName) {
             $found += $p
         }
+        elseif ($pName -match '^pythonw?\.exe$') {
+            if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+                $unreadablePythonCount++
+            }
+            elseif ($cmdLine -match $pusherRegex) {
+                $found += $p
+            }
+        }
     }
-    return $found
+    return [PSCustomObject]@{
+        Enumerated            = $enumerated
+        Processes             = $found
+        UnreadablePythonCount = $unreadablePythonCount
+        Error                 = $enumError
+    }
 }
 
 function Get-TaskSafe {
@@ -139,9 +167,18 @@ if ($null -ne $task -and [string]$task.State -eq "Running") {
             $warnings += "Stop-ScheduledTask failed: $($_.Exception.Message)"
         }
     }
+    if (-not $needsElevation) {
+        $taskDeadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $taskDeadline) {
+            $checkTask = Get-TaskSafe -TaskName $ServiceName
+            if ($null -eq $checkTask -or [string]$checkTask.State -ne "Running") { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
 
-$strayProcs = @(Get-CompanionProcesses -TargetServiceName $ServiceName)
+$procSnap = Get-CompanionProcesses -TargetServiceName $ServiceName
+$strayProcs = @($procSnap.Processes)
 foreach ($proc in $strayProcs) {
     $procId = [int]$proc.ProcessId
     $procName = [string]$proc.Name
@@ -165,24 +202,32 @@ foreach ($proc in $strayProcs) {
 if ($strayProcs.Count -gt 0 -and -not $needsElevation) {
     Start-Sleep -Milliseconds 300
 }
+if ((-not $isAdmin) -and (-not $needsElevation) -and ($procSnap.UnreadablePythonCount -gt 0)) {
+    Start-Sleep -Milliseconds 300
+    $procSnap = Get-CompanionProcesses -TargetServiceName $ServiceName
+    if ($procSnap.UnreadablePythonCount -gt 0) {
+        $needsElevation = $true
+    }
+}
 
 # Tier 2: automatic UAC fallback if zero-UAC stop hit Access Denied.
 if ($needsElevation -and -not $isAdmin -and -not $ElevatedRetry) {
     $selfPath = $MyInvocation.MyCommand.Path
     if ($selfPath -and (Test-Path $selfPath)) {
         Write-Host "[UAC] Administrator permission is required to stop $ServiceName. Requesting elevation..." -ForegroundColor Yellow
+        $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
         $argList = @(
             "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", (Format-QuotedArg -Value $selfPath -TrimTrailingSlash),
-            "-InstallRoot", (Format-QuotedArg -Value $InstallRoot -TrimTrailingSlash),
-            "-ServiceName", (Format-QuotedArg -Value $ServiceName),
+            "-File", (Format-Win32Arg -Value $selfPath),
+            "-InstallRoot", (Format-Win32Arg -Value $InstallRoot),
+            "-ServiceName", (Format-Win32Arg -Value $ServiceName),
             "-ElevatedRetry"
         )
         if ($NoPause) {
             $argList += "-NoPause"
         }
         try {
-            $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
+            $elevProc = Start-Process -FilePath $psExe -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
         }
         catch {
             Write-Host "[ERROR] Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Red
@@ -205,11 +250,14 @@ if ($needsElevation -and -not $isAdmin -and -not $ElevatedRetry) {
 # Final independent verification.
 $finalSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 $finalTask = Get-TaskSafe -TaskName $ServiceName
-$remainingProcs = @(Get-CompanionProcesses -TargetServiceName $ServiceName)
+$finalSnap = Get-CompanionProcesses -TargetServiceName $ServiceName
+$remainingProcs = @($finalSnap.Processes)
 
 $svcStopped = ($null -eq $finalSvc) -or ($finalSvc.Status -eq "Stopped")
 $taskStopped = ($null -eq $finalTask) -or ([string]$finalTask.State -ne "Running")
-$allStopped = $svcStopped -and $taskStopped -and ($remainingProcs.Count -eq 0)
+$unreadableWhenNonAdmin = (-not $isAdmin) -and ($finalSnap.UnreadablePythonCount -gt 0)
+$procCheckComplete = $finalSnap.Enumerated -and (-not $unreadableWhenNonAdmin)
+$allStopped = $svcStopped -and $taskStopped -and $procCheckComplete -and ($remainingProcs.Count -eq 0)
 
 Write-Host ""
 $exitCode = 0
@@ -219,7 +267,12 @@ if ($allStopped) {
     $exitCode = 0
 }
 else {
-    Write-Host "[ERROR] MARS Driver Station service ($ServiceName) is NOT completely stopped." -ForegroundColor Red
+    if ($svcStopped -and $taskStopped -and ($remainingProcs.Count -eq 0) -and (-not $procCheckComplete)) {
+        Write-Host "[ERROR] MARS Driver Station service ($ServiceName) stop could NOT be fully verified." -ForegroundColor Red
+    }
+    else {
+        Write-Host "[ERROR] MARS Driver Station service ($ServiceName) is NOT completely stopped." -ForegroundColor Red
+    }
     if (-not $svcStopped) {
         Write-Host "  - Windows service status : $($finalSvc.Status)" -ForegroundColor Red
     }
@@ -228,6 +281,12 @@ else {
     }
     foreach ($rp in $remainingProcs) {
         Write-Host "  - Remaining process      : $($rp.Name) (PID $($rp.ProcessId))" -ForegroundColor Red
+    }
+    if (-not $finalSnap.Enumerated) {
+        Write-Host "  - Process check          : Could not enumerate Win32_Process ($($finalSnap.Error))" -ForegroundColor Red
+    }
+    if ($unreadableWhenNonAdmin) {
+        Write-Host "  - Unverified Python PIDs : $($finalSnap.UnreadablePythonCount) python/pythonw process(es) had unreadable CommandLine (re-run as Administrator to verify)" -ForegroundColor Red
     }
     foreach ($w in $warnings) {
         Write-Host "  - Detail                 : $w" -ForegroundColor Red

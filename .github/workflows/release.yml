@@ -518,13 +518,10 @@ jobs:
               & $dsVenvPy -c "import importlib.util; bad = [m for m in ('fastapi', 'uvicorn') if importlib.util.find_spec(m) is not None]; assert not bad, f'Unexpected server packages in DriverStation venv: {bad}'; import tools.ds_log_pusher, httpx, frc_match_core; print('DriverStation venv imports OK')"
               if ($LASTEXITCODE -ne 0) { throw "DriverStation venv import/lean check failed (exit $LASTEXITCODE)." }
 
-              powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dsCurrent "deploy\provision-driver-station-win11.ps1") `
-                -InstallRoot $smokeDsInstall `
-                -DataRoot $smokeDsData `
-                -SkipPower `
-                -SkipServiceRegistration `
-                -CreateDesktopShortcuts:$false `
-                -CreateStartMenuShortcuts:$false
+              $provScript = (Join-Path $dsCurrent "deploy\provision-driver-station-win11.ps1").Replace("'", "''")
+              $instArg = $smokeDsInstall.Replace("'", "''")
+              $dataArg = $smokeDsData.Replace("'", "''")
+              powershell -NoProfile -ExecutionPolicy Bypass -Command "& '$provScript' -InstallRoot '$instArg' -DataRoot '$dataArg' -SkipPower -SkipServiceRegistration -CreateDesktopShortcuts:`$false -CreateStartMenuShortcuts:`$false"
               if ($LASTEXITCODE -ne 0) { throw "provision-driver-station-win11.ps1 smoke run failed (exit $LASTEXITCODE)." }
 
               & $dsVenvPy -m tools.ds_log_pusher --help | Out-Null

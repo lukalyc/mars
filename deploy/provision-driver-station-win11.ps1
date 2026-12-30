@@ -76,6 +76,14 @@ function Invoke-Step {
     }
 }
 
+function Format-Win32Arg {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
+}
+
 function New-PowerShellShortcut {
     param(
         [string]$Directory,
@@ -92,7 +100,7 @@ function New-PowerShellShortcut {
     $lnkPath = Join-Path $Directory ($Name + ".lnk")
     $sc = $WshShell.CreateShortcut($lnkPath)
     $sc.TargetPath = "powershell.exe"
-    $fullArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`""
+    $fullArgs = "-NoProfile -ExecutionPolicy Bypass -File " + (Format-Win32Arg $ScriptPath)
     if ($Arguments) { $fullArgs = "$fullArgs $Arguments" }
     $sc.Arguments = $fullArgs
     $sc.WorkingDirectory = $InstallRoot
@@ -232,12 +240,17 @@ if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
                 throw "Invalid config override key '$k'."
             }
             $v = $prop.Value
-            if ($v -is [bool]) { $yamlVal = if ($v) { "true" } else { "false" } }
-            elseif ($v -is [int] -or $v -is [long] -or $v -is [double]) { $yamlVal = "$v" }
-            elseif ($null -eq $v) { $yamlVal = "null" }
+            if ($null -eq $v) { $yamlVal = "null" }
+            elseif ($v -is [bool]) { $yamlVal = if ($v) { "true" } else { "false" } }
+            elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [float] -or $v -is [decimal]) {
+                $yamlVal = $v.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            }
             elseif ($v -is [System.Array]) {
                 $items = @()
                 foreach ($el in $v) {
+                    if ($el -isnot [string]) {
+                        throw "Config override '$k' array elements must be strings."
+                    }
                     $es = [string]$el
                     if ($es -match '[\x00-\x1f\x7f]') {
                         throw "Config override '$k' contains invalid control characters."
@@ -246,12 +259,15 @@ if ($ConfigOverridesJson -and (Test-Path $ConfigOverridesJson)) {
                 }
                 $yamlVal = "[" + ($items -join ", ") + "]"
             }
-            else {
+            elseif ($v -is [string]) {
                 $s = [string]$v
                 if ($s -match '[\x00-\x1f\x7f]') {
                     throw "Config override '$k' contains invalid control characters."
                 }
                 $yamlVal = "`"$($s -replace '\\', '\\' -replace '"', '\"')`""
+            }
+            else {
+                throw "Config override '$k' has unsupported value type '$($v.GetType().FullName)'."
             }
             $pat = "(?m)^" + [regex]::Escape($k) + "\s*:[^\r\n]*(?:\r?\n[ \t]+-[^\r\n]*)*"
             if ($cfgText -match $pat) {
@@ -322,7 +338,7 @@ if (-not $SkipServiceRegistration -and $isWinPlatform) {
             $existingSvc = Get-Service -Name "Team118-DsCompanion" -ErrorAction SilentlyContinue
             if ($null -ne $existingSvc -and $existingSvc.Status -ne "Stopped") {
                 Stop-Service -Name "Team118-DsCompanion" -Force -ErrorAction SilentlyContinue
-                $stopDeadline = (Get-Date).AddSeconds(5)
+                $stopDeadline = (Get-Date).AddSeconds(15)
                 while ((Get-Date) -lt $stopDeadline) {
                     Start-Sleep -Milliseconds 250
                     $checkSvc = Get-Service -Name "Team118-DsCompanion" -ErrorAction SilentlyContinue
@@ -330,8 +346,10 @@ if (-not $SkipServiceRegistration -and $isWinPlatform) {
                 }
             }
             Copy-Item -Path $WinSwExe -Destination $svcExe -Force
+            $installRootXml = [System.Security.SecurityElement]::Escape($InstallRootClean)
+            $dataRootXml = [System.Security.SecurityElement]::Escape($DataRootClean)
             $xmlBody = [System.IO.File]::ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)
-            $xmlBody = $xmlBody.Replace("C:\Team118", $InstallRootClean).Replace("C:\ProgramData\Team118", $DataRootClean)
+            $xmlBody = $xmlBody.Replace("C:\Team118", $installRootXml).Replace("C:\ProgramData\Team118", $dataRootXml)
             [System.IO.File]::WriteAllText($svcXml, $xmlBody, (New-Object System.Text.UTF8Encoding($false)))
             if ($null -eq $existingSvc) {
                 & $svcExe install | Out-Null
@@ -344,10 +362,13 @@ if (-not $SkipServiceRegistration -and $isWinPlatform) {
             $pyW = Join-Path (Join-Path $CurrentDir "venv") "Scripts\pythonw.exe"
             $pyExe = if (Test-Path $pyW) { $pyW } else { Join-Path (Join-Path $CurrentDir "venv") "Scripts\python.exe" }
             $wrapperPath = Join-Path $InstallRoot "run-dscompanion.ps1"
+            $currentDirSq = $CurrentDir.Replace("'", "''")
+            $pyExeSq = $pyExe.Replace("'", "''")
+            $configPathSq = $ConfigPath.Replace("'", "''")
             $wrapperBody = @"
-`$env:PYTHONUNBUFFERED = "1"
-`$env:PYTHONPATH = "$CurrentDir"
-& "$pyExe" -m tools.ds_log_pusher --config "$ConfigPath"
+`$env:PYTHONUNBUFFERED = '1'
+`$env:PYTHONPATH = '$currentDirSq'
+& '$pyExeSq' -m tools.ds_log_pusher --config '$configPathSq'
 exit `$LASTEXITCODE
 "@
             [System.IO.File]::WriteAllText($wrapperPath, $wrapperBody, (New-Object System.Text.UTF8Encoding($false)))
@@ -385,9 +406,9 @@ exit `$LASTEXITCODE
             }
             $ace = "(A;;CCLCSWRPWPLORC;;;IU)"
             if ($sddl.IndexOf($ace, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-                $saclIdx = $sddl.IndexOf("S:(")
-                if ($saclIdx -ge 0) {
-                    $newSddl = $sddl.Substring(0, $saclIdx) + $ace + $sddl.Substring($saclIdx)
+                $saclMatch = [regex]::Match($sddl, 'S:[A-Z]*\(')
+                if ($saclMatch.Success) {
+                    $newSddl = $sddl.Substring(0, $saclMatch.Index) + $ace + $sddl.Substring($saclMatch.Index)
                 }
                 else {
                     $newSddl = $sddl + $ace
@@ -419,8 +440,10 @@ $StartCompanionScript = Join-Path $DeployDir "ds-start-companion.ps1"
 if ($CreateDesktopShortcuts -and $isWinPlatform) {
     Invoke-Step "Create Desktop shortcuts (Emergency Stop & Start)" {
         $Desktop = [Environment]::GetFolderPath("Desktop")
-        New-PowerShellShortcut -Directory $Desktop -Name "STOP Team 118 MARS (Emergency)" -ScriptPath $EmergencyStopScript -Arguments "-InstallRoot `"$InstallRoot`"" -Description "Emergency stop Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,27"
-        New-PowerShellShortcut -Directory $Desktop -Name "START Team 118 MARS (Driver Station)" -ScriptPath $StartCompanionScript -Arguments "-InstallRoot `"$InstallRoot`"" -Description "Start Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,137"
+        $stopArgs = "-InstallRoot " + (Format-Win32Arg $InstallRootClean)
+        $startArgs = "-InstallRoot " + (Format-Win32Arg $InstallRootClean) + " -DataRoot " + (Format-Win32Arg $DataRootClean)
+        New-PowerShellShortcut -Directory $Desktop -Name "STOP Team 118 MARS (Emergency)" -ScriptPath $EmergencyStopScript -Arguments $stopArgs -Description "Emergency stop Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,27"
+        New-PowerShellShortcut -Directory $Desktop -Name "START Team 118 MARS (Driver Station)" -ScriptPath $StartCompanionScript -Arguments $startArgs -Description "Start Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,137"
     }
 }
 
@@ -428,30 +451,33 @@ if ($CreateStartMenuShortcuts -and $isWinPlatform) {
     Invoke-Step "Create Start Menu shortcuts (Team 118 MARS)" {
         $StartPrograms = [Environment]::GetFolderPath("Programs")
         $MenuDir = Join-Path $StartPrograms "Team 118 MARS"
-        New-PowerShellShortcut -Directory $MenuDir -Name "STOP Team 118 MARS (Emergency)" -ScriptPath $EmergencyStopScript -Arguments "-InstallRoot `"$InstallRoot`"" -Description "Emergency stop Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,27"
-        New-PowerShellShortcut -Directory $MenuDir -Name "START Team 118 MARS (Driver Station)" -ScriptPath $StartCompanionScript -Arguments "-InstallRoot `"$InstallRoot`"" -Description "Start Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,137"
+        $stopArgs = "-InstallRoot " + (Format-Win32Arg $InstallRootClean)
+        $startArgs = "-InstallRoot " + (Format-Win32Arg $InstallRootClean) + " -DataRoot " + (Format-Win32Arg $DataRootClean)
+        $rootPairArgs = "-InstallRoot " + (Format-Win32Arg $InstallRootClean) + " -DataRoot " + (Format-Win32Arg $DataRootClean)
+        New-PowerShellShortcut -Directory $MenuDir -Name "STOP Team 118 MARS (Emergency)" -ScriptPath $EmergencyStopScript -Arguments $stopArgs -Description "Emergency stop Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,27"
+        New-PowerShellShortcut -Directory $MenuDir -Name "START Team 118 MARS (Driver Station)" -ScriptPath $StartCompanionScript -Arguments $startArgs -Description "Start Team 118 MARS Driver Station Companion" -IconLocation "shell32.dll,137"
         New-FolderShortcut -Directory $MenuDir -Name "Open 2027 DS Log Folder" -FolderPath $DsLogDir -Description "Open 2027 FIRST Driver Station logs folder"
 
         $updateScript = Join-Path $DeployDir "update.ps1"
         if (Test-Path $updateScript) {
-            New-PowerShellShortcut -Directory $MenuDir -Name "Update to Latest Release" -ScriptPath $updateScript -Arguments "-Role DriverStation -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Update Driver Station Companion to latest GitHub release"
+            New-PowerShellShortcut -Directory $MenuDir -Name "Update to Latest Release" -ScriptPath $updateScript -Arguments ("-Role DriverStation " + $rootPairArgs) -Description "Update Driver Station Companion to latest GitHub release"
         }
         $wizardScript = Join-Path $DeployDir "install.ps1"
         if (Test-Path $wizardScript) {
-            New-PowerShellShortcut -Directory $MenuDir -Name "Setup Wizard & Reconfigure" -ScriptPath $wizardScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Re-run Team 118 setup wizard"
+            New-PowerShellShortcut -Directory $MenuDir -Name "Setup Wizard & Reconfigure" -ScriptPath $wizardScript -Arguments $rootPairArgs -Description "Re-run Team 118 setup wizard"
         }
         $verifyScript = Join-Path $DeployDir "verify-node.ps1"
         if (Test-Path $verifyScript) {
             $WshShell = New-Object -ComObject WScript.Shell
             $sc = $WshShell.CreateShortcut((Join-Path $MenuDir "Run Health Check.lnk"))
             $sc.TargetPath = "powershell.exe"
-            $sc.Arguments = "-NoExit -NoProfile -ExecutionPolicy Bypass -File `"$verifyScript`" -Role DriverStation -Port 0 -InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`""
+            $sc.Arguments = "-NoExit -NoProfile -ExecutionPolicy Bypass -File " + (Format-Win32Arg $verifyScript) + " -Role DriverStation -Port 0 " + $rootPairArgs
             $sc.Description = "Run Team 118 Driver Station health verification"
             $sc.Save()
         }
         $uninstallScript = Join-Path $DeployDir "uninstall.ps1"
         if (Test-Path $uninstallScript) {
-            New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 MARS" -ScriptPath $uninstallScript -Arguments "-InstallRoot `"$InstallRoot`" -DataRoot `"$DataRoot`"" -Description "Uninstall Team 118 MARS services and shortcuts"
+            New-PowerShellShortcut -Directory $MenuDir -Name "Uninstall Team 118 MARS" -ScriptPath $uninstallScript -Arguments $rootPairArgs -Description "Uninstall Team 118 MARS services and shortcuts"
         }
     }
 }

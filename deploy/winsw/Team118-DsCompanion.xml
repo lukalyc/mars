@@ -3,7 +3,7 @@
   <name>Team 118 MARS Driver Station Companion</name>
   <description>Lean dock-gated 2027 FIRST Driver Station log pusher for Team 118 MARS.</description>
   <executable>C:\Team118\current\venv\Scripts\python.exe</executable>
-  <arguments>-m tools.ds_log_pusher --config C:\ProgramData\Team118\ds-config.yaml</arguments>
+  <arguments>-m tools.ds_log_pusher --config "C:\ProgramData\Team118\ds-config.yaml"</arguments>
   <workingdirectory>C:\Team118\current</workingdirectory>
   <env name="PYTHONUNBUFFERED" value="1" />
   <env name="PYTHONPATH" value="C:\Team118\current" />

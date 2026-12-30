@@ -7,12 +7,17 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [string]$InstallRoot = "C:\Team118",
+    [string]$DataRoot = "C:\ProgramData\Team118",
     [string]$ServiceName = "Team118-DsCompanion",
     [switch]$ElevatedRetry,
     [switch]$NoPause
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($ServiceName -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "Invalid ServiceName '$ServiceName'. Only letters, digits, '.', '_', and '-' are allowed."
+}
 
 function Test-IsAdmin {
     if ($env:OS -ne "Windows_NT") { return $false }
@@ -42,39 +47,63 @@ function Test-IsAccessDeniedError {
     return $false
 }
 
-function Format-QuotedArg {
-    param([string]$Value, [switch]$TrimTrailingSlash)
-    $clean = if ($TrimTrailingSlash) { $Value.TrimEnd('\') } else { $Value }
-    return '"' + $clean.Replace('"', '\"') + '"'
+function Format-Win32Arg {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
 }
 
 function Get-CompanionProcesses {
     param([string]$TargetServiceName)
     $svcExeName = "$TargetServiceName.exe"
     $raw = @()
+    $enumerated = $false
+    $enumError = ""
     try {
         $raw = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+        $enumerated = $true
     }
     catch {
+        $enumError = [string]$_.Exception.Message
         try {
-            $raw = @(Get-WmiObject -Class Win32_Process -ErrorAction SilentlyContinue)
+            $raw = @(Get-WmiObject -Class Win32_Process -ErrorAction Stop)
+            $enumerated = $true
+            $enumError = ""
         }
         catch {
+            $enumError = [string]$_.Exception.Message
             $raw = @()
         }
     }
     $found = @()
+    $unreadablePythonCount = 0
+    $pusherRegex = '(?i)(?:-m\s+tools\.ds_log_pusher\b|tools[\\/]+ds_log_pusher\.py\b)'
     foreach ($p in $raw) {
         if ($null -eq $p.ProcessId) { continue }
         $procId = [int]$p.ProcessId
         if ($procId -eq $PID) { continue }
         $pName = [string]$p.Name
         $cmdLine = [string]$p.CommandLine
-        if (($pName -ieq $svcExeName) -or ($pName -match '^pythonw?\.exe$' -and $cmdLine -match 'ds_log_pusher')) {
+        if ($pName -ieq $svcExeName) {
             $found += $p
         }
+        elseif ($pName -match '^pythonw?\.exe$') {
+            if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+                $unreadablePythonCount++
+            }
+            elseif ($cmdLine -match $pusherRegex) {
+                $found += $p
+            }
+        }
     }
-    return $found
+    return [PSCustomObject]@{
+        Enumerated            = $enumerated
+        Processes             = $found
+        UnreadablePythonCount = $unreadablePythonCount
+        Error                 = $enumError
+    }
 }
 
 function Get-TaskSafe {
@@ -90,7 +119,9 @@ function Get-TaskSafe {
 Write-Host "=== Team 118 MARS Driver Station Start Companion ===" -ForegroundColor Cyan
 Write-Host "Target service : $ServiceName"
 Write-Host "Install root   : $InstallRoot"
+Write-Host "Data root      : $DataRoot"
 
+$LogsDir = Join-Path $DataRoot "logs"
 $isAdmin = Test-IsAdmin
 $needsElevation = $false
 $startError = ""
@@ -159,8 +190,10 @@ else {
             $taskUp = $false
             while ((Get-Date) -lt $deadline) {
                 $checkTask = Get-TaskSafe -TaskName $ServiceName
-                $checkProcs = @(Get-CompanionProcesses -TargetServiceName $ServiceName)
-                if (($null -ne $checkTask -and [string]$checkTask.State -eq "Running") -and $checkProcs.Count -gt 0) {
+                $checkSnap = Get-CompanionProcesses -TargetServiceName $ServiceName
+                $checkTaskRunning = ($null -ne $checkTask -and [string]$checkTask.State -eq "Running")
+                $checkProcsOk = (@($checkSnap.Processes).Count -gt 0) -or ((-not $isAdmin) -and ($checkSnap.UnreadablePythonCount -gt 0 -or -not $checkSnap.Enumerated))
+                if ($checkTaskRunning -and $checkProcsOk) {
                     $taskUp = $true
                     break
                 }
@@ -181,18 +214,20 @@ if ($needsElevation -and -not $isAdmin -and -not $ElevatedRetry) {
     $selfPath = $MyInvocation.MyCommand.Path
     if ($selfPath -and (Test-Path $selfPath)) {
         Write-Host "[UAC] Administrator permission is required to start $ServiceName. Requesting elevation..." -ForegroundColor Yellow
+        $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
         $argList = @(
             "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", (Format-QuotedArg -Value $selfPath -TrimTrailingSlash),
-            "-InstallRoot", (Format-QuotedArg -Value $InstallRoot -TrimTrailingSlash),
-            "-ServiceName", (Format-QuotedArg -Value $ServiceName),
+            "-File", (Format-Win32Arg -Value $selfPath),
+            "-InstallRoot", (Format-Win32Arg -Value $InstallRoot),
+            "-DataRoot", (Format-Win32Arg -Value $DataRoot),
+            "-ServiceName", (Format-Win32Arg -Value $ServiceName),
             "-ElevatedRetry"
         )
         if ($NoPause) {
             $argList += "-NoPause"
         }
         try {
-            $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
+            $elevProc = Start-Process -FilePath $psExe -ArgumentList ($argList -join " ") -Verb RunAs -Wait -PassThru
         }
         catch {
             Write-Host "[ERROR] Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Red
@@ -215,24 +250,37 @@ if ($needsElevation -and -not $isAdmin -and -not $ElevatedRetry) {
 # Final independent verification.
 $finalSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 $finalTask = Get-TaskSafe -TaskName $ServiceName
-$aliveProcs = @(Get-CompanionProcesses -TargetServiceName $ServiceName)
+$finalSnap = Get-CompanionProcesses -TargetServiceName $ServiceName
+$aliveProcs = @($finalSnap.Processes)
 
 $serviceOrTaskRunning = $false
+$runningKind = "Service/task"
 if ($null -ne $finalSvc) {
     $serviceOrTaskRunning = ($finalSvc.Status -eq "Running")
+    $runningKind = "Windows service"
 }
 elseif ($usedTask -or $null -ne $finalTask) {
     $serviceOrTaskRunning = ($null -ne $finalTask -and [string]$finalTask.State -eq "Running")
+    $runningKind = "Scheduled Task"
 }
 
-$isOnline = $serviceOrTaskRunning -and ($aliveProcs.Count -gt 0)
+$cmdLineRestricted = (-not $isAdmin) -and ($finalSnap.UnreadablePythonCount -gt 0 -or -not $finalSnap.Enumerated)
+$isOnline = $serviceOrTaskRunning -and ($aliveProcs.Count -gt 0 -or $cmdLineRestricted)
 
 Write-Host ""
 $exitCode = 0
 if ($isOnline) {
     Write-Host "[CONFIRMED] MARS Driver Station service ($ServiceName) is BACK ONLINE and running." -ForegroundColor Green
-    $pidSummary = ($aliveProcs | ForEach-Object { "$($_.Name) (PID $($_.ProcessId))" }) -join ", "
-    Write-Host "Active process(es): $pidSummary" -ForegroundColor Green
+    if ($aliveProcs.Count -gt 0) {
+        $pidSummary = ($aliveProcs | ForEach-Object { "$($_.Name) (PID $($_.ProcessId))" }) -join ", "
+        Write-Host "Active process(es): $pidSummary" -ForegroundColor Green
+    }
+    elseif (-not $finalSnap.Enumerated) {
+        Write-Host "$runningKind reports Running (Win32_Process enumeration unavailable: $($finalSnap.Error))." -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "$runningKind reports Running (Python CommandLine inspection requires Administrator privileges)." -ForegroundColor Yellow
+    }
     $exitCode = 0
 }
 else {
@@ -247,10 +295,13 @@ else {
         Write-Host "  - Registration           : Not found" -ForegroundColor Red
     }
     Write-Host "  - Alive processes        : $($aliveProcs.Count)" -ForegroundColor Red
+    if (-not $finalSnap.Enumerated) {
+        Write-Host "  - Process check          : Could not enumerate Win32_Process ($($finalSnap.Error))" -ForegroundColor Red
+    }
     if ($startError) {
         Write-Host "  - Detail                 : $startError" -ForegroundColor Red
     }
-    Write-Host "  - Logs                   : C:\ProgramData\Team118\logs" -ForegroundColor Red
+    Write-Host "  - Logs                   : $LogsDir" -ForegroundColor Red
     $exitCode = 1
 }
 

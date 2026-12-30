@@ -24,6 +24,7 @@ def test_driver_station_winsw_xml() -> None:
     assert root.findtext("id") == "Team118-DsCompanion"
     args = root.findtext("arguments") or ""
     assert "-m tools.ds_log_pusher --config" in args
+    assert '--config "C:\\ProgramData\\Team118\\ds-config.yaml"' in args
     env_names = {el.attrib.get("name", "") for el in root.findall("env")}
     assert "PYTHONPATH" in env_names
     assert (root.findtext("priority") or "") == "BelowNormal"
@@ -53,6 +54,17 @@ def test_driver_station_wired_across_lifecycle_scripts_and_ci() -> None:
     build_release = (REPO_ROOT / "deploy/build-release.ps1").read_text(encoding="utf-8")
     assert "ds_log_pusher.py" in build_release
     assert "__init__.py" in build_release
+
+    release_yml = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    # Outer step runs under pwsh, so passing -Create*Shortcuts:$false to powershell -File
+    # stringifies $false to "False" and breaks [bool] binding.
+    joined_yml = re.sub(r"`\r?\n\s*", " ", release_yml)
+    for line in joined_yml.splitlines():
+        if "powershell" in line and "-File" in line:
+            assert "-CreateDesktopShortcuts:$false" not in line, line
+            assert "-CreateStartMenuShortcuts:$false" not in line, line
+    assert "-CreateDesktopShortcuts:`$false" in release_yml
+    assert "-CreateStartMenuShortcuts:`$false" in release_yml
 
 
 def test_driver_station_provisioner_never_touches_nics_or_ds_settings() -> None:
@@ -102,9 +114,28 @@ def test_ds_emergency_stop_and_start_scripts() -> None:
     for rel in ("deploy/ds-emergency-stop.ps1", "deploy/ds-start-companion.ps1"):
         text = _read_ascii_no_bom(rel)
         assert "Team118-DsCompanion" in text, f"Missing service name in {rel}"
+        assert "Format-Win32Arg" in text, f"Missing Format-Win32Arg in {rel}"
+        assert "Format-QuotedArg" not in text, f"Old Format-QuotedArg helper remains in {rel}"
         assert "-Verb RunAs" in text, f"Missing UAC elevation fallback in {rel}"
         assert "-ElevatedRetry" in text, f"Missing -ElevatedRetry guard in {rel}"
         assert "Win32_Process" in text, f"Missing Win32_Process sweep in {rel}"
+        assert not re.search(r"-match\s+['\"]ds_log_pusher['\"]", text), (
+            f"Broad unanchored ds_log_pusher regex in {rel}"
+        )
+        assert r"tools\.ds_log_pusher" in text or r"ds_log_pusher\.py" in text, (
+            f"Expected narrow ds_log_pusher regex in {rel}"
+        )
+        proc_fn_match = re.search(r"function\s+Get-CompanionProcesses\s*\{(.*?)\n\}", text, re.DOTALL)
+        assert proc_fn_match is not None, f"Missing Get-CompanionProcesses in {rel}"
+        proc_fn_body = proc_fn_match.group(1)
+        assert not re.search(r"catch\s*\{\s*\$raw\s*=\s*@\(\)\s*\}", proc_fn_body), (
+            f"Get-CompanionProcesses silently swallows enumeration errors in {rel}"
+        )
+        assert re.search(
+            r"\b(?:Enum(?:eration)?(?:Ok|Succeeded|Success|Failed)|Enumerated|Query(?:Ok|Succeeded|Failed)|ProcEnumOk|Ok)\s*=",
+            proc_fn_body,
+            re.IGNORECASE,
+        ), f"Get-CompanionProcesses must track process enumeration success in {rel}"
         assert "[CONFIRMED]" in text, f"Missing [CONFIRMED] banner in {rel}"
         assert "-NoPause" in text, f"Missing -NoPause switch in {rel}"
         # Zero-UAC fast path attempts service control before falling back to RunAs.
@@ -112,6 +143,17 @@ def test_ds_emergency_stop_and_start_scripts() -> None:
         assert re.search(r"(Stop-Service|Start-Service|sc\.exe)", text[:runas_idx]), (
             f"Expected zero-UAC service command before -Verb RunAs fallback in {rel}"
         )
+
+
+def test_install_ps1_driver_station_start_menu_prompt_omits_dashboard() -> None:
+    install = _read_ascii_no_bom("install.ps1")
+    match = re.search(
+        r'\$startMenuPrompt\s*=\s*if\s*\(\$Role\s*-eq\s*"DriverStation"\)\s*\{(.*?)\}\s*else',
+        install,
+        re.DOTALL,
+    )
+    assert match is not None, "Missing DriverStation $startMenuPrompt branch in install.ps1"
+    assert "Dashboard" not in match.group(1)
 
 
 def test_uninstall_cleans_up_driver_station_service_and_shortcuts() -> None:

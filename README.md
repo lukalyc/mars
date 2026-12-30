@@ -74,7 +74,7 @@ Set **Active Match → `Q42`** in the Cart UI (or assign the run in **Staged Tri
 flowchart LR
     subgraph Cart["Field & Transit (Robot Cart — 10.1.18.0/24 Wired Only)"]
         R["Robot (roboRIO + Limelights)<br/>.wpilog, .hoot, Limelight Rewind"] -->|Ethernet Tether| SW["Cart Gigabit Switch"]
-        DS["Driver Station Laptop<br/>.dslog / .dsevents"] -->|Ethernet| SW
+        DS["Driver Station Laptop<br/>2027 FIRST_DS_*.wpilog, .dslog / .dsevents"] -->|Ethernet| SW
         SW -->|"Onboard GbE (10.1.18.250)"| HUB["Cart Computing Hub + Touchscreen<br/>Ingest + H.264 Transcode"]
         CAM["Field Recorder Laptop (Optional .248)<br/>GoPro HDMI Capture + .match.json"] -->|"LAN Push (/api/media/push) or USB/SD"| HUB
         HUB -->|"USB-C GbE (.245-.247)"| DEBRIEF["Debrief Laptops (ThinkPad X12 Gen 1)<br/>Match-Only Sync + Touch Video Browser (:8095)"]
