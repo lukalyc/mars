@@ -63,6 +63,7 @@ def test_winsw_xml_files_are_strictly_ascii_and_provisioners_read_utf8() -> None
         "deploy/winsw/Team118-CartHub.xml",
         "deploy/winsw/Team118-PitAgent.xml",
         "deploy/winsw/Team118-DebriefAgent.xml",
+        "deploy/winsw/Team118-DsCompanion.xml",
     ):
         raw = (REPO_ROOT / rel).read_bytes()
         assert all(b < 128 for b in raw), f"Non-ASCII byte in {rel}"
@@ -70,6 +71,9 @@ def test_winsw_xml_files_are_strictly_ascii_and_provisioners_read_utf8() -> None
     assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read("deploy/provision-cart-win11.ps1")
     assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read("deploy/provision-pit-win11.ps1")
     assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read("deploy/provision-debrief-win11.ps1")
+    assert "ReadAllText($WinSwXmlSrc, [System.Text.Encoding]::UTF8)" in _read(
+        "deploy/provision-driver-station-win11.ps1"
+    )
 
 
 def test_ota_runner_writes_utf8_logs_and_preserves_existing_error_json(

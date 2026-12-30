@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-Collects a single structured diagnostics snapshot from Cart Hub, Pit Station, or Debrief Laptop
+Collects a single structured diagnostics snapshot from Cart Hub, Pit Station, Debrief Laptop, Field Recorder, or Driver Station
 (locally or over SSH) for rapid troubleshooting.
 Windows PowerShell 5.1 compatible.
 #>
 param(
-    [ValidateSet("Auto", "Cart", "Pit", "Debrief")]
+    [ValidateSet("Auto", "Cart", "Pit", "Debrief", "FieldRecorder", "DriverStation")]
     [string]$Role = "Auto",
     [string]$SshTarget = "",
     [string]$OutputPath = "",
@@ -43,6 +43,12 @@ elseif ($Role -eq "Pit") {
 }
 elseif ($Role -eq "Debrief") {
     @(8095)
+}
+elseif ($Role -eq "FieldRecorder") {
+    @(1185)
+}
+elseif ($Role -eq "DriverStation") {
+    @()
 }
 else {
     @(8080, 8090, 8095)

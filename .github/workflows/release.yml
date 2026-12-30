@@ -189,6 +189,9 @@ jobs:
                   "deploy/provision-pit-win11.ps1",
                   "deploy/provision-debrief-win11.ps1",
                   "deploy/provision-field-recorder-win11.ps1",
+                  "deploy/provision-driver-station-win11.ps1",
+                  "deploy/ds-emergency-stop.ps1",
+                  "deploy/ds-start-companion.ps1",
                   "deploy/enable-cart-kiosk.ps1",
                   "deploy/verify-node.ps1",
                   "deploy/update.ps1",
@@ -197,7 +200,10 @@ jobs:
                   "deploy/winsw/Team118-PitAgent.xml",
                   "deploy/winsw/Team118-DebriefAgent.xml",
                   "deploy/winsw/Team118-FieldRecorder.xml",
+                  "deploy/winsw/Team118-DsCompanion.xml",
                   "field-recorder/recorder.mjs",
+                  "tools/__init__.py",
+                  "tools/ds_log_pusher.py",
                   "frontend/cart-hub/index.html",
                   "frontend/pit-agent/index.html",
                   "frontend/debrief-agent/index.html",
@@ -488,6 +494,49 @@ jobs:
               Remove-Item Env:RECORDER_CONFIG, Env:RECORDER_PORT, Env:RECORDER_DATA, Env:RECORDER_FFMPEG, Env:RECORDER_FFPROBE -ErrorAction SilentlyContinue
           }
 
+          # Verify Driver Station companion deploys cleanly with lean venv (no FastAPI/Uvicorn)
+          $smokeDsInstall = Join-Path $env:RUNNER_TEMP "smoke_ds_install"
+          $smokeDsData = Join-Path $env:RUNNER_TEMP "smoke_ds_data"
+          New-Item -ItemType Directory -Path $smokeDsData -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 `
+            -Role DriverStation `
+            -Package $zipPath `
+            -InstallRoot $smokeDsInstall `
+            -DataRoot $smokeDsData `
+            -NoStart
+          if ($LASTEXITCODE -ne 0) { throw "deploy.ps1 DriverStation smoke deploy failed (exit $LASTEXITCODE)." }
+
+          $dsCurrent = Join-Path $smokeDsInstall "current"
+          $dsVenvPy = Join-Path $dsCurrent "venv\Scripts\python.exe"
+          $dsPusher = Join-Path $dsCurrent "tools\ds_log_pusher.py"
+          if (-not (Test-Path $dsVenvPy)) { throw "DriverStation venv python.exe missing in deployed release!" }
+          if (-not (Test-Path $dsPusher)) { throw "tools\ds_log_pusher.py missing in deployed DriverStation release!" }
+
+          $prevPyPath = $env:PYTHONPATH
+          try {
+              $env:PYTHONPATH = $dsCurrent
+              & $dsVenvPy -c "import importlib.util; bad = [m for m in ('fastapi', 'uvicorn') if importlib.util.find_spec(m) is not None]; assert not bad, f'Unexpected server packages in DriverStation venv: {bad}'; import tools.ds_log_pusher, httpx, frc_match_core; print('DriverStation venv imports OK')"
+              if ($LASTEXITCODE -ne 0) { throw "DriverStation venv import/lean check failed (exit $LASTEXITCODE)." }
+
+              $provScript = (Join-Path $dsCurrent "deploy\provision-driver-station-win11.ps1").Replace("'", "''")
+              $instArg = $smokeDsInstall.Replace("'", "''")
+              $dataArg = $smokeDsData.Replace("'", "''")
+              powershell -NoProfile -ExecutionPolicy Bypass -Command "& '$provScript' -InstallRoot '$instArg' -DataRoot '$dataArg' -SkipPower -SkipServiceRegistration -CreateDesktopShortcuts:`$false -CreateStartMenuShortcuts:`$false"
+              if ($LASTEXITCODE -ne 0) { throw "provision-driver-station-win11.ps1 smoke run failed (exit $LASTEXITCODE)." }
+
+              & $dsVenvPy -m tools.ds_log_pusher --help | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "tools.ds_log_pusher --help failed (exit $LASTEXITCODE)." }
+
+              powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dsCurrent "deploy\verify-node.ps1") `
+                -Role DriverStation -Port 0 -InstallRoot $smokeDsInstall -DataRoot $smokeDsData
+              if ($LASTEXITCODE -ne 0) { throw "verify-node.ps1 failed for DriverStation smoke test." }
+              Write-Host "[PASS] Driver Station smoke test succeeded." -ForegroundColor Green
+          }
+          finally {
+              if ($null -eq $prevPyPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+              else { $env:PYTHONPATH = $prevPyPath }
+          }
+
       - name: Generate Release Notes & Publish GitHub Release
         shell: pwsh
         env:
@@ -509,10 +558,10 @@ jobs:
           $notesTemplate = @'
           ## Team 118 MARS (Match Archive & Robot Sync) __TAG__
 
-          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`), **Cart Hub** (`cart-hub`), **Debrief Laptop** (`debrief-agent`), and **Field Recorder** (`field-recorder`).
+          Self-contained Windows 11 production bundle for **Pit Station** (`pit-agent`), **Cart Hub** (`cart-hub`), **Debrief Laptop** (`debrief-agent`), **Field Recorder** (`field-recorder`), and **Driver Station** (`Team118-DsCompanion` / `tools.ds_log_pusher`).
           Includes built React UIs, offline Python wheelhouse, standalone **Python 3.12**, **Node.js 22**, **FFmpeg/FFprobe**, and **WinSW v2.12.0** — **zero prerequisites** and **zero GitHub tokens** required on the target PC.
 
-          ### Quick Install / Update on Pit, Cart, Debrief, or Field Recorder Windows 11 PC
+          ### Quick Install / Update on Pit, Cart, Debrief, Field Recorder, or Driver Station Windows 11 PC
 
           Run in PowerShell:
           ```powershell

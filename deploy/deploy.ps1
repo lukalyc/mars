@@ -7,7 +7,7 @@ Windows PowerShell 5.1 compatible.
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Cart", "Pit", "Debrief", "FieldRecorder")]
+    [ValidateSet("Cart", "Pit", "Debrief", "FieldRecorder", "DriverStation")]
     [string]$Role,
     [string]$Package = "",
     [string]$InstallRoot = "C:\Team118",
@@ -55,6 +55,7 @@ if ($Port -eq 0) {
         "Cart" { 8080 }
         "Debrief" { 8095 }
         "FieldRecorder" { 1185 }
+        "DriverStation" { 0 }
         default { 8090 }
     }
 }
@@ -88,6 +89,7 @@ $ServiceName = switch ($Role) {
     "Cart" { "Team118-CartHub" }
     "Debrief" { "Team118-DebriefAgent" }
     "FieldRecorder" { "Team118-FieldRecorder" }
+    "DriverStation" { "Team118-DsCompanion" }
     default { "Team118-PitAgent" }
 }
 $CurrentLink = Join-Path $InstallRoot "current"
@@ -154,7 +156,28 @@ function Start-NodeService {
 }
 
 function Wait-ForHealth {
-    param([int]$TargetPort, [int]$TimeoutSeconds = 25)
+    param([int]$TargetPort, [int]$TimeoutSeconds = 25, [string]$TargetServiceName = $ServiceName)
+    if ($TargetPort -le 0) {
+        $deadline = (Get-Date).AddSeconds([math]::Min($TimeoutSeconds, 15))
+        Write-Host "Waiting for service $TargetServiceName to reach Running state..." -NoNewline
+        while ((Get-Date) -lt $deadline) {
+            $svc = Get-Service -Name $TargetServiceName -ErrorAction SilentlyContinue
+            $task = if ($null -eq $svc) { Get-ScheduledTask -TaskName $TargetServiceName -ErrorAction SilentlyContinue } else { $null }
+            if (($null -ne $svc -and $svc.Status -eq "Running") -or ($null -ne $task -and $task.State -eq "Running")) {
+                Start-Sleep -Seconds 2
+                $svcCheck = Get-Service -Name $TargetServiceName -ErrorAction SilentlyContinue
+                $taskCheck = if ($null -eq $svcCheck) { Get-ScheduledTask -TaskName $TargetServiceName -ErrorAction SilentlyContinue } else { $null }
+                if (($null -ne $svcCheck -and $svcCheck.Status -eq "Running") -or ($null -ne $taskCheck -and $taskCheck.State -eq "Running")) {
+                    Write-Host " running!" -ForegroundColor Green
+                    return $true
+                }
+            }
+            Write-Host "." -NoNewline
+            Start-Sleep -Seconds 1
+        }
+        Write-Host " not running." -ForegroundColor Yellow
+        return $false
+    }
     $url = "http://127.0.0.1:$TargetPort/api/health"
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     Write-Host "Waiting for service health at $url..." -NoNewline
@@ -316,14 +339,20 @@ if ($Role -ne "FieldRecorder") {
 
     $pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check")
     Write-OtaProgress -Stage "installing" -Percent 78 -Detail "Installing application packages..."
-    $wheelPkgs = @("frc-match-core", "cart-hub", "pit-agent")
-    if (Get-ChildItem -Path $WheelDir -Filter "debrief_agent-*.whl" -ErrorAction SilentlyContinue) {
-        $wheelPkgs += "debrief-agent"
+    if ($Role -eq "DriverStation") {
+        $wheelPkgs = @("frc-match-core", "httpx")
+        $srcPkgs = @((Join-Path $SrcDir "shared"), "httpx")
     }
-    $srcPkgs = @((Join-Path $SrcDir "shared"), (Join-Path $SrcDir "cart-hub-backend"), (Join-Path $SrcDir "pit-agent"))
-    $debriefSrc = Join-Path $SrcDir "debrief-agent"
-    if (Test-Path $debriefSrc) {
-        $srcPkgs += $debriefSrc
+    else {
+        $wheelPkgs = @("frc-match-core", "cart-hub", "pit-agent")
+        if (Get-ChildItem -Path $WheelDir -Filter "debrief_agent-*.whl" -ErrorAction SilentlyContinue) {
+            $wheelPkgs += "debrief-agent"
+        }
+        $srcPkgs = @((Join-Path $SrcDir "shared"), (Join-Path $SrcDir "cart-hub-backend"), (Join-Path $SrcDir "pit-agent"))
+        $debriefSrc = Join-Path $SrcDir "debrief-agent"
+        if (Test-Path $debriefSrc) {
+            $srcPkgs += $debriefSrc
+        }
     }
     if (Test-Path $WheelDir) {
         Write-Host "Installing prebuilt wheels offline from wheelhouse..."

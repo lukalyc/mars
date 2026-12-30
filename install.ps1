@@ -3,7 +3,7 @@
 Team 118 MARS (Match Archive & Robot Sync) - One-Command Installer & Interactive Setup Wizard.
 Downloads the latest (or specified) official GitHub Release, verifies SHA-256,
 installs the self-contained Python 3.12 runtime + packages, configures the Pit Station,
-Cart Hub, Debrief Laptop, or Field Recorder interactively, registers background services, and creates
+Cart Hub, Debrief Laptop, Field Recorder, or Driver Station interactively, registers background services, and creates
 Desktop & Start Menu shortcuts.
 
 Works with zero tokens on the public lukalyc/mars repository (also supports optional
@@ -14,7 +14,7 @@ Windows PowerShell 5.1 compatible.
 param(
     [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
-    [ValidateSet("", "Pit", "Cart", "Debrief", "FieldRecorder")]
+    [ValidateSet("", "Pit", "Cart", "Debrief", "FieldRecorder", "DriverStation")]
     [string]$Role = "",
     [string]$InstallRoot = "C:\Team118",
     [string]$DataRoot = "C:\ProgramData\Team118",
@@ -94,6 +94,7 @@ function Get-InstalledRoleFallback {
     if (Test-Path (Join-Path $DataRoot "cart-config.yaml")) { return "Cart" }
     if (Test-Path (Join-Path $DataRoot "debrief-config.yaml")) { return "Debrief" }
     if (Test-Path (Join-Path $DataRoot "field-recorder-config.json")) { return "FieldRecorder" }
+    if (Test-Path (Join-Path $DataRoot "ds-config.yaml")) { return "DriverStation" }
     if (Test-Path (Join-Path $DataRoot "pit-config.yaml")) { return "Pit" }
     return "Unknown"
 }
@@ -688,6 +689,30 @@ function Start-And-WaitService {
         }
     }
 
+    if ($Port -le 0) {
+        $deadline = (Get-Date).AddSeconds(15)
+        Write-Host "Waiting for service $ServiceName to stay running..." -NoNewline
+        while ((Get-Date) -lt $deadline) {
+            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            $task = if ($null -eq $svc) { Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue } else { $null }
+            $isRunning = ($null -ne $svc -and $svc.Status -eq "Running") -or ($null -ne $task -and $task.State -eq "Running")
+            if ($isRunning) {
+                Start-Sleep -Seconds 2
+                $svcCheck = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                $taskCheck = if ($null -eq $svcCheck) { Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue } else { $null }
+                $stillRunning = ($null -ne $svcCheck -and $svcCheck.Status -eq "Running") -or ($null -ne $taskCheck -and $taskCheck.State -eq "Running")
+                if ($stillRunning) {
+                    Write-Host " running!" -ForegroundColor Green
+                    return $true
+                }
+            }
+            Write-Host "." -NoNewline
+            Start-Sleep -Seconds 1
+        }
+        Write-Host " not running." -ForegroundColor Yellow
+        return $false
+    }
+
     $url = "http://127.0.0.1:$Port/api/health"
     $deadline = (Get-Date).AddSeconds(25)
     Write-Host "Waiting for service at $url..." -NoNewline
@@ -811,18 +836,18 @@ elseif ($null -ne $CurrentManifest -and -not $NonInteractive) {
     switch ($actionChoice) {
         "1" {
             $Mode = "Update"
-            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder")) { $Role = $curRole }
+            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder", "DriverStation")) { $Role = $curRole }
             if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
             if (-not $PSBoundParameters.ContainsKey("ArchiveRoot") -and $ExistingMeta -and $ExistingMeta.archive_root) { $ArchiveRoot = $ExistingMeta.archive_root }
         }
         "2" {
             $Mode = "Reconfigure"
             $ForceConfig = $true
-            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder")) { $Role = $curRole }
+            if (-not $Role -and $curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder", "DriverStation")) { $Role = $curRole }
             if (-not $PSBoundParameters.ContainsKey("Repo") -and $ExistingMeta -and $ExistingMeta.repo) { $Repo = $ExistingMeta.repo }
         }
         "3" {
-            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder")) { $curRole } else { "Pit" }
+            $rbRole = if ($Role) { $Role } elseif ($curRole -in @("Pit", "Cart", "Debrief", "FieldRecorder", "DriverStation")) { $curRole } else { "Pit" }
             $deployScript = Join-Path (Join-Path $InstallRoot "current") "deploy\deploy.ps1"
             & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript -Role $rbRole -Rollback -InstallRoot $InstallRoot -DataRoot $DataRoot
             exit $LASTEXITCODE
@@ -847,11 +872,13 @@ if (-not $Role) {
         Write-Host "  [2] Cart Hub       - Robot Cart PC (roboRIO/Limelight/Video offload, Shuttle SSD, Kiosk)"
         Write-Host "  [3] Debrief Laptop - Flight crew laptop (ThinkPad X12 headless sync + touch Video Browser)"
         Write-Host "  [4] Field Recorder - GoPro HDMI capture rig (loopback recorder + Cart Hub LAN push)"
+        Write-Host "  [5] Driver Station - Outbound-only DS log pusher (zero NIC changes, Emergency Stop shortcut)"
         $roleChoice = Read-Default -Prompt "Select role" -Default "1"
         $Role = switch ($roleChoice) {
             "2" { "Cart" }
             "3" { "Debrief" }
             "4" { "FieldRecorder" }
+            "5" { "DriverStation" }
             default { "Pit" }
         }
     }
@@ -1005,12 +1032,14 @@ try {
             "Cart" { "Team118-CartHub" }
             "Debrief" { "Team118-DebriefAgent" }
             "FieldRecorder" { "Team118-FieldRecorder" }
+            "DriverStation" { "Team118-DsCompanion" }
             default { "Team118-PitAgent" }
         }
         $ServicePort = switch ($Role) {
             "Cart" { 8080 }
             "Debrief" { 8095 }
             "FieldRecorder" { 1185 }
+            "DriverStation" { 0 }
             default { 8090 }
         }
 
@@ -1028,6 +1057,7 @@ try {
             "Cart" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1" }
             "Debrief" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-debrief-win11.ps1" }
             "FieldRecorder" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-field-recorder-win11.ps1" }
+            "DriverStation" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-driver-station-win11.ps1" }
             default { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1" }
         }
 
@@ -1071,6 +1101,13 @@ try {
                         $provArgs["CreateStartMenuShortcuts"] = $false
                     }
                 }
+                elseif ($Role -eq "DriverStation") {
+                    $provArgs["KeepExistingConfig"] = $true
+                    if ($SkipShortcuts -or $NonInteractive) {
+                        $provArgs["CreateDesktopShortcuts"] = $false
+                        $provArgs["CreateStartMenuShortcuts"] = $false
+                    }
+                }
                 else {
                     $provArgs["SkipFirewall"] = $true
                     $provArgs["SkipSsh"] = $true
@@ -1087,6 +1124,9 @@ try {
             Write-OtaProgress -Stage "restarting" -Percent 92 -Detail "Starting $ServiceName and verifying health..."
             $startedOk = Start-And-WaitService -ServiceName $ServiceName -Port $ServicePort
             if (-not $startedOk) {
+                if ($ServicePort -le 0) {
+                    throw "$ServiceName failed to stay running after update."
+                }
                 throw "$ServiceName failed health check at http://127.0.0.1:$ServicePort/api/health after update."
             }
             $verifyScript = Join-Path (Join-Path $InstallRoot "current") "deploy\verify-node.ps1"
@@ -1101,7 +1141,7 @@ try {
             Write-OtaProgress -Stage "complete" -Percent 100 -Detail "Update to $ResolvedVersion complete" -Completed $true
 
             Write-Host "`nUpdate to $ResolvedVersion complete!" -ForegroundColor Green
-            if ($Role -in @("Debrief", "FieldRecorder")) {
+            if ($Role -in @("Debrief", "FieldRecorder", "DriverStation")) {
                 Write-Host ""
                 Write-Host "  COMPETITION REMINDER: Turn Airplane Mode ON (Wi-Fi & Bluetooth OFF)" -ForegroundColor Yellow
                 Write-Host "  before returning this $Role laptop to the field or pit." -ForegroundColor Yellow
@@ -1149,6 +1189,7 @@ try {
         "Cart" { "cart-config.yaml" }
         "Debrief" { "debrief-config.yaml" }
         "FieldRecorder" { "field-recorder-config.json" }
+        "DriverStation" { "ds-config.yaml" }
         default { "pit-config.yaml" }
     })
     if ((Test-Path $ExistingConfigPath) -and -not $ForceConfig) {
@@ -1178,24 +1219,34 @@ try {
     $CreateStartMenu = if ($SkipShortcuts) { $false } else { $true }
 
     $ProvisionArgs = @{
-        TeamNumber    = $TeamNumber
-        InstallRoot   = $InstallRoot
-        DataRoot      = $DataRoot
-        WarnMissingNic = $true
+        InstallRoot = $InstallRoot
+        DataRoot    = $DataRoot
     }
-    if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
+    if ($Role -ne "DriverStation") {
+        $ProvisionArgs["TeamNumber"] = $TeamNumber
+        $ProvisionArgs["WarnMissingNic"] = $true
+        if ($ForceConfig) { $ProvisionArgs["ForceConfig"] = $true }
+    }
+    elseif ($ForceConfig) {
+        $ProvisionArgs["ForceOverwriteConfig"] = $true
+    }
+    elseif (Test-Path $ExistingConfigPath) {
+        $ProvisionArgs["KeepExistingConfig"] = $true
+    }
     if ($PairingToken) { $ProvisionArgs["PairingToken"] = $PairingToken }
 
     $ServiceName = switch ($Role) {
         "Cart" { "Team118-CartHub" }
         "Debrief" { "Team118-DebriefAgent" }
         "FieldRecorder" { "Team118-FieldRecorder" }
+        "DriverStation" { "Team118-DsCompanion" }
         default { "Team118-PitAgent" }
     }
     $ServicePort = switch ($Role) {
         "Cart" { 8080 }
         "Debrief" { 8095 }
         "FieldRecorder" { 1185 }
+        "DriverStation" { 0 }
         default { 8090 }
     }
 
@@ -1386,6 +1437,16 @@ try {
             }
         }
     }
+    elseif ($Role -eq "DriverStation") {
+        $defaultCartUrl = "http://${defaultCartIp}:8080"
+        $defaultDsLogDir = "C:\Users\Public\Documents\FIRSTDriverStation\Logs"
+
+        $cartUrl = Read-Default -Prompt "Cart Hub URL" -Default $defaultCartUrl
+        $dsLogDir = Read-Default -Prompt "2027 Driver Station Log Directory" -Default $defaultDsLogDir
+
+        $ProvisionArgs["CartUrl"] = $cartUrl
+        $ProvisionArgs["DsLogDir"] = $dsLogDir
+    }
     else {
         $ProvisionArgs["EventCode"] = Read-EventCode -Prompt "Default FRC event code (e.g. TXHOU, TXMAN)" -Default "TXHOU"
         $ProvisionArgs["RobotIp"] = Read-Default -Prompt "Cart static Robot LAN IP" -Default $defaultCartIp
@@ -1427,8 +1488,20 @@ try {
     }
 
     if (-not $SkipShortcuts) {
-        $CreateDesktop = Read-YesNo -Prompt "`nCreate Desktop shortcuts?" -Default $true
-        $CreateStartMenu = Read-YesNo -Prompt "Create Start Menu shortcuts (Dashboard, Update, Reconfigure, Health Check, Uninstall)?" -Default $true
+        $deskPrompt = if ($Role -eq "DriverStation") {
+            "`nCreate Desktop shortcuts (Emergency Stop & Start Driver Station companion)?"
+        }
+        else {
+            "`nCreate Desktop shortcuts?"
+        }
+        $CreateDesktop = Read-YesNo -Prompt $deskPrompt -Default $true
+        $startMenuPrompt = if ($Role -eq "DriverStation") {
+            "Create Start Menu shortcuts (Emergency Stop/Start, DS Logs, Update, Reconfigure, Health Check, Uninstall)?"
+        }
+        else {
+            "Create Start Menu shortcuts (Dashboard, Update, Reconfigure, Health Check, Uninstall)?"
+        }
+        $CreateStartMenu = Read-YesNo -Prompt $startMenuPrompt -Default $true
     }
     $ProvisionArgs["CreateDesktopShortcuts"] = $CreateDesktop
     $ProvisionArgs["CreateStartMenuShortcuts"] = $CreateStartMenu
@@ -1439,6 +1512,7 @@ try {
         "Cart" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-cart-win11.ps1" }
         "Debrief" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-debrief-win11.ps1" }
         "FieldRecorder" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-field-recorder-win11.ps1" }
+        "DriverStation" { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-driver-station-win11.ps1" }
         default { Join-Path (Join-Path $InstallRoot "current") "deploy\provision-pit-win11.ps1" }
     }
     $global:LASTEXITCODE = 0
@@ -1486,6 +1560,7 @@ try {
         "Cart" { "cart-config.yaml" }
         "Debrief" { "debrief-config.yaml" }
         "FieldRecorder" { "field-recorder-config.json" }
+        "DriverStation" { "ds-config.yaml" }
         default { "pit-config.yaml" }
     })
     Write-Host ""
@@ -1498,6 +1573,12 @@ try {
     }
     elseif ($Role -eq "FieldRecorder") {
         Write-Host "  Recorder UI : $DashUrl"
+    }
+    elseif ($Role -eq "DriverStation") {
+        Write-Host "  Mode        : Outbound-only DS log pusher (no local HTTP server)"
+        if ($CreateDesktop) {
+            Write-Host "  Controls    : Desktop 'STOP Team 118 MARS (Emergency)' & 'START Team 118 MARS (Driver Station)'"
+        }
     }
     else {
         Write-Host "  Dashboard   : $DashUrl"
@@ -1513,32 +1594,37 @@ try {
     }
     # A skipped NIC step is easy to miss in the provisioning scroll, but it is the difference
     # between a working station and one that cannot see the robot at all. Re-check for real.
-    $roleSideIp = switch ($Role) {
-        "Cart" { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } }
-        "Debrief" { if ($ProvisionArgs["DebriefIp"]) { $ProvisionArgs["DebriefIp"] } else { "$defaultTeamSubnet.245" } }
-        "FieldRecorder" { if ($ProvisionArgs["StaticIp"]) { $ProvisionArgs["StaticIp"] } else { "$defaultTeamSubnet.248" } }
-        default { $defaultPitIp }
+    if ($Role -eq "DriverStation") {
+        Write-Host "  Network     : Untouched (FMS/Cart DHCP - zero NIC modifications)" -ForegroundColor DarkCyan
     }
-    $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -eq $roleSideIp }).Count -gt 0
-    if (-not $hasRoleSideIp) {
-        if ($Role -eq "Debrief") {
-            Write-Host "  Cart USB NIC : Auto-configures $roleSideIp automatically whenever docked to Cart" -ForegroundColor DarkCyan
+    else {
+        $roleSideIp = switch ($Role) {
+            "Cart" { if ($ProvisionArgs["RobotIp"]) { $ProvisionArgs["RobotIp"] } else { $defaultCartIp } }
+            "Debrief" { if ($ProvisionArgs["DebriefIp"]) { $ProvisionArgs["DebriefIp"] } else { "$defaultTeamSubnet.245" } }
+            "FieldRecorder" { if ($ProvisionArgs["StaticIp"]) { $ProvisionArgs["StaticIp"] } else { "$defaultTeamSubnet.248" } }
+            default { $defaultPitIp }
         }
-        elseif ($Role -eq "FieldRecorder") {
-            Write-Host "  Cart LAN IP  : Optional static $roleSideIp/24 (not assigned; standalone capture mode)" -ForegroundColor DarkCyan
-        }
-        else {
-            Write-Host ""
-            Write-Warning "ACTION REQUIRED: this PC has no $roleSideIp address."
-            Write-Warning "The $Role station cannot reach $(if ($Role -eq 'Cart') { 'the roboRIO, radio or Limelights' } else { 'the Cart Hub on the 10.TE.AM.0/24 link' }) until it is added."
-            Write-Host "  Add it now (keeps the internet up):" -ForegroundColor Yellow
-            Write-Host "    .\lan-address.ps1 -> Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $roleSideIp" -ForegroundColor Yellow
-            Write-Host "  (from $InstallRoot\current\deploy, or re-run this wizard and pick the adapter)" -ForegroundColor DarkGray
+        $hasRoleSideIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -eq $roleSideIp }).Count -gt 0
+        if (-not $hasRoleSideIp) {
+            if ($Role -eq "Debrief") {
+                Write-Host "  Cart USB NIC : Auto-configures $roleSideIp automatically whenever docked to Cart" -ForegroundColor DarkCyan
+            }
+            elseif ($Role -eq "FieldRecorder") {
+                Write-Host "  Cart LAN IP  : Optional static $roleSideIp/24 (not assigned; standalone capture mode)" -ForegroundColor DarkCyan
+            }
+            else {
+                Write-Host ""
+                Write-Warning "ACTION REQUIRED: this PC has no $roleSideIp address."
+                Write-Warning "The $Role station cannot reach $(if ($Role -eq 'Cart') { 'the roboRIO, radio or Limelights' } else { 'the Cart Hub on the 10.TE.AM.0/24 link' }) until it is added."
+                Write-Host "  Add it now (keeps the internet up):" -ForegroundColor Yellow
+                Write-Host "    .\lan-address.ps1 -> Set-TeamLanAddress -AdapterName '<adapter name>' -TeamIp $roleSideIp" -ForegroundColor Yellow
+                Write-Host "  (from $InstallRoot\current\deploy, or re-run this wizard and pick the adapter)" -ForegroundColor DarkGray
+            }
         }
     }
 
-    if ($Role -in @("Debrief", "FieldRecorder")) {
+    if ($Role -in @("Debrief", "FieldRecorder", "DriverStation")) {
         Write-Host ""
         Write-Host "  COMPETITION REMINDER: Turn Airplane Mode ON (Wi-Fi & Bluetooth OFF)" -ForegroundColor Yellow
         Write-Host "  before returning this $Role laptop to the field or pit. Turn Wi-Fi" -ForegroundColor Yellow
@@ -1554,7 +1640,7 @@ try {
     }
     Write-Host ""
 
-    if (-not $NonInteractive -and (Read-YesNo -Prompt "Open $DashUrl now?" -Default $true)) {
+    if (-not $NonInteractive -and $ServicePort -gt 0 -and (Read-YesNo -Prompt "Open $DashUrl now?" -Default $true)) {
         Start-Process $DashUrl
     }
 }

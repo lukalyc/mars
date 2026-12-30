@@ -797,6 +797,7 @@ process.stdout.write(JSON.stringify(out));
         "deploy/provision-pit-win11.ps1",
         "deploy/provision-debrief-win11.ps1",
         "deploy/provision-field-recorder-win11.ps1",
+        "deploy/provision-driver-station-win11.ps1",
     ],
 )
 def test_powershell_scripts_are_pure_ascii_utf8_no_bom(rel_path: str) -> None:
@@ -842,7 +843,11 @@ def test_powershell_pairing_parity_assertions() -> None:
     cart_else = _config_else_branch(cart_ps1, "deploy/provision-cart-win11.ps1")
     assert "pairing_token" in cart_else and "if ($PairingToken)" in cart_else
 
-    for rel in ("deploy/provision-pit-win11.ps1", "deploy/provision-debrief-win11.ps1"):
+    for rel in (
+        "deploy/provision-pit-win11.ps1",
+        "deploy/provision-debrief-win11.ps1",
+        "deploy/provision-driver-station-win11.ps1",
+    ):
         text = (REPO_ROOT / rel).read_text(encoding="ascii")
         assert r"[\x00-\x1f\x7f]" in text, rel
         assert r"""$PairingToken -replace '\\', '\\' -replace '"', '\"'""" in text, rel
@@ -857,6 +862,10 @@ def test_powershell_pairing_parity_assertions() -> None:
     debrief_ps1 = (REPO_ROOT / "deploy/provision-debrief-win11.ps1").read_text(encoding="ascii")
     assert '[string]$PairingToken = ""' in debrief_ps1
     assert "pairing_token: $pairingYamlVal" in debrief_ps1
+
+    ds_ps1 = (REPO_ROOT / "deploy/provision-driver-station-win11.ps1").read_text(encoding="ascii")
+    assert '[string]$PairingToken = ""' in ds_ps1
+    assert "pairing_token: $pairingYamlVal" in ds_ps1
 
     field_ps1 = (REPO_ROOT / "deploy/provision-field-recorder-win11.ps1").read_text(encoding="ascii")
     assert '[string]$PairingToken = ""' in field_ps1

@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-One-click updater for an installed Team 118 Pit Station, Cart Hub, or Debrief Laptop.
+One-click updater for an installed Team 118 Pit Station, Cart Hub, Debrief Laptop, Field Recorder, or Driver Station.
 Launched automatically from the Start Menu "Update to Latest Release" shortcut.
 Windows PowerShell 5.1 compatible.
 #>
 param(
-    [ValidateSet("", "Pit", "Cart", "Debrief", "FieldRecorder")]
+    [ValidateSet("", "Pit", "Cart", "Debrief", "FieldRecorder", "DriverStation")]
     [string]$Role = "",
     [string]$Repo = "lukalyc/mars",
     [string]$Version = "latest",
@@ -102,7 +102,7 @@ catch {
 Write-Host ""
 if ($code -eq 0) {
     Write-Host "Update finished successfully." -ForegroundColor Green
-    if ($Role -in @("Debrief", "FieldRecorder")) {
+    if ($Role -in @("Debrief", "FieldRecorder", "DriverStation")) {
         Write-Host "REMINDER: Turn Airplane Mode ON (Wi-Fi OFF) before taking this laptop to the competition field." -ForegroundColor Yellow
     }
 }

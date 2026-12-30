@@ -74,9 +74,10 @@ try {
     $stageDeploy = Join-Path $stageDir "deploy"
     $stageWinSw = Join-Path $stageDeploy "winsw"
     $stageRec = Join-Path $stageDir "field-recorder"
+    $stageTools = Join-Path $stageDir "tools"
     $stageBin = Join-Path $stageDir "bin"
     $stageSrc = Join-Path $stageDir "src"
-    New-Item -ItemType Directory -Path $stageWinSw, $stageRec, $stageBin, $stageSrc -Force | Out-Null
+    New-Item -ItemType Directory -Path $stageWinSw, $stageRec, $stageTools, $stageBin, $stageSrc -Force | Out-Null
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $manifest = [ordered]@{
@@ -92,8 +93,13 @@ try {
     }
     [System.IO.File]::WriteAllText((Join-Path $stageDir "release-manifest.json"), ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $stageDeploy "deploy.ps1"), "Write-Host 'smoke-deploy'`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $stageDeploy "ds-emergency-stop.ps1"), "Write-Host 'smoke-ds-stop'`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $stageDeploy "ds-start-companion.ps1"), "Write-Host 'smoke-ds-start'`n", $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $stageRec "recorder.mjs"), "// smoke recorder`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $stageTools "__init__.py"), "# smoke tools package`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $stageTools "ds_log_pusher.py"), "# smoke ds log pusher`n", $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $stageWinSw "Team118-FieldRecorder.xml"), "<service><id>Team118-FieldRecorder</id></service>`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $stageWinSw "Team118-DsCompanion.xml"), "<service><id>Team118-DsCompanion</id></service>`n", $utf8NoBom)
     foreach ($stub in @("node.exe", "ffmpeg.exe", "ffprobe.exe", "winsw.exe")) {
         [System.IO.File]::WriteAllText((Join-Path $stageBin $stub), "stub-$stub", $utf8NoBom)
     }
@@ -130,7 +136,20 @@ try {
         $entries = @($openedZip.Entries | ForEach-Object { $_.FullName })
         $backslashes = @($entries | Where-Object { $_.IndexOf([char]92) -ge 0 })
         Assert-True ($backslashes.Count -eq 0) "Synthetic zip contains backslash entry names."
-        foreach ($req in @("release-manifest.json", "deploy/deploy.ps1", "deploy/winsw/Team118-FieldRecorder.xml", "field-recorder/recorder.mjs", "bin/node.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe")) {
+        foreach ($req in @(
+            "release-manifest.json",
+            "deploy/deploy.ps1",
+            "deploy/ds-emergency-stop.ps1",
+            "deploy/ds-start-companion.ps1",
+            "deploy/winsw/Team118-FieldRecorder.xml",
+            "deploy/winsw/Team118-DsCompanion.xml",
+            "field-recorder/recorder.mjs",
+            "tools/__init__.py",
+            "tools/ds_log_pusher.py",
+            "bin/node.exe",
+            "bin/ffmpeg.exe",
+            "bin/ffprobe.exe"
+        )) {
             Assert-True ($entries -contains $req) "Synthetic zip missing required entry: $req"
         }
     }
@@ -139,6 +158,8 @@ try {
     $extractDir = Join-Path $TempRoot "release_extract"
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
     Assert-True (Test-Path (Join-Path $extractDir "field-recorder/recorder.mjs")) "Extracted release missing field-recorder/recorder.mjs"
+    Assert-True (Test-Path (Join-Path $extractDir "tools/ds_log_pusher.py")) "Extracted release missing tools/ds_log_pusher.py"
+    Assert-True (Test-Path (Join-Path $extractDir "deploy/winsw/Team118-DsCompanion.xml")) "Extracted release missing deploy/winsw/Team118-DsCompanion.xml"
     Assert-True ($zipSha -eq (Get-FileSha256HexLocal -Path $zipPath)) "SHA-256 verification failed"
     Write-Host "[PASS] 2. Synthetic release zip staging, '/' conformance, extraction, and SHA-256 sidecar verified." -ForegroundColor Green
 
@@ -171,6 +192,33 @@ try {
     Assert-True ($frCfg.dataDir -eq $frArchive) "dataDir mismatch: $($frCfg.dataDir)"
     Assert-True ($frCfg.eventCode -eq "TXHOU") "eventCode override not applied"
     Assert-True ([int]$frCfg.port -eq 1285) "port override not applied"
+
+    # Non-destructive DriverStation provisioning + -ConfigOverridesJson merge + zero NIC mutations
+    $dsInstall = Join-Path $TempRoot "ds_install"
+    $dsData = Join-Path $TempRoot "ds_data"
+    $dsOverrides = Join-Path $TempRoot "ds_overrides.json"
+    [System.IO.File]::WriteAllText($dsOverrides, '{"max_age_hours":48,"poll_interval_seconds":5}', $utf8NoBom)
+
+    $dsProv = Join-Path $RepoRoot "deploy/provision-driver-station-win11.ps1"
+    & $dsProv `
+        -InstallRoot $dsInstall `
+        -DataRoot $dsData `
+        -CartUrl "http://10.1.18.250:8080" `
+        -SkipPower `
+        -SkipServiceRegistration `
+        -CreateDesktopShortcuts:$false `
+        -CreateStartMenuShortcuts:$false `
+        -ConfigOverridesJson $dsOverrides | Out-Null
+
+    $dsCfgPath = Join-Path $dsData "ds-config.yaml"
+    Assert-True (Test-Path $dsCfgPath) "ds-config.yaml was not written"
+    Assert-NoUtf8Bom -FilePath $dsCfgPath
+    $dsCfgText = [System.IO.File]::ReadAllText($dsCfgPath, [System.Text.Encoding]::UTF8)
+    Assert-True ($dsCfgText -match 'max_age_hours:\s*48') "DriverStation override max_age_hours not applied"
+    Assert-True ($dsCfgText -match 'poll_interval_seconds:\s*5') "DriverStation override poll_interval_seconds not applied"
+    Assert-True ($dsCfgText -match 'cart_url:\s*"?http://10\.1\.18\.250:8080"?') "DriverStation cart_url was clobbered"
+    Assert-True (-not (Test-Path (Join-Path $dsData "network-state.json"))) "DriverStation must not create network-state.json"
+    Assert-True (-not (Test-Path (Join-Path $dsData "network-backup.json"))) "DriverStation must not create network-backup.json"
 
     # Also test Cart, Pit, and Debrief dry-run / non-destructive config override UTF-8 no-BOM logic
     $sampleYamlPath = Join-Path $TempRoot "sample-node.yaml"
@@ -260,7 +308,7 @@ rclone_enabled: true
         @{ Stage = "verifying"; Pct = 96; Detail = "Running verify-node.ps1..."; Completed = $false },
         @{ Stage = "complete"; Pct = 100; Detail = "Update complete"; Completed = $true }
     )
-    foreach ($roleName in @("cart", "pit", "debrief", "fieldrecorder")) {
+    foreach ($roleName in @("cart", "pit", "debrief", "fieldrecorder", "driverstation")) {
         $ProgressFile = Join-Path $TempRoot "ota-progress-$roleName.json"
         foreach ($m in $milestones) {
             Write-OtaProgress -Stage $m.Stage -Percent $m.Pct -Detail $m.Detail -Completed $m.Completed
